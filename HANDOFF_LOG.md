@@ -1,20 +1,26 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
-## [2026-12-27] v0.2.6 — 本机视频流、画布缩放与媒体信息
-- **交付** 基于 origin/main `998e7f4`，[代码提交 60a8757](https://github.com/daily233/folio/commit/60a87570d45a5dd39003db98d270f5ba697ac498) · [交付分支 codex/v0.2.6-release](https://github.com/daily233/folio/tree/codex/v0.2.6-release)。合并、Tag 和 Release 由外层处理。
+## [2026-12-27] v0.2.6 — 本机视频流、画布缩放、媒体信息与本地缩略图缓存
+- **交付** 基于 origin/main `998e7f4`，[代码提交 60a8757](https://github.com/daily233/folio/commit/60a87570d45a5dd39003db98d270f5ba697ac498) · [缩略图功能提交 25152c505cb77395d6e929150b475cc6afd0131e](https://github.com/daily233/folio/commit/25152c505cb77395d6e929150b475cc6afd0131e) · [交付分支 codex/v0.2.6-release](https://github.com/daily233/folio/tree/codex/v0.2.6-release)。合并、Tag 和 Release 由外层处理。
 - **更新说明（待发布）**
-  - 大视频按需分段读取。已有封面直接显示图片，无封面靠近视口时再加载。图片和视频自动适应中间画布，可在 50%–400% 内缩放、双击切换、放大后拖动画面。图片适应时仍可拖出原文件。视频按 F 或点全屏进入全屏，无法解码时保留默认应用入口。
+  - 大视频按需分段读取。图片和视频自动适应中间画布，可在 50%–400% 内缩放、双击切换、放大后拖动画面。图片适应时仍可拖出原文件。视频按 F 或点全屏进入全屏，无法解码时保留默认应用入口。
+  - 图片和视频共用本地小图缓存，网格、列表和信息栏靠近视口时加载。视频命中后直接显示静态图，未命中且无手动封面时才自动取帧。展开预览、复制及原生拖出仍使用原件。
+  - 设置 → 本地存储可查看缓存路径、数量和占用空间，支持启停、更改、打开和清空。切换缓存目录时清理旧目录中 Folio 生成的小图，新目录按需重建。清空保留原件和手动封面。
+  - 设置视频封面会立即更新小图，迟到的自动帧不会覆盖手动封面。删除素材、删除文件夹及重扫发现文件已从磁盘移除时，同步清理对应小图与旧封面。
   - 右侧信息区补充编码、分辨率、时长、帧率及创建时间。重新扫描即可更新已有素材，保留标签、备注、评分、目录与 Drive 映射。
   - Ctrl+F 聚焦并选中检索文字。Windows 和 macOS 可右键「复制图片」或按 Ctrl+Shift+C 复制原分辨率 RGBA 位图。Windows 复制文件时隐藏 PowerShell 窗口。
   - GitHub API 返回 403 或 429 时，改从发布页和 Atom 获取版本及说明，用 HEAD 查询安装包大小。HEAD 不可用时尝试读取下载响应长度。
 - **实现与关键文件**
   - `src-tauri/src/media_server.rs`、`src-tauri/src/lib.rs`、`src-tauri/src/commands.rs` 在随机环回端口校验会话令牌，按 ID 查当前库并核对规范化路径，支持 GET、HEAD 和单段 Range，分块流式发送。原生剪贴板按目标系统引入 arboard。
+  - `src-tauri/src/thumbnails.rs`、`src-tauri/src/storage.rs`、`src-tauri/src/db.rs` 优先使用安装目录的 cache.config.json 与 cache/thumbnails，安装目录不可写时合并配置到 app_config_dir/app_config.json 并使用该目录下的 cache/thumbnails。缓存目录与库互斥，批量导入跳过缓存树和其中的文件，避免进入 Drive 同步。
+  - `src-tauri/src/media_server.rs` 的 /thumb 按资产 ID 和文件指纹读取，后台限制两路并发，最长边 480px，JPEG 质量 80，透明 PNG/WebP/GIF 采用 PNG，SVG 直接显示。手动封面通过唯一文件名刷新。涉及 `src-tauri/src/commands.rs`、`src-tauri/src/lib.rs`、`src/lib/tauri.ts`、`src/components/AssetCard.tsx`、`src/components/VaultSettingsModal.tsx`。
   - `src-tauri/src/video_meta.rs`、`src-tauri/src/scanner.rs`、`src-tauri/src/models.rs`、`src-tauri/src/db.rs`、`src/types/vault.ts` 解析 ISO BMFF 与 EBML，失败时尝试静默 ffprobe。SQLite 缺列时追加 created_at，文件系统不提供创建时间时使用修改时间。更新兜底见 `src-tauri/src/updater.rs`。
   - `src/components/AssetCard.tsx`、`src/components/InCanvasViewer.tsx`、`src/components/InspectorDrawer.tsx`、`src/components/ContextMenu.tsx` 接入新交互。版本与命令同步至 `src/App.tsx`、`src/lib/tauri.ts`、`package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`。
-- **校验与打包** Linux Cloud 加载 env.sh 后按序通过 npm run typecheck、npm run test:pinyin（21 项）、npm run build、cargo check --manifest-path src-tauri/Cargo.toml、cargo test --manifest-path src-tauri/Cargo.toml（28 项），零错误、零警告。新增测试覆盖鉴权及 Range、旋转 MP4、WebM、旧库迁移与重扫、403/429 回退。另在禁用 ffprobe 的情况下验证了 2560 × 1440 H.264 MP4 和 MKV 样本。当前分支推送不触发 main/PR CI，未构建 NSIS。
+- **校验与打包** Linux Cloud 加载 env.sh 后按序通过 npm run typecheck、npm run test:pinyin（21 项）、npm run build、cargo check --manifest-path src-tauri/Cargo.toml、cargo test --manifest-path src-tauri/Cargo.toml（35 项），零错误、零警告。新增测试覆盖鉴权及 Range、旋转 MP4、WebM、旧库迁移与重扫、403/429 回退。缓存追加 7 项，覆盖配置回退、重叠路径、导入隔离、鉴权与二次命中、透明图失效重建、三种删除路径、自动帧与手动封面覆盖、清空归零及重建。另在禁用 ffprobe 的情况下验证了 2560 × 1440 H.264 MP4 和 MKV 样本。当前分支推送不触发 main/PR CI，未构建 NSIS。
 - **限制与下一步**
   1. Windows WebView2 实测 2K/4K 首帧、连续跳转、截帧、缩放平移及全屏退出，核对高 DPI 和 960px 窗口。解码能力取决于系统，尚无实机性能数据。
   2. Windows/macOS 实测透明 PNG 与大图粘贴，Linux 暂提示使用复制文件。在真实代理限流环境复核发布页、Atom、安装包下载及静默升级。
+  3. Windows 实机验证安装目录写入及只读回退、大图库冷启动与二次打开、悬停划动、连续设封面和清空后重建。自动取帧依赖 WebView2 解码，尚未实测 Windows 硬解与真实 Drive 账号同步。
 
 ---
 
