@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create and build on main (e.g. v0.2.8; leave empty to use package.json version)"
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -15,6 +20,27 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Verify version and tag (workflow_dispatch on main)
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          $pkg = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tauri = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $cargo = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if ($pkg -ne $tauri -or $pkg -ne $cargo) {
+            throw "Version mismatch: package.json=$pkg, tauri.conf.json=$tauri, Cargo.toml=$cargo"
+          }
+          $expected = "v$pkg"
+          $inputTag = "${{ inputs.tag }}".Trim()
+          if ($inputTag -and $inputTag -ne $expected) {
+            throw "Input tag $inputTag does not match version $expected"
+          }
+          git fetch --tags origin
+          if (git tag -l $expected) {
+            throw "Tag $expected already exists; refusing to overwrite existing release"
+          }
+          Write-Host "Verified version $expected across all 3 manifests and confirmed tag does not exist yet."
 
       - uses: actions/setup-node@v4
         with:
@@ -41,11 +67,7 @@ jobs:
           releaseName: "Folio v__VERSION__"
           releaseBody: |
             ### Folio v__VERSION__ (Windows x64)
-            - 支持直接拖入文件和多级文件夹，自动归类到目标目录并镜像到 Drive。
-            - 新增离线 PDF 阅读、Word 正文、表格、多页幻灯片及中文文本预览，支持文档摘要和正文复制。
-            - 新增存储路径设置、最近目录与整库复制迁移。
-            - 支持 Google 账号登录、切换账号与退出登录。
-            - 修复 Windows 授权链接截断，增加 PKCE、回调校验和令牌自动刷新。
+            - 自动云端编译 Windows NSIS 安装包
           releaseDraft: false
           prerelease: false
           args: --bundles nsis
