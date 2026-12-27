@@ -3,6 +3,8 @@ use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
 use std::path::Path;
+use std::time::Duration;
+use tokio::time::timeout;
 
 const DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
 const DRIVE_UPLOAD_BASE: &str = "https://www.googleapis.com/upload/drive/v3";
@@ -134,22 +136,48 @@ impl Authorization {
             .filter(|s| !s.is_empty())
             .ok_or("未收到 Google 授权码")
     }
-    pub async fn receive(&self, listener: tokio::net::TcpListener) -> Result<String, String> {
+    pub async fn receive<T, F>(
+        &self,
+        listener: tokio::net::TcpListener,
+        finish: impl FnOnce(String) -> F,
+    ) -> Result<T, String>
+    where
+        F: std::future::Future<Output = Result<(T, String), String>>,
+    {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        let (mut stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
-        let mut line = String::new();
-        BufReader::new((&mut stream).take(16384))
-            .read_line(&mut line)
-            .await
-            .map_err(|e| e.to_string())?;
-        let result = self.parse(&line);
-        let msg = result
-            .as_ref()
-            .map(|_| "已收到授权，请返回 Folio 查看登录结果")
-            .unwrap_or_else(|e| *e);
-        let html=format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<body style='background:#18181b;color:white;text-align:center;padding:20vh'><h2>{msg}</h2>可以关闭此页面。</body>");
-        let _ = stream.write_all(html.as_bytes()).await;
-        result.map_err(String::from)
+        let (mut stream,line) = timeout(Duration::from_secs(120), async {
+            loop {
+                let (mut stream, _) = listener.accept().await.map_err(|e| format!("接收登录回调失败：{e}"))?;
+                let mut line = String::new();
+                let mut reader = BufReader::new((&mut stream).take(16384));
+                if !matches!(timeout(Duration::from_secs(3), reader.read_line(&mut line)).await, Ok(Ok(n)) if n>0) { continue; }
+                if line.split_whitespace().nth(1).and_then(|target|target.split('?').next()) == Some("/callback") {
+                    break Ok::<_,String>((stream,line));
+                }
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            }
+        }).await.map_err(|_|"Google 登录超时，请重试")??;
+        let result = match self.parse(&line) {
+            Ok(code) => finish(code).await,
+            Err(e) => Err(e.to_owned()),
+        };
+        let (status, message) = match &result {
+            Ok((_, email)) => (
+                "200 OK",
+                format!("登录成功，已连接 {email}，可以关闭此页面。"),
+            ),
+            Err(e) => (
+                "400 Bad Request",
+                format!("登录失败：{e}。请返回 Folio 重试。"),
+            ),
+        };
+        let safe = message
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let html=format!("HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n<body style='background:#18181b;color:white;text-align:center;padding:20vh'><h2>{safe}</h2></body>");
+        let _ = timeout(Duration::from_secs(2), stream.write_all(html.as_bytes())).await;
+        result.map(|(value, _)| value)
     }
 }
 
@@ -163,15 +191,23 @@ fn usable(cfg: &DriveConfig, now: i64) -> bool {
 pub struct DriveClient<'a> {
     http: Client,
     token_url: String,
+    api_base: String,
+    authorizing: bool,
     state: &'a AppState,
 }
 impl<'a> DriveClient<'a> {
-    pub fn new(state: &'a AppState) -> Self {
-        Self {
-            http: Client::new(),
+    pub fn new(state: &'a AppState) -> Result<Self, String> {
+        Ok(Self {
+            http: Client::builder()
+                .connect_timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(60))
+                .build()
+                .map_err(|e| format!("创建 Drive 客户端失败：{e}"))?,
+            api_base: DRIVE_API_BASE.into(),
+            authorizing: false,
             token_url: GOOGLE_TOKEN_URL.into(),
             state,
-        }
+        })
     }
     async fn token(
         &self,
@@ -210,6 +246,9 @@ impl<'a> DriveClient<'a> {
                 vec![("grant_type", "refresh_token"), ("refresh_token", &refresh)],
             )
             .await?;
+        if self.authorizing {
+            return Ok(token);
+        }
         let guard = self.state.runtime.lock().map_err(|e| e.to_string())?;
         let db = &guard.as_ref().ok_or("库尚未初始化")?.db;
         // During account switching the new login is committed only after Drive setup.
@@ -234,12 +273,13 @@ impl<'a> DriveClient<'a> {
             .map_err(|e| e.to_string())
     }
     pub async fn exchange_auth_code(
-        &self,
+        mut self,
         cfg: &mut DriveConfig,
         code: &str,
         redirect: &str,
         verifier: &str,
     ) -> Result<(), String> {
+        self.authorizing = true;
         cfg.refresh_token = None;
         self.token(
             cfg,
@@ -250,11 +290,12 @@ impl<'a> DriveClient<'a> {
                 ("code_verifier", verifier),
             ],
         )
-        .await?;
+        .await
+        .map_err(|e| format!("换取 Google 令牌失败，请检查代理与凭据：{e}"))?;
         let about = self
             .request(cfg, || {
                 self.http
-                    .get(format!("{DRIVE_API_BASE}/about?fields=user(emailAddress)"))
+                    .get(format!("{}/about?fields=user(emailAddress)", self.api_base))
             })
             .await?
             .error_for_status()
@@ -262,10 +303,18 @@ impl<'a> DriveClient<'a> {
             .json::<DriveAbout>()
             .await
             .map_err(|e| e.to_string())?;
-        cfg.account_email = about.user.and_then(|u| u.email_address);
+        cfg.account_email = Some(
+            about
+                .user
+                .and_then(|u| u.email_address)
+                .filter(|v| !v.is_empty())
+                .ok_or("未获取到 Google 账号邮箱")?,
+        );
         cfg.root_folder_id = None;
         cfg.last_page_token = None;
-        self.ensure_nested_folder(cfg, "").await?;
+        self.ensure_nested_folder(cfg, "")
+            .await
+            .map_err(|e| format!("初始化云端根目录失败：{e}"))?;
         cfg.enabled = true;
         Ok(())
     }
@@ -312,7 +361,8 @@ impl<'a> DriveClient<'a> {
         }
 
         let list_url = format!(
-            "{DRIVE_API_BASE}/files?q={}&fields=files(id)&pageSize=1",
+            "{}/files?q={}&fields=files(id)&pageSize=1",
+            self.api_base,
             urlencoding::encode(&q)
         );
         let list = self
@@ -337,7 +387,7 @@ impl<'a> DriveClient<'a> {
         let create_resp = self
             .request(cfg, || {
                 self.http
-                    .post(format!("{DRIVE_API_BASE}/files?fields=id"))
+                    .post(format!("{}/files?fields=id", self.api_base))
                     .json(&meta)
             })
             .await?;
@@ -638,6 +688,130 @@ mod tests {
             "已取消 Google 授权"
         );
     }
+    #[tokio::test]
+    async fn callback_skips_favicon_and_commits_only_after_drive_setup() {
+        use crate::{
+            commands::{complete_oauth, VaultRuntime},
+            db::VaultDb,
+        };
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        for outcome in ["success", "denied", "bad_state", "db_failure"] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = AppState::new();
+            let cfg = DriveConfig {
+                client_id: "desktop".into(),
+                access_token: Some("old".into()),
+                ..Default::default()
+            };
+            let db = VaultDb::open(&dir.path().join("test.db")).unwrap();
+            db.save_drive_config(&cfg).unwrap();
+            if outcome == "db_failure" {
+                rusqlite::Connection::open(dir.path().join("test.db")).unwrap().execute_batch("CREATE TRIGGER reject_login BEFORE INSERT ON sync_logs BEGIN SELECT RAISE(ABORT, 'disk failure'); END;").unwrap();
+            }
+            *state.runtime.lock().unwrap() = Some(VaultRuntime {
+                db,
+                root_path: dir.path().into(),
+                _watcher: None,
+            });
+            let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = DriveClient::new(&state).unwrap();
+            client.http = Client::builder().no_proxy().build().unwrap();
+            client.api_base = format!("http://{}", api.local_addr().unwrap());
+            client.token_url = format!("{}/token", client.api_base);
+            let server = tokio::spawn(async move {
+                if outcome == "bad_state" {
+                    return;
+                }
+                for body in [
+                    r#"{"access_token":"new","expires_in":3600}"#,
+                    r#"{"user":{"emailAddress":"user@example.org"}}"#,
+                    r#"{"files":[{"id":"root"}]}"#,
+                ] {
+                    let (mut stream, _) = api.accept().await.unwrap();
+                    let mut data = vec![0; 8192];
+                    stream.read(&mut data).await.unwrap();
+                    let status = if outcome == "denied" {
+                        "403 Forbidden"
+                    } else {
+                        "200 OK"
+                    };
+                    stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                    if outcome == "denied" {
+                        return;
+                    }
+                }
+            });
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let redirect = format!("{base}/callback");
+            let auth = Authorization::new(&cfg).unwrap();
+            let browser = async {
+                let http = Client::builder().no_proxy().build().unwrap();
+                assert_eq!(
+                    http.get(format!("{base}/favicon.ico"))
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
+                    404
+                );
+                let nonce = if outcome == "bad_state" {
+                    "wrong"
+                } else {
+                    &auth.state
+                };
+                let response = http
+                    .get(format!("{base}/callback?code=x&state={nonce}"))
+                    .send()
+                    .await
+                    .unwrap();
+                let success = outcome == "success";
+                assert_eq!(response.status(), if success { 200 } else { 400 });
+                let page = response.text().await.unwrap();
+                assert!(
+                    page.contains(match outcome {
+                        "success" => "user@example.org",
+                        "denied" => "403",
+                        "bad_state" => "状态校验",
+                        _ => "disk failure",
+                    }),
+                    "{page}"
+                );
+                let saved = state
+                    .runtime
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .db
+                    .get_drive_config()
+                    .unwrap();
+                assert_eq!(
+                    saved.access_token.as_deref(),
+                    Some(if success { "new" } else { "old" })
+                );
+                assert_eq!(saved.root_folder_id.as_deref(), success.then_some("root"));
+            };
+            let (result, (), _) = timeout(Duration::from_secs(10), async {
+                tokio::join!(
+                    complete_oauth(&state, client, cfg, &auth, listener, redirect),
+                    browser,
+                    server
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.is_ok(), outcome == "success");
+            if let Ok(snapshot) = result {
+                assert!(snapshot.drive_config.connected);
+            }
+        }
+    }
+
     #[test]
     fn expiry() {
         let mut cfg = DriveConfig {
@@ -656,7 +830,7 @@ mod tests {
     async fn resumable_upload() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let state = AppState::new();
-        let client = DriveClient::new(&state);
+        let client = DriveClient::new(&state).unwrap();
         let mut cfg = DriveConfig {
             access_token: Some("test".into()),
             token_expires_at: Some(i64::MAX),
@@ -740,7 +914,7 @@ mod tests {
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let mut client = DriveClient::new(&state);
+        let mut client = DriveClient::new(&state).unwrap();
         client.token_url = format!("{base}/token");
         let server = tokio::spawn(async move {
             for expected in ["Bearer old", "POST /token", "Bearer new"] {

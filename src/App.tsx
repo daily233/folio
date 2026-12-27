@@ -68,6 +68,7 @@ export default function App() {
     open: false,
     parentId: null,
   });
+  const [oauthError, setOAuthError] = useState("");
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
   const [switching, setSwitching] = useState(false);
   const [filterTag, setFilterTag] = useState("");
@@ -76,7 +77,7 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
 
   // App Updates
-  const [appVersion, setAppVersion] = useState("0.2.3");
+  const [appVersion, setAppVersion] = useState("0.2.4");
 
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [downloadingUpdate, setDownloadingUpdate] = useState(false);
@@ -679,17 +680,6 @@ export default function App() {
       <header data-tauri-drag-region className="h-11 border-b border-white/8 bg-[#1d1d22] flex shrink-0 select-none">
         <div data-tauri-drag-region className={`flex items-center justify-between gap-2 px-2 shrink-0 border-r border-white/8 ${sidebarOpen ? "w-[228px]" : ""}`}>
           <FolioLogo className="size-6 pointer-events-none" />
-          <button
-            type="button"
-            onClick={() => setSidebarOpen((v) => !v)}
-            title="切换左侧栏"
-            className="w-7 h-7 rounded-md flex items-center justify-center hover:bg-white/8 text-zinc-400 hover:text-zinc-100"
-          >
-            <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-              <rect x="3" y="4" width="18" height="16" rx="2" />
-              <line x1="9" y1="4" x2="9" y2="20" />
-            </svg>
-          </button>
         </div>
         <div data-tauri-drag-region className="flex-1 min-w-0 flex items-center justify-between gap-2 px-3">
           <div data-tauri-drag-region className="flex min-w-0 items-center gap-1.5 text-xs">
@@ -798,19 +788,8 @@ export default function App() {
             </button>
           </div>
         </div>
-        <div data-tauri-drag-region className={`h-full flex items-center justify-between pl-2 shrink-0 border-l border-white/8 ${inspectorOpen ? "w-[268px]" : ""}`}>
-          <button
-            type="button"
-            onClick={() => setInspectorOpen((v) => !v)}
-            title="切换右侧信息栏"
-            className="w-7 h-7 rounded-md flex items-center justify-center hover:bg-white/8 text-zinc-400 hover:text-zinc-100"
-          >
-            <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-              <rect x="3" y="4" width="18" height="16" rx="2" />
-              <line x1="15" y1="4" x2="15" y2="20" />
-            </svg>
-          </button>
-          {desktop && <div className="ml-1 flex h-[43px] border-l border-white/10 text-zinc-300 [&>button]:grid [&>button]:w-10 [&>button]:place-items-center">
+        <div data-tauri-drag-region className={`h-full flex items-center justify-end shrink-0 ${inspectorOpen ? "w-[268px] border-l border-white/8" : ""}`}>
+          {desktop && <div className="flex h-[43px] border-l border-white/10 text-zinc-300 [&>button]:grid [&>button]:w-10 [&>button]:place-items-center">
             <button title="最小化" className="hover:bg-white/10" onClick={() => desktop.minimize()}>
               <svg width="10" height="10"><path stroke="currentColor" d="M0 5.5h10" /></svg>
             </button>
@@ -915,6 +894,26 @@ export default function App() {
 
         {/* Center Canvas: Either In-Canvas Expanded Preview OR Asset Waterfall / Grid / List */}
         <section className="relative flex flex-1 min-h-0 min-w-0">
+          {(["left", "right"] as const).map((side) => {
+            const left = side === "left";
+            const open = left ? sidebarOpen : inspectorOpen;
+            const toggle = left ? setSidebarOpen : setInspectorOpen;
+            const label = (open ? "收起" : "展开") + (left ? "左侧栏" : "右侧信息栏");
+            const dragging = draggingIds.length > 0 || externalDrop !== null;
+            return (
+              <button key={side} type="button" title={label} aria-label={label}
+                disabled={dragging} onClick={() => toggle((value) => !value)}
+                className={`absolute top-1/2 -translate-y-1/2 z-30 grid h-20 w-5 place-items-center opacity-0 transition-opacity duration-150
+                  ${left ? "left-0" : "right-0"}
+                  ${dragging ? "pointer-events-none invisible" : "hover:opacity-100 focus-visible:opacity-100"}`}>
+                <span className="grid h-10 w-5 place-items-center rounded-md border border-white/12 bg-[#222229]/95 text-zinc-300 shadow-lg hover:bg-[#2a2a33] hover:text-white">
+                  <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.75">
+                    <path d={left === open ? "M10 3 5 8l5 5" : "M6 3l5 5-5 5"} />
+                  </svg>
+                </span>
+              </button>
+            );
+          })}
         {externalDrop !== null && (
           <div className={`pointer-events-none absolute inset-0 z-20 ${externalDrop !== "canvas" ? "" : "ring-1 ring-inset ring-sky-400/80"}`}>
             <span className="absolute top-3 left-3 bg-[#20344a] border border-sky-400/40 rounded-lg text-xs text-sky-100 px-3 py-1.5 shadow-lg">
@@ -1176,6 +1175,8 @@ export default function App() {
         {settingsTab === "storage" && <VaultSettingsModal root={snapshot?.rootPath ?? ""}
           onSwitch={handleSwitchVault} onClose={() => setSettingsTab(null)} />}
         <DriveSyncModal
+          oauthError={oauthError}
+          clearOAuthError={() => setOAuthError("")}
           onStorage={() => setSettingsTab("storage")}
           onDisconnect={async () => {
             try {
@@ -1197,7 +1198,7 @@ export default function App() {
           }}
           onConnectOAuth={async (cid, csec, rootName) => {
             if (!isTauriEnv()) {
-              showToast("请在 Tauri 桌面端中完成 Google Drive 授权");
+              setOAuthError("请在 Tauri 桌面端中完成 Google Drive 授权");
               return;
             }
             setSyncing(true);
@@ -1206,7 +1207,12 @@ export default function App() {
               setSnapshot(next);
               showToast("✓ 已连接 Google Drive");
             } catch (err) {
-              showToast(`授权失败：${String(err)}`);
+              setOAuthError(String(err));
+              try {
+                setSnapshot(await vaultApi.getLibrary());
+              } catch (refreshError) {
+                showToast(`同步动态刷新失败：${String(refreshError)}`);
+              }
             } finally {
               setSyncing(false);
             }

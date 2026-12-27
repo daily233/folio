@@ -1,6 +1,6 @@
 [package]
 name = "folio"
-version = "0.2.3"
+version = "0.2.4"
 description = "Local-first visual & media asset manager with native drag-out and Google Drive real-time sync"
 authors = ["daily233"]
 edition = "2021"
@@ -20,7 +20,7 @@ drag = "2.2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 notify = "7"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart", "system-proxy"] }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
