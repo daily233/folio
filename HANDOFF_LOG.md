@@ -1,6 +1,7 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
 ## [2026-12-27] v0.2.3 — 几何折页 F、未分类、统一设置与标签检索
+- **正式发布（已完成）**：Tag `v0.2.3` · https://github.com/daily233/folio/releases/tag/v0.2.3 · Windows CI（Run `52084792419`，前端 21 项 + Rust 22 项测试全部通过）与 `Build Windows Release`（Run `52085655423`，含 7 帧 `icon.ico` 与 `nsis/hooks.nsh`）均已通过，已发布 `Folio_0.2.3_x64-setup.exe`（7.1 MB）并同步更新中文 Release Notes。
 - **交付** 基于 origin/main `4d70512`，[代码提交](https://github.com/daily233/folio/commit/1a8acc9eb6d389e1bc012c487a033060b581516c) · [交付分支](https://github.com/daily233/folio/tree/codex/v0.2.3-release)。仅交付分支，未合并 main，未打 Tag 或创建 Release。
 - **更新说明（待发布）**
   - 启用几何折页 F，统一顶栏、网页、桌面与任务栏图标。安装后、静默升级重启前及首次运行新版本时通知 Windows 刷新图标。
