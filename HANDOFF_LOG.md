@@ -1,5 +1,20 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-27] v0.2.4 — Drive 登录结果反馈与侧栏悬浮箭头
+- **交付** 基于 origin/main `3004f6e`，[代码提交 82edece](https://github.com/daily233/folio/commit/82edecef4610283d1011f06af38f9718db54b4c8) · [分支 codex/v0.2.4-release](https://github.com/daily233/folio/tree/codex/v0.2.4-release)。仅交付分支，合并、Tag 与 Release 由外层统一处理。
+- **更新说明（待发布）**
+  - Google Drive 和更新器支持 Windows 系统代理。登录完成后浏览器显示账号，Folio 尝试回到前台并展示已连接卡片。失败原因保留在设置与同步动态中，重试或保存凭据时清除提示。
+  - 移除顶栏两侧的切换按钮。悬停画布左右边缘中点或用键盘聚焦即可展开或收起侧栏。拖动资产或拖入外部文件时停用热区。
+- **实现与关键文件**
+  - `src-tauri/src/drive_sync.rs`、`src-tauri/src/commands.rs`、`src-tauri/src/db.rs`、`src-tauri/src/updater.rs`。连接限时 15 秒，Drive 请求和更新检查限时 60 秒，安装包下载使用 60 秒读取超时。120 秒内跳过非回调请求，完成令牌交换、邮箱和根目录查询后，在 SQLite 事务中更新配置与映射、记录成功、读取快照，提交后才回复浏览器。失败时保留旧配置并尝试记录 oauth/error。
+  - `src/App.tsx`、`src/components/DriveSyncModal.tsx`、`src/lib/tauri.ts`。失败时通过 get_library 刷新动态。44px 顶栏保留拖动与窗口控制，20×80px 热区位于画布内侧。前端演示版本与 `package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 同步为 0.2.4。
+- **校验与打包** Linux Cloud 加载 env.sh 后按序通过 npm run typecheck、npm run test:pinyin（21 项）、npm run build、cargo check、cargo test（23 项），零错误、零警告。回环测试模拟 favicon、成功、令牌 403、错误 state 和数据库写入失败，核对 HTTP 页面与数据库回滚。未验证 Windows CI，未生成 NSIS 安装包。
+- **限制与下一步**
+  1. 在 Windows 10/11 设置系统代理 127.0.0.1:7892，实测真实账号授权、最小化后聚焦、切换账号、撤销授权、代理断开重试、同步及更新下载。数据库完全不可写时错误日志也可能无法保存。
+  2. 在 WebView2 的 960px 窗宽和高 DPI 下测试键盘聚焦、两侧滚动、拖入文件夹、窗口边缘原生拖出和外部文件导入。
+
+---
+
 ## [2026-12-27] v0.2.3 — 几何折页 F、未分类、统一设置与标签检索
 - **正式发布（已完成）**：Tag `v0.2.3` · https://github.com/daily233/folio/releases/tag/v0.2.3 · Windows CI（Run `52084792419`，前端 21 项 + Rust 22 项测试全部通过）与 `Build Windows Release`（Run `52085655423`，含 7 帧 `icon.ico` 与 `nsis/hooks.nsh`）均已通过，已发布 `Folio_0.2.3_x64-setup.exe`（7.1 MB）并同步更新中文 Release Notes。
 - **交付** 基于 origin/main `4d70512`，[代码提交](https://github.com/daily233/folio/commit/1a8acc9eb6d389e1bc012c487a033060b581516c) · [交付分支](https://github.com/daily233/folio/tree/codex/v0.2.3-release)。仅交付分支，未合并 main，未打 Tag 或创建 Release。
