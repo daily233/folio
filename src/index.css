@@ -79,3 +79,25 @@ body,
 .reader button:disabled { opacity: .4; }
 .reader button:enabled:hover, .reader button[aria-pressed="true"] { background: #ffffff20; }
 .reader th { position: sticky; top: 0; background: #303038; }
+
+/* Keep the full wireframe in the inspector, simplify narrow grid tiles. */
+.compact-thumbnail {
+  container: thumbnail / inline-size;
+}
+
+@container thumbnail (width < 160px) {
+  .thumbnail-heading {
+    font-size: 10px;
+  }
+
+  .thumbnail-size,
+  .thumbnail-footer {
+    display: none;
+  }
+
+  .thumbnail-body {
+    min-height: 0;
+    overflow: hidden;
+    padding-block: 0;
+  }
+}

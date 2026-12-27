@@ -6,9 +6,10 @@ import type { Asset } from "../types/vault";
 interface AssetThumbnailProps {
   asset: Asset;
   compact?: boolean;
+  mini?: boolean;
 }
 
-export const AssetThumbnail: React.FC<AssetThumbnailProps> = ({ asset, compact = false }) => {
+export const AssetThumbnail: React.FC<AssetThumbnailProps> = ({ asset, compact = false, mini = false }) => {
   const accent = FORMAT_ACCENT[asset.format] ?? "#94a3b8";
   const imgUrl = asset.fileType === "image" ? toAssetUrl(asset.absPath) : null;
   const coverUrl = asset.coverPath ? toAssetUrl(asset.coverPath) : null;
@@ -45,14 +46,14 @@ export const AssetThumbnail: React.FC<AssetThumbnailProps> = ({ asset, compact =
     return (
       <div
         className="relative w-full h-full bg-[#111114]"
-        onMouseEnter={() => setHovering(true)}
-        onMouseLeave={() => {
+        onMouseEnter={mini ? undefined : () => setHovering(true)}
+        onMouseLeave={mini ? undefined : () => {
           setHovering(false);
           setScrubPct(0);
         }}
-        onMouseMove={handleVideoMove}
+        onMouseMove={mini ? undefined : handleVideoMove}
       >
-        {coverUrl && !hovering ? (
+        {coverUrl && (mini || !hovering) ? (
           <img src={coverUrl} alt={asset.name} draggable={false} className="w-full h-full object-cover" />
         ) : (
           <video
@@ -64,10 +65,10 @@ export const AssetThumbnail: React.FC<AssetThumbnailProps> = ({ asset, compact =
             className="w-full h-full object-cover pointer-events-none"
           />
         )}
-        <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/70 text-white text-[11px] font-mono leading-tight">
+        {!mini && <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/70 text-white text-[11px] font-mono leading-tight">
           {asset.durationSec ? formatDuration(asset.durationSec) : asset.format}
-        </span>
-        {hovering && (
+        </span>}
+        {!mini && hovering && (
           <div className="absolute bottom-0 inset-x-0 h-0.5 bg-black/40">
             <div className="h-full bg-sky-400" style={{ width: `${scrubPct}%` }} />
           </div>
@@ -109,7 +110,7 @@ export const AssetThumbnail: React.FC<AssetThumbnailProps> = ({ asset, compact =
             <ellipse cx="268" cy="116" rx="70" ry="52" fill="#ec4899" opacity="0.65" />
           </svg>
         )}
-        {asset.fileType === "video" && (
+        {!mini && asset.fileType === "video" && (
           <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/70 text-white text-[11px] font-mono leading-tight">
             {formatDuration(asset.durationSec)}
           </span>
@@ -119,20 +120,28 @@ export const AssetThumbnail: React.FC<AssetThumbnailProps> = ({ asset, compact =
   }
 
   // Lightweight architectural micro-cards for non-image/non-video formats (PDF/XLSX/PPTX/TXT/BLEND/WAV/PSD)
-  const pad = compact ? "p-2" : "p-3.5";
+  if (mini) {
+    return (
+      <div className="grid h-full place-items-center border-t-2 bg-[#1e1e23] font-mono text-[10px]" style={{ borderColor: accent, color: accent }}>
+        <span className="max-w-10 truncate">{asset.format}</span>
+      </div>
+    );
+  }
+
+  const pad = compact ? "compact-thumbnail p-1.5" : "p-3.5";
 
   if (asset.format === "PDF") {
     return (
       <div className={`w-full h-full bg-[#1e1e23] ${pad} flex flex-col justify-between relative overflow-hidden`}>
         <div className="absolute top-0 inset-x-0 h-[2px]" style={{ background: accent }} />
-        <div className="flex items-center justify-between text-xs font-mono">
+        <div className="thumbnail-heading flex items-center justify-between text-xs font-mono">
           <span className="inline-flex items-center gap-1.5 font-semibold" style={{ color: accent }}>
             <span className="w-1.5 h-1.5 rounded-full" style={{ background: accent }} />
             PDF
           </span>
-          <span className="text-zinc-500">{formatBytes(asset.sizeBytes)}</span>
+          <span className="thumbnail-size text-zinc-500">{formatBytes(asset.sizeBytes)}</span>
         </div>
-        <div className="my-auto py-2 space-y-2">
+        <div className="thumbnail-body my-auto py-2 space-y-2">
           <div className="w-3/4 h-2 rounded-full bg-zinc-400/25" />
           <div className="space-y-1.5">
             <div className="w-full h-1.5 rounded-full bg-zinc-500/20" />
@@ -140,7 +149,7 @@ export const AssetThumbnail: React.FC<AssetThumbnailProps> = ({ asset, compact =
             <div className="w-2/3 h-1.5 rounded-full bg-zinc-500/15" />
           </div>
         </div>
-        <div className="flex items-center gap-1.5 pt-1 border-t border-white/5">
+        <div className="thumbnail-footer flex items-center gap-1.5 pt-1 border-t border-white/5">
           <span className="w-5 h-2.5 rounded-xs opacity-40" style={{ background: accent }} />
           <span className="w-10 h-1.5 rounded-full bg-zinc-500/20" />
         </div>
@@ -152,14 +161,14 @@ export const AssetThumbnail: React.FC<AssetThumbnailProps> = ({ asset, compact =
     return (
       <div className={`w-full h-full bg-[#1e1e23] ${pad} flex flex-col justify-between relative overflow-hidden`}>
         <div className="absolute top-0 inset-x-0 h-[2px]" style={{ background: accent }} />
-        <div className="flex items-center justify-between text-xs font-mono">
+        <div className="thumbnail-heading flex items-center justify-between text-xs font-mono">
           <span className="inline-flex items-center gap-1.5 font-semibold" style={{ color: accent }}>
             <span className="w-1.5 h-1.5 rounded-full" style={{ background: accent }} />
             {asset.format}
           </span>
-          <span className="text-zinc-500">{formatBytes(asset.sizeBytes)}</span>
+          <span className="thumbnail-size text-zinc-500">{formatBytes(asset.sizeBytes)}</span>
         </div>
-        <div className="my-auto rounded-md border border-white/10 overflow-hidden">
+        <div className="thumbnail-body my-auto rounded-md border border-white/10 overflow-hidden">
           <div className="grid grid-cols-3 border-b border-white/10 bg-emerald-500/15">
             <div className="h-3.5 border-r border-white/10" />
             <div className="h-3.5 border-r border-white/10" />
@@ -187,14 +196,14 @@ export const AssetThumbnail: React.FC<AssetThumbnailProps> = ({ asset, compact =
     return (
       <div className={`w-full h-full bg-[#1e1e23] ${pad} flex flex-col justify-between relative overflow-hidden`}>
         <div className="absolute top-0 inset-x-0 h-[2px]" style={{ background: accent }} />
-        <div className="flex items-center justify-between text-xs font-mono">
+        <div className="thumbnail-heading flex items-center justify-between text-xs font-mono">
           <span className="inline-flex items-center gap-1.5 font-semibold" style={{ color: accent }}>
             <span className="w-1.5 h-1.5 rounded-full" style={{ background: accent }} />
             {asset.format}
           </span>
-          <span className="text-zinc-500">{formatBytes(asset.sizeBytes)}</span>
+          <span className="thumbnail-size text-zinc-500">{formatBytes(asset.sizeBytes)}</span>
         </div>
-        <div className="my-auto pt-1">
+        <div className="thumbnail-body my-auto pt-1">
           <div className="w-11/12 mx-auto h-1.5 rounded-t bg-white/10" />
           <div className="rounded-md border border-white/10 bg-[#25252b] p-2.5 flex items-center gap-2.5">
             <div
@@ -215,14 +224,14 @@ export const AssetThumbnail: React.FC<AssetThumbnailProps> = ({ asset, compact =
     return (
       <div className={`w-full h-full bg-[#1a1d24] grid-3d-bg ${pad} flex flex-col justify-between relative overflow-hidden`}>
         <div className="absolute top-0 inset-x-0 h-[2px]" style={{ background: accent }} />
-        <div className="flex items-center justify-between text-xs font-mono">
+        <div className="thumbnail-heading flex items-center justify-between text-xs font-mono">
           <span className="inline-flex items-center gap-1.5 font-semibold" style={{ color: accent }}>
             <span className="w-1.5 h-1.5 rounded-full" style={{ background: accent }} />
             {asset.format}
           </span>
-          <span className="text-zinc-500">{formatBytes(asset.sizeBytes)}</span>
+          <span className="thumbnail-size text-zinc-500">{formatBytes(asset.sizeBytes)}</span>
         </div>
-        <div className="my-auto flex items-center justify-center">
+        <div className="thumbnail-body my-auto flex items-center justify-center">
           <svg className="w-14 h-14" viewBox="0 0 64 64" fill="none" stroke={accent} strokeWidth="1.35">
             <polygon points="32,8 54,20 54,44 32,56 10,44 10,20" fill={accent} fillOpacity="0.08" />
             <polyline points="10,20 32,32 54,20" />
@@ -238,14 +247,14 @@ export const AssetThumbnail: React.FC<AssetThumbnailProps> = ({ asset, compact =
     return (
       <div className={`w-full h-full bg-[#1e1e23] ${pad} flex flex-col justify-between relative overflow-hidden`}>
         <div className="absolute top-0 inset-x-0 h-[2px]" style={{ background: accent }} />
-        <div className="flex items-center justify-between text-xs font-mono">
+        <div className="thumbnail-heading flex items-center justify-between text-xs font-mono">
           <span className="inline-flex items-center gap-1.5 font-semibold" style={{ color: accent }}>
             <span className="w-1.5 h-1.5 rounded-full" style={{ background: accent }} />
             {asset.format}
           </span>
-          <span className="text-zinc-500">{formatBytes(asset.sizeBytes)}</span>
+          <span className="thumbnail-size text-zinc-500">{formatBytes(asset.sizeBytes)}</span>
         </div>
-        <div className="my-auto h-11 flex items-center justify-center gap-[3px]">
+        <div className="thumbnail-body my-auto h-11 flex items-center justify-center gap-[3px]">
           {bars.map((h, i) => (
             <span
               key={i}
@@ -262,14 +271,14 @@ export const AssetThumbnail: React.FC<AssetThumbnailProps> = ({ asset, compact =
   return (
     <div className={`w-full h-full bg-[#1e1e23] ${pad} flex flex-col justify-between relative overflow-hidden`}>
       <div className="absolute top-0 inset-x-0 h-[2px]" style={{ background: accent }} />
-      <div className="flex items-center justify-between text-xs font-mono">
+      <div className="thumbnail-heading flex items-center justify-between text-xs font-mono">
         <span className="inline-flex items-center gap-1.5 font-semibold" style={{ color: accent }}>
           <span className="w-1.5 h-1.5 rounded-full" style={{ background: accent }} />
           {asset.format}
         </span>
-        <span className="text-zinc-500">{formatBytes(asset.sizeBytes)}</span>
+        <span className="thumbnail-size text-zinc-500">{formatBytes(asset.sizeBytes)}</span>
       </div>
-      <div className="my-auto font-mono text-xs text-zinc-400 line-clamp-3 leading-relaxed">
+      <div className="thumbnail-body my-auto font-mono text-xs text-zinc-400 line-clamp-3 leading-relaxed">
         {asset.demoText || asset.note || asset.name}
       </div>
     </div>
