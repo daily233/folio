@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { PDFDocumentProxy, RenderTask } from "pdfjs-dist";
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
@@ -48,12 +49,12 @@ function TextReader({ text }: { text: string }) {
   </>;
 }
 
-function PdfReader({ pdf, fallback }: { pdf: PDFDocumentProxy; fallback: string }) {
+function PdfReader({ pdf }: { pdf: PDFDocumentProxy }) {
   const [page, setPage] = useState(1);
   const [zoom, setZoom] = useState<number | null>(null);
   const [width, setWidth] = useState(0);
   const [scale, setScale] = useState(1);
-  const [textMode, setTextMode] = useState(false);
+  const [textMode, setTextMode] = useState<"page" | "all" | null>(null);
   const [text, setText] = useState<string>();
   const [error, setError] = useState(false);
   const holder = useRef<HTMLDivElement>(null);
@@ -96,17 +97,17 @@ function PdfReader({ pdf, fallback }: { pdf: PDFDocumentProxy; fallback: string 
     let cancelled = false;
     async function extract() {
       let result = "";
-      for (let i = 1; i <= pdf.numPages; i++) {
+      for (let i = textMode === "page" ? page : 1; i <= (textMode === "page" ? page : pdf.numPages); i++) {
         if (cancelled) return;
-        if (i > 300 || result.length >= 500000) { result += "\n… 已截断"; break; }
+        if ((textMode === "all" && i > 300) || result.length >= 500000) { result += "\n… 已截断"; break; }
         const data = await (await pdf.getPage(i)).getTextContent();
         result += data.items.map(item => "str" in item ? item.str + (item.hasEOL ? "\n" : "") : "").join("") + "\n";
       }
-      if (!cancelled) setText(result.trim().slice(0, 500000) + (result.length > 500000 ? "\n… 已截断" : "") || fallback);
+      if (!cancelled) setText(result.trim().slice(0, 500000) + (result.length > 500000 ? "\n… 已截断" : "") || "无可提取文本");
     }
-    extract().catch(() => { if (!cancelled) setText(fallback); });
+    extract().catch(() => { if (!cancelled) setText("文本提取失败"); });
     return () => { cancelled = true; };
-  }, [pdf, textMode, text, fallback]);
+  }, [pdf, page, textMode, text]);
 
   return <>
     <div className="reader-bar">
@@ -119,7 +120,9 @@ function PdfReader({ pdf, fallback }: { pdf: PDFDocumentProxy; fallback: string 
         <button onClick={() => setZoom(Math.min(5, scale + .15))}>+</button>
         <button onClick={() => setZoom(null)}>适应宽度</button>
       </>}
-      <button onClick={() => setTextMode(!textMode)}>{textMode ? "返回页面" : "正文文本"}</button>
+      {textMode ? <button onClick={() => { setTextMode(null); setText(undefined); }}>返回页面</button> :
+        <><button onClick={() => setTextMode("page")}>本页文本</button>
+          <button onClick={() => setTextMode("all")}>正文文本</button></>}
     </div>
     {textMode ? text === undefined ? <p>正在提取正文…</p> : <TextReader text={text} /> :
       <div ref={holder} className="flex-1 overflow-auto py-2">
@@ -175,33 +178,54 @@ export function DocumentViewer({ asset, onOpen, onSummary }: Props) {
         charCount: demoText?.length, lineCount: demoText?.split("\n").length, sheets: [], slides: [], paragraphs: [],
       };
       if (cancelled) return;
-      if (d.pdfBase64) {
+      if (d.kind === "pdf" && d.fileSize) {
         const lib = await import("pdfjs-dist");
         if (cancelled) return;
         lib.GlobalWorkerOptions.workerSrc = workerUrl;
-        const binary = atob(d.pdfBase64);
-        const data = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i++) data[i] = binary.charCodeAt(i);
-        delete d.pdfBase64;
-        task = lib.getDocument({ data, isEvalSupported: false, cMapPacked: true,
+        const range = new lib.PDFDataRangeTransport(d.fileSize, null, true);
+        range.requestDataRange = async (begin, end) => {
+          try {
+            // PDF.js can coalesce consecutive ranges into one request.
+            const data = new Uint8Array(end - begin);
+            for (let offset = begin; offset < end && !cancelled;) {
+              const length = Math.min(end - offset, 4 * 1024 * 1024);
+              const bytes = await invoke<ArrayBuffer>("read_pdf_chunk", { path: absPath, offset, length });
+              if (bytes.byteLength !== length) throw new Error("PDF 文件已变更");
+              data.set(new Uint8Array(bytes), offset - begin);
+              offset += length;
+            }
+            if (!cancelled) range.onDataRange(begin, data);
+          } catch {
+            if (!cancelled) {
+              setDoc(undefined);
+              setError("PDF 分片读取失败，请重新打开");
+              cancelled = true;
+              void task?.destroy();
+            }
+          }
+        };
+        task = lib.getDocument({ range, rangeChunkSize: 256 * 1024, disableAutoFetch: true,
+          disableStream: true, isEvalSupported: false, cMapPacked: true,
           cMapUrl: new URL("/pdf/cmaps/", location.href).href,
           standardFontDataUrl: new URL("/pdf/standard_fonts/", location.href).href });
         const file = await task.promise;
+        if (cancelled) return;
+        setPdf(file);
+        setDoc({ ...d, pageCount: file.numPages });
         const metadata = await file.getMetadata().catch(() => null);
         if (cancelled) return;
         const info = metadata?.info as { Title?: string; Author?: string } | undefined;
         d.title ||= info?.Title;
         d.author ||= info?.Author;
         d.pageCount = file.numPages;
-        setPdf(file);
       }
       if (!cancelled) {
         setDoc(d);
         onSummary({ path: absPath, title: d.title, author: d.author, stats: stats(d) });
       }
     }
-    load().catch(e => {
-      if (!cancelled) setError(String(e).includes("MB") ? String(e) : "文件加密、损坏或无法读取，请在默认应用打开");
+    load().catch(() => {
+      if (!cancelled) setError("文件加密、损坏或无法读取，请在默认应用打开");
     });
     return () => { cancelled = true; void task?.destroy(); };
   }, [absPath, demoText, onSummary]);
@@ -212,12 +236,12 @@ export function DocumentViewer({ asset, onOpen, onSummary }: Props) {
       {doc?.author && <span className="truncate max-w-36">{doc.author}</span>}
       {doc && <span>{stats(doc)}</span>}
       <span>{formatBytes(asset.sizeBytes)}</span>
-      {doc?.truncated && doc.kind !== "pdf" && <span>预览已截断</span>}
+      {doc?.truncated && doc.kind !== "pdf" && <span>{doc.kind === "text" ? "仅预览前 512 KiB" : "预览已截断"}</span>}
       {(doc?.kind === "pptx" || doc?.kind === "docx") && <Copy text={doc.textContent} />}
       <button className="ml-auto" onClick={onOpen}>在默认应用打开</button>
     </div>
     {!doc && <p className="m-auto text-zinc-400">{error || "读取中…"}</p>}
-    {doc?.kind === "pdf" && pdf && <PdfReader pdf={pdf} fallback={doc.textContent} />}
+    {doc?.kind === "pdf" && pdf && <PdfReader pdf={pdf} />}
     {doc?.kind === "text" && <TextReader text={doc.textContent} />}
     {doc?.kind === "spreadsheet" && <Sheets sheets={doc.sheets} />}
     {doc?.kind === "docx" && <article className="overflow-auto flex-1 bg-[#202026] rounded-lg p-6">

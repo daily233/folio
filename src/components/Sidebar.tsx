@@ -14,9 +14,7 @@ interface SidebarProps {
   onOpenNewFolder: (parentId: string | null) => void;
   onDropOnFolder: (folderId: string, assetIds: string[]) => void;
   onHoverDropFolder: (folderId: string | null) => void;
-  onImportClick: () => void;
-  onSwitchVault: () => void;
-  vaultRoot: string;
+  onFolderMenu: (event: React.MouseEvent, node?: FolderNode) => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -29,9 +27,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenNewFolder,
   onDropOnFolder,
   onHoverDropFolder,
-  onImportClick,
-  onSwitchVault,
-  vaultRoot,
+  onFolderMenu,
 }) => {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const totalFolders = flattenFolders(folders).length;
@@ -51,7 +47,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       const isDropOver = hoverDropFolderId === node.id;
 
       return (
-        <div key={node.id}>
+        <div key={node.id} onContextMenu={e => onFolderMenu(e, node)}>
           <div
             data-drop-folder-id={node.id}
             style={{ paddingLeft: `${6 + depth * 14}px` }}
@@ -123,7 +119,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   return (
     <aside className="w-[228px] shrink-0 bg-[#1d1d22] border-r border-white/8 p-2.5 flex flex-col justify-between gap-3 overflow-y-auto text-xs select-none">
-      <div className="space-y-3">
+      <div className="space-y-3 flex flex-col flex-1">
         {/* All */}
         <div className="space-y-0.5">
           <button
@@ -171,7 +167,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
 
         {/* Nested Folder Tree */}
-        <div className="space-y-0.5 pt-2 border-t border-white/8">
+        <div onContextMenu={e => onFolderMenu(e)} className="flex-1 space-y-0.5 pt-2 border-t border-white/8">
           <div className="px-2 pb-1 flex items-center justify-between text-zinc-500 font-medium">
             <span>文件夹 ({totalFolders})</span>
             <button
@@ -191,26 +187,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </div>
 
-      {/* Vault Footer Actions */}
-      <div className="pt-2.5 border-t border-white/8 space-y-1.5">
-        <button
-          type="button"
-          onClick={onImportClick}
-          className="w-full py-1.5 rounded-lg bg-white/8 hover:bg-white/12 text-zinc-200 font-medium transition-colors"
-        >
-          + 导入本地文件
-        </button>
-        <button
-          type="button"
-          onClick={onSwitchVault}
-          title={vaultRoot}
-          className="w-full px-2 py-1 rounded-md hover:bg-white/5 flex items-center gap-2 text-zinc-400 hover:text-zinc-200"
-        >
-          <OutlineIcon name="folder" color="#60a5fa" className="w-4 h-4 shrink-0" />
-          <span className="flex-1 truncate text-left" dir="auto">{vaultRoot.split(/[\\/]/).filter(Boolean).pop() || vaultRoot}</span>
-          <span className="text-sky-400">更改</span>
-        </button>
-      </div>
     </aside>
   );
 };

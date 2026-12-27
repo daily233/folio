@@ -104,7 +104,7 @@ export interface DocumentPreview {
   paragraphs: { level: number; text: string }[];
   sheets: { name: string; totalRows: number; totalCols: number; rows: string[][]; truncated: boolean }[];
   slides: { index: number; title: string; texts: string[] }[];
-  pdfBase64?: string | null;
+  fileSize?: number;
 }
 
 export type DocumentSummary = { path: string; title?: string | null; author?: string | null; stats: string };

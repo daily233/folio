@@ -358,16 +358,37 @@ impl<'a> DriveClient<'a> {
         existing_drive_id: Option<&str>,
     ) -> Result<String, String> {
         let parent_id = self.ensure_nested_folder(cfg, relative_folder_path).await?;
-        let bytes = tokio::fs::read(local_path)
+        use tokio::io::AsyncReadExt;
+        let mut file = tokio::fs::File::open(local_path)
             .await
-            .map_err(|e| format!("read file for upload: {e}"))?;
-
+            .map_err(|e| e.to_string())?;
+        let total = file.metadata().await.map_err(|e| e.to_string())?.len();
         let meta_part = if existing_drive_id.is_some() {
             json!({ "name": file_name })
         } else {
             json!({ "name": file_name, "parents": [parent_id] })
         };
 
+        if total > 5 * 1024 * 1024 {
+            let url = match existing_drive_id {
+                Some(id) => format!("{DRIVE_UPLOAD_BASE}/files/{id}"),
+                None => format!("{DRIVE_UPLOAD_BASE}/files"),
+            };
+            let method = if existing_drive_id.is_some() {
+                reqwest::Method::PATCH
+            } else {
+                reqwest::Method::POST
+            };
+            return self
+                .resumable(cfg, file, total, || {
+                    self.http.request(method.clone(), &url).json(&meta_part)
+                })
+                .await;
+        }
+        let mut bytes = vec![0; total as usize];
+        file.read_exact(&mut bytes)
+            .await
+            .map_err(|e| e.to_string())?;
         let bytes = bytes::Bytes::from(bytes);
         let resp = self
             .request(cfg, || {
@@ -402,6 +423,85 @@ impl<'a> DriveClient<'a> {
         }
         let created: DriveFileResp = resp.json().await.map_err(|e| e.to_string())?;
         Ok(created.id)
+    }
+
+    async fn resumable(
+        &self,
+        cfg: &mut DriveConfig,
+        mut file: tokio::fs::File,
+        total: u64,
+        start: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<String, String> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        const CHUNK: u64 = 4 * 1024 * 1024;
+        const MIME: &str = "application/octet-stream";
+        let response = self
+            .request(cfg, || {
+                start()
+                    .query(&[("uploadType", "resumable"), ("fields", "id")])
+                    .header("X-Upload-Content-Length", total)
+                    .header("X-Upload-Content-Type", MIME)
+            })
+            .await?
+            .error_for_status()
+            .map_err(|e| e.to_string())?;
+        let session = response
+            .headers()
+            .get("location")
+            .and_then(|h| h.to_str().ok())
+            .ok_or("缺少上传会话地址")?;
+        // Do not forward the bearer token to a different origin.
+        let session = reqwest::Url::parse(session).map_err(|e| e.to_string())?;
+        if session.origin() != response.url().origin() {
+            return Err("上传会话来源无效".into());
+        }
+        let mut offset = 0;
+        while offset < total {
+            let end = (offset + CHUNK).min(total);
+            let mut buf = vec![0; (end - offset) as usize];
+            file.read_exact(&mut buf).await.map_err(|e| e.to_string())?;
+            let body = bytes::Bytes::from(buf);
+            let resp = self
+                .request(cfg, || {
+                    self.http
+                        .put(session.clone())
+                        .header("Content-Type", MIME)
+                        .header(
+                            "Content-Range",
+                            format!("bytes {offset}-{}/{total}", end - 1),
+                        )
+                        .body(body.clone())
+                })
+                .await?;
+            match resp.status().as_u16() {
+                200 | 201 if end == total => {
+                    return resp
+                        .json::<DriveFileResp>()
+                        .await
+                        .map(|v| v.id)
+                        .map_err(|e| e.to_string())
+                }
+                308 => {
+                    let next = resp
+                        .headers()
+                        .get("range")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix("bytes=0-"))
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .and_then(|n| n.checked_add(1))
+                        .filter(|n| *n > offset && *n <= end)
+                        .ok_or("上传确认范围无效")?;
+                    if next != end {
+                        file.seek(std::io::SeekFrom::Start(next))
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                    offset = next;
+                }
+                status => return Err(format!("分片上传失败 HTTP {status}")),
+            }
+        }
+        Err("未收到上传完成确认".into())
     }
 
     pub async fn move_file(
@@ -550,6 +650,72 @@ mod tests {
         assert!(usable(&cfg, 100));
         assert!(!usable(&cfg, 101));
         assert!(!usable(&cfg, 200));
+    }
+
+    #[tokio::test]
+    async fn resumable_upload() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let state = AppState::new();
+        let client = DriveClient::new(&state);
+        let mut cfg = DriveConfig {
+            access_token: Some("test".into()),
+            token_expires_at: Some(i64::MAX),
+            ..Default::default()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let url = format!("{base}/files");
+        let server = tokio::spawn(async move {
+            for step in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut data = vec![];
+                while !data.ends_with(b"\r\n\r\n") {
+                    data.push(socket.read_u8().await.unwrap());
+                }
+                let headers = String::from_utf8(data).unwrap().to_lowercase();
+                let len = headers
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+                let mut body = vec![0; len];
+                socket.read_exact(&mut body).await.unwrap();
+                let (status, extra, result) = match step {
+                    0 => {
+                        assert!(headers.starts_with("post /files?uploadtype=resumable&fields=id"));
+                        assert!(headers.contains("x-upload-content-length: 6291456"));
+                        ("200 OK", format!("Location: {base}/session\r\n"), "")
+                    }
+                    1 => {
+                        assert!(headers.starts_with("put /session"));
+                        assert!(headers.contains("content-range: bytes 0-4194303/6291456"));
+                        assert_eq!(len, 4194304);
+                        (
+                            "308 Resume Incomplete",
+                            "Range: bytes=0-4194303\r\n".into(),
+                            "",
+                        )
+                    }
+                    _ => {
+                        assert!(headers.contains("content-range: bytes 4194304-6291455/6291456"));
+                        assert_eq!(len, 2097152);
+                        ("200 OK", String::new(), r#"{"id":"done"}"#)
+                    }
+                };
+                socket.write_all(format!("HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{result}",result.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let f = tempfile::tempfile().unwrap();
+        f.set_len(6291456).unwrap();
+        let id = client
+            .resumable(&mut cfg, tokio::fs::File::from_std(f), 6291456, || {
+                client.http.post(&url).json(&json!({"name":"video"}))
+            })
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(id, "done");
     }
 
     #[tokio::test]

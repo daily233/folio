@@ -201,15 +201,15 @@ impl VaultDb {
     }
 
     pub fn delete_folder_by_prefix(&self, relative_path: &str) -> Result<Vec<String>, String> {
-        let like_prefix = format!("{}/%", relative_path);
+        let prefix = format!("{}/", relative_path);
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT drive_folder_id FROM folders WHERE relative_path = ?1 OR relative_path LIKE ?2",
+                "SELECT drive_folder_id FROM folders WHERE relative_path = ?1 OR instr(relative_path, ?2) = 1",
             )
             .map_err(|e| e.to_string())?;
         let drive_ids: Vec<String> = stmt
-            .query_map(params![relative_path, like_prefix], |r| {
+            .query_map(params![relative_path, prefix], |r| {
                 r.get::<_, Option<String>>(0)
             })
             .map_err(|e| e.to_string())?
@@ -219,14 +219,14 @@ impl VaultDb {
 
         self.conn
             .execute(
-                "DELETE FROM assets WHERE relative_path LIKE ?1",
-                params![format!("{}/%", relative_path)],
+                "DELETE FROM assets WHERE instr(relative_path, ?1) = 1",
+                params![format!("{}/", relative_path)],
             )
             .map_err(|e| e.to_string())?;
         self.conn
             .execute(
-                "DELETE FROM folders WHERE relative_path = ?1 OR relative_path LIKE ?2",
-                params![relative_path, like_prefix],
+                "DELETE FROM folders WHERE relative_path = ?1 OR instr(relative_path, ?2) = 1",
+                params![relative_path, prefix],
             )
             .map_err(|e| e.to_string())?;
         Ok(drive_ids)
@@ -637,6 +637,20 @@ fn build_tree(flat: Vec<FolderNode>) -> Vec<FolderNode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_literal_folder_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = VaultDb::open(&dir.path().join("test.db")).unwrap();
+        for path in ["a_%", "a_%/child", "abc/child"] {
+            db.upsert_folder(path, None, path, path, "lamp", "#ffffff").unwrap();
+            db.set_folder_drive_id(path, path).unwrap();
+        }
+        let mut deleted = db.delete_folder_by_prefix("a_%").unwrap();
+        deleted.sort();
+        assert_eq!(deleted, ["a_%", "a_%/child"]);
+        assert!(db.get_folder_by_id("abc/child").unwrap().is_some());
+    }
 
     #[test]
     fn folder_tree_and_asset_crud() {

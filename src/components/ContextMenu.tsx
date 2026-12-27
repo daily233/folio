@@ -2,12 +2,10 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { flattenFolders } from "../lib/folderTree";
 import type { Asset, FolderNode } from "../types/vault";
 
-export interface ContextMenuState {
-  x: number;
-  y: number;
-  asset: Asset;
-  hasLiveVideoFrame?: boolean;
-}
+export type ContextMenuState = { x: number; y: number } & (
+  | { asset: Asset; hasLiveVideoFrame?: boolean; actions?: never }
+  | { actions: MenuItemDef[]; asset?: never }
+);
 
 interface ContextMenuProps {
   menu: ContextMenuState | null;
@@ -82,6 +80,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 
   const items = useMemo<MenuItemDef[]>(() => {
     if (!menu) return [];
+    if (menu.actions) return menu.actions.filter(item => item.label.includes(query.trim()));
     const a = menu.asset;
     const list: MenuItemDef[] = [];
 
@@ -207,7 +206,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 
   const flatFolders = flattenFolders(folders);
   const clampedX = Math.min(menu.x, window.innerWidth - 268);
-  const clampedY = Math.min(menu.y, window.innerHeight - 420);
+  const clampedY = Math.min(menu.y, window.innerHeight - (menu.actions ? 72 + menu.actions.length * 32 : 440));
 
   return (
     <div
@@ -239,7 +238,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         </div>
       </div>
 
-      {pickingFolder ? (
+      {pickingFolder && menu.asset ? (
         <div className="p-1.5 max-h-64 overflow-y-auto space-y-0.5">
           <button
             type="button"

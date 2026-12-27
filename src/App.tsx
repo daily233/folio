@@ -1,3 +1,5 @@
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { confirm } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { VaultSettingsModal } from "./components/VaultSettingsModal";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -15,6 +17,7 @@ import { FILE_TYPES, FILTER_FORMATS, FORMAT_ACCENT, formatBytes } from "./lib/fi
 import { collectSubtreeIds, findFolderNode, getFolderPathParts } from "./lib/folderTree";
 import { isTauriEnv, vaultApi } from "./lib/tauri";
 import type {
+  FolderNode,
   DocumentSummary,
   DriveConfig,
   LayoutMode,
@@ -23,7 +26,21 @@ import type {
   UpdateProgress,
 } from "./types/vault";
 
+const desktop = isTauriEnv() ? getCurrentWindow() : null;
+
+function blankCanvas(e: React.MouseEvent) {
+  return e.target instanceof Element && !e.target.closest("[data-asset],button,input,a,select,textarea,[role=button]");
+}
+
 export default function App() {
+  const [maximized, setMaximized] = useState(false);
+  useEffect(() => {
+    if (!desktop) return;
+    const sync = () => { void desktop.isMaximized().then(setMaximized); };
+    sync();
+    const listener = desktop.onResized(sync);
+    return () => { void listener.then(stop => stop()); };
+  }, []);
   const [snapshot, setSnapshot] = useState<LibrarySnapshot | null>(null);
   const [activeNav, setActiveNav] = useState<string>("all");
   const [layout, setLayout] = useState<LayoutMode>("waterfall");
@@ -53,7 +70,7 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
 
   // App Updates
-  const [appVersion, setAppVersion] = useState("0.2.0");
+  const [appVersion, setAppVersion] = useState("0.2.1");
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [downloadingUpdate, setDownloadingUpdate] = useState(false);
@@ -407,7 +424,52 @@ export default function App() {
     }
   }, [showToast]);
 
-  const handleImportFiles = async () => importPaths(await vaultApi.pickImportFiles(), currentFolder);
+  const handleImportFiles = async (folder = currentFolder) => {
+    try { await importPaths(await vaultApi.pickImportFiles(), folder); }
+    catch (error) { showToast(String(error)); }
+  };
+
+  const openMenu = (e: React.MouseEvent, canvas: boolean, node?: FolderNode) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const item = (label: string, run: () => unknown, danger = false) => ({
+      label, id: label, group: danger ? 2 : 1, danger,
+      action: () => { void Promise.resolve().then(run).catch(error => showToast(String(error))); },
+    });
+    const create = (parentId: string | null) => setFolderModal({ open: true, parentId });
+    const target = node ?? (currentFolder ? findFolderNode(currentFolder, folders)?.node : null);
+    const openDirectory = () => {
+      if (!snapshot) return;
+      return vaultApi.openInDefaultApp(snapshot.rootPath + (target ? "/" + target.relativePath : ""));
+    };
+    const refresh = item("刷新素材库", async () => {
+      if (desktop) setSnapshot(await vaultApi.rescanLibrary());
+    });
+    const actions = node ? [
+      item("新建子文件夹...", () => create(node.id)),
+      item("新建同级文件夹...", () => create(node.parentId ?? null)),
+      item("导入文件到此文件夹...", () => handleImportFiles(node.id)),
+      item("在资源管理器打开", openDirectory),
+      item("删除文件夹", async () => {
+        if (!desktop || !await confirm(
+          "确定删除「" + node.name + "」及全部内容？本地文件将永久删除，云端按同步设置处理。",
+          { title: "删除文件夹", kind: "warning" })) return;
+        const next = await vaultApi.deleteFolder(node.id);
+        setSnapshot(next);
+        if (currentFolder && collectSubtreeIds(node).includes(currentFolder)) setActiveNav("all");
+        setSelectedIds(ids => ids.filter(id => next.assets.some(a => a.id === id)));
+        setExpandedId(id => next.assets.some(a => a.id === id) ? id : null);
+      }, true),
+    ] : canvas ? [
+      item("导入文件...", () => handleImportFiles()),
+      item("新建文件夹...", () => create(currentFolder)),
+      refresh,
+      item("在资源管理器打开当前目录", openDirectory),
+      item("存储路径设置...", () => setVaultOpen(true)),
+    ] : [item("新建文件夹...", () => create(null)), refresh];
+    setContextMenu({ x: e.clientX, y: e.clientY, actions });
+  };
+
 
   useEffect(() => {
     const hit = (x: number, y: number) => document.elementFromPoint(x, y)
@@ -575,10 +637,10 @@ export default function App() {
   const hasFilters = Boolean(filterFormat || filterRating > 0);
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#16161a] text-zinc-100 overflow-hidden">
+    <div className={`h-screen w-screen flex flex-col bg-[#16161a] text-zinc-100 overflow-hidden ${desktop && !maximized ? "border border-white/10" : ""}`}>
       {/* Unified Eagle-Style Top Toolbar (44px) */}
-      <header className="h-11 px-3 border-b border-white/8 bg-[#1d1d22] flex items-center justify-between gap-2 shrink-0 select-none">
-        <div className="flex items-center gap-2 min-w-0">
+      <header data-tauri-drag-region className="h-11 pl-3 border-b border-white/8 bg-[#1d1d22] flex items-center justify-between gap-2 shrink-0 select-none">
+        <div data-tauri-drag-region className="flex items-center gap-2 min-w-0">
           <button
             type="button"
             onClick={() => setSidebarOpen((v) => !v)}
@@ -591,12 +653,12 @@ export default function App() {
             </svg>
           </button>
 
-          <div className="flex items-center gap-1.5 min-w-0 text-xs">
-            <span className="text-zinc-500 font-medium">Folio</span>
+          <div data-tauri-drag-region className="flex items-center gap-1.5 min-w-0 text-xs">
+            <span data-tauri-drag-region className="text-zinc-500 font-medium">Folio</span>
             {breadcrumbParts.map((p, idx) => (
               <React.Fragment key={idx}>
-                <span className="text-zinc-600">/</span>
-                <span
+                <span data-tauri-drag-region className="text-zinc-600">/</span>
+                <span data-tauri-drag-region
                   className={
                     idx === breadcrumbParts.length - 1
                       ? "font-semibold text-zinc-100 truncate"
@@ -607,11 +669,11 @@ export default function App() {
                 </span>
               </React.Fragment>
             ))}
-            <span className="font-mono text-zinc-500 shrink-0">({visibleAssets.length})</span>
+            <span data-tauri-drag-region className="font-mono text-zinc-500 shrink-0">({visibleAssets.length})</span>
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div data-tauri-drag-region className="flex items-center gap-1.5 shrink-0">
           {/* Zoom slider */}
           <input
             type="range"
@@ -761,6 +823,19 @@ export default function App() {
               <line x1="15" y1="4" x2="15" y2="20" />
             </svg>
           </button>
+          {desktop && <div className="ml-1 flex h-[43px] border-l border-white/10 text-zinc-300 [&>button]:grid [&>button]:w-10 [&>button]:place-items-center">
+            <button title="最小化" className="hover:bg-white/10" onClick={() => desktop.minimize()}>
+              <svg width="10" height="10"><path stroke="currentColor" d="M0 5.5h10" /></svg>
+            </button>
+            <button title={maximized ? "还原" : "最大化"} className="hover:bg-white/10" onClick={() => desktop.toggleMaximize()}>
+              <svg width="12" height="12" fill="none" stroke="currentColor">
+                <path d={maximized ? "M1.5 3.5h7v7h-7z M3.5 3V1.5h7v7H9" : "M1.5 1.5h9v9h-9z"} />
+              </svg>
+            </button>
+            <button title="关闭" className="hover:bg-[#e81123] hover:text-white" onClick={() => desktop.close()}>
+              <svg width="12" height="12"><path stroke="currentColor" d="M1 1l10 10M11 1L1 11" /></svg>
+            </button>
+          </div>}
         </div>
       </header>
 
@@ -836,9 +911,7 @@ export default function App() {
             onOpenNewFolder={(parentId) => setFolderModal({ open: true, parentId })}
             onDropOnFolder={(folderId, assetIds) => handleMoveAssets(assetIds, folderId)}
             onHoverDropFolder={setHoverDropFolderId}
-            onImportClick={handleImportFiles}
-            onSwitchVault={() => setVaultOpen(true)}
-            vaultRoot={snapshot?.rootPath ?? ""}
+            onFolderMenu={(e, node) => openMenu(e, false, node)}
           />
         )}
 
@@ -882,17 +955,13 @@ export default function App() {
             }}
           />
         ) : (
-          <main className="flex-1 bg-[#16161a] overflow-y-auto p-3.5 min-w-0">
+          <main
+            onDoubleClick={e => { if (blankCanvas(e)) void handleImportFiles(); }}
+            onContextMenu={e => { if (blankCanvas(e)) openMenu(e, true); }}
+            className="flex-1 bg-[#16161a] overflow-y-auto p-3.5 min-w-0">
             {visibleAssets.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center gap-3 text-xs text-zinc-500">
-                <div>当前目录暂无资产</div>
-                <button
-                  type="button"
-                  onClick={handleImportFiles}
-                  className="px-3.5 py-1.5 rounded-lg bg-white/8 hover:bg-white/14 text-zinc-200"
-                >
-                  + 导入图片 / 视频 / 文档
-                </button>
+                拖入文件或双击空白处导入
               </div>
             ) : layout === "list" ? (
               <div className="divide-y divide-white/6 border border-white/8 rounded-xl bg-[#1d1d22] overflow-hidden text-xs">
@@ -902,7 +971,7 @@ export default function App() {
                   const ft = FILE_TYPES.find((f) => f.id === a.fileType);
                   return (
                     <div
-                      key={a.id}
+                      key={a.id} data-asset
                       onMouseDown={(e) =>
                         handleStartPointerDrag(e, isSel ? selectedIds : [a.id])
                       }
@@ -956,7 +1025,7 @@ export default function App() {
 
                   return (
                     <div
-                      key={a.id}
+                      key={a.id} data-asset
                       onMouseDown={(e) =>
                         handleStartPointerDrag(e, isSel ? selectedIds : [a.id])
                       }

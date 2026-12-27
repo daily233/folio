@@ -40,6 +40,7 @@ pub fn run() {
             commands::save_captured_frame,
             commands::read_text_preview,
             documents::read_document_preview,
+            documents::read_pdf_chunk,
             commands::update_drive_config,
             commands::start_google_oauth,
             commands::sync_drive_now,

@@ -1,10 +1,9 @@
-use base64::{engine::general_purpose::STANDARD, Engine};
 use calamine::Reader;
 use roxmltree::{Document, Node};
 use serde::Serialize;
 use std::{
     fs::File,
-    io::{Cursor, Read},
+    io::{BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
 use zip::ZipArchive;
@@ -30,7 +29,7 @@ pub struct DocumentPreview {
     paragraphs: Vec<Paragraph>,
     sheets: Vec<Sheet>,
     slides: Vec<Slide>,
-    pdf_base64: Option<String>,
+    file_size: u64,
 }
 #[derive(Serialize)]
 struct Paragraph {
@@ -66,7 +65,15 @@ fn decode(bytes: &[u8]) -> String {
         Err(e) if e.error_len().is_none() => {
             String::from_utf8_lossy(&data[..e.valid_up_to()]).into_owned()
         }
-        Err(_) => encoding_rs::GB18030.decode(data).0.into_owned(),
+        Err(_) => {
+            // A prefix may end inside a two- or four-byte GB18030 sequence.
+            let mut decoder = encoding_rs::GB18030.new_decoder();
+            let mut text =
+                String::with_capacity(decoder.max_utf8_buffer_length(data.len()).unwrap());
+            let (_, consumed, _) = decoder.decode_to_string(data, &mut text, false);
+            debug_assert_eq!(consumed, data.len());
+            text
+        }
     }
 }
 // Decode common RTF control words without rendering embedded objects.
@@ -199,8 +206,8 @@ impl Sheet {
     }
 }
 
-type Archive<'a> = ZipArchive<Cursor<&'a [u8]>>;
-fn xml(zip: &mut Archive<'_>, name: &str) -> Result<String> {
+type Archive = ZipArchive<BufReader<File>>;
+fn xml(zip: &mut Archive, name: &str) -> Result<String> {
     let mut data = String::new();
     zip.by_name(name)
         .map_err(err)?
@@ -212,7 +219,7 @@ fn xml(zip: &mut Archive<'_>, name: &str) -> Result<String> {
     }
     Ok(data)
 }
-fn metadata(zip: &mut Archive<'_>, preview: &mut DocumentPreview) {
+fn metadata(zip: &mut Archive, preview: &mut DocumentPreview) {
     if let Ok(raw) = xml(zip, "docProps/core.xml") {
         if let Ok(doc) = Document::parse(&raw) {
             let value = |name: &str| {
@@ -238,7 +245,7 @@ fn paragraph(node: Node<'_, '_>) -> String {
     }
     s
 }
-fn word(zip: &mut Archive<'_>, p: &mut DocumentPreview) -> Result<()> {
+fn word(zip: &mut Archive, p: &mut DocumentPreview) -> Result<()> {
     p.kind = "docx";
     let raw = xml(zip, "word/document.xml")?;
     let doc = Document::parse(&raw).map_err(err)?;
@@ -274,7 +281,7 @@ fn word(zip: &mut Archive<'_>, p: &mut DocumentPreview) -> Result<()> {
     }
     Ok(())
 }
-fn presentation(zip: &mut Archive<'_>, p: &mut DocumentPreview) -> Result<()> {
+fn presentation(zip: &mut Archive, p: &mut DocumentPreview) -> Result<()> {
     p.kind = "pptx";
     let mut ids: Vec<usize> = zip
         .file_names()
@@ -357,9 +364,9 @@ fn presentation(zip: &mut Archive<'_>, p: &mut DocumentPreview) -> Result<()> {
     Ok(())
 }
 
-fn table(data: &[u8], p: &mut DocumentPreview) -> Result<()> {
+fn table(path: &Path, p: &mut DocumentPreview) -> Result<()> {
     p.kind = "spreadsheet";
-    let mut book = calamine::open_workbook_auto_from_rs(Cursor::new(data)).map_err(err)?;
+    let mut book = calamine::open_workbook_auto(path).map_err(err)?;
     let names = book.sheet_names();
     p.page_count = Some(names.len());
     p.truncated = names.len() > 32;
@@ -378,11 +385,11 @@ fn table(data: &[u8], p: &mut DocumentPreview) -> Result<()> {
                 let (r, c) = (r as usize, c as usize);
                 sheet.total_rows = sheet.total_rows.max(r + 1);
                 sheet.total_cols = sheet.total_cols.max(c + 1);
-                if r >= ROWS || c >= COLS {
-                    continue;
-                }
-                if budget == 0 {
+                if r >= ROWS || budget == 0 {
                     sheet.truncated = true;
+                    break;
+                }
+                if c >= COLS {
                     continue;
                 }
                 let raw = calamine::Data::from(cell.get_value().clone()).to_string();
@@ -415,10 +422,11 @@ fn table(data: &[u8], p: &mut DocumentPreview) -> Result<()> {
     }
     Ok(())
 }
-fn csv_table(data: &[u8], p: &mut DocumentPreview) -> Result<()> {
+fn csv_table(file: File, p: &mut DocumentPreview) -> Result<()> {
     p.kind = "spreadsheet";
     p.page_count = Some(1);
-    let raw = decode(data);
+    const LIMIT: u64 = 2 * MB as u64;
+    p.truncated = p.file_size > LIMIT;
     let mut sheet = Sheet {
         name: "CSV".into(),
         ..Default::default()
@@ -427,13 +435,17 @@ fn csv_table(data: &[u8], p: &mut DocumentPreview) -> Result<()> {
     for row in csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
-        .from_reader(raw.as_bytes())
-        .records()
+        .from_reader(BufReader::new(file).take(LIMIT))
+        .byte_records()
     {
+        if sheet.total_rows >= ROWS || budget == 0 {
+            sheet.truncated = true;
+            break;
+        }
         let row = row.map_err(err)?;
         sheet.total_rows += 1;
         sheet.total_cols = sheet.total_cols.max(row.len());
-        sheet.row(row.iter().map(String::from), &mut budget);
+        sheet.row(row.iter().map(decode), &mut budget);
     }
     p.add_sheet(sheet);
     Ok(())
@@ -462,13 +474,8 @@ fn pdf(data: &[u8], p: &mut DocumentPreview) -> Result<()> {
             p.title = value(b"Title");
             p.author = value(b"Author");
         }
-        let pages: Vec<_> = (1..=count.min(20) as u32).collect();
-        if let Ok(text) = doc.extract_text(&pages) {
-            p.append(&text);
-        }
-        p.truncated |= count > 20;
     }
-    p.pdf_base64 = Some(STANDARD.encode(data));
+
     Ok(())
 }
 
@@ -482,46 +489,35 @@ fn preview(path: &Path) -> Result<DocumentPreview> {
         kind: "unsupported",
         ..Default::default()
     };
-    let max = match ext.as_str() {
-        "pdf" => 50 * MB,
-        "xlsx" | "xls" | "ods" | "docx" | "pptx" => 24 * MB,
-        "csv" => 8 * MB,
-        "txt" | "md" | "json" | "yaml" | "yml" | "xml" | "log" | "ini" | "toml" | "rtf" => MAX_TEXT,
-        _ => return Ok(p),
-    };
+    let file = File::open(path).map_err(err)?;
+    p.file_size = file.metadata().map_err(err)?.len();
     let mut data = Vec::new();
-    File::open(path)
-        .map_err(err)?
-        .take(max as u64 + 1)
-        .read_to_end(&mut data)
-        .map_err(err)?;
-    if data.len() > max {
-        if max != MAX_TEXT {
-            return Err(format!("文件超过 {} MB 预览上限", max / MB));
-        }
-        data.truncate(max);
-        p.truncated = true;
-    }
     match ext.as_str() {
-        "pdf" => pdf(&data, &mut p)?,
-        "docx" | "pptx" | "xlsx" | "ods" => {
-            let mut zip = ZipArchive::new(Cursor::new(data.as_slice())).map_err(err)?;
-            let mut remaining = 64 * MB as u64;
-            for i in 0..zip.len() {
-                remaining = remaining
-                    .checked_sub(zip.by_index_raw(i).map_err(err)?.size())
-                    .ok_or("解压内容过大")?;
-            }
+        "docx" | "pptx" => {
+            let mut zip = ZipArchive::new(BufReader::new(file)).map_err(err)?;
             metadata(&mut zip, &mut p);
-            match ext.as_str() {
-                "docx" => word(&mut zip, &mut p)?,
-                "pptx" => presentation(&mut zip, &mut p)?,
-                _ => table(&data, &mut p)?,
+            if ext == "docx" {
+                word(&mut zip, &mut p)?
+            } else {
+                presentation(&mut zip, &mut p)?
             }
         }
-        "xls" => table(&data, &mut p)?,
-        "csv" => csv_table(&data, &mut p)?,
-        _ => {
+        "xlsx" | "xls" | "ods" => table(path, &mut p)?,
+        "pdf" => {
+            p.kind = "pdf";
+            if p.file_size <= 16 * MB as u64 {
+                file.take(16 * MB as u64)
+                    .read_to_end(&mut data)
+                    .map_err(err)?;
+                pdf(&data, &mut p)?;
+            }
+        }
+        "csv" => csv_table(file, &mut p)?,
+        "txt" | "md" | "json" | "yaml" | "yml" | "xml" | "log" | "ini" | "toml" | "rtf" => {
+            file.take(MAX_TEXT as u64)
+                .read_to_end(&mut data)
+                .map_err(err)?;
+            p.truncated = p.file_size > data.len() as u64;
             p.kind = "text";
             let text = decode(&data);
             p.text_content = if ext == "rtf" {
@@ -536,11 +532,57 @@ fn preview(path: &Path) -> Result<DocumentPreview> {
                 text
             };
         }
+        _ => return Ok(p),
     }
     if p.kind != "spreadsheet" {
         p.stats()
     }
     Ok(p)
+}
+
+fn pdf_chunk(root: &Path, path: &Path, offset: u64, length: u32) -> Result<Vec<u8>> {
+    if length == 0 || length > 4 * MB as u32 {
+        return Err("无效分片大小".into());
+    }
+    let root = dunce::canonicalize(root).map_err(err)?;
+    let path = dunce::canonicalize(path).map_err(err)?;
+    if !path.starts_with(root)
+        || !path.is_file()
+        || !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+    {
+        return Err("仅允许读取库内 PDF".into());
+    }
+    let mut file = File::open(path).map_err(err)?;
+    file.seek(SeekFrom::Start(offset)).map_err(err)?;
+    let mut bytes = Vec::with_capacity(length as usize);
+    file.take(length.into())
+        .read_to_end(&mut bytes)
+        .map_err(err)?;
+    Ok(bytes)
+}
+
+#[tauri::command]
+pub async fn read_pdf_chunk(
+    state: tauri::State<'_, crate::AppState>,
+    path: String,
+    offset: u64,
+    length: u32,
+) -> Result<tauri::ipc::Response> {
+    let root = state
+        .runtime
+        .lock()
+        .map_err(err)?
+        .as_ref()
+        .ok_or("未初始化")?
+        .root_path
+        .clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        pdf_chunk(&root, Path::new(&path), offset, length).map(tauri::ipc::Response::new)
+    })
+    .await
+    .map_err(err)?
 }
 
 #[tauri::command]
@@ -562,13 +604,25 @@ mod tests {
         preview(&path).unwrap()
     }
     fn office(ext: &str, parts: &[(&str, &str)]) -> DocumentPreview {
-        let mut zip = zip::ZipWriter::new(Cursor::new(vec![]));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("large.{ext}"));
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        zip.start_file(
+            "media/video.bin",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        for _ in 0..400 {
+            zip.write_all(&[0; 65536]).unwrap();
+        }
         for &(name, value) in parts {
             zip.start_file(name, zip::write::SimpleFileOptions::default())
                 .unwrap();
             zip.write_all(value.as_bytes()).unwrap();
         }
-        read(ext, &zip.finish().unwrap().into_inner())
+        zip.finish().unwrap();
+        preview(&path).unwrap()
     }
 
     #[test]
@@ -641,7 +695,7 @@ mod tests {
         let raw = format!("\u{feff}名称,数量\r\n{}", "\"a,b\",2\r\n".repeat(201));
         let d = read("csv", raw.as_bytes());
         let sheet = &d.sheets[0];
-        assert_eq!(sheet.total_rows, 202);
+        assert_eq!(sheet.total_rows, ROWS);
         assert_eq!(sheet.rows.len(), 200);
         assert_eq!(sheet.rows[0][0], "名称");
         assert_eq!(sheet.rows[1][0], "a,b");
@@ -680,6 +734,61 @@ mod tests {
         assert_eq!(d.page_count, Some(1));
         assert_eq!(d.title.as_deref(), Some("Preview"));
         assert_eq!(d.author.as_deref(), Some("Folio"));
-        assert_eq!(STANDARD.decode(d.pdf_base64.unwrap()).unwrap(), buf);
+        assert_eq!(d.file_size, buf.len() as u64);
+    }
+    #[test]
+    fn clipped_multibyte_text() {
+        let mut bytes = vec![b'a'; MAX_TEXT - 1];
+        bytes.extend_from_slice("中".as_bytes());
+        assert_eq!(read("txt", &bytes).text_content.len(), MAX_TEXT - 1);
+        let mut bytes = vec![b'a'; MAX_TEXT - 3];
+        bytes.extend_from_slice(&encoding_rs::GB18030.encode("中文").0);
+        assert!(read("txt", &bytes).text_content.ends_with('中'));
+    }
+    #[test]
+    fn large_prefixes() {
+        for ext in ["csv", "txt"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(format!("large.{ext}"));
+            let mut f = File::create(&path).unwrap();
+            f.write_all("中文,1\n".repeat(300).as_bytes()).unwrap();
+            f.set_len(100 * MB as u64).unwrap();
+            let d = preview(&path).unwrap();
+            assert!(d.truncated);
+            if ext == "csv" {
+                assert_eq!(d.sheets[0].rows.len(), ROWS)
+            } else {
+                assert_eq!(d.text_content.len(), MAX_TEXT)
+            }
+        }
+    }
+    #[test]
+    fn pdf_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vault");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("a.pdf");
+        std::fs::write(&path, b"abcdef").unwrap();
+        std::fs::write(dir.path().join("outside.pdf"), b"secret").unwrap();
+        assert_eq!(pdf_chunk(&root, &path, 2, 3).unwrap(), b"cde");
+        assert!(pdf_chunk(&root, &root.join("../outside.pdf"), 0, 3).is_err());
+        assert!(pdf_chunk(&root, &path, 0, u32::MAX).is_err());
+        assert_eq!(pdf_chunk(&root, &path, 4, 9).unwrap(), b"ef");
+        let folder = root.join("directory.pdf");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(pdf_chunk(&root, &folder, 0, 1).is_err());
+        #[cfg(unix)]
+        {
+            let link = root.join("link.pdf");
+            std::os::unix::fs::symlink(dir.path().join("outside.pdf"), &link).unwrap();
+            assert!(pdf_chunk(&root, &link, 0, 1).is_err());
+        }
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(300 * MB as u64)
+            .unwrap();
+        assert_eq!(preview(&path).unwrap().file_size, 300 * MB as u64);
     }
 }

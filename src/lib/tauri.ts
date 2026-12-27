@@ -406,7 +406,7 @@ export const vaultApi = {
   },
 
   async getAppVersion(): Promise<string> {
-    if (!isTauriEnv()) return "0.2.0";
+    if (!isTauriEnv()) return "0.2.1";
     return invoke<string>("get_app_version");
   },
 
