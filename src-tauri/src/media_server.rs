@@ -6,7 +6,10 @@ use axum::{
     routing::get,
     Router,
 };
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
@@ -16,6 +19,8 @@ pub type Runtime = Arc<Mutex<Option<VaultRuntime>>>;
 pub struct Info {
     base_url: String,
     token: String,
+    #[serde(skip)]
+    targets: Arc<RwLock<Targets>>,
 }
 
 pub fn start(runtime: Runtime) -> std::io::Result<Info> {
@@ -23,12 +28,17 @@ pub fn start(runtime: Runtime) -> std::io::Result<Info> {
     socket.set_nonblocking(true)?;
     let info = Info {
         base_url: format!("http://{}", socket.local_addr()?),
+        targets: Default::default(),
         token: uuid::Uuid::new_v4().simple().to_string(),
     };
     let router = Router::new()
         .route("/media/{id}", get(stream))
         .route("/thumb/{id}", get(thumb))
-        .with_state((runtime, format!("token={}", info.token)));
+        .with_state((
+            runtime,
+            format!("token={}", info.token),
+            info.targets.clone(),
+        ));
     tauri::async_runtime::spawn(async move {
         if let Ok(listener) = tokio::net::TcpListener::from_std(socket) {
             let _ = axum::serve(listener, router).await;
@@ -38,7 +48,7 @@ pub fn start(runtime: Runtime) -> std::io::Result<Info> {
 }
 
 async fn thumb(
-    State((runtime, key)): State<(Runtime, String)>,
+    State((runtime, key, _)): State<ServerState>,
     Path(id): Path<String>,
     RawQuery(query): RawQuery,
 ) -> Result<Response<Body>, StatusCode> {
@@ -138,8 +148,141 @@ fn interval(value: &str, len: u64) -> Option<(u64, u64)> {
     (start < end).then_some((start, end))
 }
 
+type ServerState = (Runtime, String, Arc<RwLock<Targets>>);
+
+#[derive(Default)]
+struct Targets {
+    epoch: u64,
+    entries: HashMap<String, Arc<StreamTarget>>,
+}
+
+struct StreamTarget {
+    path: PathBuf,
+    mime: &'static str,
+    identity: (u64, u64),
+}
+
+impl Info {
+    // Called with the vault mutex held, before changing paths or replacing the vault.
+    pub(crate) fn invalidate(&self) {
+        let mut cache = self.targets.write().unwrap();
+        cache.epoch = cache.epoch.wrapping_add(1);
+        cache.entries.clear();
+    }
+}
+
+// Check the opened handle, so replacing a cached path with a link cannot
+// silently redirect later ranges to a different file outside the vault.
+#[cfg(unix)]
+fn identity(_: &File, meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn identity(file: &File, _: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file owns a live handle and info is writable for the duration of the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return None;
+    }
+    let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+    (index != 0).then_some((info.dwVolumeSerialNumber as u64, index))
+}
+
+async fn open_file(path: &std::path::Path) -> Result<(File, std::fs::Metadata), StatusCode> {
+    let file = File::open(path).await.map_err(|_| StatusCode::NOT_FOUND)?;
+    let meta = file.metadata().await.map_err(|_| StatusCode::NOT_FOUND)?;
+    if !meta.is_file() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok((file, meta))
+}
+
+async fn open_media(
+    runtime: Runtime,
+    targets: Arc<RwLock<Targets>>,
+    id: String,
+) -> Result<(File, u64, &'static str), StatusCode> {
+    let cached = targets.read().unwrap().entries.get(&id).cloned();
+    if let Some(target) = cached {
+        let is_current = |cache: &Targets| {
+            cache
+                .entries
+                .get(&id)
+                .is_some_and(|v| Arc::ptr_eq(v, &target))
+        };
+        if let Ok((file, meta)) = open_file(&target.path).await {
+            if identity(&file, &meta) == Some(target.identity)
+                && is_current(&targets.read().unwrap())
+            {
+                return Ok((file, meta.len(), target.mime));
+            }
+        }
+        let mut cache = targets.write().unwrap();
+        if is_current(&cache) {
+            cache.entries.remove(&id);
+        }
+    }
+
+    // One cold lookup, also used to recover from a stale or missing file.
+    // Never hold a cache lock while waiting for SQLite or filesystem I/O.
+    let lookup = targets.clone();
+    let (id, epoch, path, content_type) = tokio::task::spawn_blocking(move || {
+        let (root, asset, epoch) = {
+            let guard = runtime
+                .lock()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let rt = guard.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+            let asset = rt
+                .db
+                .get_asset(&id)
+                .ok()
+                .flatten()
+                .ok_or(StatusCode::NOT_FOUND)?;
+            (rt.root_path.clone(), asset, lookup.read().unwrap().epoch)
+        };
+        if !matches!(asset.file_type.as_str(), "video" | "audio") {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let path = std::fs::canonicalize(asset.abs_path).map_err(|_| StatusCode::NOT_FOUND)?;
+        let root = root.canonicalize().map_err(|_| StatusCode::NOT_FOUND)?;
+        if !path.starts_with(root) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok((id, epoch, path, mime(&asset.format)))
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    let (file, meta) = open_file(&path).await?;
+    let file_id = identity(&file, &meta);
+    let mut cache = targets.write().unwrap();
+    // A concurrent rescan or vault switch must not resurrect the old target.
+    if cache.epoch != epoch {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if let Some(identity) = file_id {
+        if cache.entries.len() >= 512 {
+            cache.entries.clear();
+        }
+        cache.entries.insert(
+            id,
+            Arc::new(StreamTarget {
+                path,
+                mime: content_type,
+                identity,
+            }),
+        );
+    }
+    Ok((file, meta.len(), content_type))
+}
+
 async fn stream(
-    State((runtime, key)): State<(Runtime, String)>,
+    State((runtime, key, targets)): State<ServerState>,
     Path(id): Path<String>,
     RawQuery(query): RawQuery,
     method: Method,
@@ -148,41 +291,12 @@ async fn stream(
     if query.as_ref() != Some(&key) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let (root, asset) = tokio::task::spawn_blocking(move || {
-        let guard = runtime.lock().ok()?;
-        let rt = guard.as_ref()?;
-        Some((rt.root_path.clone(), rt.db.get_asset(&id).ok()??))
-    })
-    .await
-    .ok()
-    .flatten()
-    .ok_or(StatusCode::NOT_FOUND)?;
-    if !matches!(asset.file_type.as_str(), "video" | "audio") {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let path = tokio::fs::canonicalize(asset.abs_path)
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
-    if !path.starts_with(
-        tokio::fs::canonicalize(root)
-            .await
-            .map_err(|_| StatusCode::NOT_FOUND)?,
-    ) {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
-    let meta = file.metadata().await.map_err(|_| StatusCode::NOT_FOUND)?;
-    if !meta.is_file() {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let len = meta.len();
+    let (mut file, len, content_type) = open_media(runtime, targets, id).await?;
     let mut response = Response::builder()
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .header(header::CACHE_CONTROL, "no-store")
-        .header(header::CONTENT_TYPE, mime(&asset.format));
+        .header(header::CONTENT_TYPE, content_type);
     let (start, end) = if let Some(range) = headers.get(header::RANGE) {
         let Some((a, b)) = range
             .to_str()
@@ -213,7 +327,7 @@ async fn stream(
         }
         Body::from_stream(ReaderStream::with_capacity(
             file.take(end - start),
-            256 * 1024,
+            512 * 1024,
         ))
     };
     Ok(response
@@ -225,8 +339,7 @@ async fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
-    async fn authenticated_stream() {
+    fn setup() -> (tempfile::TempDir, Runtime, Info, String) {
         let tmp = tempfile::tempdir().unwrap();
         let db = crate::db::VaultDb::open(&tmp.path().join("db")).unwrap();
         let root = tmp.path().join("vault");
@@ -234,12 +347,129 @@ mod tests {
         std::fs::write(root.join("test.mp4"), b"0123456789").unwrap();
         crate::scanner::scan_vault(&root, &db).unwrap();
         let id = db.list_assets().unwrap()[0].id.clone();
-        let info = start(Arc::new(Mutex::new(Some(VaultRuntime {
+        let runtime = Arc::new(Mutex::new(Some(VaultRuntime {
             root_path: root,
             db,
             _watcher: None,
-        }))))
-        .unwrap();
+        })));
+        let info = start(runtime.clone()).unwrap();
+        (tmp, runtime, info, id)
+    }
+
+    #[tokio::test]
+    async fn ranges_reuse_target_and_refresh_length_until_invalidated() {
+        let (tmp, runtime, info, id) = setup();
+        let url = format!("{}/media/{id}?token={}", info.base_url, info.token);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let range = || client.get(&url).header("Range", "bytes=1-3");
+        assert_eq!(range().send().await.unwrap().text().await.unwrap(), "123");
+        let first = info.targets.read().unwrap().entries[&id].clone();
+        let path = tmp.path().join("vault/test.mp4");
+        std::fs::write(&path, b"0123456789abc").unwrap();
+        for _ in 0..32 {
+            let resp = range().send().await.unwrap();
+            assert_eq!(resp.status(), 206);
+            assert_eq!(resp.headers()["cache-control"], "no-store");
+            assert_eq!(resp.headers()["content-range"], "bytes 1-3/13");
+            assert_eq!(resp.text().await.unwrap(), "123");
+            assert!(Arc::ptr_eq(
+                &first,
+                &info.targets.read().unwrap().entries[&id]
+            ));
+        }
+        {
+            let guard = runtime.lock().unwrap();
+            info.invalidate();
+            let db = &guard.as_ref().unwrap().db;
+            db.delete_rows(&db.list_assets().unwrap()).unwrap();
+        }
+        // The old file is deliberately still readable, but is no longer indexed.
+        assert!(path.is_file());
+        assert_eq!(range().send().await.unwrap().status(), 404);
+        assert!(info.targets.read().unwrap().entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_cached_file_retries_index_once_and_evicts_on_delete() {
+        let (tmp, runtime, info, id) = setup();
+        let url = format!("{}/media/{id}?token={}", info.base_url, info.token);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(client.head(&url).send().await.unwrap().status(), 200);
+        let moved = tmp.path().join("vault/moved.mp4");
+        std::fs::rename(tmp.path().join("vault/test.mp4"), &moved).unwrap();
+        runtime
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .db
+            .update_asset_meta(
+                &id,
+                Some("moved.mp4"),
+                Some("moved.mp4"),
+                moved.to_str(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let resp = client
+            .get(&url)
+            .header("Range", "bytes=2-3")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.text().await.unwrap(), "23");
+        assert_eq!(
+            info.targets.read().unwrap().entries[&id].path,
+            moved.canonicalize().unwrap()
+        );
+        std::fs::remove_file(moved).unwrap();
+        assert_eq!(client.get(&url).send().await.unwrap().status(), 404);
+        assert!(info.targets.read().unwrap().entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn switching_vault_does_not_serve_previous_files() {
+        let (tmp, runtime, info, id) = setup();
+        let url = format!("{}/media/{id}?token={}", info.base_url, info.token);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(client.head(&url).send().await.unwrap().status(), 200);
+        let root = tmp.path().join("other");
+        std::fs::create_dir(&root).unwrap();
+        let db = crate::db::VaultDb::open(&tmp.path().join("other-db")).unwrap();
+        {
+            let mut guard = runtime.lock().unwrap();
+            info.invalidate();
+            *guard = Some(VaultRuntime {
+                root_path: root,
+                db,
+                _watcher: None,
+            });
+        }
+        assert_eq!(client.get(&url).send().await.unwrap().status(), 404);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replaced_cached_path_cannot_redirect_outside_vault() {
+        let (tmp, _runtime, info, id) = setup();
+        let url = format!("{}/media/{id}?token={}", info.base_url, info.token);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(client.head(&url).send().await.unwrap().status(), 200);
+        let path = tmp.path().join("vault/test.mp4");
+        let outside = tmp.path().join("outside.mp4");
+        std::fs::write(&outside, b"outside").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(outside, path).unwrap();
+        assert_eq!(client.get(&url).send().await.unwrap().status(), 403);
+        assert!(info.targets.read().unwrap().entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn authenticated_stream() {
+        let (_tmp, _runtime, info, id) = setup();
         let url = format!("{}/media/{id}?token={}", info.base_url, info.token);
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         assert_eq!(

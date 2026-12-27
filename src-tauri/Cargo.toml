@@ -1,6 +1,6 @@
 [package]
 name = "folio"
-version = "0.2.7"
+version = "0.2.8"
 description = "Local-first visual & media asset manager with native drag-out and Google Drive real-time sync"
 authors = ["daily233"]
 edition = "2021"
@@ -45,3 +45,6 @@ tokio-util = { version = "0.7", features = ["io"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 arboard = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

@@ -1,4 +1,21 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
+## [2026-12-27] v0.2.8 — 大视频打开提速、视频播控、画布检索与信息抽屉
+- **交付** 基于 [origin/main 1dbe246](https://github.com/daily233/folio/commit/1dbe246899bd63a3900d9892cc2ec4a4bc87565a)，[codex/v0.2.8-release 提交记录](https://github.com/daily233/folio/commits/codex/v0.2.8-release)。合并、Tag 和 Release 由外层处理。
+- **追加优化** [最新代码提交 9cb4b629103d569c6feb947aefba6fbfabf51180](https://github.com/daily233/folio/commit/9cb4b629103d569c6feb947aefba6fbfabf51180)，版本仍为 0.2.8。
+- **更新说明（待发布）**
+  - 大视频连续分段请求复用内存中的已校验路径，减少重复查库和磁盘路径解析。启动时预取本机媒体服务地址，单视频与双屏对比可同步取址。预览优先显示手动封面或已有缩略图，首帧加载后接管。保留 `Cache-Control: no-store`，不新增媒体磁盘缓存。
+  - 视频按空格播放或暂停，Esc 返回。单击或右击菜单外部只关闭菜单。底部播控条自动淡出，支持缓冲显示、时间预览、拖动跳转、音量、倍速、循环和 F 全屏。全屏仍可划动审片。
+  - 画布内 Ctrl+F 或双击空白处就近检索，顶栏按钮下方也能打开，引用按打开位置落位。顶栏改用图标，隐藏资产库视图、筛选和搜索，选中元素时保持稳定，裁切时显示确认和取消。
+  - 画布选中图片或视频即可编辑右栏资料，多选可逐项切换，便签和空选不显示资产。退出画布恢复资产库选择。侧栏拉手改为 10×64px，热区扩大到 28×112px，拖动时停用。
+- **实现与关键文件** `src/components/InCanvasViewer.tsx`、`src/components/VideoControls.tsx` 复用 seekQueue，以播放器容器全屏。`src/components/ContextMenu.tsx` 将菜单和遮罩挂到全屏元素或 body。`src/components/CompareViewer.tsx` 按检索框实际尺寸钳制坐标。`src/components/InfiniteBoard.tsx`、`src/components/Studio.tsx`、`src/components/InspectorDrawer.tsx`、`src/App.tsx`、`src/index.css` 处理工具栏、独立选区和抽屉。App 与 `src/lib/tauri.ts`、`package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 同步为 0.2.8。
+- **提速实现** `src-tauri/src/media_server.rs` 将流缓冲增至 512 KiB，最多缓存 512 个路径及文件标识，不缓存视频内容。命中后重新打开并读取长度，文件失效时淘汰并重查一次。`src-tauri/src/commands.rs` 在初始化、切库、重扫、导入、移动、重命名和删除前清空缓存，代次检查阻止旧路径回填。`src-tauri/Cargo.toml` 与 `src-tauri/Cargo.lock` 显式引入 Windows 文件句柄查询依赖。`src/lib/tauri.ts`、`src/App.tsx`、`src/components/InCanvasViewer.tsx`、`src/components/CompareViewer.tsx` 复用预热结果，保留冷启动和 IPC 失败兜底。
+- **校验与打包** Linux Cloud 加载 env.sh 后依次通过 npm run typecheck、npm run test:pinyin（23 项）、npm run build、cargo check --manifest-path src-tauri/Cargo.toml、cargo test --manifest-path src-tauri/Cargo.toml（40 项），零错误、零警告。新增 4 项 Rust 测试，覆盖连续 32 次 Range 复用、no-store、长度刷新、删除、移动回源、切库与 Unix 链接越界。临时 Chromium 组件测试模拟 Tauri 与 Range 服务，验证预热 IPC 合并、首渲染地址与 poster、空格、菜单防穿透、全屏跳转与拖动、循环、显隐、检索锚点、落位及选中回调。未验证 Windows CI，未构建 NSIS。
+- **限制与下一步**
+  1. 尚未在 Windows 实测 645 MB 分段 MP4。优先比较冷、热启动到首帧的耗时与磁盘写入，确认 Windows 文件标识校验。再用 WebView2 实测高码率视频连续拖动、全屏右键截帧、解码兜底和高 DPI 拉手。
+  2. 实库复核画布多选逐项编辑、重命名与 Drive 同步，以及退出画布后资产库选区恢复。
+
+---
+
 ## [2026-12-27] v0.2.7 — 视频划动定格、双屏对比与无限画布
 - **正式发布（已完成）**：Tag `v0.2.7` · https://github.com/daily233/folio/releases/tag/v0.2.7 · Windows CI（Run `52121249504`，前端 23 项 + Rust 36 项测试全部通过）与 `Build Windows Release`（Run `52121609567`）均已通过，已发布 `Folio_0.2.7_x64-setup.exe`（7.5 MB）并同步更新中文 Release Notes。
 - **交付** 基于 [origin/main 6345808](https://github.com/daily233/folio/commit/63458087a665a8a07883866246b45d94bf80ca67)，[codex/v0.2.7-release 提交记录](https://github.com/daily233/folio/commits/codex/v0.2.7-release)。合并、Tag、Release 和正式更新说明留给外层。

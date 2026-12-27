@@ -62,7 +62,48 @@ function bounds(items: Item[]) {
     height: Math.max(...items.map((b) => b.y + b.height)) - y,
   };
 }
+function Tool({
+  label,
+  path,
+  run,
+  active,
+}: {
+  label: string;
+  path: string;
+  run: React.MouseEventHandler<HTMLButtonElement>;
+  active?: boolean;
+}) {
+  return (
+    <button
+      title={label}
+      aria-label={label}
+      aria-pressed={active}
+      onClick={run}
+      data-board-tool
+      className={`cursor-pointer w-7 h-7 shrink-0 rounded-md border grid place-items-center transition-colors ${
+        active
+          ? "bg-sky-500/15 border-sky-500/60 text-sky-300"
+          : "bg-[#16161a] border-white/10 text-zinc-400 hover:text-zinc-100 hover:bg-white/8"
+      }`}
+    >
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d={path} />
+      </svg>
+    </button>
+  );
+}
 type Props = {
+  onSelection: (ids: string[]) => void;
   id: string;
   assets: Asset[];
   exit: () => void;
@@ -80,6 +121,7 @@ export function InfiniteBoard({
   pin,
   togglePin,
   blocked,
+  onSelection,
   fitOnOpen,
 }: Props) {
   const stage = useRef<HTMLDivElement>(null);
@@ -94,7 +136,12 @@ export function InfiniteBoard({
   const [view, look] = useState<View>({ x: 0, y: 0, k: 1 });
   const [ids, select] = useState<string[]>([]),
     [playing, play] = useState<string>();
-  const [picker, search] = useState(false),
+  const pointerPosRef = useRef<{ x: number; y: number } | null>(null);
+  const [picker, search] = useState<{
+      x: number;
+      y: number;
+      world: { x: number; y: number };
+    }>(),
     [edit, write] = useState<string>();
   const [crop, trim] = useState<Crop>(),
     [box, marquee] = useState<Box>();
@@ -109,7 +156,27 @@ export function InfiniteBoard({
   const items = board.items.filter((b) => !b.asset_id || map.has(b.asset_id));
   const selected = items.filter((b) => ids.includes(b.id)),
     one = selected[0];
+  const previous = useRef<string[]>([]);
+  useEffect(() => {
+    const refs = board.items
+      .filter((b) => ids.includes(b.id))
+      .flatMap((b) => (b.asset_id ? [b.asset_id] : []));
+    const next = [...new Set(refs)];
+    if (
+      next.length !== previous.current.length ||
+      next.some((id, i) => id !== previous.current[i])
+    ) {
+      previous.current = next;
+      onSelection(next);
+    }
+  }, [board.items, ids, onSelection]);
   const { k } = view;
+  function openPicker(anchor = pointerPosRef.current) {
+    const r = stage.current!.getBoundingClientRect();
+    const x = anchor?.x ?? r.left + r.width / 2;
+    const y = anchor?.y ?? r.top + r.height / 2;
+    search({ x, y, world: point(x - r.left, y - r.top) });
+  }
   function point(x: number, y: number) {
     return { x: (x - view.x) / k, y: (y - view.y) / k };
   }
@@ -213,7 +280,10 @@ export function InfiniteBoard({
   }
   function action(name: string) {
     popup(undefined);
-    if (name === "引用素材") return search(true);
+    if (name === "引用素材" && menu) {
+      const r = stage.current!.getBoundingClientRect();
+      return openPicker({ x: r.left + menu.x, y: r.top + menu.y });
+    }
     if (name === "便签")
       return insert(undefined, menu ? point(menu.x, menu.y) : undefined);
     if (name === "紧密排布") {
@@ -310,13 +380,15 @@ export function InfiniteBoard({
   }
   useEffect(() => {
     function down(e: KeyboardEvent) {
+      if (stage.current?.closest("[inert]")) return;
       if (
         blocked ||
+        e.target instanceof HTMLSelectElement ||
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement
       ) {
         if (e.key === "Escape" && !blocked) {
-          search(false);
+          search(undefined);
           popup(undefined);
           if (e.target instanceof HTMLTextAreaElement) e.target.blur();
         }
@@ -326,7 +398,7 @@ export function InfiniteBoard({
         ctrl = e.ctrlKey || e.metaKey;
       if (key === "escape") {
         if (crop) trim(undefined);
-        else if (picker) search(false);
+        else if (picker) search(undefined);
         else if (menu) popup(undefined);
         else exit();
         return;
@@ -343,7 +415,7 @@ export function InfiniteBoard({
       }
       if (ctrl && ["p", "f", "z", "y"].includes(key)) {
         e.preventDefault();
-        if (key === "f") search(true);
+        if (key === "f") openPicker();
         else if (key === "p") action("紧密排布");
         else undo(key === "y" || e.shiftKey);
       } else if (!ctrl) {
@@ -375,12 +447,16 @@ export function InfiniteBoard({
     if (gesture.current || !board.viewport_json) return;
     const el = e.target as HTMLElement;
     if (el.closest("button,textarea,input")) return;
+    search(undefined);
     popup(undefined);
     if (document.activeElement instanceof HTMLTextAreaElement) {
       document.activeElement.blur();
       return;
     }
-    if (document.activeElement instanceof HTMLInputElement)
+    if (
+      document.activeElement instanceof HTMLInputElement ||
+      document.activeElement instanceof HTMLSelectElement
+    )
       document.activeElement.blur();
     e.preventDefault();
     const root = e.currentTarget,
@@ -514,8 +590,8 @@ export function InfiniteBoard({
   ];
   return (
     <div className="studio relative flex flex-col flex-1 min-w-0">
-      <div className="tools">
-        <button onClick={exit}>← 返回</button>
+      <div className="h-11 shrink-0 flex items-center gap-1.5 px-2 overflow-x-auto whitespace-nowrap border-b border-white/10 bg-[#1b1b20]">
+        <Tool label="返回资产库 (Esc)" path="M20 12H4m7-7-7 7 7 7" run={exit} />
         {!board.viewport_json ? null : crop ? (
           <>
             <button onClick={confirmCrop}>确认裁切</button>
@@ -523,47 +599,61 @@ export function InfiniteBoard({
           </>
         ) : (
           <>
-            <button onClick={() => search(true)}>＋ 引用素材</button>
-            <button onClick={() => insert()}>＋ 便签</button>
-            <button onClick={() => fit()}>适配全部</button>
-            {Math.round(k * 100)}%
+            <Tool
+              label="引用素材 (Ctrl+F)"
+              path="M12 4v16M4 12h16"
+              run={(e) => {
+                const r = e.currentTarget.getBoundingClientRect();
+                openPicker({ x: r.left, y: r.bottom + 8 });
+              }}
+            />
+            <Tool
+              label="便签"
+              path="M4 4h16v10l-6 6H4zM14 20v-6h6M8 9h7"
+              run={() => insert()}
+            />
+            <Tool
+              label="适配全部"
+              path="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6M8 8h8v8H8z"
+              run={() => fit()}
+            />
             <button
-              aria-pressed={board.global_grayscale}
-              onClick={() =>
+              className="font-mono text-zinc-400"
+              title="重置适配"
+              aria-label="重置适配"
+              onClick={() => fit()}
+            >
+              {Math.round(k * 100)}%
+            </button>
+            <Tool
+              label="紧密排布 (Ctrl+P)"
+              path="M3 3h7v11H3zM14 3h7v6h-7zM3 18h7v3H3zM14 13h7v8h-7z"
+              run={() => action("紧密排布")}
+            />
+            <Tool
+              label="全局黑白"
+              path="M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18v18M9 6v12M6 9v6"
+              active={board.global_grayscale}
+              run={() =>
                 commit({ ...board, global_grayscale: !board.global_grayscale })
               }
-            >
-              黑白
-            </button>
-            <button aria-pressed={pin} onClick={togglePin}>
-              <svg
-                className="inline mr-1"
-                width="13"
-                height="13"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.65"
-                aria-hidden="true"
-              >
-                <path d="M6 3h12M8 3v7l-4 5h16l-4-5V3M12 15v7" />
-              </svg>
-              置顶窗口
-            </button>
-            <button onClick={() => action("紧密排布")}>紧密排布</button>
-            <button onClick={() => undo()}>撤销</button>
-            <button onClick={() => undo(true)}>重做</button>
-          </>
-        )}
-      </div>
-      <div className="tools min-h-9 flex-nowrap! overflow-x-auto whitespace-nowrap">
-        {one && !crop && (
-          <>
-            {[...tools, ...(selected.length > 1 ? align : [])].map((n) => (
-              <button key={n} onClick={() => action(n)}>
-                {n}
-              </button>
-            ))}
+            />
+            <Tool
+              label="撤销 (Ctrl+Z)"
+              path="M9 4 3 10l6 6M3 10h11q7 0 7 9"
+              run={() => undo()}
+            />
+            <Tool
+              label="重做 (Ctrl+Y)"
+              path="M15 4l6 6-6 6M21 10H10q-7 0-7 9"
+              run={() => undo(true)}
+            />
+            <Tool
+              label="置顶窗口"
+              path="M6 3h12M8 3v7l-4 5h16l-4-5V3M12 15v7"
+              active={pin}
+              run={togglePin}
+            />
           </>
         )}
       </div>
@@ -585,13 +675,16 @@ export function InfiniteBoard({
           }
         }}
         onPointerDown={start}
-        onPointerMove={(e) => gesture.current?.(e, false)}
+        onPointerMove={(e) => {
+          pointerPosRef.current = { x: e.clientX, y: e.clientY };
+          gesture.current?.(e, false);
+        }}
         onPointerUp={finish}
         onPointerCancel={finish}
         onLostPointerCapture={finish}
         onDoubleClick={(e) => {
           if (!(e.target as HTMLElement).closest("[data-item]") && !crop)
-            search(true);
+            openPicker({ x: e.clientX, y: e.clientY });
         }}
       >
         <div className="absolute inset-0 isolate pointer-events-none">
@@ -773,8 +866,12 @@ export function InfiniteBoard({
       {picker && (
         <Picker
           assets={assets}
-          pick={(a) => insert(a)}
-          close={() => search(false)}
+          anchor={picker}
+          pick={(a) => {
+            insert(a, picker.world);
+            search(undefined);
+          }}
+          close={() => search(undefined)}
         />
       )}
     </div>

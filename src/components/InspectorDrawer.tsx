@@ -5,6 +5,7 @@ import type { Asset, DocumentSummary, DriveConfig, FolderNode } from "../types/v
 import { AssetThumbnail } from "./AssetCard";
 
 interface InspectorDrawerProps {
+  boardMode?: boolean;
   selectedAssets: Asset[];
   summary?: DocumentSummary;
   folders: FolderNode[];
@@ -26,7 +27,7 @@ interface InspectorDrawerProps {
 }
 
 export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
-  selectedAssets, summary,
+  selectedAssets, summary, boardMode,
   folders,
   driveConfig,
   vaultRoot,
@@ -37,7 +38,10 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   onTagSearch,
   onDeleteAssets,
 }) => {
-  const single = selectedAssets.length === 1 ? selectedAssets[0] : null;
+  const [inspectedId, inspect] = useState<string>();
+  const single = boardMode
+    ? selectedAssets.find(a => a.id === inspectedId) ?? selectedAssets[0]
+    : selectedAssets.length === 1 ? selectedAssets[0] : null;
   const [nameDraft, setNameDraft] = useState("");
   const [noteDraft, setNoteDraft] = useState("");
   const [tagDraft, setTagDraft] = useState("");
@@ -125,6 +129,12 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   return (
     <aside className="w-[268px] shrink-0 bg-[#1d1d22] border-l border-white/8 p-3 flex flex-col justify-between gap-3 overflow-y-auto text-xs">
       <div className="space-y-3.5">
+        {boardMode && selectedAssets.length > 1 && (
+          <select aria-label="查看所选画布素材" value={single.id} onChange={e => inspect(e.target.value)}
+            className="w-full h-8 px-2 rounded-md bg-[#25252b] border border-white/10">
+            {selectedAssets.map((a,i) => <option key={a.id} value={a.id}>{i+1}/{selectedAssets.length} · {a.name}</option>)}
+          </select>
+        )}
         {/* Preview + Color Spectrum Bar */}
         <div className="space-y-2">
           <div
