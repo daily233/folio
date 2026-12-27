@@ -10,13 +10,12 @@ import { listen } from "@tauri-apps/api/event";
 import { AssetThumbnail } from "./components/AssetCard";
 import { ContextMenu, type ContextMenuState } from "./components/ContextMenu";
 import { DriveSyncModal } from "./components/DriveSyncModal";
-import { OutlineIcon } from "./components/Icons";
 import { InCanvasViewer } from "./components/InCanvasViewer";
 import { InspectorDrawer } from "./components/InspectorDrawer";
 import { NewFolderModal } from "./components/NewFolderModal";
 import { Sidebar } from "./components/Sidebar";
 import { UpdateModal } from "./components/UpdateModal";
-import { FILE_TYPES, FILTER_FORMATS, FORMAT_ACCENT, formatBytes } from "./lib/fileTypes";
+import { FILE_TYPES, FILTER_FORMATS, FORMAT_ACCENT, formatBytes, formatDuration } from "./lib/fileTypes";
 import { collectSubtreeIds, findFolderNode, getFolderPathParts } from "./lib/folderTree";
 import { isTauriEnv, vaultApi } from "./lib/tauri";
 import type {
@@ -47,7 +46,6 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<LibrarySnapshot | null>(null);
   const [activeNav, setActiveNav] = useState<string>("all");
   const [layout, setLayout] = useState<LayoutMode>("waterfall");
-  const [zoom, setZoom] = useState<number>(4);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [filterOpen, setFilterOpen] = useState(false);
@@ -77,7 +75,7 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
 
   // App Updates
-  const [appVersion, setAppVersion] = useState("0.2.4");
+  const [appVersion, setAppVersion] = useState("0.2.5");
 
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [downloadingUpdate, setDownloadingUpdate] = useState(false);
@@ -653,21 +651,7 @@ export default function App() {
     return ["全部"];
   }, [activeNav, folders]);
 
-  const wfCols =
-    {
-      2: "columns-1 sm:columns-2",
-      3: "columns-1 sm:columns-2 lg:columns-3",
-      4: "columns-2 sm:columns-3 xl:columns-4",
-      5: "columns-2 sm:columns-3 lg:columns-4 xl:columns-5",
-    }[zoom] ?? "columns-2 sm:columns-3 xl:columns-4";
-
-  const gridCols =
-    {
-      2: "grid-cols-1 sm:grid-cols-2",
-      3: "grid-cols-2 lg:grid-cols-3",
-      4: "grid-cols-2 sm:grid-cols-3 xl:grid-cols-4",
-      5: "grid-cols-2 sm:grid-cols-4 xl:grid-cols-5",
-    }[zoom] ?? "grid-cols-2 sm:grid-cols-3 xl:grid-cols-4";
+  const layoutLabels = { waterfall: "大缩略图", grid: "小缩略图", list: "列表" };
 
   const iconButton = "relative w-7 h-7 rounded-md border grid place-items-center transition-colors";
   const statusDot = <span className="absolute -right-0.5 -top-0.5 size-1.5 rounded-full bg-sky-400" />;
@@ -688,18 +672,6 @@ export default function App() {
           </div>
 
           <div data-tauri-drag-region className="flex items-center gap-1.5 shrink-0">
-            {/* Zoom slider */}
-            <div className="hidden xl:flex h-7 items-center px-2 rounded-md bg-[#16161a] border border-white/10">
-            <input aria-label="缩放"
-              type="range"
-              min={2}
-              max={5}
-              value={zoom}
-              onChange={(e) => setZoom(Number(e.target.value))}
-              className="w-16 accent-sky-400"
-            />
-
-            </div>
             {/* Layout mode: Waterfall / Grid / List */}
             <div className="h-7 inline-flex items-center p-0.5 rounded-md bg-[#16161a] border border-white/10">
               {(["waterfall", "grid", "list"] as LayoutMode[]).map((m) => (
@@ -707,34 +679,31 @@ export default function App() {
                   key={m}
                   type="button"
                   onClick={() => setLayout(m)}
-                  title={m === "waterfall" ? "瀑布流" : m === "grid" ? "网格" : "轻量列表"}
+                  title={layoutLabels[m]}
+                  aria-label={layoutLabels[m]}
+                  aria-pressed={layout === m}
                   className={`px-1.5 py-1 rounded transition-colors ${
                     layout === m ? "bg-white/12 text-white" : "text-zinc-500 hover:text-zinc-200"
                   }`}
                 >
-                  {m === "waterfall" && (
-                    <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
-                      <rect x="3" y="3" width="7" height="10" rx="1.5" />
-                      <rect x="14" y="3" width="7" height="6" rx="1.5" />
-                      <rect x="14" y="12" width="7" height="9" rx="1.5" />
-                      <rect x="3" y="16" width="7" height="5" rx="1.5" />
-                    </svg>
-                  )}
-                  {m === "grid" && (
-                    <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
-                      <rect x="3" y="3" width="7" height="7" rx="1.5" />
-                      <rect x="14" y="3" width="7" height="7" rx="1.5" />
-                      <rect x="3" y="14" width="7" height="7" rx="1.5" />
-                      <rect x="14" y="14" width="7" height="7" rx="1.5" />
-                    </svg>
-                  )}
-                  {m === "list" && (
-                    <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
-                      <line x1="4" y1="6" x2="20" y2="6" strokeLinecap="round" />
-                      <line x1="4" y1="12" x2="20" y2="12" strokeLinecap="round" />
-                      <line x1="4" y1="18" x2="20" y2="18" strokeLinecap="round" />
-                    </svg>
-                  )}
+                  <svg aria-hidden="true" className="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
+                    {m === "waterfall" && (
+                      <>
+                        <rect x="2" y="3" width="8" height="18" rx="1.5" />
+                        <rect x="14" y="3" width="8" height="13" rx="1.5" />
+                      </>
+                    )}
+                    {m === "grid" && Array.from({ length: 9 }, (_, i) => (
+                      <rect key={i} x={3 + (i % 3) * 7} y={3 + Math.floor(i / 3) * 7} width="4" height="4" rx="0.7" />
+                    ))}
+                    {m === "list" && (
+                      <>
+                        <rect x="2" y="4" width="6" height="6" rx="1" />
+                        <rect x="2" y="14" width="6" height="6" rx="1" />
+                        <path d="M12 7h10M12 17h10" strokeLinecap="round" />
+                      </>
+                    )}
+                  </svg>
                 </button>
               ))}
             </div>
@@ -903,11 +872,12 @@ export default function App() {
             return (
               <button key={side} type="button" title={label} aria-label={label}
                 disabled={dragging} onClick={() => toggle((value) => !value)}
-                className={`absolute top-1/2 -translate-y-1/2 z-30 grid h-20 w-5 place-items-center opacity-0 transition-opacity duration-150
-                  ${left ? "left-0" : "right-0"}
+                className={`group absolute top-1/2 -translate-y-1/2 z-30 flex items-center h-20 w-5 opacity-0 transition-opacity duration-150
+                  ${left ? "left-0 justify-start" : "right-0 justify-end"}
                   ${dragging ? "pointer-events-none invisible" : "hover:opacity-100 focus-visible:opacity-100"}`}>
-                <span className="grid h-10 w-5 place-items-center rounded-md border border-white/12 bg-[#222229]/95 text-zinc-300 shadow-lg hover:bg-[#2a2a33] hover:text-white">
-                  <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.75">
+                <span className={`grid h-11 w-3.5 place-items-center border-y border-white/8 bg-[#1d1d22] text-zinc-500 transition-colors group-hover:border-white/15 group-hover:bg-[#24242b] group-hover:text-zinc-200
+                  ${left ? "-ml-px rounded-r-md border-r" : "-mr-px rounded-l-md border-l"}`}>
+                  <svg aria-hidden="true" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">
                     <path d={left === open ? "M10 3 5 8l5 5" : "M6 3l5 5-5 5"} />
                   </svg>
                 </span>
@@ -965,7 +935,8 @@ export default function App() {
                 {visibleAssets.map((a) => {
                   const isSel = selectedIds.includes(a.id);
                   const accent = FORMAT_ACCENT[a.format] ?? "#94a3b8";
-                  const ft = FILE_TYPES.find((f) => f.id === a.fileType);
+                  const spec = a.durationSec ? formatDuration(a.durationSec)
+                    : a.width && a.height ? `${a.width} × ${a.height}` : null;
                   return (
                     <div
                       key={a.id} data-asset
@@ -989,15 +960,18 @@ export default function App() {
                         setSelectedIds([a.id]);
                         setContextMenu({ x: e.clientX, y: e.clientY, asset: a });
                       }}
-                      className={`flex items-center justify-between gap-3 px-3 py-2 cursor-grab active:cursor-grabbing transition-colors ${
+                      className={`flex items-center justify-between gap-3 px-3 py-1.5 cursor-grab active:cursor-grabbing transition-colors ${
                         isSel ? "bg-sky-500/15 text-white" : "hover:bg-white/4 text-zinc-200"
                       }`}
                     >
                       <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                        <OutlineIcon name={ft?.icon ?? "folder"} color={accent} />
+                        <div className="w-11 h-8 rounded-md overflow-hidden shrink-0 ring-1 ring-white/10 bg-[#16161a]">
+                          <AssetThumbnail asset={a} mini />
+                        </div>
                         {a.pinned && <span className="text-amber-400">★</span>}
                         <span className="truncate font-medium">{a.name}</span>
                       </div>
+                      {spec && <span className="text-[11px] text-zinc-500 shrink-0">{spec}</span>}
                       <span className="h-7 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/5 border border-white/10 font-mono shrink-0">
                         <span className="w-1.5 h-1.5 rounded-full" style={{ background: accent }} />
                         {a.format}
@@ -1010,7 +984,9 @@ export default function App() {
                 })}
               </div>
             ) : (
-              <div className={layout === "waterfall" ? `masonry-wrap ${wfCols}` : `grid ${gridCols} gap-3.5`}>
+              <div className={layout === "waterfall"
+                ? "masonry-wrap columns-1 sm:columns-2 lg:columns-3 2xl:columns-4"
+                : "grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 2xl:grid-cols-8 gap-2.5"}>
                 {visibleAssets.map((a) => {
                   const isSel = selectedIds.includes(a.id);
                   const aspect =
@@ -1056,14 +1032,14 @@ export default function App() {
                             : "ring-1 ring-white/10 group-hover:ring-white/25"
                         }`}
                       >
-                        <AssetThumbnail asset={a} />
+                        <AssetThumbnail asset={a} compact={layout === "grid"} />
                         {a.pinned && (
                           <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/65 text-amber-400 text-[10px]">
                             置顶
                           </span>
                         )}
                       </div>
-                      <div className="pt-1.5 px-0.5 text-center space-y-0.5">
+                      <div className={layout === "grid" ? "pt-1 text-center" : "pt-1.5 px-0.5 text-center space-y-0.5"}>
                         <div
                           className={`text-xs truncate ${
                             isSel ? "text-sky-300 font-medium" : "text-zinc-200"
@@ -1071,11 +1047,13 @@ export default function App() {
                         >
                           {a.name}
                         </div>
-                        <div className="text-[11px] font-mono text-zinc-500">
-                          {a.width && a.height
-                            ? `${a.width} × ${a.height}`
-                            : `${a.format} · ${formatBytes(a.sizeBytes)}`}
-                        </div>
+                        {layout === "waterfall" && (
+                          <div className="text-[11px] font-mono text-zinc-500">
+                            {a.width && a.height
+                              ? `${a.width} × ${a.height}`
+                              : `${a.format} · ${formatBytes(a.sizeBytes)}`}
+                          </div>
+                        )}
                       </div>
                     </div>
                   );

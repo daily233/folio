@@ -1,5 +1,16 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-27] v0.2.5 — 贴边抽屉拉手与三种缩略图视图
+- **交付** 基于 origin/main `a7627bd`，分支 [codex/v0.2.5-release](https://github.com/daily233/folio/tree/codex/v0.2.5-release)，[代码提交 078c02c3cfe7fd8d6f60d07b478f27895f9dbd8e](https://github.com/daily233/folio/commit/078c02c3cfe7fd8d6f60d07b478f27895f9dbd8e)。合并、Tag 和 Release 留给外层处理。
+- **更新说明** 左右抽屉使用同色贴边拉手，鼠标悬停或键盘聚焦时显示，拖拽时停用。顶栏移除缩放滑块，可直接切换原比例大图瀑布流、4:3 密集小图网格和带缩略图的列表。
+- **实现与关键文件** `src/App.tsx` 保留 20×80 热区与原有选中、预览、右键和拖拽处理。列表增加规格，`src/components/AssetCard.tsx` 的 mini 模式展示图片、视频封面或首帧、语义色格式缩写，关闭视频遮标与划动。`src/index.css` 用容器查询精简窄卡片。以上 App 版本与 `package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src/lib/tauri.ts` 同步至 0.2.5。
+- **校验与打包** Linux Cloud 加载 env.sh，依次通过 npm run typecheck、npm run test:pinyin（21 项）、npm run build、cargo check --manifest-path src-tauri/Cargo.toml、cargo test --manifest-path src-tauri/Cargo.toml（23 项），零错误、零警告。未验证 Windows CI，未构建 NSIS。
+- **限制与下一步**
+  1. Windows 10/11 WebView2 在 960px 窗宽及高 DPI 下检查拉手接缝、键盘聚焦、双侧收起展开、文件夹移动、原生拖出和外部导入。
+  2. 用透明 PNG/SVG、长文件名、文档和有无封面的视频测试三视图、单击预览与右键菜单。无封面首帧依赖系统解码，重点检查 MOV 和大量视频列表的加载表现。
+
+---
+
 ## [2026-12-27] v0.2.4 — Drive 登录结果反馈与侧栏悬浮箭头
 - **正式发布（已完成）**：Tag `v0.2.4` · https://github.com/daily233/folio/releases/tag/v0.2.4 · Windows CI（Run `52108357513`，前端 21 项 + Rust 23 项测试全部通过）与 `Build Windows Release`（Run `52108915249`）均已通过，已发布 `Folio_0.2.4_x64-setup.exe`（7.2 MB）并同步更新中文 Release Notes。
 - **交付** 基于 origin/main `3004f6e`，[代码提交 82edece](https://github.com/daily233/folio/commit/82edecef4610283d1011f06af38f9718db54b4c8) · [分支 codex/v0.2.4-release](https://github.com/daily233/folio/tree/codex/v0.2.4-release)。仅交付分支，合并、Tag 与 Release 由外层统一处理。

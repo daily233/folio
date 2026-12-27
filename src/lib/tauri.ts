@@ -407,15 +407,15 @@ export const vaultApi = {
   },
 
   async getAppVersion(): Promise<string> {
-    if (!isTauriEnv()) return "0.2.4";
+    if (!isTauriEnv()) return "0.2.5";
     return invoke<string>("get_app_version");
   },
 
   async checkForUpdates(): Promise<UpdateCheckResult> {
     if (!isTauriEnv()) {
       return {
-        currentVersion: "0.2.4",
-        latestVersion: "0.2.4",
+        currentVersion: "0.2.5",
+        latestVersion: "0.2.5",
         hasUpdate: false,
         releaseNotes: "",
         releaseUrl: "https://github.com/daily233/folio/releases",
