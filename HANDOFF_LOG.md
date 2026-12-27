@@ -1,17 +1,20 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
-## [2026-12-27] v0.2.0 — 本地资产库迁移与 Google 账号登录
-- **Commit / Release**：[3757970](https://github.com/daily233/folio/commit/375797045d05a5929630f6db105b6bcefbd21920) · 分支 `codex/v0.2.0-storage-and-google-auth` · 尚未打 Tag 或发布。
+## [2026-12-27] v0.2.0 — 拖入导入、内置文档阅读、资产库迁移与 Google 账号登录
+- **Commit / Release**：[3757970](https://github.com/daily233/folio/commit/375797045d05a5929630f6db105b6bcefbd21920) · [7281c13](https://github.com/daily233/folio/commit/7281c1391caaf5b7bd7dacaaa8fab1239d4a4ad3) · 分支 `codex/v0.2.0-release` · 尚未打 Tag 或发布。
 - **本次更新说明（同步至 Release Notes）**
+  - 支持从资源管理器直接拖入多个文件和多级文件夹。按系统缩放定位侧栏目标，未命中则导入当前目录或根目录。跳过库内路径、包含当前库的上级目录、链接及扫描器忽略的隐藏项，重名自动避让。扫描后镜像本次新增目录与文件，Drive 出错时保留本地副本并记录待同步状态。
+  - 文档在三种布局下均可单击在中间画布阅读。离线 PDF.js 通过本地字节加载，支持翻页、缩放、适宽、提取正文和复制。Vite 随包提供 worker、CMap 及标准字体。保留左右栏、默认应用入口与原有直拖交互。
+  - 支持 DOCX 标题、段落和表格文字，PPTX 分页要点，XLSX/XLS/ODS/CSV 多表阅读，中文文本编码回退、JSON 排版、基础 RTF 文本、搜索高亮、复制及右侧摘要。旧 DOC/PPT 仅展示基础信息。
   - 从侧栏或 Drive 设置更改存储路径，支持手动输入、选择文件夹、最近 8 个目录与恢复默认。配置原子写入应用配置目录的 `app_config.json`，启动时不可用则回退到 Documents/FolioVault。
   - 可复制整库到空目录，释放监听与 SQLite 连接后复制多级素材及 .folio，在新库重映射素材、封面并扫描。原库保留。
   - Google 登录支持切换账号、退出及折叠的高级配置。凭据按自定义、运行期、编译期顺序选择。发布工作流读取同名 Secrets，缺省时可用自定义 Desktop 凭据。
   - 通过 opener 修复 Windows 授权参数截断，增加 PKCE S256、state 与取消授权提示。令牌提前 60 秒刷新，401 最多重试一次，刷新结果写回 SQLite。
-- **修改文件**：`package.json`、`package-lock.json`、`.github/workflows/release-windows.yml`、`src-tauri/{Cargo.toml,Cargo.lock,tauri.conf.json}`、`src-tauri/src/{lib,storage,commands,db,models,drive_sync,updater}.rs`、`src/App.tsx`、`src/components/{Sidebar,DriveSyncModal,VaultSettingsModal}.tsx`、`src/lib/tauri.ts`、`src/types/vault.ts`、`HANDOFF_LOG.md`。
-- **验证与打包状态**：Linux Cloud 按顺序通过 npm run typecheck、npm run build、cargo check、cargo test，7 项测试全部通过，零警告。含迁移、PKCE、回调与本地 HTTP 401 重试持久化。分支推送不触发 main CI，Windows NSIS 尚未构建。
-- **已知限制**：迁移拒绝非空目标、符号链接和特殊文件，失败可能留下部分副本。浏览器使用内存演示。尚未实测 Windows、真实 Google 账号和安装包。桌面程序内置凭据可被提取，令牌仍保存在库内 SQLite，迁移副本须妥善保管。
+- **修改文件**：`package.json`、`package-lock.json`、`.github/workflows/release-windows.yml`、`src-tauri/{Cargo.toml,Cargo.lock,tauri.conf.json}`、`src-tauri/src/{lib,storage,commands,db,models,drive_sync,updater,scanner,documents}.rs`、`src/App.tsx`、`src/components/{Sidebar,DriveSyncModal,VaultSettingsModal,AssetCard,InCanvasViewer,DocumentViewer,InspectorDrawer}.tsx`、`src/lib/{tauri,fileTypes}.ts`、`vite.config.ts`、`src/index.css`、`src/types/vault.ts`、`HANDOFF_LOG.md`。
+- **验证与打包状态**：Linux Cloud 按顺序通过 npm run typecheck、npm run build、cargo check、cargo test，14 项测试全部通过，零错误、零警告。已核对 dist 离线 PDF 资源。含递归导入、重名与自拖过滤、DOCX/XLSX/PPTX/CSV/TXT/PDF 样本、迁移、PKCE、回调与本地 HTTP 401 重试持久化。分支推送不触发 main CI，Windows NSIS 尚未构建。
+- **已知限制**：PDF 上限 50 MiB，正文视图最多 300 页、约 50 万字符。Office 上限 24 MiB，CSV 上限 8 MiB，表格最多 32 张、每张 200 行 × 50 列，文本读取 512 KiB。Office 以内容为主，未复刻原版式。批量导入中断会保留已完成文件。迁移拒绝非空目标、符号链接和特殊文件，失败可能留下部分副本。浏览器使用内存演示。尚未实测 Windows、真实 Google 账号和安装包。桌面程序内置凭据可被提取，令牌仍保存在库内 SQLite，迁移副本须妥善保管。
 - **下一步修改方向**
-  1. 配置 FOLIO_GOOGLE_CLIENT_ID 与按需配置 FOLIO_GOOGLE_CLIENT_SECRET，在 Windows 验证真实登录、换号、重启和跨盘迁移。
+  1. 配置 FOLIO_GOOGLE_CLIENT_ID 与按需配置 FOLIO_GOOGLE_CLIENT_SECRET，在 Windows 验证高 DPI 拖入和拖出、WebView2 离线 PDF 阅读、真实登录、换号、重启和跨盘迁移。
   2. 合入 main 并确认 CI 后推送 v0.2.0 标签，核验 NSIS 安装包和中文 Release Notes。
   3. 补充迁移进度、失败清理及系统凭据保管，继续推进 Drive 增量同步。
 
