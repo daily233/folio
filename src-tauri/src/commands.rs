@@ -1,3 +1,4 @@
+pub mod boards;
 use crate::db::VaultDb;
 use crate::drag::start_native_file_drag;
 use crate::drive_sync::DriveClient;

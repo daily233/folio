@@ -1,3 +1,4 @@
+import { useStudio } from "./components/Studio";
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
 import { FolioLogo } from "./components/FolioLogo";
 import { matchesAssetSearch } from "./lib/pinyinSearch";
@@ -77,7 +78,7 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
 
   // App Updates
-  const [appVersion, setAppVersion] = useState("0.2.6");
+  const [appVersion, setAppVersion] = useState("0.2.7");
 
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [downloadingUpdate, setDownloadingUpdate] = useState(false);
@@ -606,9 +607,15 @@ export default function App() {
     }
   }, [showToast]);
 
+  const studio = useStudio(snapshot?.rootPath, assets, selectedAssets, setContextMenu, () => {
+    setExpandedId(null);
+    setSelectedIds([]);
+  }, showToast);
+
   // ---------- Keyboard Shortcuts ----------
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (studio.busy) return;
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
         if (!settingsTab) {
@@ -662,7 +669,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [expandedId, selectedIds, selectedAssets, visibleAssets, settingsTab, settingsLocked, copyImage]);
+  }, [studio.busy, expandedId, selectedIds, selectedAssets, visibleAssets, settingsTab, settingsLocked, copyImage]);
 
   // Breadcrumb parts
   const breadcrumbParts = useMemo(() => {
@@ -873,12 +880,14 @@ export default function App() {
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {sidebarOpen && (
           <Sidebar
+            boards={studio.sidebar}
             folders={folders}
             assets={assets}
             activeNav={activeNav}
             draggingAssetIds={draggingIds}
             hoverDropFolderId={externalDrop ?? hoverDropFolderId}
             onSelectNav={(nav) => {
+              studio.exit();
               setActiveNav(nav);
               setExpandedId(null);
             }}
@@ -919,7 +928,8 @@ export default function App() {
             </span>
           </div>
         )}
-        {expandedAsset ? (
+        {studio.overlay}
+        {studio.center ?? (expandedAsset ? (
           <InCanvasViewer
             key={expandedAsset.id}
             asset={expandedAsset}
@@ -986,7 +996,7 @@ export default function App() {
                       }}
                       onContextMenu={(e) => {
                         e.preventDefault();
-                        setSelectedIds([a.id]);
+                        if (!isSel) setSelectedIds([a.id]);
                         setContextMenu({ x: e.clientX, y: e.clientY, asset: a });
                       }}
                       className={`flex items-center justify-between gap-3 px-3 py-1.5 cursor-grab active:cursor-grabbing transition-colors ${
@@ -1048,7 +1058,7 @@ export default function App() {
                       }}
                       onContextMenu={(e) => {
                         e.preventDefault();
-                        setSelectedIds([a.id]);
+                        if (!isSel) setSelectedIds([a.id]);
                         setContextMenu({ x: e.clientX, y: e.clientY, asset: a });
                       }}
                       className={`${layout === "waterfall" ? "masonry-tile" : ""} group cursor-grab active:cursor-grabbing select-none`}
@@ -1090,7 +1100,7 @@ export default function App() {
               </div>
             )}
           </main>
-        )}
+        ))}
 
         </section>
         {inspectorOpen && (
@@ -1128,6 +1138,8 @@ export default function App() {
 
       {/* Searchable Eagle-Style Context Menu */}
       <ContextMenu
+        onCompare={studio.choose}
+        onBoard={studio.send}
         menu={contextMenu}
         folders={folders}
         onClose={() => setContextMenu(null)}

@@ -116,3 +116,28 @@ pub struct UpdateAssetMetaPayload {
     pub rating: Option<u8>,
     pub pinned: Option<bool>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Board {
+    pub id: String,
+    pub name: String,
+    pub viewport_json: String,
+    pub global_grayscale: bool,
+    pub items: Vec<BoardItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BoardItem {
+    pub id: String,
+    pub kind: String,
+    pub asset_id: Option<String>,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub z_index: i64,
+    pub flip_x: bool,
+    pub grayscale: bool,
+    pub crop_json: Option<String>,
+    pub note_text: String,
+}
