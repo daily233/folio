@@ -15,6 +15,12 @@ export function toAssetUrl(absPath?: string | null): string | null {
 type MediaInfo = { baseUrl: string; token: string };
 let mediaInfo: Promise<MediaInfo> | undefined;
 
+export async function thumbnailSource(id: string, revision: string) {
+  mediaInfo ??= invoke<MediaInfo>("get_media_server_info");
+  const { baseUrl, token } = await mediaInfo;
+  return `${baseUrl}/thumb/${encodeURIComponent(id)}?token=${encodeURIComponent(token)}&v=${encodeURIComponent(revision)}`;
+}
+
 export async function videoSource(id: string, path: string) {
   if (!isTauriEnv()) return null;
   try {
@@ -268,7 +274,24 @@ let recentVaults = [DEMO_SNAPSHOT.rootPath];
 
 type StorageSettings = { vaultRoot: string; defaultVaultRoot: string; recentVaults: string[] };
 
+export type CacheStats = {
+  thumbnailCacheDir: string;
+  enabled: boolean;
+  count: number;
+  sizeBytes: number;
+};
+
 export const vaultApi = {
+  getThumbnailCache: () => invoke<CacheStats>("get_thumbnail_cache"),
+  clearThumbnailCache: () => invoke<CacheStats>("clear_thumbnail_cache"),
+  changeThumbnailCache: (path: string, enabled: boolean) =>
+    invoke<CacheStats>("change_thumbnail_cache", { path, enabled }),
+  saveVideoThumbnailCache: (assetId: string, dataUrl: string) =>
+    invoke<boolean>("save_video_thumbnail_cache", { assetId, dataUrl }),
+  async pickCacheDirectory() {
+    return open({ directory: true, multiple: false, title: "选择缩略图缓存目录" });
+  },
+
   async getStorageSettings(): Promise<StorageSettings> {
     if (isTauriEnv()) return invoke("get_storage_settings");
     return { vaultRoot: recentVaults[0], defaultVaultRoot: DEMO_SNAPSHOT.rootPath, recentVaults };

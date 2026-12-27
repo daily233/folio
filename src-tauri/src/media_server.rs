@@ -27,6 +27,7 @@ pub fn start(runtime: Runtime) -> std::io::Result<Info> {
     };
     let router = Router::new()
         .route("/media/{id}", get(stream))
+        .route("/thumb/{id}", get(thumb))
         .with_state((runtime, format!("token={}", info.token)));
     tauri::async_runtime::spawn(async move {
         if let Ok(listener) = tokio::net::TcpListener::from_std(socket) {
@@ -34,6 +35,62 @@ pub fn start(runtime: Runtime) -> std::io::Result<Info> {
         }
     });
     Ok(info)
+}
+
+async fn thumb(
+    State((runtime, key)): State<(Runtime, String)>,
+    Path(id): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Result<Response<Body>, StatusCode> {
+    let mut fields = query.as_deref().unwrap_or_default().split('&');
+    if fields.next() != Some(key.as_str()) || fields.any(|s| !s.starts_with("v=")) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    // Bound concurrent decodes of large originals independently of media streams.
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let permit = SLOTS
+        .acquire()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let path = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crate::thumbnails::thumbnail(&runtime, &id)
+    })
+    .await
+    .ok()
+    .flatten()
+    .ok_or(StatusCode::NOT_FOUND)?;
+    let mime = match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "avif" => "image/avif",
+        "svg" => "image/svg+xml",
+        _ => "application/octet-stream",
+    };
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let len = file
+        .metadata()
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?
+        .len();
+    Ok(Response::builder()
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_LENGTH, len)
+        .body(Body::from_stream(ReaderStream::new(file)))
+        .unwrap())
 }
 
 fn mime(format: &str) -> &'static str {

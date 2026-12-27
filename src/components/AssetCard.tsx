@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { FORMAT_ACCENT, formatBytes, formatDuration } from "../lib/fileTypes";
-import { isTauriEnv, toAssetUrl, videoSource } from "../lib/tauri";
+import { isTauriEnv, thumbnailSource, toAssetUrl, vaultApi, videoSource } from "../lib/tauri";
 import type { Asset } from "../types/vault";
 
 interface AssetThumbnailProps {
@@ -9,93 +9,130 @@ interface AssetThumbnailProps {
   mini?: boolean;
 }
 
-export const AssetThumbnail: React.FC<AssetThumbnailProps> = ({ asset, compact = false, mini = false }) => {
-  const accent = FORMAT_ACCENT[asset.format] ?? "#94a3b8";
-  const imgUrl = asset.fileType === "image" ? toAssetUrl(asset.absPath) : null;
-  const coverUrl = asset.coverPath ? toAssetUrl(asset.coverPath) : null;
-  const localVideo = asset.fileType === "video" && isTauriEnv();
-  const frameRef = useRef<HTMLDivElement>(null);
-  const [videoUrl, setVideoUrl] = useState<string | null>(null);
+// One mounted instance per source revision, including manually replaced covers.
+function LocalThumbnail({ asset, mini, revision }: AssetThumbnailProps & { revision: string }) {
+  const video = asset.fileType === "video";
+  const auto = video && !asset.coverPath;
+  const frame = useRef<HTMLDivElement>(null);
+  const player = useRef<HTMLVideoElement>(null);
+  const capturing = useRef(false);
+  const staticReady = useRef(false);
+  const [nearby, setNearby] = useState(false);
+  const [thumb, setThumb] = useState<string>();
+  const [miss, setMiss] = useState(false);
+  const [media, setMedia] = useState<string>();
+  const [scrub, setScrub] = useState<number>();
+  const decoding = auto && nearby && (miss || scrub !== undefined);
+
   useEffect(() => {
-    const frame = frameRef.current;
-    if (!localVideo || coverUrl || !frame) return;
-    let visible = false;
     const observer = new IntersectionObserver(([entry]) => {
-      visible = entry.isIntersecting;
-      if (!visible) setVideoUrl(null);
-      else void videoSource(asset.id, asset.absPath).then(url => {
-        if (visible) setVideoUrl(url);
-      });
+      setNearby(entry.isIntersecting);
+      if (!entry.isIntersecting) setScrub(undefined);
     }, { rootMargin: "160px" });
-    observer.observe(frame);
-    return () => {
-      visible = false;
-      observer.disconnect();
-      setVideoUrl(null);
-    };
-  }, [localVideo, coverUrl, asset.id, asset.absPath]);
+    observer.observe(frame.current!);
+    return () => observer.disconnect();
+  }, []);
 
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const [scrubPct, setScrubPct] = useState(0);
-  const [hovering, setHovering] = useState(false);
+  useEffect(() => {
+    let live = true;
+    if (nearby && !thumb && !miss) {
+      void thumbnailSource(asset.id, revision).then(url => {
+        if (live) setThumb(url);
+      }).catch(() => { if (live) setMiss(true); });
+    }
+    return () => { live = false; };
+  }, [asset.id, revision, nearby, thumb, miss]);
 
-  const handleVideoMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    const v = videoRef.current;
-    if (!v || !v.duration || !Number.isFinite(v.duration)) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    setScrubPct(pct * 100);
-    v.currentTime = v.duration * pct;
+  useEffect(() => {
+    if (!decoding) return;
+    let live = true;
+    void videoSource(asset.id, asset.absPath).then(url => {
+      if (live && url) setMedia(url);
+    });
+    return () => { live = false; };
+  }, [decoding, asset.id, asset.absPath]);
+
+  const capture = async (v: HTMLVideoElement) => {
+    if (!auto || !miss || capturing.current || v.seeking || v.readyState < 2 || !v.videoWidth) return;
+    capturing.current = true;
+    try {
+      const ratio = Math.min(1, 480 / Math.max(v.videoWidth, v.videoHeight));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(v.videoWidth * ratio));
+      canvas.height = Math.max(1, Math.round(v.videoHeight * ratio));
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+      const jpeg = canvas.toDataURL("image/jpeg", 0.8);
+      const saved = await vaultApi.saveVideoThumbnailCache(asset.id, jpeg);
+      if (saved && thumb) {
+        setThumb(thumb + "-frame");
+        setMiss(false);
+      }
+    } catch {
+      // A disabled or unavailable cache leaves the live frame in place.
+    } finally {
+      capturing.current = false;
+    }
   };
 
-  // Real local image in Tauri
-  if (imgUrl) {
-    return (
-      <img
-        src={imgUrl}
-        alt={asset.name}
-        loading="lazy"
-        draggable={false}
-        className={`w-full h-full object-cover block ${asset.format === "SVG" || asset.format === "PNG" ? "checker-bg" : ""}`}
-      />
-    );
-  }
+  const fallback = video ? asset.coverPath : asset.absPath;
+  const url = miss ? toAssetUrl(fallback) : thumb;
+  return (
+    <div ref={frame} className="relative w-full h-full overflow-hidden"
+      onMouseLeave={() => setScrub(undefined)}
+      onMouseMove={e => {
+        if (mini || !auto || miss || !staticReady.current) return;
+        const rect = e.currentTarget.getBoundingClientRect();
+        const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+        setScrub(pct);
+        const v = player.current;
+        if (v && Number.isFinite(v.duration)) v.currentTime = pct * v.duration;
+      }}>
+      {url && <img src={url} alt={asset.name} draggable={false}
+        onLoad={() => { staticReady.current = true; }}
+        onError={() => { staticReady.current = false; setMiss(true); }}
+        className={`w-full h-full object-cover block ${["PNG", "WEBP", "GIF"].includes(asset.format) ? "checker-bg" : ""}`} />}
+      {decoding && media && (
+        <video ref={player} crossOrigin="anonymous" src={media} muted playsInline preload="metadata"
+          className="absolute inset-0 w-full h-full object-cover pointer-events-none"
+          onLoadedMetadata={e => {
+            const v = e.currentTarget;
+            if (miss && !(v.duration > 0.6)) v.preload = "auto";
+            if (Number.isFinite(v.duration)) {
+              v.currentTime = scrub !== undefined ? scrub * v.duration
+                : v.duration > 0.6 ? Math.min(0.5, v.duration * 0.1) : 0;
+            }
+          }}
+          onLoadedData={e => void capture(e.currentTarget)}
+          onSeeked={e => void capture(e.currentTarget)}
+        />
+      )}
+      {video && !mini && <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/70 text-white text-[11px] font-mono leading-tight">
+        {asset.durationSec ? formatDuration(asset.durationSec) : asset.format}
+      </span>}
+      {scrub !== undefined && <div className="absolute bottom-0 inset-x-0 h-0.5 bg-black/40">
+        <div className="h-full bg-sky-400" style={{ width: `${scrub * 100}%` }} />
+      </div>}
+    </div>
+  );
+}
 
-  // Real local video in Tauri (with optional saved cover or live hover-scrub)
-  if (localVideo) {
-    return (
-      <div
-        ref={frameRef}
-        className="relative w-full h-full bg-[#111114]"
-        onMouseEnter={mini || coverUrl ? undefined : () => setHovering(true)}
-        onMouseLeave={mini ? undefined : () => {
-          setHovering(false);
-          setScrubPct(0);
-        }}
-        onMouseMove={mini || coverUrl ? undefined : handleVideoMove}
-      >
-        {coverUrl ? (
-          <img src={coverUrl} alt={asset.name} draggable={false} className="w-full h-full object-cover" />
-        ) : videoUrl && (
-          <video
-            ref={videoRef}
-            src={videoUrl}
-            muted
-            playsInline
-            preload="metadata"
-            className="w-full h-full object-cover pointer-events-none"
-          />
-        )}
-        {!mini && <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/70 text-white text-[11px] font-mono leading-tight">
-          {asset.durationSec ? formatDuration(asset.durationSec) : asset.format}
-        </span>}
-        {!mini && hovering && (
-          <div className="absolute bottom-0 inset-x-0 h-0.5 bg-black/40">
-            <div className="h-full bg-sky-400" style={{ width: `${scrubPct}%` }} />
-          </div>
-        )}
-      </div>
-    );
+export const AssetThumbnail: React.FC<AssetThumbnailProps> = ({ asset, compact = false, mini = false }) => {
+  const accent = FORMAT_ACCENT[asset.format] ?? "#94a3b8";
+  const [generation, setGeneration] = useState(0);
+  useEffect(() => {
+    const refresh = () => setGeneration(n => n + 1);
+    window.addEventListener("folio:cache-changed", refresh);
+    return () => window.removeEventListener("folio:cache-changed", refresh);
+  }, []);
+  if (isTauriEnv() && (asset.fileType === "video" || asset.fileType === "image")) {
+    if (asset.format === "SVG") {
+      return <img src={toAssetUrl(asset.absPath)!} alt={asset.name} loading="lazy" draggable={false}
+        className="w-full h-full object-cover block checker-bg" />;
+    }
+    const revision = [asset.sizeBytes, asset.modifiedAt, asset.coverPath, generation].join("-");
+    return <LocalThumbnail key={asset.id + revision} asset={asset} mini={mini} revision={revision} />;
   }
 
   // Browser demo artwork (only when running Vite outside Tauri)

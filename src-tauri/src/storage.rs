@@ -9,6 +9,8 @@ use std::{
 pub struct AppConfig {
     pub vault_root: Option<String>,
     pub recent_vaults: Vec<String>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl AppConfig {

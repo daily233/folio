@@ -5,6 +5,8 @@ use std::path::Path;
 
 pub struct VaultDb {
     conn: Connection,
+    pub cache: Option<crate::thumbnails::Cache>,
+    covers: Option<std::path::PathBuf>,
 }
 
 impl VaultDb {
@@ -13,7 +15,10 @@ impl VaultDb {
             std::fs::create_dir_all(parent).map_err(|e| format!("create db dir: {e}"))?;
         }
         let conn = Connection::open(db_path).map_err(|e| format!("open sqlite: {e}"))?;
-        let db = Self { conn };
+        let db = Self {
+            conn, cache: None,
+            covers: db_path.parent().filter(|dir| dir.ends_with(".folio")).map(|dir| dir.join("covers")),
+        };
         db.init_schema()?;
         Ok(db)
     }
@@ -227,6 +232,9 @@ impl VaultDb {
             .flatten()
             .collect();
 
+        let assets = self.list_assets()?;
+        let ids: Vec<_> = assets.iter().filter(|a| a.relative_path.starts_with(&prefix)).map(|a| a.id.as_str()).collect();
+        self.remove_thumbnails(&ids)?;
         self.conn
             .execute(
                 "DELETE FROM assets WHERE instr(relative_path, ?1) = 1",
@@ -365,16 +373,10 @@ impl VaultDb {
     }
 
     pub fn prune_missing_assets(&self, existing_rel_paths: &[String]) -> Result<Vec<Asset>, String> {
-        let all = self.list_assets()?;
-        let mut removed = Vec::new();
-        for a in all {
-            if !existing_rel_paths.iter().any(|p| p == &a.relative_path) {
-                let _ = self
-                    .conn
-                    .execute("DELETE FROM assets WHERE id = ?1", params![a.id]);
-                removed.push(a);
-            }
-        }
+        let existing: std::collections::HashSet<_> = existing_rel_paths.iter().collect();
+        let removed: Vec<_> = self.list_assets()?.into_iter()
+            .filter(|a| !existing.contains(&a.relative_path)).collect();
+        self.delete_rows(&removed)?;
         Ok(removed)
     }
 
@@ -520,12 +522,18 @@ impl VaultDb {
         Ok(())
     }
 
-    pub fn delete_asset(&self, asset_id: &str) -> Result<Option<Asset>, String> {
-        let existing = self.get_asset(asset_id)?;
-        self.conn
-            .execute("DELETE FROM assets WHERE id = ?1", params![asset_id])
-            .map_err(|e| e.to_string())?;
-        Ok(existing)
+    fn remove_thumbnails(&self, ids: &[&str]) -> Result<(), String> {
+        crate::thumbnails::remove_assets(self.cache.as_ref(), self.covers.as_deref(), ids)
+            .map_err(|e| format!("清理缩略图失败：{e}"))
+    }
+
+    pub fn delete_rows(&self, removed: &[Asset]) -> Result<(), String> {
+        self.remove_thumbnails(&removed.iter().map(|a| a.id.as_str()).collect::<Vec<_>>())?;
+        for a in removed {
+            self.conn.execute("DELETE FROM assets WHERE id = ?1", params![a.id])
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     pub fn get_drive_config(&self) -> Result<DriveConfig, String> {
