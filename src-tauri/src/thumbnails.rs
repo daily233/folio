@@ -524,7 +524,7 @@ mod tests {
         let mut cache = Cache::load(&blocked, &config, &root).unwrap();
         assert_eq!(
             cache.dir(),
-            config.parent().unwrap().join("cache/thumbnails")
+            dunce::canonicalize(config.parent().unwrap().join("cache").join("thumbnails")).unwrap()
         );
         assert!(cache.enabled());
         assert!(cache.change(&root, &root.join("cache"), true).is_err());
@@ -535,7 +535,7 @@ mod tests {
         assert_eq!(app.vault_root.as_deref(), root.to_str());
         app.select(&config, &root).unwrap();
         let cache = Cache::load(&blocked, &config, &root).unwrap();
-        assert_eq!(cache.dir(), other);
+        assert_eq!(cache.dir(), dunce::canonicalize(&other).unwrap());
         assert!(!cache.enabled());
     }
 
