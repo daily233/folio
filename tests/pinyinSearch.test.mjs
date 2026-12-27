@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { matchesPinyinText as matches, matchesPinyinFields } from "../src/lib/pinyinSearch.ts";
+import { matchesAssetSearch, matchesPinyinText as matches, matchesPinyinFields } from "../src/lib/pinyinSearch.ts";
 
 for (const [text, queries] of [
   ["风景摄影_01.png", ["fj", "FJSY", "fjsy01", "fengjing", "png", " fj  png "]],
@@ -22,4 +22,15 @@ test("长多音字文本", () => {
   const text = "重乐".repeat(2000);
   assert.ok(matches(text, "zycl".repeat(100)));
   assert.equal(matches(text, "xyz"), false);
+});
+
+for (const query of ["封面", "fm", "#封面", "#FM", "#fengmian", "#fm #深色", "#fm png", "#fm 海报", "#4k", "#zhongmingming"]) {
+  test("素材检索 " + query, () => {
+    assert.ok(matchesAssetSearch(["海报", "png"], ["封面", "深色", "4K", "重命名"], query));
+  });
+}
+test("标签限定字段、完整匹配与联合条件", () => {
+  for (const query of ["#封面", "#fm", "#设计 #深色", "#设计 jpg"]) {
+    assert.equal(matchesAssetSearch(["封面.png", "深色"], ["封面图", "设计"], query), false);
+  }
 });

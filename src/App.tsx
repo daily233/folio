@@ -1,4 +1,6 @@
-import { matchesPinyinFields } from "./lib/pinyinSearch";
+import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
+import { FolioLogo } from "./components/FolioLogo";
+import { matchesAssetSearch } from "./lib/pinyinSearch";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -66,14 +68,16 @@ export default function App() {
     open: false,
     parentId: null,
   });
-  const [syncModalOpen, setSyncModalOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
+  const [switching, setSwitching] = useState(false);
+  const [filterTag, setFilterTag] = useState("");
   const [syncing, setSyncing] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   // App Updates
-  const [appVersion, setAppVersion] = useState("0.2.2");
-  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [appVersion, setAppVersion] = useState("0.2.3");
+
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [downloadingUpdate, setDownloadingUpdate] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
@@ -95,7 +99,10 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
   }, []);
 
+  const updateChecked = useRef(false);
   const runUpdateCheck = useCallback(async (silent = false) => {
+    if (silent && updateChecked.current) return;
+    updateChecked.current = true;
     if (!silent) {
       setCheckingUpdate(true);
       setUpdateError(null);
@@ -105,7 +112,7 @@ export default function App() {
       setUpdateResult(res);
       setAppVersion(res.currentVersion);
       if (silent && res.hasUpdate) {
-        showToast(`发现新版本 v${res.latestVersion}，可点击右上角更新`);
+        showToast(`发现新版本 v${res.latestVersion}，点击查看更新`);
       }
     } catch (err) {
       if (!silent) {
@@ -181,9 +188,18 @@ export default function App() {
     rootFolderName: "FolioVault",
   };
 
-  // Filtered visible assets
+  const popularTags = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const asset of assets) {
+      for (const tag of asset.tags) counts.set(tag, (counts.get(tag) ?? 0) + 1);
+    }
+    return [...counts.keys()].sort((a, b) => counts.get(b)! - counts.get(a)!).slice(0, 12);
+  }, [assets]);
+
   const visibleAssets = useMemo(() => {
     return assets.filter((a) => {
+      if (activeNav === "uncategorized" && a.folderId) return false;
+      if (filterTag && !a.tags.includes(filterTag)) return false;
       if (activeNav.startsWith("type:") && a.fileType !== activeNav.slice(5)) return false;
       if (activeNav.startsWith("folder:")) {
         const hit = findFolderNode(activeNav.slice(7), folders);
@@ -194,9 +210,9 @@ export default function App() {
       }
       if (filterFormat && a.format !== filterFormat) return false;
       if (filterRating > 0 && a.rating < filterRating) return false;
-      return !deferredSearch || matchesPinyinFields([a.name, a.format, a.note, a.relativePath, ...a.tags], deferredSearch);
+      return !deferredSearch || matchesAssetSearch([a.name, a.format, a.note, a.relativePath], a.tags, deferredSearch);
     });
-  }, [assets, folders, activeNav, filterFormat, filterRating, deferredSearch]);
+  }, [assets, folders, activeNav, filterTag, filterFormat, filterRating, deferredSearch]);
 
   const selectedAssets = useMemo(
     () => assets.filter((a) => selectedIds.includes(a.id)),
@@ -204,8 +220,8 @@ export default function App() {
   );
 
   const expandedAsset = useMemo(
-    () => (expandedId ? assets.find((a) => a.id === expandedId) ?? null : null),
-    [assets, expandedId],
+    () => (expandedId ? visibleAssets.find((a) => a.id === expandedId) ?? null : null),
+    [visibleAssets, expandedId],
   );
 
   // ---------- Unified Direct Drag Handler (NO drag buttons!) ----------
@@ -315,7 +331,10 @@ export default function App() {
     }
   };
 
-  const handleMoveAssets = async (assetIds: string[], targetFolderId: string) => {
+  const handleMoveAssets = async (ids: string[], targetFolderId: string) => {
+    // Avoid generating duplicate filenames when dropping back onto the same folder.
+    const requested = new Set(ids);
+    const assetIds = assets.filter(a => requested.has(a.id) && a.folderId !== targetFolderId).map(a => a.id);
     if (assetIds.length === 0) return;
     if (!isTauriEnv()) {
       setSnapshot((prev) => {
@@ -334,7 +353,7 @@ export default function App() {
     try {
       const next = await vaultApi.moveAssetsToFolder(assetIds, targetFolderId);
       setSnapshot(next);
-      showToast(`✓ 已移动 ${assetIds.length} 项并同步`);
+      showToast(`✓ 已移动 ${assetIds.length} 项`);
     } catch (err) {
       showToast(`移动失败：${String(err)}`);
     }
@@ -457,15 +476,16 @@ export default function App() {
       item("新建文件夹...", () => create(currentFolder)),
       refresh,
       item("在资源管理器打开当前目录", openDirectory),
-      item("存储路径设置...", () => setVaultOpen(true)),
+      item("存储路径设置...", () => setSettingsTab("storage")),
     ] : [item("新建文件夹...", () => create(null)), refresh];
     setContextMenu({ x: e.clientX, y: e.clientY, actions });
   };
 
 
   useEffect(() => {
+    if (settingsTab) { setExternalDrop(null); return; }
     const hit = (x: number, y: number) => document.elementFromPoint(x, y)
-      ?.closest<HTMLElement>("[data-drop-folder-id]")?.dataset.dropFolderId ?? "";
+      ?.closest<HTMLElement>("[data-drop-folder-id]")?.dataset.dropFolderId ?? "canvas";
     const leave = () => setExternalDrop(null);
     if (isTauriEnv()) {
       let disposed = false;
@@ -476,7 +496,7 @@ export default function App() {
         const folder = hit(payload.position.x / ratio, payload.position.y / ratio);
         if (payload.type === "drop") {
           leave();
-          void importPaths(payload.paths, folder || currentFolder);
+          void importPaths(payload.paths, folder === "canvas" ? currentFolder : folder || null);
         } else {
           setExternalDrop(folder);
         }
@@ -503,12 +523,25 @@ export default function App() {
       window.removeEventListener("dragleave", exit);
       window.removeEventListener("drop", drop);
     };
-  }, [currentFolder, importPaths, showToast]);
+  }, [currentFolder, importPaths, showToast, settingsTab]);
 
-  const [vaultOpen, setVaultOpen] = useState(false);
+  const settingsLocked = switching || downloadingUpdate;
+  useEffect(() => {
+    if (!desktop || !settingsLocked) return;
+    const listener = desktop.onCloseRequested(event => event.preventDefault());
+    return () => { void listener.then(stop => stop()); };
+  }, [settingsLocked]);
+  useEffect(() => {
+    if (settingsTab === "updates" && !updateResult && !checkingUpdate && !updateError) {
+      void runUpdateCheck();
+    }
+  }, [settingsTab, updateResult, checkingUpdate, updateError, runUpdateCheck]);
+
   const handleSwitchVault = async (dir: string, migrate: boolean) => {
     if (!snapshot) throw new Error("库尚未初始化");
-    const next = await vaultApi.switchVaultDirectory(dir, migrate, snapshot);
+    setSwitching(true);
+    const next = await vaultApi.switchVaultDirectory(dir, migrate, snapshot).finally(() => setSwitching(false));
+    setFilterTag("");
     setSnapshot(next);
     setActiveNav("all");
     setExpandedId(null);
@@ -566,7 +599,15 @@ export default function App() {
   // ---------- Keyboard Shortcuts ----------
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (vaultOpen || syncModalOpen) return;
+      if (settingsTab) {
+        if (e.key === "Escape" && !settingsLocked) setSettingsTab(null);
+        return;
+      }
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "u") {
+        e.preventDefault();
+        setSettingsTab("updates");
+        return;
+      }
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
 
@@ -595,10 +636,11 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [expandedId, selectedIds, visibleAssets, vaultOpen, syncModalOpen]);
+  }, [expandedId, selectedIds, visibleAssets, settingsTab, settingsLocked]);
 
   // Breadcrumb parts
   const breadcrumbParts = useMemo(() => {
+    if (activeNav === "uncategorized") return ["未分类"];
     if (activeNav === "all") return ["全部"];
     if (activeNav.startsWith("type:")) {
       const label = FILE_TYPES.find((t) => t.id === activeNav.slice(5))?.label ?? "类型";
@@ -626,13 +668,17 @@ export default function App() {
       5: "grid-cols-2 sm:grid-cols-4 xl:grid-cols-5",
     }[zoom] ?? "grid-cols-2 sm:grid-cols-3 xl:grid-cols-4";
 
-  const hasFilters = Boolean(filterFormat || filterRating > 0);
+  const iconButton = "relative w-7 h-7 rounded-md border grid place-items-center transition-colors";
+  const statusDot = <span className="absolute -right-0.5 -top-0.5 size-1.5 rounded-full bg-sky-400" />;
+  const hasFilters = Boolean(filterTag || filterFormat || filterRating > 0);
 
   return (
     <div className={`h-screen w-screen flex flex-col bg-[#16161a] text-zinc-100 overflow-hidden ${desktop && !maximized ? "border border-white/10" : ""}`}>
+      <div className="contents" inert={!!settingsTab}>
       {/* Unified Eagle-Style Top Toolbar (44px) */}
-      <header data-tauri-drag-region className="h-11 pl-3 border-b border-white/8 bg-[#1d1d22] flex items-center justify-between gap-2 shrink-0 select-none">
-        <div data-tauri-drag-region className="flex items-center gap-2 min-w-0">
+      <header data-tauri-drag-region className="h-11 border-b border-white/8 bg-[#1d1d22] flex shrink-0 select-none">
+        <div data-tauri-drag-region className={`flex items-center justify-between gap-2 px-2 shrink-0 border-r border-white/8 ${sidebarOpen ? "w-[228px]" : ""}`}>
+          <FolioLogo className="size-6 pointer-events-none" />
           <button
             type="button"
             onClick={() => setSidebarOpen((v) => !v)}
@@ -644,166 +690,115 @@ export default function App() {
               <line x1="9" y1="4" x2="9" y2="20" />
             </svg>
           </button>
-
-          <div data-tauri-drag-region className="flex items-center gap-1.5 min-w-0 text-xs">
-            <span data-tauri-drag-region className="text-zinc-500 font-medium">Folio</span>
-            {breadcrumbParts.map((p, idx) => (
-              <React.Fragment key={idx}>
-                <span data-tauri-drag-region className="text-zinc-600">/</span>
-                <span data-tauri-drag-region
-                  className={
-                    idx === breadcrumbParts.length - 1
-                      ? "font-semibold text-zinc-100 truncate"
-                      : "text-zinc-400 truncate"
-                  }
-                >
-                  {p}
-                </span>
-              </React.Fragment>
-            ))}
+        </div>
+        <div data-tauri-drag-region className="flex-1 min-w-0 flex items-center justify-between gap-2 px-3">
+          <div data-tauri-drag-region className="flex min-w-0 items-center gap-1.5 text-xs">
+            <span data-tauri-drag-region className="truncate font-medium" title={breadcrumbParts.join(" / ")}>{breadcrumbParts.join(" / ")}</span>
             <span data-tauri-drag-region className="font-mono text-zinc-500 shrink-0">({visibleAssets.length})</span>
           </div>
-        </div>
 
-        <div data-tauri-drag-region className="flex items-center gap-1.5 shrink-0">
-          {/* Zoom slider */}
-          <input
-            type="range"
-            min={2}
-            max={5}
-            value={zoom}
-            onChange={(e) => setZoom(Number(e.target.value))}
-            className="hidden lg:block w-16 accent-sky-400"
-          />
-
-          {/* Layout mode: Waterfall / Grid / List */}
-          <div className="hidden sm:inline-flex items-center p-0.5 rounded-md bg-[#16161a] border border-white/10">
-            {(["waterfall", "grid", "list"] as LayoutMode[]).map((m) => (
-              <button
-                key={m}
-                type="button"
-                onClick={() => setLayout(m)}
-                title={m === "waterfall" ? "瀑布流" : m === "grid" ? "网格" : "轻量列表"}
-                className={`px-1.5 py-1 rounded transition-colors ${
-                  layout === m ? "bg-white/12 text-white" : "text-zinc-500 hover:text-zinc-200"
-                }`}
-              >
-                {m === "waterfall" && (
-                  <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
-                    <rect x="3" y="3" width="7" height="10" rx="1.5" />
-                    <rect x="14" y="3" width="7" height="6" rx="1.5" />
-                    <rect x="14" y="12" width="7" height="9" rx="1.5" />
-                    <rect x="3" y="16" width="7" height="5" rx="1.5" />
-                  </svg>
-                )}
-                {m === "grid" && (
-                  <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
-                    <rect x="3" y="3" width="7" height="7" rx="1.5" />
-                    <rect x="14" y="3" width="7" height="7" rx="1.5" />
-                    <rect x="3" y="14" width="7" height="7" rx="1.5" />
-                    <rect x="14" y="14" width="7" height="7" rx="1.5" />
-                  </svg>
-                )}
-                {m === "list" && (
-                  <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
-                    <line x1="4" y1="6" x2="20" y2="6" strokeLinecap="round" />
-                    <line x1="4" y1="12" x2="20" y2="12" strokeLinecap="round" />
-                    <line x1="4" y1="18" x2="20" y2="18" strokeLinecap="round" />
-                  </svg>
-                )}
-              </button>
-            ))}
-          </div>
-
-          {/* Collapsible Filter Funnel */}
-          <button
-            type="button"
-            onClick={() => setFilterOpen((v) => !v)}
-            className={`h-7 px-2 rounded-md border flex items-center gap-1 text-xs transition-colors ${
-              filterOpen || hasFilters
-                ? "bg-sky-500/15 border-sky-500/60 text-sky-300"
-                : "bg-[#16161a] border-white/10 text-zinc-400 hover:text-zinc-100"
-            }`}
-          >
-            <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
-              <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" />
-            </svg>
-            <span className="hidden sm:inline">筛选</span>
-            {hasFilters && <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />}
-          </button>
-
-          {/* Search */}
-          <div className="relative">
-            <svg
-              className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500 pointer-events-none"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-            >
-              <circle cx="11" cy="11" r="7" />
-              <path d="m20 20-3.5-3.5" strokeLinecap="round" />
-            </svg>
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索文件名 / 拼音 / 标签 / 备注"
-              className="w-36 sm:w-48 h-7 pl-7 pr-2.5 rounded-md bg-[#16161a] border border-white/10 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-sky-500"
+          <div data-tauri-drag-region className="flex items-center gap-1.5 shrink-0">
+            {/* Zoom slider */}
+            <div className="hidden xl:flex h-7 items-center px-2 rounded-md bg-[#16161a] border border-white/10">
+            <input aria-label="缩放"
+              type="range"
+              min={2}
+              max={5}
+              value={zoom}
+              onChange={(e) => setZoom(Number(e.target.value))}
+              className="w-16 accent-sky-400"
             />
-          </div>
 
-          {/* Google Drive Sync Status Pill */}
-          <button
-            type="button"
-            onClick={() => setSyncModalOpen(true)}
-            className="h-7 px-2.5 rounded-md bg-[#16161a] border border-white/10 hover:border-sky-500/60 flex items-center gap-1.5 text-xs text-zinc-200 transition-colors"
-          >
-            <span
-              className={`w-2 h-2 rounded-full ${
-                syncing
-                  ? "bg-sky-400 animate-pulse"
-                  : driveConfig.enabled
-                    ? "bg-emerald-400"
-                    : "bg-zinc-500"
+            </div>
+            {/* Layout mode: Waterfall / Grid / List */}
+            <div className="h-7 inline-flex items-center p-0.5 rounded-md bg-[#16161a] border border-white/10">
+              {(["waterfall", "grid", "list"] as LayoutMode[]).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setLayout(m)}
+                  title={m === "waterfall" ? "瀑布流" : m === "grid" ? "网格" : "轻量列表"}
+                  className={`px-1.5 py-1 rounded transition-colors ${
+                    layout === m ? "bg-white/12 text-white" : "text-zinc-500 hover:text-zinc-200"
+                  }`}
+                >
+                  {m === "waterfall" && (
+                    <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                      <rect x="3" y="3" width="7" height="10" rx="1.5" />
+                      <rect x="14" y="3" width="7" height="6" rx="1.5" />
+                      <rect x="14" y="12" width="7" height="9" rx="1.5" />
+                      <rect x="3" y="16" width="7" height="5" rx="1.5" />
+                    </svg>
+                  )}
+                  {m === "grid" && (
+                    <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                      <rect x="3" y="3" width="7" height="7" rx="1.5" />
+                      <rect x="14" y="3" width="7" height="7" rx="1.5" />
+                      <rect x="3" y="14" width="7" height="7" rx="1.5" />
+                      <rect x="14" y="14" width="7" height="7" rx="1.5" />
+                    </svg>
+                  )}
+                  {m === "list" && (
+                    <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                      <line x1="4" y1="6" x2="20" y2="6" strokeLinecap="round" />
+                      <line x1="4" y1="12" x2="20" y2="12" strokeLinecap="round" />
+                      <line x1="4" y1="18" x2="20" y2="18" strokeLinecap="round" />
+                    </svg>
+                  )}
+                </button>
+              ))}
+            </div>
+
+            {/* Collapsible Filter Funnel */}
+            <button
+              type="button"
+              onClick={() => setFilterOpen((v) => !v)}
+              title="筛选" aria-expanded={filterOpen}
+              className={`${iconButton} ${
+                filterOpen || hasFilters
+                  ? "bg-sky-500/15 border-sky-500/60 text-sky-300"
+                  : "bg-[#16161a] border-white/10 text-zinc-400 hover:text-zinc-100"
               }`}
-            />
-            <span className="hidden md:inline">
-              {syncing ? "同步中…" : driveConfig.enabled ? "Drive 已同步" : "Google Drive"}
-            </span>
-          </button>
-
-          {/* Check for Updates Button */}
-          <button
-            type="button"
-            onClick={() => {
-              setUpdateModalOpen(true);
-              if (!updateResult?.hasUpdate || !updateResult.downloadUrl) runUpdateCheck(false);
-            }}
-            title={`检查更新 (v${appVersion})`}
-            className="relative h-7 px-2 rounded-md bg-[#16161a] border border-white/10 hover:border-sky-500/60 flex items-center gap-1 text-xs text-zinc-300 hover:text-zinc-100 transition-colors"
-          >
-            <svg
-              className="w-3.5 h-3.5"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.9"
-              strokeLinecap="round"
-              strokeLinejoin="round"
             >
-              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-              <path d="M3 3v5h5" />
-              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
-              <path d="M16 16h5v5" />
-            </svg>
-            <span className="hidden xl:inline">更新</span>
-            {updateResult?.hasUpdate && (
-              <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-sky-400" />
-            )}
-          </button>
+              <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" />
+              </svg>
+              {(filterOpen || hasFilters) && statusDot}
+            </button>
 
-          {/* Inspector Toggle */}
+            {/* Search */}
+            <div className="relative">
+              <svg
+                className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500 pointer-events-none"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+              >
+                <circle cx="11" cy="11" r="7" />
+                <path d="m20 20-3.5-3.5" strokeLinecap="round" />
+              </svg>
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => { setSearch(e.target.value); setExpandedId(null); }}
+                placeholder="搜索文件名 / 拼音 / #标签"
+                className="w-44 lg:w-52 h-7 pl-7 pr-2.5 rounded-md bg-[#16161a] border border-white/10 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-sky-500"
+              />
+            </div>
+
+            <button title={syncing ? "设置 · Google Drive 同步中" : "设置"}
+              onClick={() => setSettingsTab(updateResult?.hasUpdate ? "updates" : "drive")}
+              className={iconButton + " bg-[#16161a] border-white/10 text-zinc-400 hover:text-zinc-100"}>
+              <svg className="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round">
+                <path d="M10 2h4l.5 2.3 2 .9 2-1.3 2.6 2.6-1.3 2 .9 2 2.3.5v3l-2.3.5-.9 2 1.3 2-2.6 2.6-2-1.3-2 .9L14 23h-4l-.5-2.3-2-.9-2 1.3-2.6-2.6 1.3-2-.9-2L1 14v-3l2.3-.5.9-2-1.3-2 2.6-2.6 2 1.3 2-.9Z" transform="translate(0 -.5)" />
+                <circle cx="12" cy="12" r="3.2" />
+              </svg>
+              {updateResult?.hasUpdate && statusDot}
+            </button>
+          </div>
+        </div>
+        <div data-tauri-drag-region className={`h-full flex items-center justify-between pl-2 shrink-0 border-l border-white/8 ${inspectorOpen ? "w-[268px]" : ""}`}>
           <button
             type="button"
             onClick={() => setInspectorOpen((v) => !v)}
@@ -872,10 +867,21 @@ export default function App() {
             ))}
           </div>
 
+          {popularTags.length > 0 && <div className="w-full flex flex-wrap items-center gap-1.5">
+            <span className="text-zinc-500">标签</span>
+            {popularTags.map(tag => (
+              <button key={tag} title={tag} aria-pressed={filterTag === tag}
+                onClick={() => { setFilterTag(prev => prev === tag ? "" : tag); setExpandedId(null); }}
+                className="max-w-36 truncate px-2 py-1 rounded-md bg-white/5 hover:bg-white/10 aria-pressed:bg-sky-500/20 aria-pressed:text-sky-300">
+                {tag}
+              </button>
+            ))}
+          </div>}
           {hasFilters && (
             <button
               type="button"
               onClick={() => {
+                setFilterTag("");
                 setFilterFormat("");
                 setFilterRating(0);
               }}
@@ -910,9 +916,9 @@ export default function App() {
         {/* Center Canvas: Either In-Canvas Expanded Preview OR Asset Waterfall / Grid / List */}
         <section className="relative flex flex-1 min-h-0 min-w-0">
         {externalDrop !== null && (
-          <div className={`pointer-events-none absolute inset-0 z-20 ${externalDrop ? "" : "ring-1 ring-inset ring-sky-400/80"}`}>
+          <div className={`pointer-events-none absolute inset-0 z-20 ${externalDrop !== "canvas" ? "" : "ring-1 ring-inset ring-sky-400/80"}`}>
             <span className="absolute top-3 left-3 bg-[#20344a] border border-sky-400/40 rounded-lg text-xs text-sky-100 px-3 py-1.5 shadow-lg">
-              松手导入到{externalDrop ? "该文件夹" : currentFolder ? "当前目录" : "根目录"}
+              松手导入到{externalDrop === "" ? "根目录" : externalDrop !== "canvas" ? "该文件夹" : currentFolder ? "当前目录" : "根目录"}
             </span>
           </div>
         )}
@@ -993,7 +999,7 @@ export default function App() {
                         {a.pinned && <span className="text-amber-400">★</span>}
                         <span className="truncate font-medium">{a.name}</span>
                       </div>
-                      <span className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/5 border border-white/10 font-mono shrink-0">
+                      <span className="h-7 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/5 border border-white/10 font-mono shrink-0">
                         <span className="w-1.5 h-1.5 rounded-full" style={{ background: accent }} />
                         {a.format}
                       </span>
@@ -1083,6 +1089,11 @@ export default function App() {
         </section>
         {inspectorOpen && (
           <InspectorDrawer
+            onTagSearch={tag => {
+              const query = /\s/.test(tag) ? '#"' + tag + '"' : '#' + tag;
+              setSearch(prev => prev === query ? "" : query);
+              setExpandedId(null);
+            }}
             summary={summary}
             selectedAssets={selectedAssets}
             folders={folders}
@@ -1103,7 +1114,7 @@ export default function App() {
           style={{ left: dragCursor.x + 14, top: dragCursor.y + 14 }}
           className="fixed z-50 pointer-events-none px-2.5 py-1 rounded-lg bg-sky-500 text-zinc-950 text-xs font-semibold shadow-xl"
         >
-          {hoverDropFolderId
+          {hoverDropFolderId === "" ? "移回未分类" : hoverDropFolderId
             ? `移入分类 (${draggingIds.length})`
             : `拖出原文件 (${draggingIds.length})`}
         </div>
@@ -1159,108 +1170,110 @@ export default function App() {
         onConfirm={handleCreateFolder}
       />
 
-      {/* Google Drive Sync Modal */}
-      {vaultOpen && <VaultSettingsModal root={snapshot?.rootPath ?? ""}
-        onSwitch={handleSwitchVault} onClose={() => setVaultOpen(false)} />}
-      <DriveSyncModal
-        onStorage={() => { setSyncModalOpen(false); setVaultOpen(true); }}
-        onDisconnect={async () => {
-          try {
-            setSnapshot(await vaultApi.disconnectGoogleDrive());
-          } catch (err) { showToast(String(err)); }
-        }}
-        open={syncModalOpen}
-        config={driveConfig}
-        logs={snapshot?.syncLogs ?? []}
-        vaultRoot={snapshot?.rootPath ?? ""}
-        syncing={syncing}
-        onClose={() => setSyncModalOpen(false)}
-        onUpdateConfig={async (cfg) => {
-          if (!isTauriEnv()) {
-            setSnapshot((prev) => (prev ? { ...prev, driveConfig: cfg } : prev));
-            return;
-          }
-          try { setSnapshot(await vaultApi.updateDriveConfig(cfg)); }
-          catch (err) { showToast(String(err)); }
-        }}
-        onConnectOAuth={async (cid, csec, rootName) => {
-          if (!isTauriEnv()) {
-            showToast("请在 Tauri 桌面端中完成 Google Drive 授权");
-            return;
-          }
-          setSyncing(true);
-          try {
-            const next = await vaultApi.startGoogleOAuth(cid, csec, rootName);
-            setSnapshot(next);
-            showToast("✓ 已连接 Google Drive");
-          } catch (err) {
-            showToast(`授权失败：${String(err)}`);
-          } finally {
-            setSyncing(false);
-          }
-        }}
-        onSyncNow={async () => {
-          if (!isTauriEnv()) {
-            showToast("演示模式：桌面端运行可执行真实 Drive 同步");
-            return;
-          }
-          setSyncing(true);
-          try {
-            const next = await vaultApi.syncDriveNow();
-            setSnapshot(next);
-            showToast("✓ Google Drive 同步完成");
-          } catch (err) {
-            showToast(`同步失败：${String(err)}`);
-          } finally {
-            setSyncing(false);
-          }
-        }}
-      />
+      </div>
+      {settingsTab && <SettingsModal tab={settingsTab} locked={settingsLocked}
+        hasUpdate={!!updateResult?.hasUpdate} onTab={setSettingsTab} onClose={() => setSettingsTab(null)}>
+        {settingsTab === "storage" && <VaultSettingsModal root={snapshot?.rootPath ?? ""}
+          onSwitch={handleSwitchVault} onClose={() => setSettingsTab(null)} />}
+        <DriveSyncModal
+          onStorage={() => setSettingsTab("storage")}
+          onDisconnect={async () => {
+            try {
+              setSnapshot(await vaultApi.disconnectGoogleDrive());
+            } catch (err) { showToast(String(err)); }
+          }}
+          open={settingsTab === "drive"}
+          config={driveConfig}
+          logs={snapshot?.syncLogs ?? []}
+          vaultRoot={snapshot?.rootPath ?? ""}
+          syncing={syncing}
+          onUpdateConfig={async (cfg) => {
+            if (!isTauriEnv()) {
+              setSnapshot((prev) => (prev ? { ...prev, driveConfig: cfg } : prev));
+              return;
+            }
+            try { setSnapshot(await vaultApi.updateDriveConfig(cfg)); }
+            catch (err) { showToast(String(err)); }
+          }}
+          onConnectOAuth={async (cid, csec, rootName) => {
+            if (!isTauriEnv()) {
+              showToast("请在 Tauri 桌面端中完成 Google Drive 授权");
+              return;
+            }
+            setSyncing(true);
+            try {
+              const next = await vaultApi.startGoogleOAuth(cid, csec, rootName);
+              setSnapshot(next);
+              showToast("✓ 已连接 Google Drive");
+            } catch (err) {
+              showToast(`授权失败：${String(err)}`);
+            } finally {
+              setSyncing(false);
+            }
+          }}
+          onSyncNow={async () => {
+            if (!isTauriEnv()) {
+              showToast("演示模式：桌面端运行可执行真实 Drive 同步");
+              return;
+            }
+            setSyncing(true);
+            try {
+              const next = await vaultApi.syncDriveNow();
+              setSnapshot(next);
+              showToast("✓ Google Drive 同步完成");
+            } catch (err) {
+              showToast(`同步失败：${String(err)}`);
+            } finally {
+              setSyncing(false);
+            }
+          }}
+        />
 
-      {/* Check for Updates Modal */}
-      <UpdateModal
-        open={updateModalOpen}
-        currentVersion={appVersion}
-        checking={checkingUpdate}
-        downloading={downloadingUpdate}
-        error={updateError}
-        result={updateResult}
-        progress={updateProgress}
-        onClose={() => setUpdateModalOpen(false)}
-        onCheckAgain={() => runUpdateCheck(false)}
-        onOpenReleasePage={(url) => {
-          if (isTauriEnv()) {
-            vaultApi.openInDefaultApp(url).catch(() => {});
-          } else {
-            window.open(url, "_blank", "noopener,noreferrer");
-          }
-        }}
-        onInstallUpdate={async () => {
-          if (downloadingUpdate || checkingUpdate || !updateResult?.hasUpdate || !updateResult.downloadUrl || !updateResult.assetName) return;
-          if (!isTauriEnv()) {
-            setUpdateError("请在 Folio 桌面应用内升级");
-            return;
-          }
-          setDownloadingUpdate(true);
-          setUpdateProgress({ stage: "downloading", downloaded: 0, total: updateResult.assetSize ?? 0, percent: 0 });
-          setUpdateError(null);
-          try {
-            await vaultApi.downloadAndInstallUpdate(
-              updateResult.downloadUrl,
-              updateResult.assetName,
-            );
-            if (!updateResult.assetName.toLowerCase().endsWith("-setup.exe")) setDownloadingUpdate(false);
-          } catch (err) {
-            setUpdateError(String(err));
-            setDownloadingUpdate(false);
-          }
-        }}
-      />
-
+        {/* Check for Updates Modal */}
+        <UpdateModal
+          open={settingsTab === "updates"}
+          currentVersion={appVersion}
+          checking={checkingUpdate}
+          downloading={downloadingUpdate}
+          error={updateError}
+          result={updateResult}
+          progress={updateProgress}
+          onCheckAgain={() => runUpdateCheck(false)}
+          onOpenReleasePage={(url) => {
+            if (isTauriEnv()) {
+              vaultApi.openInDefaultApp(url).catch(() => {});
+            } else {
+              window.open(url, "_blank", "noopener,noreferrer");
+            }
+          }}
+          onInstallUpdate={async () => {
+            if (downloadingUpdate || checkingUpdate || !updateResult?.hasUpdate || !updateResult.downloadUrl || !updateResult.assetName) return;
+            if (!isTauriEnv()) {
+              setUpdateError("请在 Folio 桌面应用内升级");
+              return;
+            }
+            setDownloadingUpdate(true);
+            setUpdateProgress({ stage: "downloading", downloaded: 0, total: updateResult.assetSize ?? 0, percent: 0 });
+            setUpdateError(null);
+            try {
+              await vaultApi.downloadAndInstallUpdate(
+                updateResult.downloadUrl,
+                updateResult.assetName,
+              );
+              if (!updateResult.assetName.toLowerCase().endsWith("-setup.exe")) setDownloadingUpdate(false);
+            } catch (err) {
+              setUpdateError(String(err));
+              setDownloadingUpdate(false);
+            }
+          }}
+        />
+      </SettingsModal>}
       {/* Subtle Toast */}
       {toast && (
         <div className="fixed bottom-4 right-4 z-50 px-3.5 py-2 rounded-xl bg-[#222229] border border-sky-500/60 shadow-2xl text-xs text-zinc-100">
-          {toast}
+          {toast.startsWith("发现新版本") ? (
+            <button disabled={settingsLocked} onClick={() => { setToast(null); setSettingsTab("updates"); }}>{toast}</button>
+          ) : toast}
         </div>
       )}
     </div>

@@ -9,7 +9,6 @@ interface DriveSyncModalProps {
   syncing: boolean;
   onStorage: () => void;
   onDisconnect: () => void;
-  onClose: () => void;
   onUpdateConfig: (cfg: DriveConfig) => void;
   onConnectOAuth: (clientId: string, clientSecret: string, rootFolderName: string) => void;
   onSyncNow: () => void;
@@ -21,7 +20,7 @@ export const DriveSyncModal: React.FC<DriveSyncModalProps> = ({
   logs,
   vaultRoot,
   syncing,
-  onClose, onStorage, onDisconnect,
+  onStorage, onDisconnect,
   onUpdateConfig,
   onConnectOAuth,
   onSyncNow,
@@ -53,14 +52,7 @@ export const DriveSyncModal: React.FC<DriveSyncModalProps> = ({
   if (!open) return null;
 
   return (
-    <div
-      className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
-      onMouseDown={onClose}
-    >
-      <div
-        onMouseDown={(e) => e.stopPropagation()}
-        className="w-full max-w-md max-h-[90vh] overflow-auto rounded-2xl bg-[#202026] border border-white/12 p-4 space-y-4 shadow-2xl text-xs"
-      >
+      <div className="space-y-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <span
@@ -70,9 +62,6 @@ export const DriveSyncModal: React.FC<DriveSyncModalProps> = ({
             />
             <span className="text-sm font-semibold text-zinc-100">Google Drive 实时同步</span>
           </div>
-          <button type="button" onClick={onClose} className="text-zinc-500 hover:text-zinc-200">
-            ×
-          </button>
         </div>
 
         <fieldset disabled={syncing} className="min-w-0 space-y-3">
@@ -191,6 +180,5 @@ export const DriveSyncModal: React.FC<DriveSyncModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
   );
 };

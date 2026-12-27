@@ -10,7 +10,6 @@ interface UpdateModalProps {
   error: string | null;
   result: UpdateCheckResult | null;
   progress: UpdateProgress | null;
-  onClose: () => void;
   onCheckAgain: () => void;
   onInstallUpdate: () => void;
   onOpenReleasePage: (url: string) => void;
@@ -24,7 +23,6 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   error,
   result,
   progress,
-  onClose,
   onCheckAgain,
   onInstallUpdate,
   onOpenReleasePage,
@@ -35,16 +33,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   const installing = progress?.stage === "installing";
 
   return (
-    <div
-      className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
-      onMouseDown={() => {
-        if (!downloading) onClose();
-      }}
-    >
-      <div
-        onMouseDown={(e) => e.stopPropagation()}
-        className="w-full max-w-md rounded-2xl bg-[#202026] border border-white/12 p-4 space-y-4 shadow-2xl text-xs"
-      >
+      <div className="space-y-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <span
@@ -58,11 +47,6 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
             />
             <span className="text-sm font-semibold text-zinc-100">检查更新</span>
           </div>
-          {!downloading && (
-            <button type="button" onClick={onClose} className="text-zinc-500 hover:text-zinc-200">
-              ×
-            </button>
-          )}
         </div>
 
         {/* Version Header */}
@@ -178,6 +162,5 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
   );
 };

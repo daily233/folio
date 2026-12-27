@@ -13,7 +13,16 @@ use commands::AppState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.setup(|app| {
+        use tauri::Manager;
+        if let Ok(dir) = app.path().app_config_dir() {
+            std::thread::spawn(move || refresh_icons(dir));
+        }
+        Ok(())
+    });
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::new())
@@ -50,4 +59,20 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Folio");
+}
+
+#[cfg(windows)]
+fn refresh_icons(dir: std::path::PathBuf) {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHChangeNotify(event: i32, flags: u32, first: *const (), second: *const ());
+    }
+    let marker = dir.join("icon-version");
+    let version = env!("CARGO_PKG_VERSION");
+    if std::fs::read_to_string(&marker).ok().as_deref() != Some(version) {
+        // SHCNE_ASSOCCHANGED takes no item pointers.
+        unsafe { SHChangeNotify(0x08000000, 0, std::ptr::null(), std::ptr::null()) };
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(marker, version);
+    }
 }

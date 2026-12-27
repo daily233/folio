@@ -313,6 +313,14 @@ try {{
     }}
     $setup = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -WindowStyle Hidden -PassThru
     if ($setup.ExitCode -ne 0) {{ throw "NSIS exit code $($setup.ExitCode)" }}
+    try {{
+        Add-Type -Namespace Folio -Name Shell -MemberDefinition '[System.Runtime.InteropServices.DllImport("shell32.dll")] public static extern void SHChangeNotify(int evt, uint flags, System.IntPtr a, System.IntPtr b);'
+        [Folio.Shell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+    }} catch {{}}
+    try {{
+        $refresh = Start-Process -FilePath "$env:SystemRoot\System32\ie4uinit.exe" -ArgumentList '-show' -WindowStyle Hidden -PassThru
+        [void]$refresh.WaitForExit(5000)
+    }} catch {{}}
     foreach ($candidate in @($currentExe, "$env:LOCALAPPDATA\Folio\Folio.exe", "$env:LOCALAPPDATA\Programs\Folio\Folio.exe")) {{
         if (Test-Path -LiteralPath $candidate -PathType Leaf) {{
             Start-Process -FilePath $candidate
@@ -333,6 +341,32 @@ try {{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icon_refresh_and_assets() {
+        let script = update_script(10, "setup.exe", "folio.exe");
+        let refresh = script.split_once("$setup.ExitCode").unwrap().1
+            .split_once("foreach ($candidate").unwrap().0;
+        for source in [refresh, include_str!("../nsis/hooks.nsh")] {
+            for token in ["SHChangeNotify", "0x08000000", "ie4uinit.exe", "-show"] {
+                assert!(source.contains(token));
+            }
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("icons");
+        for (name, n) in [("32x32", 32), ("128x128", 128), ("128x128@2x", 256), ("icon", 512)] {
+            let img = image::open(dir.join(format!("{name}.png"))).unwrap();
+            assert_eq!(img.to_rgba8().dimensions(), (n, n));
+        }
+        let ico = include_bytes!("../icons/icon.ico");
+        assert_eq!(&ico[..6], &[0, 0, 1, 0, 7, 0]);
+        for (entry, n) in ico[6..118].chunks_exact(16).zip([16, 24, 32, 48, 64, 128, 256]) {
+            assert_eq!(&entry[..2], &[n as u8; 2]);
+            let size = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
+            let start = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
+            let img = image::load_from_memory(&ico[start..start + size]).unwrap();
+            assert_eq!(img.to_rgba8().dimensions(), (n, n));
+        }
+    }
 
     #[test]
     fn silent_install_and_restart() {

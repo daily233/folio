@@ -137,6 +137,31 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </span>
             <span className="font-mono text-zinc-500">{assets.length}</span>
           </button>
+          <button
+            type="button"
+            data-drop-folder-id=""
+            onMouseEnter={() => draggingAssetIds.length && onHoverDropFolder("")}
+            onMouseLeave={() => hoverDropFolderId === "" && onHoverDropFolder(null)}
+            onMouseUp={() => {
+              if (draggingAssetIds.length) onDropOnFolder("", draggingAssetIds);
+              onHoverDropFolder(null);
+            }}
+            onClick={() => onSelectNav("uncategorized")}
+            className={`w-full flex items-center justify-between px-2 py-1.5 rounded-lg transition-colors ${
+              hoverDropFolderId === "" ? "ring-1 ring-sky-400 bg-sky-400/15 text-sky-200" :
+              activeNav === "uncategorized"
+                ? "bg-white/10 text-white font-medium"
+                : "text-zinc-300 hover:bg-white/5"
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#a1a1aa" strokeWidth="1.65" strokeLinejoin="round">
+                <path d="M3 13l4-9h10l4 9v7H3zM3 13h5l2 3h4l2-3h5" />
+              </svg>
+              <span>未分类</span>
+            </span>
+            <span className="font-mono text-zinc-500">{assets.filter(a => !a.folderId).length}</span>
+          </button>
         </div>
 
         {/* File Type Classification */}

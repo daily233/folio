@@ -21,6 +21,7 @@ interface InspectorDrawerProps {
     pinned?: boolean;
   }) => void;
   onMoveAssets: (assetIds: string[], targetFolderId: string) => void;
+  onTagSearch: (tag: string) => void;
   onDeleteAssets: (assetIds: string[]) => void;
 }
 
@@ -33,6 +34,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   onExpandAsset,
   onUpdateMeta,
   onMoveAssets,
+  onTagSearch,
   onDeleteAssets,
 }) => {
   const single = selectedAssets.length === 1 ? selectedAssets[0] : null;
@@ -189,7 +191,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                 key={t}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/6 border border-white/10 text-zinc-200"
               >
-                {t}
+                <button type="button" onClick={() => onTagSearch(t)} className="hover:underline">{t}</button>
                 <button
                   type="button"
                   onClick={() =>

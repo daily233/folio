@@ -30,16 +30,9 @@ export function VaultSettingsModal({ root, onClose, onSwitch }: Props) {
     }
   }
 
-  const recent = settings?.recentVaults.filter(p => p !== root) ?? [];
+  const recent = settings?.recentVaults.filter(p => p !== root).slice(0, 8) ?? [];
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
-      onMouseDown={() => !busy && onClose()}>
-      <fieldset disabled={busy} role="dialog" aria-label="存储路径设置"
-        onMouseDown={e => e.stopPropagation()}
-        className="min-w-0 w-full max-w-md max-h-[90vh] overflow-auto rounded-2xl border border-white/12 bg-[#202026] p-4 shadow-2xl text-xs text-zinc-200 space-y-4">
-        <div className="flex justify-between text-sm font-semibold">
-          存储路径设置<button aria-label="关闭" onClick={onClose}>×</button>
-        </div>
+      <fieldset disabled={busy} className="min-w-0 space-y-4">
         <div className="bg-[#16161a] p-3 rounded-xl space-y-2">
           <div className="flex justify-between text-zinc-400">当前本地目录
             <button className="text-sky-400" onClick={() => isTauriEnv()
@@ -83,6 +76,5 @@ export function VaultSettingsModal({ root, onClose, onSwitch }: Props) {
           {busy ? "处理中…" : migrate ? "复制并切换" : "切换目录"}
         </button>
       </fieldset>
-    </div>
   );
 }
