@@ -18,7 +18,7 @@ import { Sidebar } from "./components/Sidebar";
 import { UpdateModal } from "./components/UpdateModal";
 import { FILE_TYPES, FILTER_FORMATS, FORMAT_ACCENT, formatBytes, formatDuration } from "./lib/fileTypes";
 import { collectSubtreeIds, findFolderNode, getFolderPathParts } from "./lib/folderTree";
-import { isTauriEnv, vaultApi } from "./lib/tauri";
+import { getMediaServerInfo, isTauriEnv, vaultApi } from "./lib/tauri";
 import type {
   Asset,
   FolderNode,
@@ -127,6 +127,7 @@ export default function App() {
 
   // Initialize library + listen to Rust filesystem watcher & updater progress events
   useEffect(() => {
+    if (isTauriEnv()) void getMediaServerInfo().catch(() => undefined);
     vaultApi
       .initLibrary()
       .then((snap) => {

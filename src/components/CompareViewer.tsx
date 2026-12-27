@@ -1,6 +1,6 @@
 import { useLayoutEffect, useEffect, useRef, useState } from "react";
 import type { Asset } from "../types/vault";
-import { toAssetUrl, videoSource, vaultApi } from "../lib/tauri";
+import { cachedVideoSource, toAssetUrl, videoSource, vaultApi } from "../lib/tauri";
 import { clamp } from "../lib/studio";
 import { clock, useVideoScrub } from "../lib/useVideoScrub";
 import { matchesPinyinFields } from "../lib/pinyinSearch";
@@ -216,7 +216,7 @@ export function CompareViewer({
     length(0);
     play(false);
     fail([]);
-    if (video)
+    if (video && !cachedVideoSource(pair[0].id))
       void Promise.all(pair.map((a) => videoSource(a.id, a.absPath))).then(
         (u) => {
           if (live) {
@@ -368,7 +368,7 @@ export function CompareViewer({
               {video ? (
                 <video
                   className="size-full object-contain"
-                  src={urls[a.id] || undefined}
+                  src={cachedVideoSource(a.id) || urls[a.id] || undefined}
                   muted={mute[i]}
                   playsInline
                   onError={() => fail((old) => [...old, i])}

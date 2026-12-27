@@ -27,6 +27,12 @@ pub struct AppState {
 }
 
 impl AppState {
+    fn invalidate_media(&self) {
+        if let Ok(info) = &self.media {
+            info.invalidate();
+        }
+    }
+
     pub fn new() -> Self {
         let runtime = std::sync::Arc::new(Mutex::new(None));
         Self {
@@ -116,6 +122,7 @@ pub async fn init_library(
     let path = config_path(&app)?;
     let cfg = AppConfig::load(&path);
     let mut guard = state.runtime.lock().map_err(|e| e.to_string())?;
+    state.invalidate_media();
     let (rt, snap) = if let Some(input) = root_path.filter(|s| !s.trim().is_empty()) {
         let pair = load_runtime(&app, PathBuf::from(input), None)?;
         AppConfig::load(&path).select(&path, &pair.0.root_path)
@@ -143,6 +150,7 @@ pub async fn switch_vault_directory(
     let _operation = state.operations.lock().await;
     let path = config_path(&app)?;
     let mut guard = state.runtime.lock().map_err(|e| e.to_string())?;
+    state.invalidate_media();
     let old = guard.as_ref().ok_or("库尚未初始化")?.root_path.clone();
     let new = storage::target(&old, &target_path, migrate_existing)?;
     if guard.as_ref().and_then(|rt| rt.db.cache.as_ref()).is_some_and(|cache| {
@@ -183,6 +191,7 @@ pub fn get_library(state: State<'_, AppState>) -> Result<LibrarySnapshot, String
 #[tauri::command]
 pub fn rescan_library(state: State<'_, AppState>) -> Result<LibrarySnapshot, String> {
     let guard = state.runtime.lock().map_err(|e| e.to_string())?;
+    state.invalidate_media();
     let rt = guard.as_ref().ok_or_else(|| "库尚未初始化".to_string())?;
     scan_vault(&rt.root_path, &rt.db)?;
     snapshot_from_runtime(rt)
@@ -298,6 +307,7 @@ pub async fn delete_folder(
     let _operation = state.operations.lock().await;
     let (rel_path, drive_ids, mut drive_cfg) = {
         let guard = state.runtime.lock().map_err(|e| e.to_string())?;
+        state.invalidate_media();
         let rt = guard.as_ref().ok_or("库尚未初始化")?;
         let folder = rt
             .db
@@ -351,6 +361,7 @@ pub async fn move_assets_to_folder(
     let _operation = state.operations.lock().await;
     let (moved_drive_items, target_rel_folder, mut drive_cfg) = {
         let guard = state.runtime.lock().map_err(|e| e.to_string())?;
+        state.invalidate_media();
         let rt = guard.as_ref().ok_or("库尚未初始化")?;
 
         let target_rel_folder = if target_folder_id.is_empty() {
@@ -470,6 +481,7 @@ pub async fn update_asset_meta(
         if let Some(ref new_name_raw) = payload.name {
             let clean = sanitize_name(new_name_raw)?;
             if clean != existing.name {
+                state.invalidate_media();
                 let src = PathBuf::from(&existing.abs_path);
                 if let Some(parent) = src.parent() {
                     let dst = parent.join(&clean);
@@ -545,6 +557,7 @@ pub async fn delete_assets(
     let _operation = state.operations.lock().await;
     let (removed_drive_ids, names, mut drive_cfg) = {
         let guard = state.runtime.lock().map_err(|e| e.to_string())?;
+        state.invalidate_media();
         let rt = guard.as_ref().ok_or("库尚未初始化")?;
 
         let (drive_ids, names) = delete_local_assets(rt, &asset_ids)?;
@@ -668,6 +681,7 @@ pub async fn import_files(
     let _operation = state.operations.lock().await;
     let (copied, enabled) = {
         let guard = state.runtime.lock().map_err(|e| e.to_string())?;
+        state.invalidate_media();
         let rt = guard.as_ref().ok_or("库尚未初始化")?;
         let target = match target_folder_id {
             Some(id) => rt.root_path.join(

@@ -3,7 +3,7 @@ import {useVideoScrub} from "../lib/useVideoScrub";
 import { DocumentViewer } from "./DocumentViewer";
 import React, { useEffect, useRef, useState } from "react";
 import { FORMAT_ACCENT, formatBytes, formatDuration } from "../lib/fileTypes";
-import { toAssetUrl, videoSource } from "../lib/tauri";
+import { cachedVideoSource, toAssetUrl, videoPoster, videoSource } from "../lib/tauri";
 import type { Asset, DocumentSummary } from "../types/vault";
 import { AssetThumbnail } from "./AssetCard";
 
@@ -35,7 +35,9 @@ export const InCanvasViewer: React.FC<InCanvasViewerProps> = ({
   const video = asset.fileType === "video";
   const zoomable = video || asset.fileType === "image";
   const [source, setSource] = useState<string | null | undefined>();
-  const mediaUrl = video ? source : toAssetUrl(asset.absPath);
+  const stream = video ? cachedVideoSource(asset.id) : undefined;
+  const mediaUrl = video ? stream ?? source : toAssetUrl(asset.absPath);
+  const posterUrl = video ? videoPoster(asset.id, asset.coverPath) : undefined;
   const stage = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const container = useRef<HTMLDivElement>(null);
@@ -85,11 +87,11 @@ export const InCanvasViewer: React.FC<InCanvasViewerProps> = ({
   const [modelAngle, setModelAngle] = useState(24);
 
   useEffect(() => {
-    if (!video) return;
+    if (!video || stream) return;
     let live = true;
     void videoSource(asset.id, asset.absPath).then(url => { if (live) setSource(url); });
     return () => { live = false; };
-  }, [video, asset.id, asset.absPath]);
+  }, [video, stream, asset.id, asset.absPath]);
 
   useEffect(() => {
     if (!video) return;
@@ -223,17 +225,18 @@ export const InCanvasViewer: React.FC<InCanvasViewerProps> = ({
           <>
             {mediaUrl !== null && !videoError ? (
               <div ref={container} className="relative w-full h-full flex items-center justify-center fullscreen:bg-black">
-                {!ready && <span className="absolute text-xs text-zinc-400">正在加载视频…</span>}
+                {!ready && <span className="pointer-events-none absolute top-2 right-2 z-10 rounded bg-black/50 px-2 py-1 text-[11px] text-zinc-300">加载中…</span>}
                 {mediaUrl && <video
                   ref={videoRef}
                   crossOrigin="anonymous"
                   src={mediaUrl}
+                  poster={posterUrl}
                   autoPlay
                   playsInline
-                  onLoadedMetadata={() => setReady(true)}
+                  onLoadedData={() => setReady(true)}
                   onError={() => setVideoError(true)}
                   style={full ? undefined : mediaStyle}
-                  className={`w-full h-full object-contain [&:fullscreen]:transform-none! ${ready ? "" : "opacity-0"}`}
+                  className="w-full h-full object-contain"
                 />}
                 {ready && (scale === 1 || full) && <div className="absolute inset-0 touch-none" style={{cursor: scrub.hud ? "ew-resize" : "pointer"}} {...scrub.handlers}><div className="absolute inset-0 bottom-20 pointer-events-none">{scrub.hud}</div></div>}
                 {ready && videoRef.current && <VideoControls video={videoRef.current} full={full}

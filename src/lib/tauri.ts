@@ -13,20 +13,41 @@ export function toAssetUrl(absPath?: string | null): string | null {
 }
 
 type MediaInfo = { baseUrl: string; token: string };
-let mediaInfo: Promise<MediaInfo> | undefined;
+let mediaInfo: MediaInfo | undefined;
+let pendingInfo: Promise<MediaInfo> | undefined;
+
+export function getMediaServerInfo() {
+  // Share startup IPC with early thumbnail requests. Retry after a transient failure.
+  return pendingInfo ??= invoke<MediaInfo>("get_media_server_info").then(info => {
+    mediaInfo = info;
+    return info;
+  }).catch(error => {
+    pendingInfo = undefined;
+    throw error;
+  });
+}
+
+function mediaUrl(info: MediaInfo, route: "media" | "thumb", id: string) {
+  return `${info.baseUrl}/${route}/${encodeURIComponent(id)}?token=${encodeURIComponent(info.token)}`;
+}
+
+export function cachedVideoSource(id: string) {
+  return mediaInfo && mediaUrl(mediaInfo, "media", id);
+}
+
+export function videoPoster(id: string, coverPath?: string | null) {
+  return toAssetUrl(coverPath) ?? (mediaInfo && mediaUrl(mediaInfo, "thumb", id));
+}
 
 export async function thumbnailSource(id: string, revision: string) {
-  mediaInfo ??= invoke<MediaInfo>("get_media_server_info");
-  const { baseUrl, token } = await mediaInfo;
-  return `${baseUrl}/thumb/${encodeURIComponent(id)}?token=${encodeURIComponent(token)}&v=${encodeURIComponent(revision)}`;
+  const url = mediaUrl(await getMediaServerInfo(), "thumb", id);
+  return `${url}&v=${encodeURIComponent(revision)}`;
 }
 
 export async function videoSource(id: string, path: string) {
   if (!isTauriEnv()) return null;
   try {
-    mediaInfo ??= invoke<MediaInfo>("get_media_server_info");
-    const { baseUrl, token } = await mediaInfo;
-    return `${baseUrl}/media/${encodeURIComponent(id)}?token=${encodeURIComponent(token)}`;
+    return mediaUrl(await getMediaServerInfo(), "media", id);
   } catch {
     return toAssetUrl(path);
   }
