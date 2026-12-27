@@ -1,0 +1,107 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Asset {
+    pub id: String,
+    pub name: String,
+    pub relative_path: String,
+    pub abs_path: String,
+    pub folder_id: String,
+    pub file_type: String,
+    pub format: String,
+    pub size_bytes: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_sec: Option<f64>,
+    pub fps: Option<String>,
+    pub codec: Option<String>,
+    pub rating: u8,
+    pub pinned: bool,
+    pub tags: Vec<String>,
+    pub note: String,
+    pub palette: Vec<String>,
+    pub cover_path: Option<String>,
+    pub drive_file_id: Option<String>,
+    pub sync_status: String,
+    pub modified_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderNode {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub name: String,
+    pub relative_path: String,
+    pub icon: String,
+    pub color: String,
+    pub drive_folder_id: Option<String>,
+    pub cover_asset_id: Option<String>,
+    pub children: Vec<FolderNode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveConfig {
+    pub enabled: bool,
+    pub sync_deletions: bool,
+    pub delete_mode: String, // "trash" | "permanent"
+    pub client_id: String,
+    pub client_secret: String,
+    pub access_token: Option<String>,
+    pub refresh_token: Option<String>,
+    pub root_folder_id: Option<String>,
+    pub root_folder_name: String,
+    pub account_email: Option<String>,
+    pub last_page_token: Option<String>,
+}
+
+impl Default for DriveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            sync_deletions: true,
+            delete_mode: "trash".to_string(),
+            client_id: String::new(),
+            client_secret: String::new(),
+            access_token: None,
+            refresh_token: None,
+            root_folder_id: None,
+            root_folder_name: "FolioVault".to_string(),
+            account_email: None,
+            last_page_token: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncLogEntry {
+    pub id: String,
+    pub timestamp: String,
+    pub action: String,
+    pub detail: String,
+    pub status: String, // "ok" | "syncing" | "error"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibrarySnapshot {
+    pub root_path: String,
+    pub folders: Vec<FolderNode>,
+    pub assets: Vec<Asset>,
+    pub drive_config: DriveConfig,
+    pub sync_logs: Vec<SyncLogEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAssetMetaPayload {
+    pub asset_id: String,
+    pub name: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub note: Option<String>,
+    pub rating: Option<u8>,
+    pub pinned: Option<bool>,
+}

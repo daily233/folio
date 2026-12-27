@@ -1,0 +1,684 @@
+use crate::models::{Asset, DriveConfig, FolderNode, SyncLogEntry};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
+use std::path::Path;
+
+pub struct VaultDb {
+    conn: Connection,
+}
+
+impl VaultDb {
+    pub fn open(db_path: &Path) -> Result<Self, String> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create db dir: {e}"))?;
+        }
+        let conn = Connection::open(db_path).map_err(|e| format!("open sqlite: {e}"))?;
+        let db = Self { conn };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    fn init_schema(&self) -> Result<(), String> {
+        self.conn
+            .execute_batch(
+                "
+                PRAGMA journal_mode = WAL;
+                PRAGMA foreign_keys = ON;
+
+                CREATE TABLE IF NOT EXISTS folders (
+                    id TEXT PRIMARY KEY,
+                    parent_id TEXT,
+                    name TEXT NOT NULL,
+                    relative_path TEXT NOT NULL UNIQUE,
+                    icon TEXT NOT NULL DEFAULT 'folder',
+                    color TEXT NOT NULL DEFAULT '#60a5fa',
+                    drive_folder_id TEXT,
+                    cover_asset_id TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS assets (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    relative_path TEXT NOT NULL UNIQUE,
+                    abs_path TEXT NOT NULL,
+                    folder_id TEXT NOT NULL DEFAULT '',
+                    file_type TEXT NOT NULL,
+                    format TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    width INTEGER,
+                    height INTEGER,
+                    duration_sec REAL,
+                    fps TEXT,
+                    codec TEXT,
+                    rating INTEGER NOT NULL DEFAULT 0,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    note TEXT NOT NULL DEFAULT '',
+                    palette_json TEXT NOT NULL DEFAULT '[]',
+                    cover_path TEXT,
+                    drive_file_id TEXT,
+                    sync_status TEXT NOT NULL DEFAULT 'local',
+                    modified_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS sync_logs (
+                    id TEXT PRIMARY KEY,
+                    timestamp TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    status TEXT NOT NULL
+                );
+                ",
+            )
+            .map_err(|e| format!("init schema: {e}"))
+    }
+
+    pub fn upsert_folder(
+        &self,
+        id: &str,
+        parent_id: Option<&str>,
+        name: &str,
+        relative_path: &str,
+        icon: &str,
+        color: &str,
+    ) -> Result<String, String> {
+        if let Some(existing_id) = self
+            .conn
+            .query_row(
+                "SELECT id FROM folders WHERE relative_path = ?1",
+                params![relative_path],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        {
+            self.conn
+                .execute(
+                    "UPDATE folders SET parent_id = ?1, name = ?2 WHERE id = ?3",
+                    params![parent_id, name, existing_id],
+                )
+                .map_err(|e| e.to_string())?;
+            return Ok(existing_id);
+        }
+
+        self.conn
+            .execute(
+                "INSERT INTO folders (id, parent_id, name, relative_path, icon, color)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, parent_id, name, relative_path, icon, color],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(id.to_string())
+    }
+
+    pub fn update_folder_style(&self, folder_id: &str, icon: &str, color: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE folders SET icon = ?1, color = ?2 WHERE id = ?3",
+                params![icon, color, folder_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_folder_cover(&self, folder_id: &str, asset_id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE folders SET cover_asset_id = ?1 WHERE id = ?2",
+                params![asset_id, folder_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_folder_drive_id(&self, folder_id: &str, drive_id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE folders SET drive_folder_id = ?1 WHERE id = ?2",
+                params![drive_id, folder_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_folder_by_id(&self, folder_id: &str) -> Result<Option<FolderNode>, String> {
+        self.conn
+            .query_row(
+                "SELECT id, parent_id, name, relative_path, icon, color, drive_folder_id, cover_asset_id
+                 FROM folders WHERE id = ?1",
+                params![folder_id],
+                |r| {
+                    Ok(FolderNode {
+                        id: r.get(0)?,
+                        parent_id: r.get(1)?,
+                        name: r.get(2)?,
+                        relative_path: r.get(3)?,
+                        icon: r.get(4)?,
+                        color: r.get(5)?,
+                        drive_folder_id: r.get(6)?,
+                        cover_asset_id: r.get(7)?,
+                        children: Vec::new(),
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_folder_tree(&self) -> Result<Vec<FolderNode>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, parent_id, name, relative_path, icon, color, drive_folder_id, cover_asset_id
+                 FROM folders ORDER BY relative_path ASC",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let rows: Vec<FolderNode> = stmt
+            .query_map([], |r| {
+                Ok(FolderNode {
+                    id: r.get(0)?,
+                    parent_id: r.get(1)?,
+                    name: r.get(2)?,
+                    relative_path: r.get(3)?,
+                    icon: r.get(4)?,
+                    color: r.get(5)?,
+                    drive_folder_id: r.get(6)?,
+                    cover_asset_id: r.get(7)?,
+                    children: Vec::new(),
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+
+        Ok(build_tree(rows))
+    }
+
+    pub fn delete_folder_by_prefix(&self, relative_path: &str) -> Result<Vec<String>, String> {
+        let like_prefix = format!("{}/%", relative_path);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT drive_folder_id FROM folders WHERE relative_path = ?1 OR relative_path LIKE ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let drive_ids: Vec<String> = stmt
+            .query_map(params![relative_path, like_prefix], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .flatten()
+            .collect();
+
+        self.conn
+            .execute(
+                "DELETE FROM assets WHERE relative_path LIKE ?1",
+                params![format!("{}/%", relative_path)],
+            )
+            .map_err(|e| e.to_string())?;
+        self.conn
+            .execute(
+                "DELETE FROM folders WHERE relative_path = ?1 OR relative_path LIKE ?2",
+                params![relative_path, like_prefix],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(drive_ids)
+    }
+
+    pub fn prune_missing_folders(&self, existing_rel_paths: &[String]) -> Result<(), String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, relative_path FROM folders")
+            .map_err(|e| e.to_string())?;
+        let all: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+
+        for (id, rel) in all {
+            if !existing_rel_paths.iter().any(|p| p == &rel) {
+                let _ = self
+                    .conn
+                    .execute("DELETE FROM folders WHERE id = ?1", params![id]);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn upsert_scanned_asset(&self, asset: &Asset) -> Result<(), String> {
+        let existing: Option<(String, u8, bool, String, String, Option<String>, Option<String>)> =
+            self.conn
+                .query_row(
+                    "SELECT id, rating, pinned, tags_json, note, cover_path, drive_file_id
+                     FROM assets WHERE relative_path = ?1",
+                    params![asset.relative_path],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get::<_, u8>(1)?,
+                            r.get::<_, i64>(2)? != 0,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+
+        let palette_json = serde_json::to_string(&asset.palette).unwrap_or_else(|_| "[]".into());
+        if let Some((id, _rating, _pinned, _tags, _note, _cover, drive_id)) = existing {
+            self.conn
+                .execute(
+                    "UPDATE assets
+                     SET name = ?1, abs_path = ?2, folder_id = ?3, file_type = ?4, format = ?5,
+                         size_bytes = ?6, width = COALESCE(?7, width), height = COALESCE(?8, height),
+                         palette_json = CASE WHEN palette_json = '[]' THEN ?9 ELSE palette_json END,
+                         modified_at = ?10,
+                         sync_status = CASE WHEN ?11 IS NOT NULL THEN 'synced' ELSE sync_status END
+                     WHERE id = ?12",
+                    params![
+                        asset.name,
+                        asset.abs_path,
+                        asset.folder_id,
+                        asset.file_type,
+                        asset.format,
+                        asset.size_bytes as i64,
+                        asset.width,
+                        asset.height,
+                        palette_json,
+                        asset.modified_at,
+                        drive_id,
+                        id
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+        } else {
+            let tags_json = serde_json::to_string(&asset.tags).unwrap_or_else(|_| "[]".into());
+            self.conn
+                .execute(
+                    "INSERT INTO assets (
+                        id, name, relative_path, abs_path, folder_id, file_type, format,
+                        size_bytes, width, height, duration_sec, fps, codec,
+                        rating, pinned, tags_json, note, palette_json, cover_path,
+                        drive_file_id, sync_status, modified_at
+                     ) VALUES (
+                        ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                        ?8, ?9, ?10, ?11, ?12, ?13,
+                        ?14, ?15, ?16, ?17, ?18, ?19,
+                        ?20, ?21, ?22
+                     )",
+                    params![
+                        asset.id,
+                        asset.name,
+                        asset.relative_path,
+                        asset.abs_path,
+                        asset.folder_id,
+                        asset.file_type,
+                        asset.format,
+                        asset.size_bytes as i64,
+                        asset.width,
+                        asset.height,
+                        asset.duration_sec,
+                        asset.fps,
+                        asset.codec,
+                        asset.rating,
+                        if asset.pinned { 1 } else { 0 },
+                        tags_json,
+                        asset.note,
+                        palette_json,
+                        asset.cover_path,
+                        asset.drive_file_id,
+                        asset.sync_status,
+                        asset.modified_at
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn prune_missing_assets(&self, existing_rel_paths: &[String]) -> Result<Vec<Asset>, String> {
+        let all = self.list_assets()?;
+        let mut removed = Vec::new();
+        for a in all {
+            if !existing_rel_paths.iter().any(|p| p == &a.relative_path) {
+                let _ = self
+                    .conn
+                    .execute("DELETE FROM assets WHERE id = ?1", params![a.id]);
+                removed.push(a);
+            }
+        }
+        Ok(removed)
+    }
+
+    pub fn list_assets(&self) -> Result<Vec<Asset>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, name, relative_path, abs_path, folder_id, file_type, format,
+                        size_bytes, width, height, duration_sec, fps, codec,
+                        rating, pinned, tags_json, note, palette_json, cover_path,
+                        drive_file_id, sync_status, modified_at
+                 FROM assets
+                 ORDER BY pinned DESC, modified_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let list = stmt
+            .query_map([], map_asset_row)
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(list)
+    }
+
+    pub fn get_asset(&self, asset_id: &str) -> Result<Option<Asset>, String> {
+        self.conn
+            .query_row(
+                "SELECT id, name, relative_path, abs_path, folder_id, file_type, format,
+                        size_bytes, width, height, duration_sec, fps, codec,
+                        rating, pinned, tags_json, note, palette_json, cover_path,
+                        drive_file_id, sync_status, modified_at
+                 FROM assets WHERE id = ?1",
+                params![asset_id],
+                map_asset_row,
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn update_asset_meta(
+        &self,
+        asset_id: &str,
+        name: Option<&str>,
+        relative_path: Option<&str>,
+        abs_path: Option<&str>,
+        tags: Option<&[String]>,
+        note: Option<&str>,
+        rating: Option<u8>,
+        pinned: Option<bool>,
+    ) -> Result<(), String> {
+        if let Some(n) = name {
+            self.conn
+                .execute("UPDATE assets SET name = ?1 WHERE id = ?2", params![n, asset_id])
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(rp) = relative_path {
+            self.conn
+                .execute(
+                    "UPDATE assets SET relative_path = ?1 WHERE id = ?2",
+                    params![rp, asset_id],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(ap) = abs_path {
+            self.conn
+                .execute(
+                    "UPDATE assets SET abs_path = ?1 WHERE id = ?2",
+                    params![ap, asset_id],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(t) = tags {
+            let json = serde_json::to_string(t).unwrap_or_else(|_| "[]".into());
+            self.conn
+                .execute(
+                    "UPDATE assets SET tags_json = ?1 WHERE id = ?2",
+                    params![json, asset_id],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(nt) = note {
+            self.conn
+                .execute("UPDATE assets SET note = ?1 WHERE id = ?2", params![nt, asset_id])
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(rt) = rating {
+            self.conn
+                .execute(
+                    "UPDATE assets SET rating = ?1 WHERE id = ?2",
+                    params![rt.min(5), asset_id],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(pn) = pinned {
+            self.conn
+                .execute(
+                    "UPDATE assets SET pinned = ?1 WHERE id = ?2",
+                    params![if pn { 1 } else { 0 }, asset_id],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn update_asset_location(
+        &self,
+        asset_id: &str,
+        folder_id: &str,
+        relative_path: &str,
+        abs_path: &str,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE assets SET folder_id = ?1, relative_path = ?2, abs_path = ?3 WHERE id = ?4",
+                params![folder_id, relative_path, abs_path, asset_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_asset_cover(&self, asset_id: &str, cover_path: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE assets SET cover_path = ?1 WHERE id = ?2",
+                params![cover_path, asset_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_asset_drive_state(
+        &self,
+        asset_id: &str,
+        drive_file_id: Option<&str>,
+        sync_status: &str,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE assets SET drive_file_id = COALESCE(?1, drive_file_id), sync_status = ?2 WHERE id = ?3",
+                params![drive_file_id, sync_status, asset_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_asset(&self, asset_id: &str) -> Result<Option<Asset>, String> {
+        let existing = self.get_asset(asset_id)?;
+        self.conn
+            .execute("DELETE FROM assets WHERE id = ?1", params![asset_id])
+            .map_err(|e| e.to_string())?;
+        Ok(existing)
+    }
+
+    pub fn get_drive_config(&self) -> Result<DriveConfig, String> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'drive_config'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        match raw {
+            Some(s) => serde_json::from_str(&s).map_err(|e| e.to_string()),
+            None => Ok(DriveConfig::default()),
+        }
+    }
+
+    pub fn save_drive_config(&self, cfg: &DriveConfig) -> Result<(), String> {
+        let json = serde_json::to_string(cfg).map_err(|e| e.to_string())?;
+        self.conn
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('drive_config', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![json],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn append_sync_log(&self, action: &str, detail: &str, status: &str) -> Result<SyncLogEntry, String> {
+        let entry = SyncLogEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+            action: action.to_string(),
+            detail: detail.to_string(),
+            status: status.to_string(),
+        };
+        self.conn
+            .execute(
+                "INSERT INTO sync_logs (id, timestamp, action, detail, status) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![entry.id, entry.timestamp, entry.action, entry.detail, entry.status],
+            )
+            .map_err(|e| e.to_string())?;
+        let _ = self.conn.execute(
+            "DELETE FROM sync_logs WHERE rowid NOT IN (SELECT rowid FROM sync_logs ORDER BY rowid DESC LIMIT 40)",
+            [],
+        );
+        Ok(entry)
+    }
+
+    pub fn list_sync_logs(&self) -> Result<Vec<SyncLogEntry>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, timestamp, action, detail, status FROM sync_logs ORDER BY rowid DESC LIMIT 25")
+            .map_err(|e| e.to_string())?;
+        let list = stmt
+            .query_map([], |r| {
+                Ok(SyncLogEntry {
+                    id: r.get(0)?,
+                    timestamp: r.get(1)?,
+                    action: r.get(2)?,
+                    detail: r.get(3)?,
+                    status: r.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(list)
+    }
+}
+
+fn map_asset_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
+    let tags_json: String = r.get(15)?;
+    let palette_json: String = r.get(17)?;
+    Ok(Asset {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        relative_path: r.get(2)?,
+        abs_path: r.get(3)?,
+        folder_id: r.get(4)?,
+        file_type: r.get(5)?,
+        format: r.get(6)?,
+        size_bytes: r.get::<_, i64>(7)?.max(0) as u64,
+        width: r.get(8)?,
+        height: r.get(9)?,
+        duration_sec: r.get(10)?,
+        fps: r.get(11)?,
+        codec: r.get(12)?,
+        rating: r.get(13)?,
+        pinned: r.get::<_, i64>(14)? != 0,
+        tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+        note: r.get(16)?,
+        palette: serde_json::from_str(&palette_json).unwrap_or_default(),
+        cover_path: r.get(18)?,
+        drive_file_id: r.get(19)?,
+        sync_status: r.get(20)?,
+        modified_at: r.get(21)?,
+    })
+}
+
+fn build_tree(flat: Vec<FolderNode>) -> Vec<FolderNode> {
+    let mut children_map: HashMap<Option<String>, Vec<FolderNode>> = HashMap::new();
+    for node in flat {
+        children_map
+            .entry(node.parent_id.clone())
+            .or_default()
+            .push(node);
+    }
+
+    fn attach(
+        parent_id: Option<String>,
+        map: &mut HashMap<Option<String>, Vec<FolderNode>>,
+    ) -> Vec<FolderNode> {
+        let mut list = map.remove(&parent_id).unwrap_or_default();
+        for node in &mut list {
+            node.children = attach(Some(node.id.clone()), map);
+        }
+        list
+    }
+
+    attach(None, &mut children_map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_tree_and_asset_crud() {
+        let tmp = std::env::temp_dir().join(format!("folio_test_{}.db", uuid::Uuid::new_v4()));
+        let db = VaultDb::open(&tmp).unwrap();
+        let root_id = db
+            .upsert_folder("f1", None, "后期", "后期", "lamp", "#f87171")
+            .unwrap();
+        let child_id = db
+            .upsert_folder("f2", Some(&root_id), "遮罩", "后期/遮罩", "playBox", "#a78bfa")
+            .unwrap();
+        let tree = db.list_folder_tree().unwrap();
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].children.len(), 1);
+        assert_eq!(tree[0].children[0].id, child_id);
+
+        let asset = Asset {
+            id: "a1".into(),
+            name: "mask.mov".into(),
+            relative_path: "后期/遮罩/mask.mov".into(),
+            abs_path: "/tmp/后期/遮罩/mask.mov".into(),
+            folder_id: child_id.clone(),
+            file_type: "video".into(),
+            format: "MOV".into(),
+            size_bytes: 1024,
+            width: Some(1920),
+            height: Some(1080),
+            duration_sec: Some(12.0),
+            fps: Some("60 fps".into()),
+            codec: None,
+            rating: 5,
+            pinned: false,
+            tags: vec!["遮罩".into()],
+            note: "test note".into(),
+            palette: vec!["#a78bfa".into()],
+            cover_path: None,
+            drive_file_id: None,
+            sync_status: "local".into(),
+            modified_at: "2026-12-26 20:00".into(),
+        };
+        db.upsert_scanned_asset(&asset).unwrap();
+        assert_eq!(db.list_assets().unwrap().len(), 1);
+        let _ = std::fs::remove_file(tmp);
+    }
+}

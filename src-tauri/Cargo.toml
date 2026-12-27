@@ -1,0 +1,32 @@
+[package]
+name = "folio"
+version = "0.1.0"
+description = "Local-first visual & media asset manager with native drag-out and Google Drive real-time sync"
+authors = ["daily233"]
+edition = "2021"
+
+[lib]
+name = "folio_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+drag = "2.2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+notify = "7"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+walkdir = "2"
+base64 = "0.22"
+urlencoding = "2"
+dirs = "5"

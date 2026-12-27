@@ -1,0 +1,1016 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { AssetThumbnail } from "./components/AssetCard";
+import { ContextMenu, type ContextMenuState } from "./components/ContextMenu";
+import { DriveSyncModal } from "./components/DriveSyncModal";
+import { OutlineIcon } from "./components/Icons";
+import { InCanvasViewer } from "./components/InCanvasViewer";
+import { InspectorDrawer } from "./components/InspectorDrawer";
+import { NewFolderModal } from "./components/NewFolderModal";
+import { Sidebar } from "./components/Sidebar";
+import { FILE_TYPES, FILTER_FORMATS, FORMAT_ACCENT, formatBytes } from "./lib/fileTypes";
+import { collectSubtreeIds, findFolderNode, getFolderPathParts } from "./lib/folderTree";
+import { isTauriEnv, vaultApi } from "./lib/tauri";
+import type { DriveConfig, LayoutMode, LibrarySnapshot } from "./types/vault";
+
+export default function App() {
+  const [snapshot, setSnapshot] = useState<LibrarySnapshot | null>(null);
+  const [activeNav, setActiveNav] = useState<string>("all");
+  const [layout, setLayout] = useState<LayoutMode>("waterfall");
+  const [zoom, setZoom] = useState<number>(4);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [filterOpen, setFilterOpen] = useState(false);
+
+  // Filters & search
+  const [search, setSearch] = useState("");
+  const [filterFormat, setFilterFormat] = useState("");
+  const [filterRating, setFilterRating] = useState(0);
+
+  // Selection & In-Canvas Expansion (occupies ONLY center canvas; left/right stay visible!)
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [renameTrigger, setRenameTrigger] = useState(0);
+
+  // Modals & Menus
+  const [folderModal, setFolderModal] = useState<{ open: boolean; parentId: string | null }>({
+    open: false,
+    parentId: null,
+  });
+  const [syncModalOpen, setSyncModalOpen] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  // Unified Direct Drag (inside window -> folder drop; leaving window edge -> native OS drag-out!)
+  const [draggingIds, setDraggingIds] = useState<string[]>([]);
+  const [dragCursor, setDragCursor] = useState<{ x: number; y: number } | null>(null);
+  const [hoverDropFolderId, setHoverDropFolderId] = useState<string | null>(null);
+  const didDragRef = useRef(false);
+  const nativeDragFiredRef = useRef(false);
+  const videoCaptureRef = useRef<(() => string | null) | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
+  }, []);
+
+  // Initialize library + listen to Rust filesystem watcher events
+  useEffect(() => {
+    vaultApi
+      .initLibrary()
+      .then((snap) => {
+        setSnapshot(snap);
+        if (snap.assets.length > 0) setSelectedIds([snap.assets[0].id]);
+      })
+      .catch((err) => showToast(`初始化失败：${String(err)}`));
+
+    if (!isTauriEnv()) return;
+
+    let unlistenFs: (() => void) | undefined;
+    let unlistenSync: (() => void) | undefined;
+    listen("folio://fs-changed", () => {
+      vaultApi
+        .rescanLibrary()
+        .then(setSnapshot)
+        .catch(() => {});
+    }).then((fn) => {
+      unlistenFs = fn;
+    });
+    listen("folio://sync-updated", () => {
+      vaultApi
+        .rescanLibrary()
+        .then(setSnapshot)
+        .catch(() => {});
+    }).then((fn) => {
+      unlistenSync = fn;
+    });
+    return () => {
+      unlistenFs?.();
+      unlistenSync?.();
+    };
+  }, [showToast]);
+
+  const folders = snapshot?.folders ?? [];
+  const assets = snapshot?.assets ?? [];
+  const driveConfig: DriveConfig = snapshot?.driveConfig ?? {
+    enabled: false,
+    syncDeletions: true,
+    deleteMode: "trash",
+    clientId: "",
+    clientSecret: "",
+    rootFolderName: "FolioVault",
+  };
+
+  // Filtered visible assets
+  const visibleAssets = useMemo(() => {
+    return assets.filter((a) => {
+      if (activeNav.startsWith("type:") && a.fileType !== activeNav.slice(5)) return false;
+      if (activeNav.startsWith("folder:")) {
+        const hit = findFolderNode(activeNav.slice(7), folders);
+        if (hit) {
+          const subtree = collectSubtreeIds(hit.node);
+          if (!subtree.includes(a.folderId)) return false;
+        }
+      }
+      if (filterFormat && a.format !== filterFormat) return false;
+      if (filterRating > 0 && a.rating < filterRating) return false;
+      if (search.trim()) {
+        const q = search.trim().toLowerCase();
+        const matched =
+          a.name.toLowerCase().includes(q) ||
+          a.format.toLowerCase().includes(q) ||
+          a.note.toLowerCase().includes(q) ||
+          a.relativePath.toLowerCase().includes(q) ||
+          a.tags.some((t) => t.toLowerCase().includes(q));
+        if (!matched) return false;
+      }
+      return true;
+    });
+  }, [assets, folders, activeNav, filterFormat, filterRating, search]);
+
+  const selectedAssets = useMemo(
+    () => assets.filter((a) => selectedIds.includes(a.id)),
+    [assets, selectedIds],
+  );
+
+  const expandedAsset = useMemo(
+    () => (expandedId ? assets.find((a) => a.id === expandedId) ?? null : null),
+    [assets, expandedId],
+  );
+
+  // ---------- Unified Direct Drag Handler (NO drag buttons!) ----------
+  const handleStartPointerDrag = useCallback(
+    (e: React.MouseEvent, ids: string[]) => {
+      if (e.button !== 0) return;
+      const startX = e.clientX;
+      const startY = e.clientY;
+      didDragRef.current = false;
+      nativeDragFiredRef.current = false;
+
+      const onMove = (ev: MouseEvent) => {
+        const dx = ev.clientX - startX;
+        const dy = ev.clientY - startY;
+        if (!didDragRef.current && Math.hypot(dx, dy) < 6) return;
+
+        if (!didDragRef.current) {
+          didDragRef.current = true;
+          setDraggingIds(ids);
+        }
+        setDragCursor({ x: ev.clientX, y: ev.clientY });
+
+        // Hand off seamlessly to OS native drag-out when cursor nears/leaves window edge!
+        const nearEdge =
+          ev.clientX <= 4 ||
+          ev.clientY <= 4 ||
+          ev.clientX >= window.innerWidth - 4 ||
+          ev.clientY >= window.innerHeight - 4;
+
+        if (nearEdge && !nativeDragFiredRef.current) {
+          nativeDragFiredRef.current = true;
+          const paths = ids
+            .map((id) => assets.find((a) => a.id === id)?.absPath)
+            .filter((p): p is string => Boolean(p));
+
+          cleanup();
+          if (paths.length > 0) {
+            if (isTauriEnv()) {
+              vaultApi.startNativeDrag(paths).catch((err) => showToast(`拖出失败：${String(err)}`));
+            } else {
+              showToast(`✓ 桌面端将直接拖出 ${paths.length} 个无损原文件`);
+            }
+          }
+        }
+      };
+
+      const cleanup = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        setDraggingIds([]);
+        setDragCursor(null);
+        setHoverDropFolderId(null);
+      };
+
+      const onUp = () => {
+        cleanup();
+        setTimeout(() => {
+          didDragRef.current = false;
+        }, 40);
+      };
+
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    [assets, showToast],
+  );
+
+  // ---------- Mutations (Local Disk + Google Drive Real-Time Sync) ----------
+  const handleCreateFolder = async (
+    parentId: string | null,
+    name: string,
+    icon: string,
+    color: string,
+  ) => {
+    if (!isTauriEnv()) {
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        const newNode = {
+          id: `f-${Date.now()}`,
+          parentId,
+          name,
+          relativePath: name,
+          icon,
+          color,
+          children: [],
+        };
+        const insert = (nodes: typeof prev.folders): typeof prev.folders =>
+          nodes.map((n) =>
+            n.id === parentId
+              ? { ...n, children: [...n.children, { ...newNode, relativePath: `${n.relativePath}/${name}` }] }
+              : { ...n, children: insert(n.children) },
+          );
+        return {
+          ...prev,
+          folders: parentId ? insert(prev.folders) : [...prev.folders, newNode],
+        };
+      });
+      showToast(`✓ 已新建目录「${name}」（本地 + Drive 镜像）`);
+      return;
+    }
+    try {
+      const next = await vaultApi.createFolder(parentId, name, icon, color);
+      setSnapshot(next);
+      showToast(`✓ 已新建目录「${name}」`);
+    } catch (err) {
+      showToast(`新建目录失败：${String(err)}`);
+    }
+  };
+
+  const handleMoveAssets = async (assetIds: string[], targetFolderId: string) => {
+    if (assetIds.length === 0) return;
+    if (!isTauriEnv()) {
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          assets: prev.assets.map((a) =>
+            assetIds.includes(a.id) ? { ...a, folderId: targetFolderId } : a,
+          ),
+        };
+      });
+      const parts = getFolderPathParts(targetFolderId, folders);
+      showToast(`✓ 已移至 ${parts.join("/") || "根目录"}`);
+      return;
+    }
+    try {
+      const next = await vaultApi.moveAssetsToFolder(assetIds, targetFolderId);
+      setSnapshot(next);
+      showToast(`✓ 已移动 ${assetIds.length} 项并同步`);
+    } catch (err) {
+      showToast(`移动失败：${String(err)}`);
+    }
+  };
+
+  const handleUpdateMeta = async (payload: {
+    assetId: string;
+    name?: string;
+    tags?: string[];
+    note?: string;
+    rating?: number;
+    pinned?: boolean;
+  }) => {
+    if (!isTauriEnv()) {
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          assets: prev.assets.map((a) =>
+            a.id === payload.assetId
+              ? {
+                  ...a,
+                  name: payload.name ?? a.name,
+                  tags: payload.tags ?? a.tags,
+                  note: payload.note ?? a.note,
+                  rating: payload.rating ?? a.rating,
+                  pinned: payload.pinned ?? a.pinned,
+                }
+              : a,
+          ),
+        };
+      });
+      return;
+    }
+    try {
+      const next = await vaultApi.updateAssetMeta(payload);
+      setSnapshot(next);
+    } catch (err) {
+      showToast(`保存失败：${String(err)}`);
+    }
+  };
+
+  const handleDeleteAssets = async (assetIds: string[]) => {
+    if (assetIds.length === 0) return;
+    if (expandedId && assetIds.includes(expandedId)) setExpandedId(null);
+
+    if (!isTauriEnv()) {
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        return { ...prev, assets: prev.assets.filter((a) => !assetIds.includes(a.id)) };
+      });
+      setSelectedIds([]);
+      showToast(`已删除 ${assetIds.length} 项（同步至 Google Drive）`);
+      return;
+    }
+    try {
+      const next = await vaultApi.deleteAssets(assetIds);
+      setSnapshot(next);
+      setSelectedIds(next.assets[0] ? [next.assets[0].id] : []);
+      showToast(`已删除 ${assetIds.length} 项`);
+    } catch (err) {
+      showToast(`删除失败：${String(err)}`);
+    }
+  };
+
+  const handleImportFiles = async () => {
+    const paths = await vaultApi.pickImportFiles();
+    if (paths.length === 0) return;
+    const targetFolderId = activeNav.startsWith("folder:") ? activeNav.slice(7) : null;
+    try {
+      const next = await vaultApi.importFiles(paths, targetFolderId);
+      setSnapshot(next);
+      showToast(`✓ 已导入 ${paths.length} 个文件`);
+    } catch (err) {
+      showToast(`导入失败：${String(err)}`);
+    }
+  };
+
+  const handleSwitchVault = async () => {
+    const dir = await vaultApi.pickVaultDirectory();
+    if (!dir) return;
+    try {
+      const next = await vaultApi.initLibrary(dir);
+      setSnapshot(next);
+      setActiveNav("all");
+      setExpandedId(null);
+      setSelectedIds(next.assets[0] ? [next.assets[0].id] : []);
+      showToast(`已切换资产库：${dir}`);
+    } catch (err) {
+      showToast(`切换目录失败：${String(err)}`);
+    }
+  };
+
+  // ---------- Video Frame & Context Menu Helpers ----------
+  const handleSetVideoCover = async () => {
+    if (!expandedAsset) return;
+    const dataUrl = videoCaptureRef.current?.();
+    if (!dataUrl) {
+      showToast("无法截取当前视频画面");
+      return;
+    }
+    if (!isTauriEnv()) {
+      showToast("✓ 已设置当前画面为视频封面");
+      return;
+    }
+    try {
+      const next = await vaultApi.saveVideoCover(expandedAsset.id, dataUrl);
+      setSnapshot(next);
+      showToast("✓ 已设置当前画面为视频封面");
+    } catch (err) {
+      showToast(`设置封面失败：${String(err)}`);
+    }
+  };
+
+  const handleCopyFrame = async () => {
+    const dataUrl = videoCaptureRef.current?.();
+    if (!dataUrl) return;
+    try {
+      const blob = await (await fetch(dataUrl)).blob();
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+      showToast("✓ 已拷贝当前画面到剪贴板");
+    } catch {
+      showToast("拷贝画面失败");
+    }
+  };
+
+  const handleSaveFrame = async () => {
+    if (!expandedAsset) return;
+    const dataUrl = videoCaptureRef.current?.();
+    if (!dataUrl) return;
+    const savePath = await vaultApi.pickSaveFramePath(`${expandedAsset.name}_frame.png`);
+    if (!savePath) return;
+    try {
+      await vaultApi.saveCapturedFrame(dataUrl, savePath);
+      showToast("✓ 已保存当前画面");
+    } catch (err) {
+      showToast(`保存失败：${String(err)}`);
+    }
+  };
+
+  // ---------- Keyboard Shortcuts ----------
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+
+      if (e.key === "Escape" && expandedId) {
+        setExpandedId(null);
+      } else if (e.key === "ArrowRight" && expandedId && visibleAssets.length > 0) {
+        const idx = visibleAssets.findIndex((a) => a.id === expandedId);
+        const next = visibleAssets[(idx + 1) % visibleAssets.length];
+        setExpandedId(next.id);
+        setSelectedIds([next.id]);
+      } else if (e.key === "ArrowLeft" && expandedId && visibleAssets.length > 0) {
+        const idx = visibleAssets.findIndex((a) => a.id === expandedId);
+        const prev = visibleAssets[(idx - 1 + visibleAssets.length) % visibleAssets.length];
+        setExpandedId(prev.id);
+        setSelectedIds([prev.id]);
+      } else if (e.code === "Space" && selectedIds.length === 1) {
+        e.preventDefault();
+        setExpandedId((cur) => (cur ? null : selectedIds[0]));
+      } else if ((e.key === "Delete" || e.key === "Backspace") && !expandedId && selectedIds.length > 0) {
+        handleDeleteAssets(selectedIds);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "r" && selectedIds.length === 1) {
+        e.preventDefault();
+        setInspectorOpen(true);
+        setRenameTrigger((n) => n + 1);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [expandedId, selectedIds, visibleAssets]);
+
+  // Breadcrumb parts
+  const breadcrumbParts = useMemo(() => {
+    if (activeNav === "all") return ["全部"];
+    if (activeNav.startsWith("type:")) {
+      const label = FILE_TYPES.find((t) => t.id === activeNav.slice(5))?.label ?? "类型";
+      return [label];
+    }
+    if (activeNav.startsWith("folder:")) {
+      return getFolderPathParts(activeNav.slice(7), folders);
+    }
+    return ["全部"];
+  }, [activeNav, folders]);
+
+  const wfCols =
+    {
+      2: "columns-1 sm:columns-2",
+      3: "columns-1 sm:columns-2 lg:columns-3",
+      4: "columns-2 sm:columns-3 xl:columns-4",
+      5: "columns-2 sm:columns-3 lg:columns-4 xl:columns-5",
+    }[zoom] ?? "columns-2 sm:columns-3 xl:columns-4";
+
+  const gridCols =
+    {
+      2: "grid-cols-1 sm:grid-cols-2",
+      3: "grid-cols-2 lg:grid-cols-3",
+      4: "grid-cols-2 sm:grid-cols-3 xl:grid-cols-4",
+      5: "grid-cols-2 sm:grid-cols-4 xl:grid-cols-5",
+    }[zoom] ?? "grid-cols-2 sm:grid-cols-3 xl:grid-cols-4";
+
+  const hasFilters = Boolean(filterFormat || filterRating > 0);
+
+  return (
+    <div className="h-screen w-screen flex flex-col bg-[#16161a] text-zinc-100 overflow-hidden">
+      {/* Unified Eagle-Style Top Toolbar (44px) */}
+      <header className="h-11 px-3 border-b border-white/8 bg-[#1d1d22] flex items-center justify-between gap-2 shrink-0 select-none">
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            onClick={() => setSidebarOpen((v) => !v)}
+            title="切换左侧栏"
+            className="w-7 h-7 rounded-md flex items-center justify-center hover:bg-white/8 text-zinc-400 hover:text-zinc-100"
+          >
+            <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+              <rect x="3" y="4" width="18" height="16" rx="2" />
+              <line x1="9" y1="4" x2="9" y2="20" />
+            </svg>
+          </button>
+
+          <div className="flex items-center gap-1.5 min-w-0 text-xs">
+            <span className="text-zinc-500 font-medium">Folio</span>
+            {breadcrumbParts.map((p, idx) => (
+              <React.Fragment key={idx}>
+                <span className="text-zinc-600">/</span>
+                <span
+                  className={
+                    idx === breadcrumbParts.length - 1
+                      ? "font-semibold text-zinc-100 truncate"
+                      : "text-zinc-400 truncate"
+                  }
+                >
+                  {p}
+                </span>
+              </React.Fragment>
+            ))}
+            <span className="font-mono text-zinc-500 shrink-0">({visibleAssets.length})</span>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          {/* Zoom slider */}
+          <input
+            type="range"
+            min={2}
+            max={5}
+            value={zoom}
+            onChange={(e) => setZoom(Number(e.target.value))}
+            className="hidden lg:block w-16 accent-sky-400"
+          />
+
+          {/* Layout mode: Waterfall / Grid / List */}
+          <div className="hidden sm:inline-flex items-center p-0.5 rounded-md bg-[#16161a] border border-white/10">
+            {(["waterfall", "grid", "list"] as LayoutMode[]).map((m) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => setLayout(m)}
+                title={m === "waterfall" ? "瀑布流" : m === "grid" ? "网格" : "轻量列表"}
+                className={`px-1.5 py-1 rounded transition-colors ${
+                  layout === m ? "bg-white/12 text-white" : "text-zinc-500 hover:text-zinc-200"
+                }`}
+              >
+                {m === "waterfall" && (
+                  <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                    <rect x="3" y="3" width="7" height="10" rx="1.5" />
+                    <rect x="14" y="3" width="7" height="6" rx="1.5" />
+                    <rect x="14" y="12" width="7" height="9" rx="1.5" />
+                    <rect x="3" y="16" width="7" height="5" rx="1.5" />
+                  </svg>
+                )}
+                {m === "grid" && (
+                  <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                    <rect x="3" y="3" width="7" height="7" rx="1.5" />
+                    <rect x="14" y="3" width="7" height="7" rx="1.5" />
+                    <rect x="3" y="14" width="7" height="7" rx="1.5" />
+                    <rect x="14" y="14" width="7" height="7" rx="1.5" />
+                  </svg>
+                )}
+                {m === "list" && (
+                  <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+                    <line x1="4" y1="6" x2="20" y2="6" strokeLinecap="round" />
+                    <line x1="4" y1="12" x2="20" y2="12" strokeLinecap="round" />
+                    <line x1="4" y1="18" x2="20" y2="18" strokeLinecap="round" />
+                  </svg>
+                )}
+              </button>
+            ))}
+          </div>
+
+          {/* Collapsible Filter Funnel */}
+          <button
+            type="button"
+            onClick={() => setFilterOpen((v) => !v)}
+            className={`h-7 px-2 rounded-md border flex items-center gap-1 text-xs transition-colors ${
+              filterOpen || hasFilters
+                ? "bg-sky-500/15 border-sky-500/60 text-sky-300"
+                : "bg-[#16161a] border-white/10 text-zinc-400 hover:text-zinc-100"
+            }`}
+          >
+            <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9">
+              <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" />
+            </svg>
+            <span className="hidden sm:inline">筛选</span>
+            {hasFilters && <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />}
+          </button>
+
+          {/* Search */}
+          <div className="relative">
+            <svg
+              className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500 pointer-events-none"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+            >
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-3.5-3.5" strokeLinecap="round" />
+            </svg>
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="搜索文件名 / 标签 / 备注"
+              className="w-36 sm:w-48 h-7 pl-7 pr-2.5 rounded-md bg-[#16161a] border border-white/10 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-sky-500"
+            />
+          </div>
+
+          {/* Google Drive Sync Status Pill */}
+          <button
+            type="button"
+            onClick={() => setSyncModalOpen(true)}
+            className="h-7 px-2.5 rounded-md bg-[#16161a] border border-white/10 hover:border-sky-500/60 flex items-center gap-1.5 text-xs text-zinc-200 transition-colors"
+          >
+            <span
+              className={`w-2 h-2 rounded-full ${
+                syncing
+                  ? "bg-sky-400 animate-pulse"
+                  : driveConfig.enabled
+                    ? "bg-emerald-400"
+                    : "bg-zinc-500"
+              }`}
+            />
+            <span className="hidden md:inline">
+              {syncing ? "同步中…" : driveConfig.enabled ? "Drive 已同步" : "Google Drive"}
+            </span>
+          </button>
+
+          {/* Inspector Toggle */}
+          <button
+            type="button"
+            onClick={() => setInspectorOpen((v) => !v)}
+            title="切换右侧信息栏"
+            className="w-7 h-7 rounded-md flex items-center justify-center hover:bg-white/8 text-zinc-400 hover:text-zinc-100"
+          >
+            <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+              <rect x="3" y="4" width="18" height="16" rx="2" />
+              <line x1="15" y1="4" x2="15" y2="20" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      {/* Collapsible Filter Strip */}
+      {filterOpen && (
+        <div className="px-3.5 py-2 border-b border-white/8 bg-[#19191e] flex flex-wrap items-center gap-x-4 gap-y-2 text-xs shrink-0">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="text-zinc-500">格式</span>
+            {FILTER_FORMATS.map((fmt) => (
+              <button
+                key={fmt}
+                type="button"
+                onClick={() => setFilterFormat((cur) => (cur === fmt ? "" : fmt))}
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-mono border ${
+                  filterFormat === fmt
+                    ? "bg-sky-500/20 border-sky-400 text-sky-200"
+                    : "bg-white/4 border-white/10 text-zinc-400 hover:text-zinc-100"
+                }`}
+              >
+                <span
+                  className="w-1.5 h-1.5 rounded-full"
+                  style={{ background: FORMAT_ACCENT[fmt] ?? "#94a3b8" }}
+                />
+                {fmt}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1">
+            <span className="text-zinc-500 mr-1">评分</span>
+            {[1, 2, 3, 4, 5].map((n) => (
+              <button
+                key={n}
+                type="button"
+                onClick={() => setFilterRating((cur) => (cur === n ? 0 : n))}
+                className={`text-sm leading-none ${
+                  n <= filterRating ? "text-amber-400" : "text-zinc-600 hover:text-zinc-300"
+                }`}
+              >
+                ★
+              </button>
+            ))}
+          </div>
+
+          {hasFilters && (
+            <button
+              type="button"
+              onClick={() => {
+                setFilterFormat("");
+                setFilterRating(0);
+              }}
+              className="ml-auto text-sky-400 hover:underline"
+            >
+              重置
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Main 3-Pane Body (Left Sidebar & Right Drawer ALWAYS stay visible when center canvas expands!) */}
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        {sidebarOpen && (
+          <Sidebar
+            folders={folders}
+            assets={assets}
+            activeNav={activeNav}
+            draggingAssetIds={draggingIds}
+            hoverDropFolderId={hoverDropFolderId}
+            onSelectNav={(nav) => {
+              setActiveNav(nav);
+              setExpandedId(null);
+            }}
+            onOpenNewFolder={(parentId) => setFolderModal({ open: true, parentId })}
+            onDropOnFolder={(folderId, assetIds) => handleMoveAssets(assetIds, folderId)}
+            onHoverDropFolder={setHoverDropFolderId}
+            onImportClick={handleImportFiles}
+            onSwitchVault={handleSwitchVault}
+            vaultRoot={snapshot?.rootPath ?? ""}
+          />
+        )}
+
+        {/* Center Canvas: Either In-Canvas Expanded Preview OR Asset Waterfall / Grid / List */}
+        {expandedAsset ? (
+          <InCanvasViewer
+            asset={expandedAsset}
+            onBack={() => setExpandedId(null)}
+            onPrev={() => {
+              const idx = visibleAssets.findIndex((a) => a.id === expandedAsset.id);
+              if (idx >= 0 && visibleAssets.length > 0) {
+                const prev = visibleAssets[(idx - 1 + visibleAssets.length) % visibleAssets.length];
+                setExpandedId(prev.id);
+                setSelectedIds([prev.id]);
+              }
+            }}
+            onNext={() => {
+              const idx = visibleAssets.findIndex((a) => a.id === expandedAsset.id);
+              if (idx >= 0 && visibleAssets.length > 0) {
+                const next = visibleAssets[(idx + 1) % visibleAssets.length];
+                setExpandedId(next.id);
+                setSelectedIds([next.id]);
+              }
+            }}
+            onOpenDefault={(a) => vaultApi.openInDefaultApp(a.absPath)}
+            onStartPointerDrag={handleStartPointerDrag}
+            onContextMenu={(e, a, hasLiveVideoFrame) =>
+              setContextMenu({ x: e.clientX, y: e.clientY, asset: a, hasLiveVideoFrame })
+            }
+            onRegisterVideoCapture={(fn) => {
+              videoCaptureRef.current = fn;
+            }}
+          />
+        ) : (
+          <main className="flex-1 bg-[#16161a] overflow-y-auto p-3.5 min-w-0">
+            {visibleAssets.length === 0 ? (
+              <div className="h-full flex flex-col items-center justify-center gap-3 text-xs text-zinc-500">
+                <div>当前目录暂无资产</div>
+                <button
+                  type="button"
+                  onClick={handleImportFiles}
+                  className="px-3.5 py-1.5 rounded-lg bg-white/8 hover:bg-white/14 text-zinc-200"
+                >
+                  + 导入图片 / 视频 / 文档
+                </button>
+              </div>
+            ) : layout === "list" ? (
+              <div className="divide-y divide-white/6 border border-white/8 rounded-xl bg-[#1d1d22] overflow-hidden text-xs">
+                {visibleAssets.map((a) => {
+                  const isSel = selectedIds.includes(a.id);
+                  const accent = FORMAT_ACCENT[a.format] ?? "#94a3b8";
+                  const ft = FILE_TYPES.find((f) => f.id === a.fileType);
+                  return (
+                    <div
+                      key={a.id}
+                      onMouseDown={(e) =>
+                        handleStartPointerDrag(e, isSel ? selectedIds : [a.id])
+                      }
+                      onClick={(e) => {
+                        if (didDragRef.current) return;
+                        if (e.metaKey || e.ctrlKey) {
+                          setSelectedIds((prev) =>
+                            prev.includes(a.id) ? prev.filter((x) => x !== a.id) : [...prev, a.id],
+                          );
+                          return;
+                        }
+                        const already = selectedIds.length === 1 && selectedIds[0] === a.id;
+                        setSelectedIds([a.id]);
+                        if (a.fileType === "video" || already) setExpandedId(a.id);
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setSelectedIds([a.id]);
+                        setContextMenu({ x: e.clientX, y: e.clientY, asset: a });
+                      }}
+                      className={`flex items-center justify-between gap-3 px-3 py-2 cursor-grab active:cursor-grabbing transition-colors ${
+                        isSel ? "bg-sky-500/15 text-white" : "hover:bg-white/4 text-zinc-200"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                        <OutlineIcon name={ft?.icon ?? "folder"} color={accent} />
+                        {a.pinned && <span className="text-amber-400">★</span>}
+                        <span className="truncate font-medium">{a.name}</span>
+                      </div>
+                      <span className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/5 border border-white/10 font-mono shrink-0">
+                        <span className="w-1.5 h-1.5 rounded-full" style={{ background: accent }} />
+                        {a.format}
+                      </span>
+                      <span className="font-mono text-zinc-500 w-16 text-right shrink-0">
+                        {formatBytes(a.sizeBytes)}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className={layout === "waterfall" ? `masonry-wrap ${wfCols}` : `grid ${gridCols} gap-3.5`}>
+                {visibleAssets.map((a) => {
+                  const isSel = selectedIds.includes(a.id);
+                  const aspect =
+                    layout === "waterfall" && a.width && a.height
+                      ? `${a.width} / ${a.height}`
+                      : layout === "waterfall" && a.fileType === "video"
+                        ? "16 / 9"
+                        : "4 / 3";
+
+                  return (
+                    <div
+                      key={a.id}
+                      onMouseDown={(e) =>
+                        handleStartPointerDrag(e, isSel ? selectedIds : [a.id])
+                      }
+                      onClick={(e) => {
+                        if (didDragRef.current) return;
+                        if (e.metaKey || e.ctrlKey) {
+                          setSelectedIds((prev) =>
+                            prev.includes(a.id) ? prev.filter((x) => x !== a.id) : [...prev, a.id],
+                          );
+                          return;
+                        }
+                        const already = selectedIds.length === 1 && selectedIds[0] === a.id;
+                        setSelectedIds([a.id]);
+                        // Single-click video/doc/3d/audio -> immediately expand in center canvas!
+                        if (a.fileType !== "image" || already) {
+                          setExpandedId(a.id);
+                        }
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setSelectedIds([a.id]);
+                        setContextMenu({ x: e.clientX, y: e.clientY, asset: a });
+                      }}
+                      className={`${layout === "waterfall" ? "masonry-tile" : ""} group cursor-grab active:cursor-grabbing select-none`}
+                    >
+                      <div
+                        style={{ aspectRatio: aspect }}
+                        className={`relative rounded-lg overflow-hidden transition-all ${
+                          isSel
+                            ? "ring-2 ring-sky-400"
+                            : "ring-1 ring-white/10 group-hover:ring-white/25"
+                        }`}
+                      >
+                        <AssetThumbnail asset={a} />
+                        {a.pinned && (
+                          <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/65 text-amber-400 text-[10px]">
+                            置顶
+                          </span>
+                        )}
+                      </div>
+                      <div className="pt-1.5 px-0.5 text-center space-y-0.5">
+                        <div
+                          className={`text-xs truncate ${
+                            isSel ? "text-sky-300 font-medium" : "text-zinc-200"
+                          }`}
+                        >
+                          {a.name}
+                        </div>
+                        <div className="text-[11px] font-mono text-zinc-500">
+                          {a.width && a.height
+                            ? `${a.width} × ${a.height}`
+                            : `${a.format} · ${formatBytes(a.sizeBytes)}`}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </main>
+        )}
+
+        {inspectorOpen && (
+          <InspectorDrawer
+            selectedAssets={selectedAssets}
+            folders={folders}
+            driveConfig={driveConfig}
+            vaultRoot={snapshot?.rootPath ?? ""}
+            renameTrigger={renameTrigger}
+            onExpandAsset={(a) => setExpandedId(a.id)}
+            onUpdateMeta={handleUpdateMeta}
+            onMoveAssets={handleMoveAssets}
+            onDeleteAssets={handleDeleteAssets}
+          />
+        )}
+      </div>
+
+      {/* Floating Drag Ghost Pill (inside window) */}
+      {draggingIds.length > 0 && dragCursor && (
+        <div
+          style={{ left: dragCursor.x + 14, top: dragCursor.y + 14 }}
+          className="fixed z-50 pointer-events-none px-2.5 py-1 rounded-lg bg-sky-500 text-zinc-950 text-xs font-semibold shadow-xl"
+        >
+          {hoverDropFolderId
+            ? `移入分类 (${draggingIds.length})`
+            : `拖出原文件 (${draggingIds.length})`}
+        </div>
+      )}
+
+      {/* Searchable Eagle-Style Context Menu */}
+      <ContextMenu
+        menu={contextMenu}
+        folders={folders}
+        onClose={() => setContextMenu(null)}
+        onSetVideoCover={handleSetVideoCover}
+        onCopyFrame={handleCopyFrame}
+        onSaveFrame={handleSaveFrame}
+        onOpenDefault={(a) => vaultApi.openInDefaultApp(a.absPath)}
+        onRevealExplorer={(a) => vaultApi.revealInExplorer(a.absPath)}
+        onMoveToFolder={(aid, fid) => handleMoveAssets([aid], fid)}
+        onTogglePin={(a) => handleUpdateMeta({ assetId: a.id, pinned: !a.pinned })}
+        onSetFolderCover={async (a) => {
+          if (!a.folderId) {
+            showToast("请先将该文件移入文件夹");
+            return;
+          }
+          if (isTauriEnv()) {
+            const next = await vaultApi.setFolderCover(a.folderId, a.id);
+            setSnapshot(next);
+          }
+          showToast("✓ 已设为文件夹封面");
+        }}
+        onRename={(a) => {
+          setSelectedIds([a.id]);
+          setInspectorOpen(true);
+          setRenameTrigger((n) => n + 1);
+        }}
+        onCopyFile={async (a) => {
+          await vaultApi.copyFileToClipboard([a.absPath]);
+          showToast(`✓ 已复制原文件：${a.name}`);
+        }}
+        onCopyPath={async (a) => {
+          await navigator.clipboard.writeText(a.absPath);
+          showToast("✓ 已复制文件路径");
+        }}
+        onDelete={(a) => handleDeleteAssets([a.id])}
+      />
+
+      {/* New Folder / Subfolder Modal */}
+      <NewFolderModal
+        open={folderModal.open}
+        parentId={folderModal.parentId}
+        folders={folders}
+        vaultRoot={snapshot?.rootPath ?? ""}
+        driveRootName={driveConfig.rootFolderName}
+        onClose={() => setFolderModal({ open: false, parentId: null })}
+        onConfirm={handleCreateFolder}
+      />
+
+      {/* Google Drive Sync Modal */}
+      <DriveSyncModal
+        open={syncModalOpen}
+        config={driveConfig}
+        logs={snapshot?.syncLogs ?? []}
+        vaultRoot={snapshot?.rootPath ?? ""}
+        syncing={syncing}
+        onClose={() => setSyncModalOpen(false)}
+        onUpdateConfig={async (cfg) => {
+          if (!isTauriEnv()) {
+            setSnapshot((prev) => (prev ? { ...prev, driveConfig: cfg } : prev));
+            return;
+          }
+          const next = await vaultApi.updateDriveConfig(cfg);
+          setSnapshot(next);
+        }}
+        onConnectOAuth={async (cid, csec, rootName) => {
+          if (!isTauriEnv()) {
+            showToast("请在 Tauri 桌面端中完成 Google Drive 授权");
+            return;
+          }
+          setSyncing(true);
+          try {
+            const next = await vaultApi.startGoogleOAuth(cid, csec, rootName);
+            setSnapshot(next);
+            showToast("✓ 已连接 Google Drive");
+          } catch (err) {
+            showToast(`授权失败：${String(err)}`);
+          } finally {
+            setSyncing(false);
+          }
+        }}
+        onSyncNow={async () => {
+          if (!isTauriEnv()) {
+            showToast("演示模式：桌面端运行可执行真实 Drive 同步");
+            return;
+          }
+          setSyncing(true);
+          try {
+            const next = await vaultApi.syncDriveNow();
+            setSnapshot(next);
+            showToast("✓ Google Drive 同步完成");
+          } catch (err) {
+            showToast(`同步失败：${String(err)}`);
+          } finally {
+            setSyncing(false);
+          }
+        }}
+      />
+
+      {/* Subtle Toast */}
+      {toast && (
+        <div className="fixed bottom-4 right-4 z-50 px-3.5 py-2 rounded-xl bg-[#222229] border border-sky-500/60 shadow-2xl text-xs text-zinc-100">
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}
