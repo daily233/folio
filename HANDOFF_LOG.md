@@ -1,5 +1,6 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 ## [2026-12-27] v0.2.7 — 视频划动定格、双屏对比与无限画布
+- **正式发布（已完成）**：Tag `v0.2.7` · https://github.com/daily233/folio/releases/tag/v0.2.7 · Windows CI（Run `52121249504`，前端 23 项 + Rust 36 项测试全部通过）与 `Build Windows Release`（Run `52121609567`）均已通过，已发布 `Folio_0.2.7_x64-setup.exe`（7.5 MB）并同步更新中文 Release Notes。
 - **交付** 基于 [origin/main 6345808](https://github.com/daily233/folio/commit/63458087a665a8a07883866246b45d94bf80ca67)，[codex/v0.2.7-release 提交记录](https://github.com/daily233/folio/commits/codex/v0.2.7-release)。合并、Tag、Release 和正式更新说明留给外层。
 - **更新说明（待发布）**
   - 视频适应画布时单击切换播放，拖动查看时间码与画面，松手暂停定格。放大后保留平移，顶栏文件名可拖出原件。
