@@ -1,6 +1,7 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
 ## [2026-12-27] v0.2.5 — 贴边抽屉拉手与三种缩略图视图
+- **正式发布（已完成）**：Tag `v0.2.5` · https://github.com/daily233/folio/releases/tag/v0.2.5 · Windows CI（Run `52112551008`，命中 Rust 缓存，前端 21 项 + Rust 23 项测试全部通过）与 `Build Windows Release`（Run `52112811562`，同步完成 Release Rust 缓存预热）均已通过，已发布 `Folio_0.2.5_x64-setup.exe`（7.2 MB）并同步更新中文 Release Notes。
 - **交付** 基于 origin/main `a7627bd`，分支 [codex/v0.2.5-release](https://github.com/daily233/folio/tree/codex/v0.2.5-release)，[代码提交 078c02c3cfe7fd8d6f60d07b478f27895f9dbd8e](https://github.com/daily233/folio/commit/078c02c3cfe7fd8d6f60d07b478f27895f9dbd8e)。合并、Tag 和 Release 留给外层处理。
 - **更新说明** 左右抽屉使用同色贴边拉手，鼠标悬停或键盘聚焦时显示，拖拽时停用。顶栏移除缩放滑块，可直接切换原比例大图瀑布流、4:3 密集小图网格和带缩略图的列表。
 - **实现与关键文件** `src/App.tsx` 保留 20×80 热区与原有选中、预览、右键和拖拽处理。列表增加规格，`src/components/AssetCard.tsx` 的 mini 模式展示图片、视频封面或首帧、语义色格式缩写，关闭视频遮标与划动。`src/index.css` 用容器查询精简窄卡片。以上 App 版本与 `package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src/lib/tauri.ts` 同步至 0.2.5。
