@@ -1,6 +1,7 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
 ## [2026-12-27] v0.2.4 — Drive 登录结果反馈与侧栏悬浮箭头
+- **正式发布（已完成）**：Tag `v0.2.4` · https://github.com/daily233/folio/releases/tag/v0.2.4 · Windows CI（Run `52108357513`，前端 21 项 + Rust 23 项测试全部通过）与 `Build Windows Release`（Run `52108915249`）均已通过，已发布 `Folio_0.2.4_x64-setup.exe`（7.2 MB）并同步更新中文 Release Notes。
 - **交付** 基于 origin/main `3004f6e`，[代码提交 82edece](https://github.com/daily233/folio/commit/82edecef4610283d1011f06af38f9718db54b4c8) · [分支 codex/v0.2.4-release](https://github.com/daily233/folio/tree/codex/v0.2.4-release)。仅交付分支，合并、Tag 与 Release 由外层统一处理。
 - **更新说明（待发布）**
   - Google Drive 和更新器支持 Windows 系统代理。登录完成后浏览器显示账号，Folio 尝试回到前台并展示已连接卡片。失败原因保留在设置与同步动态中，重试或保存凭据时清除提示。
