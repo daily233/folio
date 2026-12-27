@@ -23,6 +23,11 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+          shared-key: "release-windows"
+
       - run: npm ci
 
       - name: Build Tauri Windows NSIS Installer
