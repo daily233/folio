@@ -21,6 +21,7 @@ interface ContextMenuProps {
   onTogglePin: (asset: Asset) => void;
   onSetFolderCover: (asset: Asset) => void;
   onRename: (asset: Asset) => void;
+  onCopyImage: (asset: Asset) => void;
   onCopyFile: (asset: Asset) => void;
   onCopyPath: (asset: Asset) => void;
   onDelete: (asset: Asset) => void;
@@ -49,6 +50,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   onTogglePin,
   onSetFolderCover,
   onRename,
+  onCopyImage,
   onCopyFile,
   onCopyPath,
   onDelete,
@@ -157,6 +159,13 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         group: 5,
         action: () => onRename(a),
       },
+      ...(a.fileType === "image" ? [{
+        id: "copy-image",
+        label: "复制图片",
+        shortcut: "Ctrl+Shift+C",
+        group: 5,
+        action: () => onCopyImage(a),
+      }] : []),
       {
         id: "copy-file",
         label: "复制文件",
@@ -193,6 +202,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     onTogglePin,
     onSetFolderCover,
     onRename,
+    onCopyImage,
     onCopyFile,
     onCopyPath,
     onDelete,

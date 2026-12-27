@@ -1,7 +1,7 @@
 import { DocumentViewer } from "./DocumentViewer";
 import React, { useEffect, useRef, useState } from "react";
 import { FORMAT_ACCENT, formatBytes, formatDuration } from "../lib/fileTypes";
-import { toAssetUrl } from "../lib/tauri";
+import { toAssetUrl, videoSource } from "../lib/tauri";
 import type { Asset, DocumentSummary } from "../types/vault";
 import { AssetThumbnail } from "./AssetCard";
 
@@ -28,14 +28,79 @@ export const InCanvasViewer: React.FC<InCanvasViewerProps> = ({
   onRegisterVideoCapture,
 }) => {
   const accent = FORMAT_ACCENT[asset.format] ?? "#60a5fa";
-  const mediaUrl = toAssetUrl(asset.absPath);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const video = asset.fileType === "video";
+  const zoomable = video || asset.fileType === "image";
+  const [source, setSource] = useState<string | null | undefined>();
+  const mediaUrl = video ? source : toAssetUrl(asset.absPath);
+  const stage = useRef<HTMLDivElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const imageRef = useRef<HTMLImageElement>(null);
+  const [paused, setPaused] = useState(true);
+  const [ready, setReady] = useState(false);
+  const [{ scale, x, y }, setView] = useState({ scale: 1, x: 0, y: 0 });
+  const drag = useRef<{ x: number; y: number } | null>(null);
+  const zoom = React.useCallback((value: number, relative = false) => {
+    setView(prev => {
+      const next = Math.min(4, Math.max(0.5, relative ? prev.scale * value : value));
+      const ratio = next > 1 ? next / prev.scale : 0;
+      return { scale: next, x: prev.x * ratio, y: prev.y * ratio };
+    });
+  }, []);
+  const original = () => {
+    const v = videoRef.current;
+    const img = imageRef.current;
+    const media = v ?? img;
+    if (!media?.clientWidth || !media.clientHeight) return;
+    const width = v?.videoWidth ?? img?.naturalWidth;
+    const height = v?.videoHeight ?? img?.naturalHeight;
+    if (width && height) zoom(Math.max(width / media.clientWidth, height / media.clientHeight));
+  };
+  const fullscreen = async () => {
+    const player = videoRef.current;
+    if (!player) return;
+    if (document.fullscreenElement) await document.exitFullscreen();
+    else await player.requestFullscreen();
+  };
+  const mediaStyle = {
+    transform: `translate(${x}px, ${y}px) scale(${scale})`,
+    cursor: scale > 1 ? "grab" : undefined,
+  };
   const [videoError, setVideoError] = useState(false);
   const [modelAngle, setModelAngle] = useState(24);
 
   useEffect(() => {
-    setVideoError(false);
-  }, [asset]);
+    if (!video) return;
+    let live = true;
+    void videoSource(asset.id, asset.absPath).then(url => { if (live) setSource(url); });
+    return () => { live = false; };
+  }, [video, asset.id, asset.absPath]);
+
+  useEffect(() => {
+    if (!video) return;
+    const keydown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement;
+      if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.key.toLowerCase() !== "f"
+          || target.isContentEditable || target.closest?.("input,textarea,select")
+          || stage.current?.closest("[inert]")) return;
+      e.preventDefault();
+      void fullscreen().catch(() => onOpenDefault(asset));
+    };
+    window.addEventListener("keydown", keydown);
+    return () => window.removeEventListener("keydown", keydown);
+  }, [video, asset, onOpenDefault]);
+
+  useEffect(() => {
+    const node = stage.current;
+    if (!node || !zoomable || videoError) return;
+    const wheel = (e: WheelEvent) => {
+      if (video && !e.ctrlKey) return;
+      e.preventDefault();
+      const delta = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? node.clientHeight : 1);
+      zoom(Math.exp(-delta * 0.002), true);
+    };
+    node.addEventListener("wheel", wheel, { passive: false });
+    return () => node.removeEventListener("wheel", wheel);
+  }, [video, zoomable, videoError, zoom]);
 
   useEffect(() => {
     if (asset.fileType === "video") {
@@ -56,7 +121,7 @@ export const InCanvasViewer: React.FC<InCanvasViewerProps> = ({
     return () => onRegisterVideoCapture(null);
   }, [asset, onRegisterVideoCapture]);
 
-  const hasLiveVideo = asset.fileType === "video" && Boolean(mediaUrl) && !videoError;
+  const hasLiveVideo = asset.fileType === "video" && Boolean(mediaUrl) && ready && !videoError;
 
   return (
     <div
@@ -77,7 +142,7 @@ export const InCanvasViewer: React.FC<InCanvasViewerProps> = ({
             <span>←</span>
             <span>返回</span>
           </button>
-          <span className="inline-flex items-center gap-1 font-mono px-1.5 py-0.5 rounded bg-white/5 border border-white/10 shrink-0">
+          <span className="hidden lg:inline-flex items-center gap-1 font-mono px-1.5 py-0.5 rounded bg-white/5 border border-white/10 shrink-0">
             <span className="w-1.5 h-1.5 rounded-full" style={{ background: accent }} />
             {asset.format}
           </span>
@@ -86,6 +151,21 @@ export const InCanvasViewer: React.FC<InCanvasViewerProps> = ({
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
+          {zoomable && mediaUrl && !videoError && (
+            <div className="flex items-center gap-0.5 tabular-nums [&>button]:rounded [&>button]:px-1.5 [&>button]:h-6 [&>button:hover]:bg-white/10">
+              <button onClick={() => zoom(1)}>适应</button>
+              <button aria-label="缩小" onClick={() => zoom(0.8, true)}>−</button>
+              <span className="w-9 text-center">{Math.round(scale * 100)}%</span>
+              <button aria-label="放大" onClick={() => zoom(1.25, true)}>+</button>
+              <button onClick={original} title="原尺寸">1:1</button>
+              {video && scale > 1 && (
+                <button onClick={() => paused ? void videoRef.current?.play() : videoRef.current?.pause()}>
+                  {paused ? "播放" : "暂停"}
+                </button>
+              )}
+              {video && <button title="全屏 (F)" onClick={() => void fullscreen().catch(() => onOpenDefault(asset))}>全屏</button>}
+            </div>
+          )}
           <button
             type="button"
             onClick={onPrev}
@@ -106,28 +186,46 @@ export const InCanvasViewer: React.FC<InCanvasViewerProps> = ({
       </div>
 
       {/* Stage Body */}
-      <div className="flex-1 min-h-0 p-4 flex flex-col items-center justify-center overflow-hidden">
+      <div
+        ref={stage}
+        className="relative flex-1 min-h-0 p-2 flex flex-col items-center justify-center overflow-hidden"
+        onDoubleClick={e => {
+          if (!zoomable || !mediaUrl || videoError || document.fullscreenElement) return;
+          e.preventDefault();
+          zoom(scale === 1 ? 2 : 1);
+        }}
+        onPointerDown={e => {
+          if (scale <= 1 || e.button !== 0 || videoError || document.fullscreenElement) return;
+          e.preventDefault();
+          e.currentTarget.setPointerCapture(e.pointerId);
+          drag.current = { x: e.clientX - x, y: e.clientY - y };
+        }}
+        onPointerMove={e => {
+          if (!drag.current || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
+          setView({ scale, x: e.clientX - drag.current.x, y: e.clientY - drag.current.y });
+        }}
+        onLostPointerCapture={() => { drag.current = null; }}
+      >
         {/* Video Player */}
         {asset.fileType === "video" && (
           <>
-            {mediaUrl && !videoError ? (
-              <div
-                onMouseDown={(e) => {
-                  if (e.button === 0 && e.target === e.currentTarget) {
-                    onStartPointerDrag(e, [asset.id]);
-                  }
-                }}
-                className="w-full h-full max-w-5xl flex items-center justify-center"
-              >
-                <video
+            {mediaUrl !== null && !videoError ? (
+              <div className="relative w-full h-full flex items-center justify-center">
+                {!ready && <span className="absolute text-xs text-zinc-400">正在加载视频…</span>}
+                {mediaUrl && <video
                   ref={videoRef}
+                  crossOrigin="anonymous"
                   src={mediaUrl}
                   controls
                   autoPlay
                   playsInline
+                  onPlay={() => setPaused(false)}
+                  onPause={() => setPaused(true)}
+                  onLoadedMetadata={() => setReady(true)}
                   onError={() => setVideoError(true)}
-                  className="max-w-full max-h-full rounded-xl border border-white/10 bg-black shadow-xl"
-                />
+                  style={mediaStyle}
+                  className={`w-full h-full object-contain [&:fullscreen]:transform-none! ${ready ? "" : "opacity-0"}`}
+                />}
               </div>
             ) : (
               /* Clean Unsupported-Codec / Demo Fallback (matching Eagle's style in user's screenshot) */
@@ -164,16 +262,18 @@ export const InCanvasViewer: React.FC<InCanvasViewerProps> = ({
         {asset.fileType === "image" && (
           <div
             onMouseDown={(e) => {
-              if (e.button === 0) onStartPointerDrag(e, [asset.id]);
+              if (scale === 1 && e.button === 0) onStartPointerDrag(e, [asset.id]);
             }}
             className="w-full h-full flex items-center justify-center cursor-grab active:cursor-grabbing"
           >
             {mediaUrl ? (
               <img
+                ref={imageRef}
+                style={mediaStyle}
                 src={mediaUrl}
                 alt={asset.name}
                 draggable={false}
-                className={`max-w-full max-h-full object-contain rounded-xl border border-white/10 ${
+                className={`w-full h-full object-contain ${
                   asset.format === "PNG" || asset.format === "SVG" ? "checker-bg" : ""
                 }`}
               />

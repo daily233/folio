@@ -117,7 +117,7 @@ pub fn scan_vault(root: &Path, db: &VaultDb) -> Result<(), String> {
 
             let meta = std::fs::metadata(path).ok();
             let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            let modified_at = meta
+            let modified_at = meta.as_ref()
                 .and_then(|m| m.modified().ok())
                 .map(|t| {
                     let dt: DateTime<Local> = t.into();
@@ -125,10 +125,19 @@ pub fn scan_vault(root: &Path, db: &VaultDb) -> Result<(), String> {
                 })
                 .unwrap_or_else(|| Local::now().format("%Y-%m-%d %H:%M").to_string());
 
+            let created_at = meta.and_then(|m| m.created().ok())
+                .map(|t| DateTime::<Local>::from(t).format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_else(|| modified_at.clone());
+            let video = if file_type == "video" {
+                crate::video_meta::inspect(path, &format)
+            } else {
+                Default::default()
+            };
+
             let (width, height, palette) = if file_type == "image" && format != "SVG" && format != "RAW" {
                 inspect_image_fast(path)
             } else {
-                (None, None, Vec::new())
+                (video.width, video.height, Vec::new())
             };
 
             let asset = Asset {
@@ -142,9 +151,10 @@ pub fn scan_vault(root: &Path, db: &VaultDb) -> Result<(), String> {
                 size_bytes,
                 width,
                 height,
-                duration_sec: None,
-                fps: None,
-                codec: None,
+                duration_sec: video.duration,
+                fps: video.fps,
+                codec: video.codec,
+                created_at,
                 rating: 0,
                 pinned: false,
                 tags: Vec::new(),

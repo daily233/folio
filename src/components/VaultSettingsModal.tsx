@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { vaultApi, isTauriEnv } from "../lib/tauri";
+import { formatBytes } from "../lib/fileTypes";
+import { vaultApi, isTauriEnv, type CacheStats } from "../lib/tauri";
 
 type Props = {
   root: string;
@@ -9,12 +10,14 @@ type Props = {
 
 export function VaultSettingsModal({ root, onClose, onSwitch }: Props) {
   const [settings, setSettings] = useState<Awaited<ReturnType<typeof vaultApi.getStorageSettings>>>();
+  const [cache, setCache] = useState<CacheStats>();
   const [target, setTarget] = useState("");
   const [migrate, setMigrate] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
+    if (isTauriEnv()) vaultApi.getThumbnailCache().then(setCache).catch(e => setError(String(e)));
     vaultApi.getStorageSettings().then(setSettings).catch(e => setError(String(e)));
   }, []);
 
@@ -26,6 +29,25 @@ export function VaultSettingsModal({ root, onClose, onSwitch }: Props) {
       onClose();
     } catch (e) {
       setError(String(e));
+      setBusy(false);
+    }
+  }
+
+  async function manageCache(action: "change" | "open" | "clear" | "toggle") {
+    if (!cache) return;
+    setBusy(true);
+    setError("");
+    try {
+      if (action === "open") return await vaultApi.openInDefaultApp(cache.thumbnailCacheDir);
+      if (action === "clear") return setCache(await vaultApi.clearThumbnailCache());
+      const path = action === "change" ? await vaultApi.pickCacheDirectory() : cache.thumbnailCacheDir;
+      if (path) {
+        setCache(await vaultApi.changeThumbnailCache(path, action === "toggle" ? !cache.enabled : cache.enabled));
+        window.dispatchEvent(new Event("folio:cache-changed"));
+      }
+    } catch (e) {
+      setError(String(e));
+    } finally {
       setBusy(false);
     }
   }
@@ -69,6 +91,24 @@ export function VaultSettingsModal({ root, onClose, onSwitch }: Props) {
               className="block w-full truncate text-left py-1 hover:text-sky-400">{p}</button>)}
           </div>
         </div>
+        {cache && (
+          <section className="rounded-xl bg-[#16161a] p-3 space-y-2">
+            <div className="flex justify-between gap-3">
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={cache.enabled} onChange={() => manageCache("toggle")} />
+                缩略图缓存
+              </label>
+              <span className="text-zinc-400">{cache.count} 张 · {formatBytes(cache.sizeBytes)}</span>
+            </div>
+            <p className="break-all text-zinc-300">{cache.thumbnailCacheDir}</p>
+            <div className="flex items-center gap-3 text-sky-400">
+              <button onClick={() => manageCache("change")}>更改</button>
+              <button onClick={() => manageCache("open")}>打开</button>
+              <button className="ml-auto text-zinc-400 hover:text-rose-400"
+                onClick={() => manageCache("clear")}>清空缓存</button>
+            </div>
+          </section>
+        )}
         {error && <div className="text-rose-400 break-all">{error}</div>}
         <button disabled={!target.trim() || target.trim() === root}
           className="w-full rounded-lg py-2 font-medium text-zinc-950 bg-sky-400 disabled:opacity-40"

@@ -6,6 +6,9 @@ mod drag;
 mod drive_sync;
 mod models;
 mod scanner;
+mod media_server;
+mod thumbnails;
+mod video_meta;
 mod updater;
 mod watcher;
 
@@ -45,6 +48,12 @@ pub fn run() {
             commands::open_in_default_app,
             commands::reveal_in_explorer,
             commands::copy_file_to_clipboard,
+            commands::copy_image_to_clipboard,
+            commands::get_media_server_info,
+            commands::get_thumbnail_cache,
+            commands::change_thumbnail_cache,
+            commands::clear_thumbnail_cache,
+            commands::save_video_thumbnail_cache,
             commands::save_video_cover,
             commands::save_captured_frame,
             commands::read_text_preview,

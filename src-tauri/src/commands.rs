@@ -21,14 +21,17 @@ pub struct VaultRuntime {
 pub struct AppState {
     // Serialize Drive writes and vault changes across network awaits.
     operations: tokio::sync::Mutex<()>,
-    pub runtime: Mutex<Option<VaultRuntime>>,
+    pub runtime: crate::media_server::Runtime,
+    media: Result<crate::media_server::Info, String>,
 }
 
 impl AppState {
     pub fn new() -> Self {
+        let runtime = std::sync::Arc::new(Mutex::new(None));
         Self {
+            media: crate::media_server::start(runtime.clone()).map_err(|e| e.to_string()),
             operations: Default::default(),
-            runtime: Mutex::new(None),
+            runtime,
         }
     }
 }
@@ -71,7 +74,11 @@ fn load_runtime(
 ) -> Result<(VaultRuntime, LibrarySnapshot), String> {
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     std::fs::read_dir(&root).map_err(|e| e.to_string())?;
-    let db = VaultDb::open(&root.join(".folio/folio.db"))?;
+    let mut db = VaultDb::open(&root.join(".folio/folio.db"))?;
+    let config = config_path(app)?;
+    let exe = std::env::current_exe().ok();
+    let install = exe.as_deref().and_then(Path::parent).unwrap_or(&root);
+    db.cache = crate::thumbnails::Cache::load(install, &config, &root);
     if let Some(old) = source {
         db.remap_paths(old, &root)?
     }
@@ -106,11 +113,11 @@ pub async fn init_library(
 ) -> Result<LibrarySnapshot, String> {
     let _operation = state.operations.lock().await;
     let path = config_path(&app)?;
-    let mut cfg = AppConfig::load(&path);
+    let cfg = AppConfig::load(&path);
     let mut guard = state.runtime.lock().map_err(|e| e.to_string())?;
     let (rt, snap) = if let Some(input) = root_path.filter(|s| !s.trim().is_empty()) {
         let pair = load_runtime(&app, PathBuf::from(input), None)?;
-        cfg.select(&path, &pair.0.root_path)
+        AppConfig::load(&path).select(&path, &pair.0.root_path)
             .map_err(|e| e.to_string())?;
         pair
     } else {
@@ -137,6 +144,11 @@ pub async fn switch_vault_directory(
     let mut guard = state.runtime.lock().map_err(|e| e.to_string())?;
     let old = guard.as_ref().ok_or("库尚未初始化")?.root_path.clone();
     let new = storage::target(&old, &target_path, migrate_existing)?;
+    if guard.as_ref().and_then(|rt| rt.db.cache.as_ref()).is_some_and(|cache| {
+        new.starts_with(cache.dir()) || cache.dir().starts_with(&new)
+    }) {
+        return Err("请选择与缩略图缓存分离的资产库目录".into());
+    }
     if migrate_existing {
         drop(guard.take())
     }
@@ -496,6 +508,33 @@ pub async fn update_asset_meta(
     get_library(state.clone())
 }
 
+pub(crate) fn delete_local_assets(
+    rt: &VaultRuntime,
+    ids: &[String],
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut drive_ids = Vec::new();
+    let mut names = Vec::new();
+    let mut removed = Vec::new();
+    for id in ids {
+        let Some(asset) = rt.db.get_asset(id)? else {
+            continue;
+        };
+        let p = PathBuf::from(&asset.abs_path);
+        if p.exists() {
+            std::fs::remove_file(&p).map_err(|e| format!("删除文件失败：{e}"))?;
+        }
+        removed.push(asset);
+    }
+    rt.db.delete_rows(&removed)?;
+    for asset in removed {
+        names.push(asset.name);
+        if let Some(did) = asset.drive_file_id {
+            drive_ids.push(did);
+        }
+    }
+    Ok((drive_ids, names))
+}
+
 #[tauri::command]
 pub async fn delete_assets(
     app: AppHandle,
@@ -507,20 +546,7 @@ pub async fn delete_assets(
         let guard = state.runtime.lock().map_err(|e| e.to_string())?;
         let rt = guard.as_ref().ok_or("库尚未初始化")?;
 
-        let mut drive_ids = Vec::new();
-        let mut names = Vec::new();
-        for aid in &asset_ids {
-            if let Some(asset) = rt.db.delete_asset(aid)? {
-                let p = PathBuf::from(&asset.abs_path);
-                if p.exists() {
-                    let _ = std::fs::remove_file(&p);
-                }
-                names.push(asset.name);
-                if let Some(did) = asset.drive_file_id {
-                    drive_ids.push(did);
-                }
-            }
-        }
+        let (drive_ids, names) = delete_local_assets(rt, &asset_ids)?;
         let summary = if names.len() == 1 {
             names[0].clone()
         } else {
@@ -563,7 +589,12 @@ struct Imported {
     files: usize,
 }
 
-fn import_tree(root: &Path, target: &Path, paths: Vec<String>) -> Result<Imported, String> {
+fn import_tree(
+    root: &Path,
+    target: &Path,
+    paths: Vec<String>,
+    cache: Option<&Path>,
+) -> Result<Imported, String> {
     use std::fs;
     let root = dunce::canonicalize(root).map_err(|e| e.to_string())?;
     let target = dunce::canonicalize(target).map_err(|e| e.to_string())?;
@@ -586,6 +617,7 @@ fn import_tree(root: &Path, target: &Path, paths: Vec<String>) -> Result<Importe
         let entries = walkdir::WalkDir::new(&src).into_iter().filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
             !name.starts_with('.') && name != "Thumbs.db" && !e.path_is_symlink()
+                && !cache.is_some_and(|dir| e.path().starts_with(dir))
         });
         for item in entries {
             let entry = item.map_err(|e| e.to_string())?;
@@ -645,7 +677,7 @@ pub async fn import_files(
             ),
             None => rt.root_path.clone(),
         };
-        let copied = import_tree(&rt.root_path, &target, paths)?;
+        let copied = import_tree(&rt.root_path, &target, paths, rt.db.cache.as_ref().map(|c| c.dir()))?;
         if copied.paths.is_empty() {
             return Ok(ImportResult {
                 snapshot: snapshot_from_runtime(rt)?,
@@ -688,6 +720,25 @@ pub async fn import_files(
 }
 
 #[test]
+fn import_skips_cache_tree_and_direct_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("library");
+    let source = tmp.path().join("source");
+    let dir = source.join("cache/thumbnails");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let small = dir.join("example.jpg");
+    std::fs::write(&small, b"cache").unwrap();
+    std::fs::write(source.join("original.jpg"), b"original").unwrap();
+    let paths = [source, small].map(|p| p.to_string_lossy().into_owned());
+    let cache = dunce::canonicalize(dir).unwrap();
+    let result = import_tree(&root, &root, paths.to_vec(), Some(&cache)).unwrap();
+    assert_eq!(result.files, 1);
+    assert!(!root.join("source/cache/thumbnails").exists());
+    assert!(root.join("source/original.jpg").exists());
+}
+
+#[test]
 fn recursive_import() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("vault");
@@ -697,7 +748,7 @@ fn recursive_import() {
     std::fs::create_dir_all(source.join("sub/empty")).unwrap();
     std::fs::write(source.join("sub/a.txt"), "中文").unwrap();
     let paths = |p: &Path| vec![p.to_str().unwrap().to_string()];
-    let result = import_tree(&root, &target, paths(&source)).unwrap();
+    let result = import_tree(&root, &target, paths(&source), None).unwrap();
     assert_eq!(result.files, 1);
     assert!(result.paths.contains("target/素材/sub/empty"));
     let db = VaultDb::open(&root.join(".folio/folio.db")).unwrap();
@@ -712,17 +763,17 @@ fn recursive_import() {
         &target.join("素材/sub/a.txt"),
         &tmp.path().to_owned(),
     ] {
-        assert!(import_tree(&root, &target, paths(path))
+        assert!(import_tree(&root, &target, paths(path), None)
             .unwrap()
             .paths
             .is_empty());
     }
-    import_tree(&root, &target, paths(&source)).unwrap();
+    import_tree(&root, &target, paths(&source), None).unwrap();
     assert!(target.join("素材 (1)/sub/a.txt").exists());
     let mut mixed = paths(&target.join("素材/sub/a.txt"));
     mixed.extend(paths(&source.join("sub/a.txt")));
     mixed.extend(paths(&source.join("sub/a.txt")));
-    let imported = import_tree(&root, &target, mixed).unwrap();
+    let imported = import_tree(&root, &target, mixed, None).unwrap();
     assert_eq!(imported.files, 2);
     assert_eq!(
         std::fs::read_to_string(target.join("a (1).txt")).unwrap(),
@@ -786,7 +837,9 @@ pub fn copy_file_to_clipboard(paths: Vec<String>) -> Result<(), String> {
             .map(|p| format!("'{}'", p.replace('\'', "''")))
             .collect();
         let cmd = format!("Set-Clipboard -Path {}", escaped.join(","));
+        use std::os::windows::process::CommandExt;
         std::process::Command::new("powershell")
+            .creation_flags(0x08000000)
             .args(["-NoProfile", "-Command", &cmd])
             .status()
             .map_err(|e| e.to_string())?;
@@ -825,12 +878,7 @@ pub fn save_video_cover(
 
     let guard = state.runtime.lock().map_err(|e| e.to_string())?;
     let rt = guard.as_ref().ok_or("库尚未初始化")?;
-    let covers_dir = rt.root_path.join(".folio").join("covers");
-    std::fs::create_dir_all(&covers_dir).map_err(|e| e.to_string())?;
-    let cover_path = covers_dir.join(format!("{asset_id}.png"));
-    std::fs::write(&cover_path, bytes).map_err(|e| e.to_string())?;
-    rt.db
-        .set_asset_cover(&asset_id, &cover_path.to_string_lossy())?;
+    crate::thumbnails::save_cover(rt, &asset_id, &bytes)?;
     snapshot_from_runtime(rt)
 }
 
@@ -1112,4 +1160,73 @@ fn unique_dest_path(dir: &Path, filename: &str) -> PathBuf {
         }
     }
     candidate
+}
+
+#[tauri::command]
+pub fn get_media_server_info(state: State<'_, AppState>) -> Result<crate::media_server::Info, String> {
+    state.media.clone()
+}
+
+#[tauri::command]
+pub async fn copy_image_to_clipboard(path: String) -> Result<(), String> {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            let pixels = image::open(path).map_err(|e| e.to_string())?.to_rgba8();
+            arboard::Clipboard::new()
+                .and_then(|mut clipboard| clipboard.set_image(arboard::ImageData {
+                    width: pixels.width() as usize,
+                    height: pixels.height() as usize,
+                    bytes: pixels.into_raw().into(),
+                }))
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = path;
+        Err("当前系统暂不支持复制图片，请使用复制文件".into())
+    }
+}
+
+fn cache_settings(
+    state: &AppState,
+    update: impl FnOnce(&mut crate::thumbnails::Cache, &Path) -> std::io::Result<()>,
+) -> Result<crate::thumbnails::Stats, String> {
+    let mut guard = state.runtime.lock().map_err(|e| e.to_string())?;
+    let rt = guard.as_mut().ok_or("库尚未初始化")?;
+    let cache = rt.db.cache.as_mut().ok_or("未找到可写的缓存目录")?;
+    update(cache, &rt.root_path).map_err(|e| e.to_string())?;
+    cache.stats().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_thumbnail_cache(state: State<'_, AppState>) -> Result<crate::thumbnails::Stats, String> {
+    cache_settings(&state, |_, _| Ok(()))
+}
+
+#[tauri::command]
+pub fn clear_thumbnail_cache(state: State<'_, AppState>) -> Result<crate::thumbnails::Stats, String> {
+    cache_settings(&state, |cache, _| cache.clear())
+}
+
+#[tauri::command]
+pub fn change_thumbnail_cache(
+    state: State<'_, AppState>,
+    path: String,
+    enabled: bool,
+) -> Result<crate::thumbnails::Stats, String> {
+    cache_settings(&state, |cache, root| cache.change(root, Path::new(&path), enabled))
+}
+
+#[tauri::command]
+pub fn save_video_thumbnail_cache(
+    state: State<'_, AppState>,
+    asset_id: String,
+    data_url: String,
+) -> Result<bool, String> {
+    let guard = state.runtime.lock().map_err(|e| e.to_string())?;
+    crate::thumbnails::save_frame(guard.as_ref().ok_or("库尚未初始化")?, &asset_id, &data_url)
 }

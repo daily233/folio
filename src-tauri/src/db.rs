@@ -5,6 +5,8 @@ use std::path::Path;
 
 pub struct VaultDb {
     conn: Connection,
+    pub cache: Option<crate::thumbnails::Cache>,
+    covers: Option<std::path::PathBuf>,
 }
 
 impl VaultDb {
@@ -13,7 +15,10 @@ impl VaultDb {
             std::fs::create_dir_all(parent).map_err(|e| format!("create db dir: {e}"))?;
         }
         let conn = Connection::open(db_path).map_err(|e| format!("open sqlite: {e}"))?;
-        let db = Self { conn };
+        let db = Self {
+            conn, cache: None,
+            covers: db_path.parent().filter(|dir| dir.ends_with(".folio")).map(|dir| dir.join("covers")),
+        };
         db.init_schema()?;
         Ok(db)
     }
@@ -58,7 +63,8 @@ impl VaultDb {
                     cover_path TEXT,
                     drive_file_id TEXT,
                     sync_status TEXT NOT NULL DEFAULT 'local',
-                    modified_at TEXT NOT NULL
+                    modified_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS settings (
@@ -75,7 +81,16 @@ impl VaultDb {
                 );
                 ",
             )
-            .map_err(|e| format!("init schema: {e}"))
+            .map_err(|e| format!("init schema: {e}"))?;
+        let has_created: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('assets') WHERE name='created_at')",
+            [], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if !has_created {
+            self.conn.execute("ALTER TABLE assets ADD COLUMN created_at TEXT NOT NULL DEFAULT ''", [])
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     pub fn upsert_folder(
@@ -217,6 +232,9 @@ impl VaultDb {
             .flatten()
             .collect();
 
+        let assets = self.list_assets()?;
+        let ids: Vec<_> = assets.iter().filter(|a| a.relative_path.starts_with(&prefix)).map(|a| a.id.as_str()).collect();
+        self.remove_thumbnails(&ids)?;
         self.conn
             .execute(
                 "DELETE FROM assets WHERE instr(relative_path, ?1) = 1",
@@ -284,6 +302,8 @@ impl VaultDb {
                          size_bytes = ?6, width = COALESCE(?7, width), height = COALESCE(?8, height),
                          palette_json = CASE WHEN palette_json = '[]' THEN ?9 ELSE palette_json END,
                          modified_at = ?10,
+                         duration_sec = COALESCE(?13, duration_sec), fps = COALESCE(?14, fps),
+                         codec = COALESCE(?15, codec), created_at = COALESCE(NULLIF(?16, ''), created_at),
                          sync_status = CASE WHEN ?11 IS NOT NULL THEN 'synced' ELSE sync_status END
                      WHERE id = ?12",
                     params![
@@ -298,7 +318,11 @@ impl VaultDb {
                         palette_json,
                         asset.modified_at,
                         drive_id,
-                        id
+                        id,
+                        asset.duration_sec,
+                        asset.fps,
+                        asset.codec,
+                        asset.created_at
                     ],
                 )
                 .map_err(|e| e.to_string())?;
@@ -310,12 +334,12 @@ impl VaultDb {
                         id, name, relative_path, abs_path, folder_id, file_type, format,
                         size_bytes, width, height, duration_sec, fps, codec,
                         rating, pinned, tags_json, note, palette_json, cover_path,
-                        drive_file_id, sync_status, modified_at
+                        drive_file_id, sync_status, modified_at, created_at
                      ) VALUES (
                         ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                         ?8, ?9, ?10, ?11, ?12, ?13,
                         ?14, ?15, ?16, ?17, ?18, ?19,
-                        ?20, ?21, ?22
+                        ?20, ?21, ?22, ?23
                      )",
                     params![
                         asset.id,
@@ -339,7 +363,8 @@ impl VaultDb {
                         asset.cover_path,
                         asset.drive_file_id,
                         asset.sync_status,
-                        asset.modified_at
+                        asset.modified_at,
+                        asset.created_at
                     ],
                 )
                 .map_err(|e| e.to_string())?;
@@ -348,16 +373,10 @@ impl VaultDb {
     }
 
     pub fn prune_missing_assets(&self, existing_rel_paths: &[String]) -> Result<Vec<Asset>, String> {
-        let all = self.list_assets()?;
-        let mut removed = Vec::new();
-        for a in all {
-            if !existing_rel_paths.iter().any(|p| p == &a.relative_path) {
-                let _ = self
-                    .conn
-                    .execute("DELETE FROM assets WHERE id = ?1", params![a.id]);
-                removed.push(a);
-            }
-        }
+        let existing: std::collections::HashSet<_> = existing_rel_paths.iter().collect();
+        let removed: Vec<_> = self.list_assets()?.into_iter()
+            .filter(|a| !existing.contains(&a.relative_path)).collect();
+        self.delete_rows(&removed)?;
         Ok(removed)
     }
 
@@ -368,7 +387,7 @@ impl VaultDb {
                 "SELECT id, name, relative_path, abs_path, folder_id, file_type, format,
                         size_bytes, width, height, duration_sec, fps, codec,
                         rating, pinned, tags_json, note, palette_json, cover_path,
-                        drive_file_id, sync_status, modified_at
+                        drive_file_id, sync_status, modified_at, created_at
                  FROM assets
                  ORDER BY pinned DESC, modified_at DESC",
             )
@@ -388,7 +407,7 @@ impl VaultDb {
                 "SELECT id, name, relative_path, abs_path, folder_id, file_type, format,
                         size_bytes, width, height, duration_sec, fps, codec,
                         rating, pinned, tags_json, note, palette_json, cover_path,
-                        drive_file_id, sync_status, modified_at
+                        drive_file_id, sync_status, modified_at, created_at
                  FROM assets WHERE id = ?1",
                 params![asset_id],
                 map_asset_row,
@@ -503,12 +522,18 @@ impl VaultDb {
         Ok(())
     }
 
-    pub fn delete_asset(&self, asset_id: &str) -> Result<Option<Asset>, String> {
-        let existing = self.get_asset(asset_id)?;
-        self.conn
-            .execute("DELETE FROM assets WHERE id = ?1", params![asset_id])
-            .map_err(|e| e.to_string())?;
-        Ok(existing)
+    fn remove_thumbnails(&self, ids: &[&str]) -> Result<(), String> {
+        crate::thumbnails::remove_assets(self.cache.as_ref(), self.covers.as_deref(), ids)
+            .map_err(|e| format!("清理缩略图失败：{e}"))
+    }
+
+    pub fn delete_rows(&self, removed: &[Asset]) -> Result<(), String> {
+        self.remove_thumbnails(&removed.iter().map(|a| a.id.as_str()).collect::<Vec<_>>())?;
+        for a in removed {
+            self.conn.execute("DELETE FROM assets WHERE id = ?1", params![a.id])
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     pub fn get_drive_config(&self) -> Result<DriveConfig, String> {
@@ -608,6 +633,7 @@ fn map_asset_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
         drive_file_id: r.get(19)?,
         sync_status: r.get(20)?,
         modified_at: r.get(21)?,
+        created_at: r.get(22)?,
     })
 }
 
@@ -653,6 +679,47 @@ mod tests {
     }
 
     #[test]
+    fn migrate_created_at_and_rescan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("library.db");
+        let db = VaultDb::open(&path).unwrap();
+        db.conn.execute_batch(r#"
+            ALTER TABLE assets DROP COLUMN created_at;
+            INSERT INTO assets (id,name,relative_path,abs_path,folder_id,file_type,format,size_bytes,
+                rating,pinned,tags_json,note,palette_json,drive_file_id,sync_status,modified_at)
+            VALUES ('old','x.mov','x.mov','/x.mov','folder','video','MOV',123,
+                5,1,'["tag"]','note','[]','drive','synced','2026');
+        "#).unwrap();
+        drop(db);
+        let db = VaultDb::open(&path).unwrap();
+        let mut asset = db.get_asset("old").unwrap().unwrap();
+        assert!(asset.created_at.is_empty());
+        asset.created_at = "2026-12-27 10:00".into();
+        asset.codec = Some("AV1".into());
+        asset.width = Some(3840);
+        asset.height = Some(2160);
+        asset.duration_sec = Some(32.);
+        asset.fps = Some("60 fps".into());
+        asset.tags.clear();
+        asset.note.clear();
+        asset.drive_file_id = None;
+        asset.rating = 0;
+        db.upsert_scanned_asset(&asset).unwrap();
+        let saved = db.list_assets().unwrap().pop().unwrap();
+        assert_eq!(saved.created_at, asset.created_at);
+        assert_eq!(saved.codec, asset.codec);
+        assert_eq!(saved.width, asset.width);
+        assert_eq!(saved.height, asset.height);
+        assert_eq!(saved.duration_sec, asset.duration_sec);
+        assert_eq!(saved.fps, asset.fps);
+        assert_eq!(saved.tags, ["tag"]);
+        assert_eq!(saved.note, "note");
+        assert_eq!(saved.rating, 5);
+        assert_eq!(saved.folder_id, "folder");
+        assert_eq!(saved.drive_file_id.as_deref(), Some("drive"));
+    }
+
+    #[test]
     fn folder_tree_and_asset_crud() {
         let tmp = std::env::temp_dir().join(format!("folio_test_{}.db", uuid::Uuid::new_v4()));
         let db = VaultDb::open(&tmp).unwrap();
@@ -689,6 +756,7 @@ mod tests {
             cover_path: None,
             drive_file_id: None,
             sync_status: "local".into(),
+            created_at: String::new(),
             modified_at: "2026-12-26 20:00".into(),
         };
         db.upsert_scanned_asset(&asset).unwrap();

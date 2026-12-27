@@ -109,8 +109,18 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
         .build()
         .map_err(|e| format!("init http client: {e}"))?;
 
+    check_release(&client, &api_url, &releases_url, std::env::consts::OS).await
+}
+
+async fn check_release(
+    client: &Client,
+    api_url: &str,
+    releases_url: &str,
+    platform: &str,
+) -> Result<UpdateCheckResult, String> {
+    let current = current_app_version();
     let resp = client
-        .get(&api_url)
+        .get(api_url)
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
@@ -124,13 +134,16 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
             has_update: false,
             release_notes: String::new(),
             published_at: None,
-            release_url: releases_url,
+            release_url: releases_url.into(),
             download_url: None,
             asset_name: None,
             asset_size: None,
         });
     }
 
+    if matches!(resp.status().as_u16(), 403 | 429) {
+        return web_release(client, releases_url, platform).await;
+    }
     if !resp.status().is_success() {
         return Err(format!("检查更新失败（HTTP {}）", resp.status().as_u16()));
     }
@@ -203,6 +216,7 @@ pub async fn download_and_install_update(
 
     let total = release
         .asset_size
+        .or_else(|| resp.content_length())
         .filter(|size| *size > 0)
         .ok_or("更新包大小无效")?;
     let part = updates_dir.join(format!("{file_name}.part"));
@@ -350,21 +364,34 @@ mod tests {
     #[test]
     fn icon_refresh_and_assets() {
         let script = update_script(10, "setup.exe", "folio.exe");
-        let refresh = script.split_once("$setup.ExitCode").unwrap().1
-            .split_once("foreach ($candidate").unwrap().0;
+        let refresh = script
+            .split_once("$setup.ExitCode")
+            .unwrap()
+            .1
+            .split_once("foreach ($candidate")
+            .unwrap()
+            .0;
         for source in [refresh, include_str!("../nsis/hooks.nsh")] {
             for token in ["SHChangeNotify", "0x08000000", "ie4uinit.exe", "-show"] {
                 assert!(source.contains(token));
             }
         }
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("icons");
-        for (name, n) in [("32x32", 32), ("128x128", 128), ("128x128@2x", 256), ("icon", 512)] {
+        for (name, n) in [
+            ("32x32", 32),
+            ("128x128", 128),
+            ("128x128@2x", 256),
+            ("icon", 512),
+        ] {
             let img = image::open(dir.join(format!("{name}.png"))).unwrap();
             assert_eq!(img.to_rgba8().dimensions(), (n, n));
         }
         let ico = include_bytes!("../icons/icon.ico");
         assert_eq!(&ico[..6], &[0, 0, 1, 0, 7, 0]);
-        for (entry, n) in ico[6..118].chunks_exact(16).zip([16, 24, 32, 48, 64, 128, 256]) {
+        for (entry, n) in ico[6..118]
+            .chunks_exact(16)
+            .zip([16, 24, 32, 48, 64, 128, 256])
+        {
             assert_eq!(&entry[..2], &[n as u8; 2]);
             let size = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
             let start = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
@@ -423,5 +450,182 @@ mod tests {
         assert!(is_newer_version("0.9.9", "1.0.0"));
         assert!(!is_newer_version("0.1.0", "0.1.0"));
         assert!(!is_newer_version("0.2.0", "v0.1.9"));
+    }
+}
+
+fn atom_notes(xml: &str, tag: &str) -> Option<(String, Option<String>)> {
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    let entry = doc.descendants().find(|entry| {
+        entry.has_tag_name("entry")
+            && entry.children().any(|n| {
+                let link = if n.has_tag_name("link") {
+                    n.attribute("href")
+                } else if n.has_tag_name("id") {
+                    n.text()
+                } else {
+                    None
+                };
+                link.is_some_and(|s| {
+                    s.ends_with(&format!("/releases/tag/{tag}"))
+                        || (n.has_tag_name("id") && s.ends_with(&format!("/{tag}")))
+                })
+            })
+    })?;
+    let field = |name: &str| {
+        entry
+            .children()
+            .find(|n| n.has_tag_name(name))
+            .and_then(|n| n.text())
+    };
+    let mut plain = String::new();
+    let mut inside = false;
+    for c in field("content").unwrap_or_default().chars() {
+        match c {
+            '<' => inside = true,
+            '>' if inside => {
+                inside = false;
+                plain.push(' ')
+            }
+            _ if !inside => plain.push(c),
+            _ => (),
+        }
+    }
+    let notes = plain
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
+    Some((notes, field("updated").map(String::from)))
+}
+
+async fn web_release(
+    client: &Client,
+    base: &str,
+    platform: &str,
+) -> Result<UpdateCheckResult, String> {
+    let response = client
+        .get(format!("{base}/latest"))
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("无法获取最新版本：{e}"))?;
+    let redirect = response
+        .url()
+        .path()
+        .rsplit_once("/releases/tag/")
+        .map(|(_, t)| t.to_owned());
+    let tag = if let Some(tag) = redirect {
+        tag
+    } else {
+        #[derive(Deserialize)]
+        struct Latest {
+            tag_name: String,
+        }
+        response
+            .json::<Latest>()
+            .await
+            .map_err(|e| format!("无法解析最新版本：{e}"))?
+            .tag_name
+    };
+    let version = tag.trim_start_matches(['v', 'V']);
+    if version.split('.').count() != 3
+        || !version.split('.').all(|s| {
+            !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok()
+        })
+    {
+        return Err("版本号无效".into());
+    }
+    let feed = async {
+        let xml = client
+            .get(format!("{base}.atom"))
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .text()
+            .await
+            .ok()?;
+        atom_notes(&xml, &tag)
+    };
+    let name = match platform {
+        "windows" => format!("Folio_{version}_x64-setup.exe"),
+        "macos" => format!("Folio_{version}_{}.dmg", std::env::consts::ARCH),
+        _ => format!("Folio_{version}_amd64.AppImage"),
+    };
+    let url = format!("{base}/download/{tag}/{name}");
+    let (notes, head) = tokio::join!(feed, client.head(&url).send());
+    let (release_notes, published_at) = notes.unwrap_or_default();
+    let size = head.ok().filter(|r| r.status().is_success()).and_then(|r| {
+        r.headers()
+            .get("content-length")?
+            .to_str()
+            .ok()?
+            .parse()
+            .ok()
+    });
+    let current = current_app_version();
+    Ok(UpdateCheckResult {
+        has_update: is_newer_version(&current, version),
+        current_version: current,
+        latest_version: version.to_owned(),
+        release_notes,
+        published_at,
+        release_url: format!("{base}/tag/{tag}"),
+        download_url: Some(url),
+        asset_name: Some(name),
+        asset_size: size,
+    })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rate_limit_web_fallback() {
+    use axum::{
+        http::StatusCode,
+        response::Redirect,
+        routing::{get, head},
+        Router,
+    };
+    let app = Router::new()
+        .route("/api", get(|| async { StatusCode::FORBIDDEN }))
+        .route("/limited", get(|| async { StatusCode::TOO_MANY_REQUESTS }))
+        .route(
+            "/releases/latest",
+            get(|| async { r#"{"tag_name":"v9.8.7"}"# }),
+        )
+        .route(
+            "/web/releases/latest",
+            get(|| async { Redirect::temporary("/releases/tag/v9.8.7") }),
+        )
+        .route("/releases/tag/v9.8.7", get(|| async { "html" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let mut router = app;
+    for prefix in ["", "/web"] {
+        router=router.route(&format!("{prefix}/releases.atom"),get(||async{r#"<feed xmlns="http://www.w3.org/2005/Atom"><entry><link href="/releases/tag/v8"/></entry><entry><link href="/releases/tag/v9.8.7"/><content>&lt;p&gt;更新说明&lt;/p&gt;</content><updated>2026-12-27</updated></entry></feed>"#}))
+ .route(&format!("{prefix}/releases/download/v9.8.7/Folio_9.8.7_x64-setup.exe"),head(||async{[("content-length","123")]}));
+    }
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::builder().no_proxy().build().unwrap();
+    for (endpoint, prefix) in [("api", ""), ("limited", "/web")] {
+        let releases = format!("{base}{prefix}/releases");
+        let result = check_release(&client, &format!("{base}/{endpoint}"), &releases, "windows")
+            .await
+            .unwrap();
+        assert!(result.has_update);
+        assert_eq!(result.latest_version, "9.8.7");
+        assert_eq!(
+            result.download_url.unwrap(),
+            format!("{releases}/download/v9.8.7/Folio_9.8.7_x64-setup.exe")
+        );
+        assert_eq!(result.asset_size, Some(123));
+        assert_eq!(result.release_notes, "更新说明");
+        assert_eq!(result.published_at.as_deref(), Some("2026-12-27"));
     }
 }
