@@ -1,5 +1,6 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 ## [2026-12-27] v0.2.8 — 大视频打开提速、视频播控、画布检索与信息抽屉
+- **正式发布（已完成）**：Tag `v0.2.8` · https://github.com/daily233/folio/releases/tag/v0.2.8 · Windows CI（Run `52126393927`，前端 23 项 + Rust 40 项测试全部通过）与 `main Build Windows Release`（Run `52126698522`，已在 `main` 作用域完成 Release Rust 缓存预热）均已通过，已发布 `Folio_0.2.8_x64-setup.exe`（7.5 MB）并同步更新中文 Release Notes。
 - **交付** 基于 [origin/main 1dbe246](https://github.com/daily233/folio/commit/1dbe246899bd63a3900d9892cc2ec4a4bc87565a)，[codex/v0.2.8-release 提交记录](https://github.com/daily233/folio/commits/codex/v0.2.8-release)。合并、Tag 和 Release 由外层处理。
 - **追加优化** [最新代码提交 9cb4b629103d569c6feb947aefba6fbfabf51180](https://github.com/daily233/folio/commit/9cb4b629103d569c6feb947aefba6fbfabf51180)，版本仍为 0.2.8。
 - **更新说明（待发布）**
