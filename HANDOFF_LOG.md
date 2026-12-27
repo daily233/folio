@@ -1,5 +1,23 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-27] v0.2.6 — 本机视频流、画布缩放与媒体信息
+- **交付** 基于 origin/main `998e7f4`，[代码提交 60a8757](https://github.com/daily233/folio/commit/60a87570d45a5dd39003db98d270f5ba697ac498) · [交付分支 codex/v0.2.6-release](https://github.com/daily233/folio/tree/codex/v0.2.6-release)。合并、Tag 和 Release 由外层处理。
+- **更新说明（待发布）**
+  - 大视频按需分段读取。已有封面直接显示图片，无封面靠近视口时再加载。图片和视频自动适应中间画布，可在 50%–400% 内缩放、双击切换、放大后拖动画面。图片适应时仍可拖出原文件。视频按 F 或点全屏进入全屏，无法解码时保留默认应用入口。
+  - 右侧信息区补充编码、分辨率、时长、帧率及创建时间。重新扫描即可更新已有素材，保留标签、备注、评分、目录与 Drive 映射。
+  - Ctrl+F 聚焦并选中检索文字。Windows 和 macOS 可右键「复制图片」或按 Ctrl+Shift+C 复制原分辨率 RGBA 位图。Windows 复制文件时隐藏 PowerShell 窗口。
+  - GitHub API 返回 403 或 429 时，改从发布页和 Atom 获取版本及说明，用 HEAD 查询安装包大小。HEAD 不可用时尝试读取下载响应长度。
+- **实现与关键文件**
+  - `src-tauri/src/media_server.rs`、`src-tauri/src/lib.rs`、`src-tauri/src/commands.rs` 在随机环回端口校验会话令牌，按 ID 查当前库并核对规范化路径，支持 GET、HEAD 和单段 Range，分块流式发送。原生剪贴板按目标系统引入 arboard。
+  - `src-tauri/src/video_meta.rs`、`src-tauri/src/scanner.rs`、`src-tauri/src/models.rs`、`src-tauri/src/db.rs`、`src/types/vault.ts` 解析 ISO BMFF 与 EBML，失败时尝试静默 ffprobe。SQLite 缺列时追加 created_at，文件系统不提供创建时间时使用修改时间。更新兜底见 `src-tauri/src/updater.rs`。
+  - `src/components/AssetCard.tsx`、`src/components/InCanvasViewer.tsx`、`src/components/InspectorDrawer.tsx`、`src/components/ContextMenu.tsx` 接入新交互。版本与命令同步至 `src/App.tsx`、`src/lib/tauri.ts`、`package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`。
+- **校验与打包** Linux Cloud 加载 env.sh 后按序通过 npm run typecheck、npm run test:pinyin（21 项）、npm run build、cargo check --manifest-path src-tauri/Cargo.toml、cargo test --manifest-path src-tauri/Cargo.toml（28 项），零错误、零警告。新增测试覆盖鉴权及 Range、旋转 MP4、WebM、旧库迁移与重扫、403/429 回退。另在禁用 ffprobe 的情况下验证了 2560 × 1440 H.264 MP4 和 MKV 样本。当前分支推送不触发 main/PR CI，未构建 NSIS。
+- **限制与下一步**
+  1. Windows WebView2 实测 2K/4K 首帧、连续跳转、截帧、缩放平移及全屏退出，核对高 DPI 和 960px 窗口。解码能力取决于系统，尚无实机性能数据。
+  2. Windows/macOS 实测透明 PNG 与大图粘贴，Linux 暂提示使用复制文件。在真实代理限流环境复核发布页、Atom、安装包下载及静默升级。
+
+---
+
 ## [2026-12-27] v0.2.5 — 贴边抽屉拉手与三种缩略图视图
 - **正式发布（已完成）**：Tag `v0.2.5` · https://github.com/daily233/folio/releases/tag/v0.2.5 · Windows CI（Run `52112551008`，命中 Rust 缓存，前端 21 项 + Rust 23 项测试全部通过）与 `Build Windows Release`（Run `52112811562`，同步完成 Release Rust 缓存预热）均已通过，已发布 `Folio_0.2.5_x64-setup.exe`（7.2 MB）并同步更新中文 Release Notes。
 - **交付** 基于 origin/main `a7627bd`，分支 [codex/v0.2.5-release](https://github.com/daily233/folio/tree/codex/v0.2.5-release)，[代码提交 078c02c3cfe7fd8d6f60d07b478f27895f9dbd8e](https://github.com/daily233/folio/commit/078c02c3cfe7fd8d6f60d07b478f27895f9dbd8e)。合并、Tag 和 Release 留给外层处理。
