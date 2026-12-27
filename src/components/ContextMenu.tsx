@@ -1,3 +1,4 @@
+import { matchesPinyinFields, matchesPinyinText } from "../lib/pinyinSearch";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { flattenFolders } from "../lib/folderTree";
 import type { Asset, FolderNode } from "../types/vault";
@@ -80,7 +81,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 
   const items = useMemo<MenuItemDef[]>(() => {
     if (!menu) return [];
-    if (menu.actions) return menu.actions.filter(item => item.label.includes(query.trim()));
+    const matches = (item: MenuItemDef) => matchesPinyinFields([item.label, item.shortcut ?? ""], query);
+    if (menu.actions) return menu.actions.filter(matches);
     const a = menu.asset;
     const list: MenuItemDef[] = [];
 
@@ -133,7 +135,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         shortcut: "Ctrl+Shift+J",
         group: 3,
         isFolderPicker: true,
-        action: () => setPickingFolder(true),
+        action: () => { setQuery(""); setPickingFolder(true); },
       },
       {
         id: "pin",
@@ -179,13 +181,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       },
     );
 
-    if (!query.trim()) return list;
-    const q = query.trim().toLowerCase();
-    return list.filter(
-      (item) =>
-        item.label.toLowerCase().includes(q) ||
-        (item.shortcut && item.shortcut.toLowerCase().includes(q)),
-    );
+    return list.filter(matches);
   }, [
     menu,
     query,
@@ -242,7 +238,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         <div className="p-1.5 max-h-64 overflow-y-auto space-y-0.5">
           <button
             type="button"
-            onClick={() => setPickingFolder(false)}
+            onClick={() => { setQuery(""); setPickingFolder(false); }}
             className="w-full px-2.5 py-1.5 rounded-md text-left text-zinc-400 hover:bg-white/8"
           >
             ← 返回菜单
@@ -258,7 +254,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             根目录（未分类）
           </button>
           {flatFolders
-            .filter((f) => !query.trim() || f.name.toLowerCase().includes(query.trim().toLowerCase()))
+            .filter((f) => matchesPinyinText(f.name, query))
             .map((f) => (
               <button
                 key={f.id}

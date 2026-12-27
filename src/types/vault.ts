@@ -86,6 +86,8 @@ export interface UpdateCheckResult {
 }
 
 export interface UpdateProgress {
+  stage: "downloading" | "installing";
+  message?: string | null;
   downloaded: number;
   total: number;
   percent: number;

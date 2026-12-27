@@ -1,3 +1,4 @@
+import { matchesPinyinFields } from "./lib/pinyinSearch";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -51,6 +52,7 @@ export default function App() {
 
   // Filters & search
   const [search, setSearch] = useState("");
+  const deferredSearch = React.useDeferredValue(search.trim());
   const [filterFormat, setFilterFormat] = useState("");
   const [filterRating, setFilterRating] = useState(0);
 
@@ -70,7 +72,7 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
 
   // App Updates
-  const [appVersion, setAppVersion] = useState("0.2.1");
+  const [appVersion, setAppVersion] = useState("0.2.2");
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [downloadingUpdate, setDownloadingUpdate] = useState(false);
@@ -192,19 +194,9 @@ export default function App() {
       }
       if (filterFormat && a.format !== filterFormat) return false;
       if (filterRating > 0 && a.rating < filterRating) return false;
-      if (search.trim()) {
-        const q = search.trim().toLowerCase();
-        const matched =
-          a.name.toLowerCase().includes(q) ||
-          a.format.toLowerCase().includes(q) ||
-          a.note.toLowerCase().includes(q) ||
-          a.relativePath.toLowerCase().includes(q) ||
-          a.tags.some((t) => t.toLowerCase().includes(q));
-        if (!matched) return false;
-      }
-      return true;
+      return !deferredSearch || matchesPinyinFields([a.name, a.format, a.note, a.relativePath, ...a.tags], deferredSearch);
     });
-  }, [assets, folders, activeNav, filterFormat, filterRating, search]);
+  }, [assets, folders, activeNav, filterFormat, filterRating, deferredSearch]);
 
   const selectedAssets = useMemo(
     () => assets.filter((a) => selectedIds.includes(a.id)),
@@ -756,7 +748,7 @@ export default function App() {
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索文件名 / 标签 / 备注"
+              placeholder="搜索文件名 / 拼音 / 标签 / 备注"
               className="w-36 sm:w-48 h-7 pl-7 pr-2.5 rounded-md bg-[#16161a] border border-white/10 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-sky-500"
             />
           </div>
@@ -786,7 +778,7 @@ export default function App() {
             type="button"
             onClick={() => {
               setUpdateModalOpen(true);
-              runUpdateCheck(false);
+              if (!updateResult?.hasUpdate || !updateResult.downloadUrl) runUpdateCheck(false);
             }}
             title={`检查更新 (v${appVersion})`}
             className="relative h-7 px-2 rounded-md bg-[#16161a] border border-white/10 hover:border-sky-500/60 flex items-center gap-1 text-xs text-zinc-300 hover:text-zinc-100 transition-colors"
@@ -832,7 +824,7 @@ export default function App() {
                 <path d={maximized ? "M1.5 3.5h7v7h-7z M3.5 3V1.5h7v7H9" : "M1.5 1.5h9v9h-9z"} />
               </svg>
             </button>
-            <button title="关闭" className="hover:bg-[#e81123] hover:text-white" onClick={() => desktop.close()}>
+            <button title="关闭" disabled={downloadingUpdate} className="hover:bg-[#e81123] hover:text-white" onClick={() => desktop.close()}>
               <svg width="12" height="12"><path stroke="currentColor" d="M1 1l10 10M11 1L1 11" /></svg>
             </button>
           </div>}
@@ -1244,23 +1236,22 @@ export default function App() {
           }
         }}
         onInstallUpdate={async () => {
-          if (!updateResult?.downloadUrl || !updateResult.assetName) return;
+          if (downloadingUpdate || checkingUpdate || !updateResult?.hasUpdate || !updateResult.downloadUrl || !updateResult.assetName) return;
           if (!isTauriEnv()) {
-            window.open(updateResult.downloadUrl, "_blank", "noopener,noreferrer");
+            setUpdateError("请在 Folio 桌面应用内升级");
             return;
           }
           setDownloadingUpdate(true);
-          setUpdateProgress({ downloaded: 0, total: updateResult.assetSize ?? 0, percent: 0 });
+          setUpdateProgress({ stage: "downloading", downloaded: 0, total: updateResult.assetSize ?? 0, percent: 0 });
           setUpdateError(null);
           try {
             await vaultApi.downloadAndInstallUpdate(
               updateResult.downloadUrl,
               updateResult.assetName,
             );
-            showToast("安装包已启动，正在更新…");
+            if (!updateResult.assetName.toLowerCase().endsWith("-setup.exe")) setDownloadingUpdate(false);
           } catch (err) {
             setUpdateError(String(err));
-          } finally {
             setDownloadingUpdate(false);
           }
         }}

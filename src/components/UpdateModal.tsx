@@ -32,6 +32,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   if (!open) return null;
 
   const hasUpdate = Boolean(result?.hasUpdate);
+  const installing = progress?.stage === "installing";
 
   return (
     <div
@@ -119,9 +120,9 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
             {downloading && (
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between font-mono text-[11px] text-zinc-400">
-                  <span>正在下载安装包…</span>
+                  <span>{installing ? progress.message ?? "正在安装更新，完成后将自动重启 Folio…" : "正在下载更新…"}</span>
                   <span>
-                    {progress
+                    {installing ? `${progress.percent}%` : progress
                       ? `${progress.percent}% · ${formatBytes(progress.downloaded)}${
                           progress.total ? ` / ${formatBytes(progress.total)}` : ""
                         }`
@@ -143,6 +144,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
         <div className="flex items-center justify-between gap-2 pt-2 border-t border-white/8">
           <button
             type="button"
+            disabled={downloading}
             onClick={() =>
               onOpenReleasePage(result?.releaseUrl ?? "https://github.com/daily233/folio/releases")
             }
@@ -166,11 +168,11 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
             {hasUpdate && result?.downloadUrl && (
               <button
                 type="button"
-                disabled={downloading}
+                disabled={checking || downloading}
                 onClick={onInstallUpdate}
                 className="px-3.5 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-zinc-950 font-medium"
               >
-                {downloading ? "下载中…" : "下载并安装"}
+                {downloading ? (installing ? "安装中…" : "下载中…") : "立即升级"}
               </button>
             )}
           </div>

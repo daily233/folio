@@ -1,7 +1,7 @@
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
 use tauri::{AppHandle, Emitter};
+use tokio::io::AsyncWriteExt;
 
 const REPO_OWNER: &str = "daily233";
 const REPO_NAME: &str = "folio";
@@ -26,6 +26,8 @@ pub struct UpdateProgress {
     pub downloaded: u64,
     pub total: u64,
     pub percent: u8,
+    pub stage: String,
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,16 +70,6 @@ fn pick_platform_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
         assets
             .iter()
             .find(|a| a.name.to_ascii_lowercase().ends_with("-setup.exe"))
-            .or_else(|| {
-                assets
-                    .iter()
-                    .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-            })
-            .or_else(|| {
-                assets
-                    .iter()
-                    .find(|a| a.name.to_ascii_lowercase().ends_with(".msi"))
-            })
     }
     #[cfg(target_os = "macos")]
     {
@@ -173,20 +165,18 @@ pub async fn download_and_install_update(
     download_url: String,
     asset_name: String,
 ) -> Result<String, String> {
-    if !download_url.starts_with("https://") {
-        return Err("无效的更新下载地址".to_string());
+    // Never execute a URL or filename supplied solely by the webview.
+    let release = check_for_updates().await?;
+    if !release.has_update
+        || release.download_url.as_ref() != Some(&download_url)
+        || release.asset_name.as_ref() != Some(&asset_name)
+        || !asset_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err("更新信息已变化，请重新检查".into());
     }
-
-    let safe_name = asset_name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .collect::<String>();
-    let file_name = if safe_name.is_empty() {
-        "Folio-setup.exe".to_string()
-    } else {
-        safe_name
-    };
-
+    let file_name = asset_name;
     let updates_dir = std::env::temp_dir().join("folio-updates");
     std::fs::create_dir_all(&updates_dir).map_err(|e| format!("创建临时更新目录失败：{e}"))?;
     let dest_path = updates_dir.join(&file_name);
@@ -206,61 +196,138 @@ pub async fn download_and_install_update(
         return Err(format!("下载失败（HTTP {}）", resp.status().as_u16()));
     }
 
-    let total = resp.content_length().unwrap_or(0);
-    let mut file = tokio::fs::File::create(&dest_path)
+    let total = release
+        .asset_size
+        .filter(|size| *size > 0)
+        .ok_or("更新包大小无效")?;
+    let part = updates_dir.join(format!("{file_name}.part"));
+    let mut file = tokio::fs::File::create(&part)
         .await
         .map_err(|e| format!("写入更新包失败：{e}"))?;
-
-    let mut downloaded: u64 = 0;
-    let mut last_percent: u8 = 255;
-
-    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("读取下载流失败：{e}"))? {
+    let mut downloaded = 0;
+    let mut last_percent = 0;
+    let emit = |percent| {
+        let _ = app.emit("folio://update-progress", progress(total, total, percent));
+    };
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取下载流失败：{e}"))?
+    {
+        downloaded += chunk.len() as u64;
+        if downloaded > total {
+            return Err("更新包大小异常".into());
+        }
         file.write_all(&chunk)
             .await
             .map_err(|e| format!("写入数据失败：{e}"))?;
-        downloaded += chunk.len() as u64;
-
-        let percent = if total > 0 {
-            ((downloaded.saturating_mul(100)) / total).min(100) as u8
-        } else {
-            0
-        };
-        if percent != last_percent || downloaded == total {
+        let percent = (downloaded.saturating_mul(90) / total) as u8;
+        if percent > last_percent && percent < 90 {
             last_percent = percent;
             let _ = app.emit(
                 "folio://update-progress",
-                UpdateProgress {
-                    downloaded,
-                    total,
-                    percent,
-                },
+                progress(downloaded, total, percent),
             );
         }
     }
-
+    if downloaded != total {
+        return Err("更新包下载不完整，请重试".into());
+    }
     file.flush().await.map_err(|e| e.to_string())?;
     drop(file);
+    tokio::fs::rename(&part, &dest_path)
+        .await
+        .map_err(|e| format!("保存更新包失败：{e}"))?;
+    emit(90);
 
-    // Launch installer on Windows / reveal on other platforms
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new(&dest_path)
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        emit(95);
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let script = updates_dir.join("apply-update.ps1");
+        let body = update_script(
+            std::process::id(),
+            &dest_path.to_string_lossy(),
+            &exe.to_string_lossy(),
+        );
+        tokio::fs::write(&script, body)
+            .await
+            .map_err(|e| format!("创建升级脚本失败：{e}"))?;
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(script)
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
-            .map_err(|e| format!("启动安装程序失败：{e}"))?;
-        // Exit Folio cleanly shortly after launching installer so NSIS can replace the binary
-        let app_handle = app.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(450));
-            app_handle.exit(0);
-        });
+            .map_err(|e| format!("启动静默升级失败：{e}"))?;
+        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+        emit(100);
+        tokio::time::sleep(std::time::Duration::from_millis(170)).await;
+        app.exit(0);
     }
 
     #[cfg(not(target_os = "windows"))]
-    {
-        let _ = crate::commands::open_in_default_app(app, dest_path.to_string_lossy().to_string());
-    }
+    crate::commands::open_in_default_app(app, dest_path.to_string_lossy().to_string())?;
 
     Ok(dest_path.to_string_lossy().to_string())
+}
+
+fn progress(downloaded: u64, total: u64, percent: u8) -> UpdateProgress {
+    let installing = percent >= 95;
+    UpdateProgress {
+        downloaded,
+        total,
+        percent,
+        stage: if installing {
+            "installing"
+        } else {
+            "downloading"
+        }
+        .into(),
+        message: installing.then(|| "正在静默安装更新，完成后将自动重启…".into()),
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn update_script(pid: u32, installer: &str, exe: &str) -> String {
+    // Windows PowerShell 5.1 needs a BOM to read UTF-8 paths.
+    let quote = |path: &str| path.replace('\'', "''");
+    format!(
+        r#"﻿$ErrorActionPreference = 'Stop'
+$installer = '{}'
+$currentExe = '{}'
+try {{
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    while (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{
+        if ([DateTime]::UtcNow -ge $deadline) {{ throw 'Folio exit timeout' }}
+        Start-Sleep -Milliseconds 200
+    }}
+    $setup = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -WindowStyle Hidden -PassThru
+    if ($setup.ExitCode -ne 0) {{ throw "NSIS exit code $($setup.ExitCode)" }}
+    foreach ($candidate in @($currentExe, "$env:LOCALAPPDATA\Folio\Folio.exe", "$env:LOCALAPPDATA\Programs\Folio\Folio.exe")) {{
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {{
+            Start-Process -FilePath $candidate
+            break
+        }}
+    }}
+}} catch {{
+    $_ | Out-File -LiteralPath "$PSScriptRoot\update-error.log"
+}} finally {{
+    Remove-Item -LiteralPath $installer, $PSCommandPath -Force -ErrorAction SilentlyContinue
+}}
+"#,
+        quote(installer),
+        quote(exe)
+    )
 }
 
 #[cfg(test)]
@@ -268,7 +335,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn silent_install_and_restart() {
+        let script = update_script(
+            123,
+            r"C:\O'Brien\Folio setup.exe",
+            r"C:\用户 1\O'Brien\Folio.exe",
+        );
+        assert!(script.starts_with('\u{feff}'));
+        assert!(script.contains(r"$installer = 'C:\O''Brien\Folio setup.exe'"));
+        assert!(script.contains(r"$currentExe = 'C:\用户 1\O''Brien\Folio.exe'"));
+        for step in [
+            "Get-Process -Id 123",
+            "AddSeconds(15)",
+            "Start-Sleep -Milliseconds 200",
+            "-ArgumentList '/S' -Wait -WindowStyle Hidden",
+            r"@($currentExe,",
+            r"$env:LOCALAPPDATA\Folio\Folio.exe",
+            r"$env:LOCALAPPDATA\Programs\Folio\Folio.exe",
+            "Start-Process -FilePath $candidate",
+            "Remove-Item -LiteralPath $installer, $PSCommandPath",
+        ] {
+            assert!(script.contains(step), "{step}");
+        }
+    }
+
+    #[test]
+    fn progress_payloads() {
+        for percent in [0, 48, 90, 95, 100] {
+            let value = serde_json::to_value(progress(10, 10, percent)).unwrap();
+            assert_eq!(value["percent"], percent);
+            assert_eq!(
+                value["stage"],
+                if percent <= 90 {
+                    "downloading"
+                } else {
+                    "installing"
+                }
+            );
+            assert_eq!(value["message"].is_string(), percent >= 95);
+        }
+    }
+
+    #[test]
     fn semver_comparison() {
+        assert!(is_newer_version("0.2.2", "v0.2.10"));
         assert!(is_newer_version("0.1.0", "0.1.1"));
         assert!(is_newer_version("0.1.0", "v0.2.0"));
         assert!(is_newer_version("0.9.9", "1.0.0"));
