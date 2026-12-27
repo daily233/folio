@@ -49,6 +49,12 @@ pub struct DriveConfig {
     pub delete_mode: String, // "trash" | "permanent"
     pub client_id: String,
     pub client_secret: String,
+    #[serde(default)]
+    pub token_expires_at: Option<i64>,
+    #[serde(default)]
+    pub connected: bool,
+    #[serde(default, rename = "hasBuiltInOAuth")]
+    pub has_builtin_oauth: bool,
     pub access_token: Option<String>,
     pub refresh_token: Option<String>,
     pub root_folder_id: Option<String>,
@@ -65,6 +71,9 @@ impl Default for DriveConfig {
             delete_mode: "trash".to_string(),
             client_id: String::new(),
             client_secret: String::new(),
+            token_expires_at: None,
+            connected: false,
+            has_builtin_oauth: false,
             access_token: None,
             refresh_token: None,
             root_folder_id: None,

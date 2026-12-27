@@ -1,6 +1,6 @@
 [package]
 name = "folio"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local-first visual & media asset manager with native drag-out and Google Drive real-time sync"
 authors = ["daily233"]
 edition = "2021"
@@ -30,3 +30,7 @@ walkdir = "2"
 base64 = "0.22"
 urlencoding = "2"
 dirs = "5"
+ring = "0.17"
+tempfile = "3"
+dunce = "1"
+bytes = "1"

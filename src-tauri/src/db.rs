@@ -682,3 +682,38 @@ mod tests {
         let _ = std::fs::remove_file(tmp);
     }
 }
+
+impl VaultDb {
+    pub fn remap_paths(&self, old: &Path, new: &Path) -> Result<(), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        for asset in self.list_assets()? {
+            let cover = asset
+                .cover_path
+                .as_deref()
+                .and_then(|p| Path::new(p).strip_prefix(old).ok())
+                .map(|p| new.join(p).to_string_lossy().into_owned());
+            tx.execute(
+                "UPDATE assets SET abs_path=?1,cover_path=?2 WHERE id=?3",
+                params![
+                    new.join(asset.relative_path).to_string_lossy(),
+                    cover,
+                    asset.id
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+    pub fn reset_drive_mapping(&self, cfg: &DriveConfig) -> Result<(), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        tx.execute_batch("UPDATE folders SET drive_folder_id=NULL; UPDATE assets SET drive_file_id=NULL,sync_status='local';").map_err(|e|e.to_string())?;
+        self.save_drive_config(cfg)?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+}

@@ -243,7 +243,33 @@ const DEMO_SNAPSHOT: LibrarySnapshot = {
   ],
 };
 
+const demoVaults = new Map([[DEMO_SNAPSHOT.rootPath, DEMO_SNAPSHOT]]);
+let recentVaults = [DEMO_SNAPSHOT.rootPath];
+
+type StorageSettings = { vaultRoot: string; defaultVaultRoot: string; recentVaults: string[] };
+
 export const vaultApi = {
+  async getStorageSettings(): Promise<StorageSettings> {
+    if (isTauriEnv()) return invoke("get_storage_settings");
+    return { vaultRoot: recentVaults[0], defaultVaultRoot: DEMO_SNAPSHOT.rootPath, recentVaults };
+  },
+
+  async switchVaultDirectory(targetPath: string, migrateExisting: boolean, current: LibrarySnapshot) {
+    if (isTauriEnv()) return invoke<LibrarySnapshot>("switch_vault_directory", { targetPath, migrateExisting });
+    demoVaults.set(current.rootPath, current);
+    if (migrateExisting && demoVaults.has(targetPath)) throw new Error("迁移请选择空目录");
+    const next = structuredClone(migrateExisting ? current : demoVaults.get(targetPath) ??
+      { ...DEMO_SNAPSHOT, assets: [], folders: [], syncLogs: [] });
+    next.assets.forEach(a => { a.absPath = a.absPath.replace(next.rootPath, targetPath); });
+    next.rootPath = targetPath;
+    recentVaults = [targetPath, ...recentVaults.filter(p => p !== targetPath)].slice(0, 8);
+    return next;
+  },
+
+  async disconnectGoogleDrive() {
+    return invoke<LibrarySnapshot>("disconnect_google_drive");
+  },
+
   async initLibrary(rootPath?: string): Promise<LibrarySnapshot> {
     if (!isTauriEnv()) return structuredClone(DEMO_SNAPSHOT);
     return invoke<LibrarySnapshot>("init_library", { rootPath: rootPath ?? null });
@@ -255,7 +281,7 @@ export const vaultApi = {
   },
 
   async pickVaultDirectory(): Promise<string | null> {
-    if (!isTauriEnv()) return null;
+    if (!isTauriEnv()) return "D:\\FolioDemo";
     const selected = await open({ directory: true, multiple: false, title: "选择资产库本地根目录" });
     return typeof selected === "string" ? selected : null;
   },
@@ -379,15 +405,15 @@ export const vaultApi = {
   },
 
   async getAppVersion(): Promise<string> {
-    if (!isTauriEnv()) return "0.1.0";
+    if (!isTauriEnv()) return "0.2.0";
     return invoke<string>("get_app_version");
   },
 
   async checkForUpdates(): Promise<UpdateCheckResult> {
     if (!isTauriEnv()) {
       return {
-        currentVersion: "0.1.0",
-        latestVersion: "0.1.0",
+        currentVersion: "0.2.0",
+        latestVersion: "0.2.0",
         hasUpdate: false,
         releaseNotes: "",
         releaseUrl: "https://github.com/daily233/folio/releases",

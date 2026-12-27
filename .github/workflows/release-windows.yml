@@ -29,16 +29,16 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FOLIO_GOOGLE_CLIENT_ID: ${{ secrets.FOLIO_GOOGLE_CLIENT_ID }}
+          FOLIO_GOOGLE_CLIENT_SECRET: ${{ secrets.FOLIO_GOOGLE_CLIENT_SECRET }}
         with:
           tagName: v__VERSION__
           releaseName: "Folio v__VERSION__"
           releaseBody: |
             ### Folio v__VERSION__ (Windows x64)
-            - Eagle 风格三栏工作台 + 多级子文件夹（本地磁盘与 Google Drive 1:1 镜像同步）
-            - 零按钮界面直拖原图/原片至外部软件（PS / Figma / 剪映 / 微信 / 资源管理器）
-            - 单击视频/文档/3D/音频在中间画布原地展开，左右栏常驻
-            - 可搜索右键菜单 + 视频画面截帧封面
-            - 内置检查更新功能（支持自动检测 GitHub Releases 并下载安装）
+            - 新增存储路径设置、最近目录与整库复制迁移。
+            - 支持 Google 账号登录、切换账号与退出登录。
+            - 修复 Windows 授权链接截断，增加 PKCE、回调校验和令牌自动刷新。
           releaseDraft: false
           prerelease: false
           args: --bundles nsis

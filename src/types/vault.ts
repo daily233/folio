@@ -48,8 +48,9 @@ export interface DriveConfig {
   deleteMode: "trash" | "permanent" | string;
   clientId: string;
   clientSecret: string;
-  accessToken?: string | null;
-  refreshToken?: string | null;
+  hasBuiltInOAuth?: boolean;
+  tokenExpiresAt?: number | null;
+  connected?: boolean;
   rootFolderId?: string | null;
   rootFolderName: string;
   accountEmail?: string | null;

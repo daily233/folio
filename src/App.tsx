@@ -1,3 +1,4 @@
+import { VaultSettingsModal } from "./components/VaultSettingsModal";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { AssetThumbnail } from "./components/AssetCard";
@@ -50,7 +51,7 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
 
   // App Updates
-  const [appVersion, setAppVersion] = useState("0.1.0");
+  const [appVersion, setAppVersion] = useState("0.2.0");
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [downloadingUpdate, setDownloadingUpdate] = useState(false);
@@ -401,19 +402,15 @@ export default function App() {
     }
   };
 
-  const handleSwitchVault = async () => {
-    const dir = await vaultApi.pickVaultDirectory();
-    if (!dir) return;
-    try {
-      const next = await vaultApi.initLibrary(dir);
-      setSnapshot(next);
-      setActiveNav("all");
-      setExpandedId(null);
-      setSelectedIds(next.assets[0] ? [next.assets[0].id] : []);
-      showToast(`已切换资产库：${dir}`);
-    } catch (err) {
-      showToast(`切换目录失败：${String(err)}`);
-    }
+  const [vaultOpen, setVaultOpen] = useState(false);
+  const handleSwitchVault = async (dir: string, migrate: boolean) => {
+    if (!snapshot) throw new Error("库尚未初始化");
+    const next = await vaultApi.switchVaultDirectory(dir, migrate, snapshot);
+    setSnapshot(next);
+    setActiveNav("all");
+    setExpandedId(null);
+    setSelectedIds(next.assets[0] ? [next.assets[0].id] : []);
+    showToast("已切换资产库");
   };
 
   // ---------- Video Frame & Context Menu Helpers ----------
@@ -466,6 +463,7 @@ export default function App() {
   // ---------- Keyboard Shortcuts ----------
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (vaultOpen || syncModalOpen) return;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
 
@@ -494,7 +492,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [expandedId, selectedIds, visibleAssets]);
+  }, [expandedId, selectedIds, visibleAssets, vaultOpen, syncModalOpen]);
 
   // Breadcrumb parts
   const breadcrumbParts = useMemo(() => {
@@ -790,7 +788,7 @@ export default function App() {
             onDropOnFolder={(folderId, assetIds) => handleMoveAssets(assetIds, folderId)}
             onHoverDropFolder={setHoverDropFolderId}
             onImportClick={handleImportFiles}
-            onSwitchVault={handleSwitchVault}
+            onSwitchVault={() => setVaultOpen(true)}
             vaultRoot={snapshot?.rootPath ?? ""}
           />
         )}
@@ -1041,7 +1039,15 @@ export default function App() {
       />
 
       {/* Google Drive Sync Modal */}
+      {vaultOpen && <VaultSettingsModal root={snapshot?.rootPath ?? ""}
+        onSwitch={handleSwitchVault} onClose={() => setVaultOpen(false)} />}
       <DriveSyncModal
+        onStorage={() => { setSyncModalOpen(false); setVaultOpen(true); }}
+        onDisconnect={async () => {
+          try {
+            setSnapshot(await vaultApi.disconnectGoogleDrive());
+          } catch (err) { showToast(String(err)); }
+        }}
         open={syncModalOpen}
         config={driveConfig}
         logs={snapshot?.syncLogs ?? []}
@@ -1053,8 +1059,8 @@ export default function App() {
             setSnapshot((prev) => (prev ? { ...prev, driveConfig: cfg } : prev));
             return;
           }
-          const next = await vaultApi.updateDriveConfig(cfg);
-          setSnapshot(next);
+          try { setSnapshot(await vaultApi.updateDriveConfig(cfg)); }
+          catch (err) { showToast(String(err)); }
         }}
         onConnectOAuth={async (cid, csec, rootName) => {
           if (!isTauriEnv()) {

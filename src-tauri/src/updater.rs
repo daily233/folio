@@ -257,7 +257,7 @@ pub async fn download_and_install_update(
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = crate::commands::open_in_default_app(dest_path.to_string_lossy().to_string());
+        let _ = crate::commands::open_in_default_app(app, dest_path.to_string_lossy().to_string());
     }
 
     Ok(dest_path.to_string_lossy().to_string())

@@ -204,9 +204,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
           type="button"
           onClick={onSwitchVault}
           title={vaultRoot}
-          className="w-full px-2 py-1 rounded-md hover:bg-white/5 text-left text-zinc-500 hover:text-zinc-300 font-mono truncate transition-colors"
+          className="w-full px-2 py-1 rounded-md hover:bg-white/5 flex items-center gap-2 text-zinc-400 hover:text-zinc-200"
         >
-          {vaultRoot}
+          <OutlineIcon name="folder" color="#60a5fa" className="w-4 h-4 shrink-0" />
+          <span className="flex-1 truncate text-left" dir="auto">{vaultRoot.split(/[\\/]/).filter(Boolean).pop() || vaultRoot}</span>
+          <span className="text-sky-400">更改</span>
         </button>
       </div>
     </aside>

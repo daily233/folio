@@ -1,3 +1,4 @@
+mod storage;
 mod commands;
 mod db;
 mod drag;
@@ -17,6 +18,9 @@ pub fn run() {
         .manage(AppState::new())
         .invoke_handler(tauri::generate_handler![
             commands::init_library,
+            commands::get_storage_settings,
+            commands::switch_vault_directory,
+            commands::disconnect_google_drive,
             commands::get_library,
             commands::rescan_library,
             commands::create_folder,

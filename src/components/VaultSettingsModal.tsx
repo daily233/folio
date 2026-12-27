@@ -1,0 +1,88 @@
+import { useEffect, useState } from "react";
+import { vaultApi, isTauriEnv } from "../lib/tauri";
+
+type Props = {
+  root: string;
+  onClose: () => void;
+  onSwitch: (path: string, migrate: boolean) => Promise<void>;
+};
+
+export function VaultSettingsModal({ root, onClose, onSwitch }: Props) {
+  const [settings, setSettings] = useState<Awaited<ReturnType<typeof vaultApi.getStorageSettings>>>();
+  const [target, setTarget] = useState("");
+  const [migrate, setMigrate] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    vaultApi.getStorageSettings().then(setSettings).catch(e => setError(String(e)));
+  }, []);
+
+  async function change(path: string, copy = false) {
+    setBusy(true);
+    setError("");
+    try {
+      await onSwitch(path, copy);
+      onClose();
+    } catch (e) {
+      setError(String(e));
+      setBusy(false);
+    }
+  }
+
+  const recent = settings?.recentVaults.filter(p => p !== root) ?? [];
+  return (
+    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
+      onMouseDown={() => !busy && onClose()}>
+      <fieldset disabled={busy} role="dialog" aria-label="存储路径设置"
+        onMouseDown={e => e.stopPropagation()}
+        className="min-w-0 w-full max-w-md max-h-[90vh] overflow-auto rounded-2xl border border-white/12 bg-[#202026] p-4 shadow-2xl text-xs text-zinc-200 space-y-4">
+        <div className="flex justify-between text-sm font-semibold">
+          存储路径设置<button aria-label="关闭" onClick={onClose}>×</button>
+        </div>
+        <div className="bg-[#16161a] p-3 rounded-xl space-y-2">
+          <div className="flex justify-between text-zinc-400">当前本地目录
+            <button className="text-sky-400" onClick={() => isTauriEnv()
+              ? vaultApi.openInDefaultApp(root).catch(e => setError(String(e)))
+              : setError("请在桌面端打开目录")}>在资源管理器打开</button>
+          </div>
+          <div className="break-all">{root}</div>
+        </div>
+        <div className="flex gap-2">
+          <input className="min-w-0 flex-1 h-8 px-2 rounded-lg bg-[#16161a] border border-white/10"
+            placeholder="输入或粘贴完整路径" value={target} onChange={e => setTarget(e.target.value)} />
+          <button className="rounded-lg bg-white/8 hover:bg-white/12 px-3"
+            onClick={() => vaultApi.pickVaultDirectory().then(p => p && setTarget(p)).catch(e => setError(String(e)))}>
+            浏览文件夹
+          </button>
+        </div>
+        <div className="space-y-2">
+          {[false, true].map(copy => (
+            <label key={String(copy)} className="flex gap-2 items-center cursor-pointer">
+              <input type="radio" name="mode" checked={copy === migrate} onChange={() => setMigrate(copy)} />
+              {copy ? "迁移当前库到新目录" : "仅切换目录"}
+              <span className="text-zinc-500">{copy ? "复制素材与索引到空目录" : "打开或新建资产库"}</span>
+            </label>
+          ))}
+        </div>
+        <div className="border-t border-white/8 pt-3 space-y-2">
+          <div className="flex justify-between text-zinc-400">最近使用过的路径
+            <button disabled={!settings || settings.defaultVaultRoot === root} className="text-sky-400 disabled:opacity-40"
+              title={settings?.defaultVaultRoot} onClick={() => settings && change(settings.defaultVaultRoot)}>恢复默认路径</button>
+          </div>
+          <div className="max-h-32 overflow-auto">
+            {recent.length === 0 && <span className="text-zinc-500">暂无其他目录</span>}
+            {recent.map(p => <button key={p} title={p} onClick={() => change(p)}
+              className="block w-full truncate text-left py-1 hover:text-sky-400">{p}</button>)}
+          </div>
+        </div>
+        {error && <div className="text-rose-400 break-all">{error}</div>}
+        <button disabled={!target.trim() || target.trim() === root}
+          className="w-full rounded-lg py-2 font-medium text-zinc-950 bg-sky-400 disabled:opacity-40"
+          onClick={() => change(target.trim(), migrate)}>
+          {busy ? "处理中…" : migrate ? "复制并切换" : "切换目录"}
+        </button>
+      </fieldset>
+    </div>
+  );
+}

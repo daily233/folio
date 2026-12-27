@@ -3,11 +3,14 @@ use crate::drag::start_native_file_drag;
 use crate::drive_sync::DriveClient;
 use crate::models::{DriveConfig, FolderNode, LibrarySnapshot, UpdateAssetMetaPayload};
 use crate::scanner::{normalize_rel_path, scan_vault};
+use crate::storage::{self, AppConfig};
 use crate::watcher::VaultWatcher;
 use base64::Engine;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use tauri::Manager;
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
+use tauri_plugin_opener::OpenerExt;
 
 pub struct VaultRuntime {
     pub root_path: PathBuf,
@@ -16,12 +19,15 @@ pub struct VaultRuntime {
 }
 
 pub struct AppState {
+    // Serialize Drive writes and vault changes across network awaits.
+    operations: tokio::sync::Mutex<()>,
     pub runtime: Mutex<Option<VaultRuntime>>,
 }
 
 impl AppState {
     pub fn new() -> Self {
         Self {
+            operations: Default::default(),
             runtime: Mutex::new(None),
         }
     }
@@ -39,38 +45,117 @@ fn snapshot_from_runtime(rt: &VaultRuntime) -> Result<LibrarySnapshot, String> {
         root_path: rt.root_path.to_string_lossy().to_string(),
         folders: rt.db.list_folder_tree()?,
         assets: rt.db.list_assets()?,
-        drive_config: rt.db.get_drive_config()?,
+        drive_config: {
+            let mut cfg = rt.db.get_drive_config()?;
+            cfg.connected = cfg.access_token.take().is_some();
+            cfg.refresh_token = None;
+            cfg.has_builtin_oauth = crate::drive_sync::builtin().is_some();
+            cfg
+        },
         sync_logs: rt.db.list_sync_logs()?,
     })
 }
 
+fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app
+        .path()
+        .app_config_dir()
+        .map_err(|e| e.to_string())?
+        .join("app_config.json"))
+}
+
+fn load_runtime(
+    app: &AppHandle,
+    root: PathBuf,
+    source: Option<&Path>,
+) -> Result<(VaultRuntime, LibrarySnapshot), String> {
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    std::fs::read_dir(&root).map_err(|e| e.to_string())?;
+    let db = VaultDb::open(&root.join(".folio/folio.db"))?;
+    if let Some(old) = source {
+        db.remap_paths(old, &root)?
+    }
+    scan_vault(&root, &db)?;
+    let watcher = VaultWatcher::start(root.clone(), app.clone())?;
+    let rt = VaultRuntime {
+        root_path: root,
+        db,
+        _watcher: Some(watcher),
+    };
+    let snap = snapshot_from_runtime(&rt)?;
+    Ok((rt, snap))
+}
+
 #[tauri::command]
-pub fn init_library(
+pub fn get_storage_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let guard = state.runtime.lock().map_err(|e| e.to_string())?;
+    let rt = guard.as_ref().ok_or("库尚未初始化")?;
+    Ok(
+        serde_json::json!({"vaultRoot":rt.root_path,"defaultVaultRoot":default_vault_root(),"recentVaults":AppConfig::load(&config_path(&app)?).recent_vaults}),
+    )
+}
+
+#[tauri::command]
+pub async fn init_library(
     app: AppHandle,
     state: State<'_, AppState>,
     root_path: Option<String>,
 ) -> Result<LibrarySnapshot, String> {
-    let root = root_path
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(default_vault_root);
-
-    std::fs::create_dir_all(&root).map_err(|e| format!("create vault root: {e}"))?;
-    let db_path = root.join(".folio").join("folio.db");
-    let db = VaultDb::open(&db_path)?;
-    scan_vault(&root, &db)?;
-
-    let watcher = VaultWatcher::start(root.clone(), app).ok();
-    let rt = VaultRuntime {
-        root_path: root,
-        db,
-        _watcher: watcher,
-    };
-    let snap = snapshot_from_runtime(&rt)?;
-
+    let _operation = state.operations.lock().await;
+    let path = config_path(&app)?;
+    let mut cfg = AppConfig::load(&path);
     let mut guard = state.runtime.lock().map_err(|e| e.to_string())?;
+    let (rt, snap) = if let Some(input) = root_path.filter(|s| !s.trim().is_empty()) {
+        let pair = load_runtime(&app, PathBuf::from(input), None)?;
+        cfg.select(&path, &pair.0.root_path)
+            .map_err(|e| e.to_string())?;
+        pair
+    } else {
+        cfg.vault_root
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && p.is_dir())
+            .and_then(|root| load_runtime(&app, root, None).ok())
+            .map(Ok)
+            .unwrap_or_else(|| load_runtime(&app, default_vault_root(), None))?
+    };
     *guard = Some(rt);
     Ok(snap)
+}
+
+#[tauri::command]
+pub async fn switch_vault_directory(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    target_path: String,
+    migrate_existing: bool,
+) -> Result<LibrarySnapshot, String> {
+    let _operation = state.operations.lock().await;
+    let path = config_path(&app)?;
+    let mut guard = state.runtime.lock().map_err(|e| e.to_string())?;
+    let old = guard.as_ref().ok_or("库尚未初始化")?.root_path.clone();
+    let new = storage::target(&old, &target_path, migrate_existing)?;
+    if migrate_existing {
+        drop(guard.take())
+    }
+    let result = (|| {
+        if migrate_existing {
+            storage::copy_tree(&old, &new).map_err(|e| e.to_string())?
+        }
+        let (rt, snap) =
+            load_runtime(&app, new.clone(), migrate_existing.then_some(old.as_path()))?;
+        let mut cfg = AppConfig::load(&path);
+        cfg.remember(&old);
+        cfg.select(&path, &new).map_err(|e| e.to_string())?;
+        *guard = Some(rt);
+        Ok(snap)
+    })();
+    if guard.is_none() {
+        *guard = Some(load_runtime(&app, old, None)?.0)
+    }
+    result
 }
 
 #[tauri::command]
@@ -85,9 +170,7 @@ pub fn get_library(state: State<'_, AppState>) -> Result<LibrarySnapshot, String
 #[tauri::command]
 pub fn rescan_library(state: State<'_, AppState>) -> Result<LibrarySnapshot, String> {
     let guard = state.runtime.lock().map_err(|e| e.to_string())?;
-    let rt = guard
-        .as_ref()
-        .ok_or_else(|| "库尚未初始化".to_string())?;
+    let rt = guard.as_ref().ok_or_else(|| "库尚未初始化".to_string())?;
     scan_vault(&rt.root_path, &rt.db)?;
     snapshot_from_runtime(rt)
 }
@@ -101,6 +184,7 @@ pub async fn create_folder(
     icon: String,
     color: String,
 ) -> Result<LibrarySnapshot, String> {
+    let _operation = state.operations.lock().await;
     let clean_name = sanitize_name(&name)?;
     let (folder_id, rel_path, mut drive_cfg) = {
         let guard = state.runtime.lock().map_err(|e| e.to_string())?;
@@ -116,7 +200,9 @@ pub async fn create_folder(
             clean_name.clone()
         };
 
-        let disk_path = rt.root_path.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let disk_path = rt
+            .root_path
+            .join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
         std::fs::create_dir_all(&disk_path).map_err(|e| format!("创建本地文件夹失败: {e}"))?;
 
         let new_id = uuid::Uuid::new_v4().to_string();
@@ -136,7 +222,7 @@ pub async fn create_folder(
 
     // Mirror subfolder to Google Drive if enabled
     if drive_cfg.enabled {
-        let client = DriveClient::new();
+        let client = DriveClient::new(&state);
         match client.ensure_nested_folder(&mut drive_cfg, &rel_path).await {
             Ok(drive_folder_id) => {
                 if let Ok(guard) = state.runtime.lock() {
@@ -162,7 +248,7 @@ pub async fn create_folder(
     }
 
     let _ = app.emit("folio://sync-updated", ());
-    get_library(state)
+    get_library(state.clone())
 }
 
 #[tauri::command]
@@ -196,6 +282,7 @@ pub async fn delete_folder(
     state: State<'_, AppState>,
     folder_id: String,
 ) -> Result<LibrarySnapshot, String> {
+    let _operation = state.operations.lock().await;
     let (rel_path, drive_ids, mut drive_cfg) = {
         let guard = state.runtime.lock().map_err(|e| e.to_string())?;
         let rt = guard.as_ref().ok_or("库尚未初始化")?;
@@ -203,9 +290,11 @@ pub async fn delete_folder(
             .db
             .get_folder_by_id(&folder_id)?
             .ok_or_else(|| "文件夹不存在".to_string())?;
-        let disk_path = rt
-            .root_path
-            .join(folder.relative_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let disk_path = rt.root_path.join(
+            folder
+                .relative_path
+                .replace('/', std::path::MAIN_SEPARATOR_STR),
+        );
         if disk_path.exists() {
             std::fs::remove_dir_all(&disk_path).map_err(|e| format!("删除本地目录失败: {e}"))?;
         }
@@ -220,7 +309,7 @@ pub async fn delete_folder(
     };
 
     if drive_cfg.enabled && drive_cfg.sync_deletions {
-        let client = DriveClient::new();
+        let client = DriveClient::new(&state);
         for did in drive_ids {
             let _ = client.delete_file(&mut drive_cfg, &did).await;
         }
@@ -236,7 +325,7 @@ pub async fn delete_folder(
     }
 
     let _ = app.emit("folio://sync-updated", ());
-    get_library(state)
+    get_library(state.clone())
 }
 
 #[tauri::command]
@@ -246,6 +335,7 @@ pub async fn move_assets_to_folder(
     asset_ids: Vec<String>,
     target_folder_id: String,
 ) -> Result<LibrarySnapshot, String> {
+    let _operation = state.operations.lock().await;
     let (moved_drive_items, target_rel_folder, mut drive_cfg) = {
         let guard = state.runtime.lock().map_err(|e| e.to_string())?;
         let rt = guard.as_ref().ok_or("库尚未初始化")?;
@@ -315,7 +405,7 @@ pub async fn move_assets_to_folder(
     };
 
     if drive_cfg.enabled {
-        let client = DriveClient::new();
+        let client = DriveClient::new(&state);
         for (aid, did, dst_path, fname) in moved_drive_items {
             let res = if !did.is_empty() {
                 client
@@ -343,7 +433,7 @@ pub async fn move_assets_to_folder(
     }
 
     let _ = app.emit("folio://sync-updated", ());
-    get_library(state)
+    get_library(state.clone())
 }
 
 #[tauri::command]
@@ -351,6 +441,7 @@ pub async fn update_asset_meta(
     state: State<'_, AppState>,
     payload: UpdateAssetMetaPayload,
 ) -> Result<LibrarySnapshot, String> {
+    let _operation = state.operations.lock().await;
     let (renamed_drive, mut drive_cfg) = {
         let guard = state.runtime.lock().map_err(|e| e.to_string())?;
         let rt = guard.as_ref().ok_or("库尚未初始化")?;
@@ -397,12 +488,12 @@ pub async fn update_asset_meta(
 
     if drive_cfg.enabled {
         if let Some((did, new_name)) = renamed_drive {
-            let client = DriveClient::new();
+            let client = DriveClient::new(&state);
             let _ = client.rename_file(&mut drive_cfg, &did, &new_name).await;
         }
     }
 
-    get_library(state)
+    get_library(state.clone())
 }
 
 #[tauri::command]
@@ -411,6 +502,7 @@ pub async fn delete_assets(
     state: State<'_, AppState>,
     asset_ids: Vec<String>,
 ) -> Result<LibrarySnapshot, String> {
+    let _operation = state.operations.lock().await;
     let (removed_drive_ids, names, mut drive_cfg) = {
         let guard = state.runtime.lock().map_err(|e| e.to_string())?;
         let rt = guard.as_ref().ok_or("库尚未初始化")?;
@@ -441,7 +533,7 @@ pub async fn delete_assets(
     };
 
     if drive_cfg.enabled && drive_cfg.sync_deletions && !removed_drive_ids.is_empty() {
-        let client = DriveClient::new();
+        let client = DriveClient::new(&state);
         for did in removed_drive_ids {
             let _ = client.delete_file(&mut drive_cfg, &did).await;
         }
@@ -462,7 +554,7 @@ pub async fn delete_assets(
     }
 
     let _ = app.emit("folio://sync-updated", ());
-    get_library(state)
+    get_library(state.clone())
 }
 
 #[tauri::command]
@@ -472,6 +564,7 @@ pub async fn import_files(
     paths: Vec<String>,
     target_folder_id: Option<String>,
 ) -> Result<LibrarySnapshot, String> {
+    let _operation = state.operations.lock().await;
     let (copied_items, target_rel, mut drive_cfg) = {
         let guard = state.runtime.lock().map_err(|e| e.to_string())?;
         let rt = guard.as_ref().ok_or("库尚未初始化")?;
@@ -508,17 +601,14 @@ pub async fn import_files(
         }
 
         scan_vault(&rt.root_path, &rt.db)?;
-        rt.db.append_sync_log(
-            "import",
-            &format!("已导入 {} 个文件", copied.len()),
-            "ok",
-        )?;
+        rt.db
+            .append_sync_log("import", &format!("已导入 {} 个文件", copied.len()), "ok")?;
         let cfg = rt.db.get_drive_config()?;
         (copied, target_rel, cfg)
     };
 
     if drive_cfg.enabled {
-        let client = DriveClient::new();
+        let client = DriveClient::new(&state);
         for (dst_path, fname) in copied_items {
             if let Ok(did) = client
                 .upload_file(&mut drive_cfg, &dst_path, &fname, &target_rel, None)
@@ -532,8 +622,7 @@ pub async fn import_files(
                                 .find(|a| Path::new(&a.abs_path) == dst_path)
                             {
                                 let _ =
-                                    rt.db
-                                        .set_asset_drive_state(&found.id, Some(&did), "synced");
+                                    rt.db.set_asset_drive_state(&found.id, Some(&did), "synced");
                             }
                         }
                     }
@@ -543,7 +632,7 @@ pub async fn import_files(
     }
 
     let _ = app.emit("folio://sync-updated", ());
-    get_library(state)
+    get_library(state.clone())
 }
 
 #[tauri::command]
@@ -552,29 +641,13 @@ pub fn start_native_drag(window: WebviewWindow, paths: Vec<String>) -> Result<()
 }
 
 #[tauri::command]
-pub fn open_in_default_app(path: String) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &path])
-            .spawn()
-            .map_err(|e| e.to_string())?;
+pub fn open_in_default_app(app: AppHandle, path: String) -> Result<(), String> {
+    if path.starts_with("https://") || path.starts_with("http://") {
+        app.opener().open_url(path, None::<&str>)
+    } else {
+        app.opener().open_path(path, None::<&str>)
     }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(&path)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(&path)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -690,83 +763,105 @@ pub fn read_text_preview(path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub fn update_drive_config(
+pub async fn update_drive_config(
     state: State<'_, AppState>,
     config: DriveConfig,
 ) -> Result<LibrarySnapshot, String> {
+    let _operation = state.operations.lock().await;
     let guard = state.runtime.lock().map_err(|e| e.to_string())?;
     let rt = guard.as_ref().ok_or("库尚未初始化")?;
-    rt.db.save_drive_config(&config)?;
+    let mut cfg = rt.db.get_drive_config()?;
+    cfg.enabled = config.enabled && cfg.access_token.is_some();
+    cfg.sync_deletions = config.sync_deletions;
+    cfg.delete_mode = config.delete_mode;
+    if cfg.access_token.is_none() {
+        cfg.client_id = config.client_id;
+        cfg.client_secret = config.client_secret;
+    }
+    if cfg.root_folder_name != config.root_folder_name {
+        cfg.root_folder_name = config.root_folder_name;
+        cfg.root_folder_id = None;
+        rt.db.reset_drive_mapping(&cfg)?;
+    } else {
+        rt.db.save_drive_config(&cfg)?
+    }
+    snapshot_from_runtime(rt)
+}
+
+#[tauri::command]
+pub async fn disconnect_google_drive(
+    state: State<'_, AppState>,
+) -> Result<LibrarySnapshot, String> {
+    let _operation = state.operations.lock().await;
+    let guard = state.runtime.lock().map_err(|e| e.to_string())?;
+    let rt = guard.as_ref().ok_or("库尚未初始化")?;
+    let mut cfg = rt.db.get_drive_config()?;
+    cfg.access_token = None;
+    cfg.refresh_token = None;
+    cfg.token_expires_at = None;
+    cfg.account_email = None;
+    cfg.enabled = false;
+    // Keep inactive mappings for re-login to the same Drive root.
+    cfg.last_page_token = None;
+    rt.db.save_drive_config(&cfg)?;
+    rt.db
+        .append_sync_log("oauth", "已退出 Google Drive", "ok")?;
     snapshot_from_runtime(rt)
 }
 
 #[tauri::command]
 pub async fn start_google_oauth(
+    app: AppHandle,
     state: State<'_, AppState>,
     client_id: String,
     client_secret: String,
     root_folder_name: String,
 ) -> Result<LibrarySnapshot, String> {
-    if client_id.trim().is_empty() {
-        return Err("请先填入 Google OAuth Client ID".to_string());
+    let _operation = state.operations.lock().await;
+    let mut cfg = state
+        .runtime
+        .lock()
+        .map_err(|e| e.to_string())?
+        .as_ref()
+        .ok_or("库尚未初始化")?
+        .db
+        .get_drive_config()?;
+    let previous = (cfg.account_email.clone(), cfg.root_folder_id.clone());
+    cfg.client_id = client_id.trim().into();
+    cfg.client_secret = client_secret.trim().into();
+    cfg.root_folder_name = root_folder_name.trim().into();
+    if cfg.root_folder_name.is_empty() {
+        cfg.root_folder_name = "FolioVault".into()
     }
-
+    let auth = crate::drive_sync::Authorization::new(&cfg)?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| format!("bind oauth loopback: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let redirect_uri = format!("http://127.0.0.1:{port}/callback");
-    let scope = "https://www.googleapis.com/auth/drive";
 
-    let auth_url = format!(
-        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent",
-        urlencoding::encode(&client_id),
-        urlencoding::encode(&redirect_uri),
-        urlencoding::encode(scope)
-    );
-
-    open_in_default_app(auth_url)?;
-
-    // Wait for OAuth callback on loopback
-    let (mut stream, _) = tokio::time::timeout(
-        std::time::Duration::from_secs(120),
-        listener.accept(),
-    )
-    .await
-    .map_err(|_| "Google 登录超时（120秒）".to_string())?
-    .map_err(|e| e.to_string())?;
-
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut buf = vec![0u8; 4096];
-    let n = stream.read(&mut buf).await.map_err(|e| e.to_string())?;
-    let req_str = String::from_utf8_lossy(&buf[..n]);
-    let code = extract_query_param(&req_str, "code")
-        .ok_or_else(|| "未收到 Google 授权码".to_string())?;
-
-    let html_resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body style='background:#18181b;color:#f4f4f5;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh'><div><h2>✓ Google Drive 已连接 Folio</h2><p>可以关闭此页面返回应用。</p></div></body></html>";
-    let _ = stream.write_all(html_resp.as_bytes()).await;
-
-    let mut cfg = {
-        let guard = state.runtime.lock().map_err(|e| e.to_string())?;
-        let rt = guard.as_ref().ok_or("库尚未初始化")?;
-        let mut c = rt.db.get_drive_config()?;
-        c.client_id = client_id;
-        c.client_secret = client_secret;
-        if !root_folder_name.trim().is_empty() {
-            c.root_folder_name = root_folder_name.trim().to_string();
-        }
-        c
-    };
-
-    let client = DriveClient::new();
+    let auth_url = auth.url(&redirect_uri);
+    app.opener()
+        .open_url(&auth_url, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let code = tokio::time::timeout(std::time::Duration::from_secs(120), auth.receive(listener))
+        .await
+        .map_err(|_| "Google 登录超时")??;
+    let client = DriveClient::new(&state);
     client
-        .exchange_auth_code(&mut cfg, &code, &redirect_uri)
+        .exchange_auth_code(&mut cfg, &code, &redirect_uri, &auth.verifier)
         .await?;
 
     {
         let guard = state.runtime.lock().map_err(|e| e.to_string())?;
         let rt = guard.as_ref().ok_or("库尚未初始化")?;
-        rt.db.save_drive_config(&cfg)?;
+        if previous.1 != cfg.root_folder_id
+            || (previous.0.is_some() && previous.0 != cfg.account_email)
+        {
+            rt.db.reset_drive_mapping(&cfg)?
+        } else {
+            rt.db.save_drive_config(&cfg)?
+        }
         rt.db.append_sync_log(
             "oauth",
             &format!(
@@ -777,7 +872,7 @@ pub async fn start_google_oauth(
         )?;
     }
 
-    get_library(state)
+    get_library(state.clone())
 }
 
 #[tauri::command]
@@ -785,6 +880,7 @@ pub async fn sync_drive_now(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<LibrarySnapshot, String> {
+    let _operation = state.operations.lock().await;
     let (folders, assets, mut cfg) = {
         let guard = state.runtime.lock().map_err(|e| e.to_string())?;
         let rt = guard.as_ref().ok_or("库尚未初始化")?;
@@ -795,18 +891,20 @@ pub async fn sync_drive_now(
         (rt.db.list_folder_tree()?, rt.db.list_assets()?, cfg)
     };
 
-    let client = DriveClient::new();
+    let client = DriveClient::new(&state);
     let mut flat_folders = Vec::new();
     flatten_folders(&folders, &mut flat_folders);
     for f in flat_folders {
         if f.drive_folder_id.is_none() {
-            if let Ok(did) = client.ensure_nested_folder(&mut cfg, &f.relative_path).await {
-                if let Ok(guard) = state.runtime.lock() {
-                    if let Some(rt) = guard.as_ref() {
-                        let _ = rt.db.set_folder_drive_id(&f.id, &did);
-                    }
-                }
-            }
+            let did = client
+                .ensure_nested_folder(&mut cfg, &f.relative_path)
+                .await?;
+            let guard = state.runtime.lock().map_err(|e| e.to_string())?;
+            guard
+                .as_ref()
+                .ok_or("库尚未初始化")?
+                .db
+                .set_folder_drive_id(&f.id, &did)?;
         }
     }
 
@@ -817,17 +915,16 @@ pub async fn sync_drive_now(
                 .parent()
                 .map(normalize_rel_path)
                 .unwrap_or_default();
-            if let Ok(did) = client
+            let did = client
                 .upload_file(&mut cfg, Path::new(&a.abs_path), &a.name, &folder_rel, None)
-                .await
-            {
-                uploaded += 1;
-                if let Ok(guard) = state.runtime.lock() {
-                    if let Some(rt) = guard.as_ref() {
-                        let _ = rt.db.set_asset_drive_state(&a.id, Some(&did), "synced");
-                    }
-                }
-            }
+                .await?;
+            let guard = state.runtime.lock().map_err(|e| e.to_string())?;
+            guard
+                .as_ref()
+                .ok_or("库尚未初始化")?
+                .db
+                .set_asset_drive_state(&a.id, Some(&did), "synced")?;
+            uploaded += 1;
         }
     }
 
@@ -843,7 +940,7 @@ pub async fn sync_drive_now(
     }
 
     let _ = app.emit("folio://sync-updated", ());
-    get_library(state)
+    get_library(state.clone())
 }
 
 fn flatten_folders(nodes: &[FolderNode], out: &mut Vec<FolderNode>) {
@@ -886,18 +983,4 @@ fn unique_dest_path(dir: &Path, filename: &str) -> PathBuf {
         }
     }
     candidate
-}
-
-fn extract_query_param(http_req: &str, key: &str) -> Option<String> {
-    let first_line = http_req.lines().next()?;
-    let path = first_line.split_whitespace().nth(1)?;
-    let (_, query) = path.split_once('?')?;
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == key {
-                return urlencoding::decode(v).ok().map(|s| s.into_owned());
-            }
-        }
-    }
-    None
 }
