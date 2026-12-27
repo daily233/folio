@@ -1,6 +1,6 @@
 [package]
 name = "folio"
-version = "0.2.5"
+version = "0.2.6"
 description = "Local-first visual & media asset manager with native drag-out and Google Drive real-time sync"
 authors = ["daily233"]
 edition = "2021"
@@ -40,3 +40,8 @@ roxmltree = "0.21"
 encoding_rs = "0.8"
 csv = "1"
 lopdf = {version="0.38",default-features=false}
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
+tokio-util = { version = "0.7", features = ["io"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+arboard = "3"

@@ -1,6 +1,6 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { FORMAT_ACCENT, formatBytes, formatDuration } from "../lib/fileTypes";
-import { toAssetUrl } from "../lib/tauri";
+import { isTauriEnv, toAssetUrl, videoSource } from "../lib/tauri";
 import type { Asset } from "../types/vault";
 
 interface AssetThumbnailProps {
@@ -13,7 +13,27 @@ export const AssetThumbnail: React.FC<AssetThumbnailProps> = ({ asset, compact =
   const accent = FORMAT_ACCENT[asset.format] ?? "#94a3b8";
   const imgUrl = asset.fileType === "image" ? toAssetUrl(asset.absPath) : null;
   const coverUrl = asset.coverPath ? toAssetUrl(asset.coverPath) : null;
-  const videoUrl = asset.fileType === "video" ? toAssetUrl(asset.absPath) : null;
+  const localVideo = asset.fileType === "video" && isTauriEnv();
+  const frameRef = useRef<HTMLDivElement>(null);
+  const [videoUrl, setVideoUrl] = useState<string | null>(null);
+  useEffect(() => {
+    const frame = frameRef.current;
+    if (!localVideo || coverUrl || !frame) return;
+    let visible = false;
+    const observer = new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting;
+      if (!visible) setVideoUrl(null);
+      else void videoSource(asset.id, asset.absPath).then(url => {
+        if (visible) setVideoUrl(url);
+      });
+    }, { rootMargin: "160px" });
+    observer.observe(frame);
+    return () => {
+      visible = false;
+      observer.disconnect();
+      setVideoUrl(null);
+    };
+  }, [localVideo, coverUrl, asset.id, asset.absPath]);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [scrubPct, setScrubPct] = useState(0);
@@ -42,20 +62,21 @@ export const AssetThumbnail: React.FC<AssetThumbnailProps> = ({ asset, compact =
   }
 
   // Real local video in Tauri (with optional saved cover or live hover-scrub)
-  if (videoUrl) {
+  if (localVideo) {
     return (
       <div
+        ref={frameRef}
         className="relative w-full h-full bg-[#111114]"
-        onMouseEnter={mini ? undefined : () => setHovering(true)}
+        onMouseEnter={mini || coverUrl ? undefined : () => setHovering(true)}
         onMouseLeave={mini ? undefined : () => {
           setHovering(false);
           setScrubPct(0);
         }}
-        onMouseMove={mini ? undefined : handleVideoMove}
+        onMouseMove={mini || coverUrl ? undefined : handleVideoMove}
       >
-        {coverUrl && (mini || !hovering) ? (
+        {coverUrl ? (
           <img src={coverUrl} alt={asset.name} draggable={false} className="w-full h-full object-cover" />
-        ) : (
+        ) : videoUrl && (
           <video
             ref={videoRef}
             src={videoUrl}

@@ -12,6 +12,20 @@ export function toAssetUrl(absPath?: string | null): string | null {
   return convertFileSrc(absPath);
 }
 
+type MediaInfo = { baseUrl: string; token: string };
+let mediaInfo: Promise<MediaInfo> | undefined;
+
+export async function videoSource(id: string, path: string) {
+  if (!isTauriEnv()) return null;
+  try {
+    mediaInfo ??= invoke<MediaInfo>("get_media_server_info");
+    const { baseUrl, token } = await mediaInfo;
+    return `${baseUrl}/media/${encodeURIComponent(id)}?token=${encodeURIComponent(token)}`;
+  } catch {
+    return toAssetUrl(path);
+  }
+}
+
 // Browser-only demo snapshot so `npm run dev` in a plain browser also renders cleanly.
 const DEMO_SNAPSHOT: LibrarySnapshot = {
   rootPath: "D:\\FolioVault",
@@ -128,6 +142,7 @@ const DEMO_SNAPSHOT: LibrarySnapshot = {
       note: "霓虹反射光影参考",
       palette: ["#0f172a", "#1e1b4b", "#2563eb", "#38bdf8", "#ec4899"],
       syncStatus: "synced",
+      createdAt: "2026-12-26 14:20",
       modifiedAt: "2026-12-26 14:20",
       demoArt: "cyber",
     },
@@ -151,6 +166,7 @@ const DEMO_SNAPSHOT: LibrarySnapshot = {
       note: "片头叠加复古胶片颗粒",
       palette: ["#1e1b4b", "#4c1d95", "#8b5cf6", "#ec4899", "#f5d0fe"],
       syncStatus: "synced",
+      createdAt: "2026-12-26 16:05",
       modifiedAt: "2026-12-26 16:05",
       demoArt: "liquid",
     },
@@ -169,6 +185,7 @@ const DEMO_SNAPSHOT: LibrarySnapshot = {
       note: "视觉规范手册",
       palette: [],
       syncStatus: "synced",
+      createdAt: "2026-12-25 18:10",
       modifiedAt: "2026-12-25 18:10",
     },
     {
@@ -186,6 +203,7 @@ const DEMO_SNAPSHOT: LibrarySnapshot = {
       note: "镜头排期表",
       palette: [],
       syncStatus: "synced",
+      createdAt: "2026-12-26 11:30",
       modifiedAt: "2026-12-26 11:30",
     },
     {
@@ -203,6 +221,7 @@ const DEMO_SNAPSHOT: LibrarySnapshot = {
       note: "Blender 4.3 机甲头部模型",
       palette: [],
       syncStatus: "synced",
+      createdAt: "2026-12-26 20:00",
       modifiedAt: "2026-12-26 20:00",
     },
     {
@@ -220,6 +239,7 @@ const DEMO_SNAPSHOT: LibrarySnapshot = {
       note: "镜头光影词条",
       palette: [],
       syncStatus: "synced",
+      createdAt: "2026-12-26 19:02",
       modifiedAt: "2026-12-26 19:02",
       demoText: "镜头语言备忘：\n- 35mm anamorphic, low-key rim light\n- 冷青环境光 + 暖琥珀主光",
     },
@@ -367,6 +387,11 @@ export const vaultApi = {
     await invoke("reveal_in_explorer", { path });
   },
 
+  async copyImageToClipboard(path: string): Promise<void> {
+    if (!isTauriEnv()) throw new Error("请在桌面版中复制图片");
+    await invoke("copy_image_to_clipboard", { path });
+  },
+
   async copyFileToClipboard(paths: string[]): Promise<void> {
     if (!isTauriEnv()) return;
     await invoke("copy_file_to_clipboard", { paths });
@@ -407,15 +432,15 @@ export const vaultApi = {
   },
 
   async getAppVersion(): Promise<string> {
-    if (!isTauriEnv()) return "0.2.5";
+    if (!isTauriEnv()) return "0.2.6";
     return invoke<string>("get_app_version");
   },
 
   async checkForUpdates(): Promise<UpdateCheckResult> {
     if (!isTauriEnv()) {
       return {
-        currentVersion: "0.2.5",
-        latestVersion: "0.2.5",
+        currentVersion: "0.2.6",
+        latestVersion: "0.2.6",
         hasUpdate: false,
         releaseNotes: "",
         releaseUrl: "https://github.com/daily233/folio/releases",

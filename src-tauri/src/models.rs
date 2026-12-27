@@ -24,6 +24,8 @@ pub struct Asset {
     pub cover_path: Option<String>,
     pub drive_file_id: Option<String>,
     pub sync_status: String,
+    #[serde(default)]
+    pub created_at: String,
     pub modified_at: String,
 }
 

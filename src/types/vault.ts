@@ -24,6 +24,7 @@ export interface Asset {
   coverPath?: string | null;
   driveFileId?: string | null;
   syncStatus: string;
+  createdAt: string;
   modifiedAt: string;
   /** Optional browser-demo art tag when running outside Tauri */
   demoArt?: string;

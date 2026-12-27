@@ -21,14 +21,17 @@ pub struct VaultRuntime {
 pub struct AppState {
     // Serialize Drive writes and vault changes across network awaits.
     operations: tokio::sync::Mutex<()>,
-    pub runtime: Mutex<Option<VaultRuntime>>,
+    pub runtime: crate::media_server::Runtime,
+    media: Result<crate::media_server::Info, String>,
 }
 
 impl AppState {
     pub fn new() -> Self {
+        let runtime = std::sync::Arc::new(Mutex::new(None));
         Self {
+            media: crate::media_server::start(runtime.clone()).map_err(|e| e.to_string()),
             operations: Default::default(),
-            runtime: Mutex::new(None),
+            runtime,
         }
     }
 }
@@ -786,7 +789,9 @@ pub fn copy_file_to_clipboard(paths: Vec<String>) -> Result<(), String> {
             .map(|p| format!("'{}'", p.replace('\'', "''")))
             .collect();
         let cmd = format!("Set-Clipboard -Path {}", escaped.join(","));
+        use std::os::windows::process::CommandExt;
         std::process::Command::new("powershell")
+            .creation_flags(0x08000000)
             .args(["-NoProfile", "-Command", &cmd])
             .status()
             .map_err(|e| e.to_string())?;
@@ -1112,4 +1117,33 @@ fn unique_dest_path(dir: &Path, filename: &str) -> PathBuf {
         }
     }
     candidate
+}
+
+#[tauri::command]
+pub fn get_media_server_info(state: State<'_, AppState>) -> Result<crate::media_server::Info, String> {
+    state.media.clone()
+}
+
+#[tauri::command]
+pub async fn copy_image_to_clipboard(path: String) -> Result<(), String> {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            let pixels = image::open(path).map_err(|e| e.to_string())?.to_rgba8();
+            arboard::Clipboard::new()
+                .and_then(|mut clipboard| clipboard.set_image(arboard::ImageData {
+                    width: pixels.width() as usize,
+                    height: pixels.height() as usize,
+                    bytes: pixels.into_raw().into(),
+                }))
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = path;
+        Err("当前系统暂不支持复制图片，请使用复制文件".into())
+    }
 }

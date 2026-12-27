@@ -116,12 +116,11 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     pathParts.length > 0
       ? `${driveConfig.rootFolderName}/${pathParts.join("/")}/${single.name}`
       : `${driveConfig.rootFolderName}/${single.name}`;
-  const dimText =
-    single.width && single.height
-      ? `${single.width} × ${single.height}`
-      : single.durationSec
-        ? formatDuration(single.durationSec)
-        : single.format;
+  const dimText = [
+    single.width && single.height ? `${single.width} × ${single.height}` : null,
+    single.durationSec ? formatDuration(single.durationSec) : null,
+    single.fps,
+  ].filter(Boolean).join(" · ") || single.format;
 
   return (
     <aside className="w-[268px] shrink-0 bg-[#1d1d22] border-l border-white/8 p-3 flex flex-col justify-between gap-3 overflow-y-auto text-xs">
@@ -280,14 +279,26 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
               <div className="text-zinc-300">{summary.stats}</div>
             </div>
           )}
+          {single.codec && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-zinc-500">编码</span>
+              <span className="font-mono text-zinc-300">{single.codec}</span>
+            </div>
+          )}
           <div className="flex items-center justify-between">
             <span className="text-zinc-500">规格</span>
-            <span className="font-mono text-zinc-200">{dimText}</span>
+            <span className="font-mono text-zinc-200 text-right">{dimText}</span>
           </div>
           <div className="flex items-center justify-between">
             <span className="text-zinc-500">大小</span>
             <span className="font-mono text-zinc-200">{formatBytes(single.sizeBytes)}</span>
           </div>
+          {single.createdAt && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-zinc-500">创建时间</span>
+              <span className="font-mono text-zinc-300">{single.createdAt}</span>
+            </div>
+          )}
           <div className="flex items-center justify-between">
             <span className="text-zinc-500">修改时间</span>
             <span className="font-mono text-zinc-300">{single.modifiedAt}</span>

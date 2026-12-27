@@ -19,6 +19,7 @@ import { FILE_TYPES, FILTER_FORMATS, FORMAT_ACCENT, formatBytes, formatDuration 
 import { collectSubtreeIds, findFolderNode, getFolderPathParts } from "./lib/folderTree";
 import { isTauriEnv, vaultApi } from "./lib/tauri";
 import type {
+  Asset,
   FolderNode,
   DocumentSummary,
   DriveConfig,
@@ -51,6 +52,7 @@ export default function App() {
   const [filterOpen, setFilterOpen] = useState(false);
 
   // Filters & search
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const [search, setSearch] = useState("");
   const deferredSearch = React.useDeferredValue(search.trim());
   const [filterFormat, setFilterFormat] = useState("");
@@ -75,7 +77,7 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
 
   // App Updates
-  const [appVersion, setAppVersion] = useState("0.2.5");
+  const [appVersion, setAppVersion] = useState("0.2.6");
 
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [downloadingUpdate, setDownloadingUpdate] = useState(false);
@@ -595,9 +597,27 @@ export default function App() {
     }
   };
 
+  const copyImage = useCallback(async (a: Asset) => {
+    try {
+      await vaultApi.copyImageToClipboard(a.absPath);
+      showToast("✓ 已复制原图到剪贴板");
+    } catch (err) {
+      showToast(`复制图片失败：${String(err)}`);
+    }
+  }, [showToast]);
+
   // ---------- Keyboard Shortcuts ----------
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        if (!settingsTab) {
+          setContextMenu(null);
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        }
+        return;
+      }
       if (settingsTab) {
         if (e.key === "Escape" && !settingsLocked) setSettingsTab(null);
         return;
@@ -610,6 +630,13 @@ export default function App() {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
 
+      if ((e.target as HTMLElement)?.isContentEditable) return;
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === "c"
+          && selectedAssets.length === 1 && selectedAssets[0].fileType === "image") {
+        e.preventDefault();
+        if (!e.repeat) void copyImage(selectedAssets[0]);
+        return;
+      }
       if (e.key === "Escape" && expandedId) {
         setExpandedId(null);
       } else if (e.key === "ArrowRight" && expandedId && visibleAssets.length > 0) {
@@ -635,7 +662,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [expandedId, selectedIds, visibleAssets, settingsTab, settingsLocked]);
+  }, [expandedId, selectedIds, selectedAssets, visibleAssets, settingsTab, settingsLocked, copyImage]);
 
   // Breadcrumb parts
   const breadcrumbParts = useMemo(() => {
@@ -739,6 +766,7 @@ export default function App() {
               </svg>
               <input
                 type="text"
+                ref={searchInputRef}
                 value={search}
                 onChange={(e) => { setSearch(e.target.value); setExpandedId(null); }}
                 placeholder="搜索文件名 / 拼音 / #标签"
@@ -893,6 +921,7 @@ export default function App() {
         )}
         {expandedAsset ? (
           <InCanvasViewer
+            key={expandedAsset.id}
             asset={expandedAsset}
             onSummary={setSummary}
             onBack={() => setExpandedId(null)}
@@ -1125,6 +1154,7 @@ export default function App() {
           setInspectorOpen(true);
           setRenameTrigger((n) => n + 1);
         }}
+        onCopyImage={copyImage}
         onCopyFile={async (a) => {
           await vaultApi.copyFileToClipboard([a.absPath]);
           showToast(`✓ 已复制原文件：${a.name}`);
