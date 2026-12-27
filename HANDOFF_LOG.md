@@ -1,6 +1,7 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
 ## [2026-12-27] v0.2.6 — 本机视频流、画布缩放、媒体信息与本地缩略图缓存
+- **正式发布（已完成）**：Tag `v0.2.6` · https://github.com/daily233/folio/releases/tag/v0.2.6 · Windows CI（Run `52118913104`，前端 21 项 + Rust 35 项测试全部通过）与 `Build Windows Release`（Run `52119410038`）均已通过，已发布 `Folio_0.2.6_x64-setup.exe`（7.5 MB）并同步更新中文 Release Notes。
 - **交付** 基于 origin/main `998e7f4`，[代码提交 60a8757](https://github.com/daily233/folio/commit/60a87570d45a5dd39003db98d270f5ba697ac498) · [缩略图功能提交 25152c505cb77395d6e929150b475cc6afd0131e](https://github.com/daily233/folio/commit/25152c505cb77395d6e929150b475cc6afd0131e) · [交付分支 codex/v0.2.6-release](https://github.com/daily233/folio/tree/codex/v0.2.6-release)。合并、Tag 和 Release 由外层处理。
 - **更新说明（待发布）**
   - 大视频按需分段读取。图片和视频自动适应中间画布，可在 50%–400% 内缩放、双击切换、放大后拖动画面。图片适应时仍可拖出原文件。视频按 F 或点全屏进入全屏，无法解码时保留默认应用入口。
