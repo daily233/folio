@@ -8,10 +8,17 @@ import { InCanvasViewer } from "./components/InCanvasViewer";
 import { InspectorDrawer } from "./components/InspectorDrawer";
 import { NewFolderModal } from "./components/NewFolderModal";
 import { Sidebar } from "./components/Sidebar";
+import { UpdateModal } from "./components/UpdateModal";
 import { FILE_TYPES, FILTER_FORMATS, FORMAT_ACCENT, formatBytes } from "./lib/fileTypes";
 import { collectSubtreeIds, findFolderNode, getFolderPathParts } from "./lib/folderTree";
 import { isTauriEnv, vaultApi } from "./lib/tauri";
-import type { DriveConfig, LayoutMode, LibrarySnapshot } from "./types/vault";
+import type {
+  DriveConfig,
+  LayoutMode,
+  LibrarySnapshot,
+  UpdateCheckResult,
+  UpdateProgress,
+} from "./types/vault";
 
 export default function App() {
   const [snapshot, setSnapshot] = useState<LibrarySnapshot | null>(null);
@@ -42,6 +49,15 @@ export default function App() {
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
+  // App Updates
+  const [appVersion, setAppVersion] = useState("0.1.0");
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [downloadingUpdate, setDownloadingUpdate] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
+
   // Unified Direct Drag (inside window -> folder drop; leaving window edge -> native OS drag-out!)
   const [draggingIds, setDraggingIds] = useState<string[]>([]);
   const [dragCursor, setDragCursor] = useState<{ x: number; y: number } | null>(null);
@@ -57,7 +73,28 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
   }, []);
 
-  // Initialize library + listen to Rust filesystem watcher events
+  const runUpdateCheck = useCallback(async (silent = false) => {
+    if (!silent) {
+      setCheckingUpdate(true);
+      setUpdateError(null);
+    }
+    try {
+      const res = await vaultApi.checkForUpdates();
+      setUpdateResult(res);
+      setAppVersion(res.currentVersion);
+      if (silent && res.hasUpdate) {
+        showToast(`发现新版本 v${res.latestVersion}，可点击右上角更新`);
+      }
+    } catch (err) {
+      if (!silent) {
+        setUpdateError(String(err));
+      }
+    } finally {
+      if (!silent) setCheckingUpdate(false);
+    }
+  }, [showToast]);
+
+  // Initialize library + listen to Rust filesystem watcher & updater progress events
   useEffect(() => {
     vaultApi
       .initLibrary()
@@ -67,10 +104,21 @@ export default function App() {
       })
       .catch((err) => showToast(`初始化失败：${String(err)}`));
 
-    if (!isTauriEnv()) return;
+    vaultApi.getAppVersion().then(setAppVersion).catch(() => {});
+
+    const startupTimer = window.setTimeout(() => {
+      if (isTauriEnv()) {
+        runUpdateCheck(true);
+      }
+    }, 3000);
+
+    if (!isTauriEnv()) {
+      return () => window.clearTimeout(startupTimer);
+    }
 
     let unlistenFs: (() => void) | undefined;
     let unlistenSync: (() => void) | undefined;
+    let unlistenProgress: (() => void) | undefined;
     listen("folio://fs-changed", () => {
       vaultApi
         .rescanLibrary()
@@ -87,11 +135,18 @@ export default function App() {
     }).then((fn) => {
       unlistenSync = fn;
     });
+    listen<UpdateProgress>("folio://update-progress", (event) => {
+      setUpdateProgress(event.payload);
+    }).then((fn) => {
+      unlistenProgress = fn;
+    });
     return () => {
+      window.clearTimeout(startupTimer);
       unlistenFs?.();
       unlistenSync?.();
+      unlistenProgress?.();
     };
-  }, [showToast]);
+  }, [showToast, runUpdateCheck]);
 
   const folders = snapshot?.folders ?? [];
   const assets = snapshot?.assets ?? [];
@@ -617,6 +672,36 @@ export default function App() {
             </span>
           </button>
 
+          {/* Check for Updates Button */}
+          <button
+            type="button"
+            onClick={() => {
+              setUpdateModalOpen(true);
+              runUpdateCheck(false);
+            }}
+            title={`检查更新 (v${appVersion})`}
+            className="relative h-7 px-2 rounded-md bg-[#16161a] border border-white/10 hover:border-sky-500/60 flex items-center gap-1 text-xs text-zinc-300 hover:text-zinc-100 transition-colors"
+          >
+            <svg
+              className="w-3.5 h-3.5"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.9"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+              <path d="M3 3v5h5" />
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+              <path d="M16 16h5v5" />
+            </svg>
+            <span className="hidden xl:inline">更新</span>
+            {updateResult?.hasUpdate && (
+              <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-sky-400" />
+            )}
+          </button>
+
           {/* Inspector Toggle */}
           <button
             type="button"
@@ -1001,6 +1086,47 @@ export default function App() {
             showToast(`同步失败：${String(err)}`);
           } finally {
             setSyncing(false);
+          }
+        }}
+      />
+
+      {/* Check for Updates Modal */}
+      <UpdateModal
+        open={updateModalOpen}
+        currentVersion={appVersion}
+        checking={checkingUpdate}
+        downloading={downloadingUpdate}
+        error={updateError}
+        result={updateResult}
+        progress={updateProgress}
+        onClose={() => setUpdateModalOpen(false)}
+        onCheckAgain={() => runUpdateCheck(false)}
+        onOpenReleasePage={(url) => {
+          if (isTauriEnv()) {
+            vaultApi.openInDefaultApp(url).catch(() => {});
+          } else {
+            window.open(url, "_blank", "noopener,noreferrer");
+          }
+        }}
+        onInstallUpdate={async () => {
+          if (!updateResult?.downloadUrl || !updateResult.assetName) return;
+          if (!isTauriEnv()) {
+            window.open(updateResult.downloadUrl, "_blank", "noopener,noreferrer");
+            return;
+          }
+          setDownloadingUpdate(true);
+          setUpdateProgress({ downloaded: 0, total: updateResult.assetSize ?? 0, percent: 0 });
+          setUpdateError(null);
+          try {
+            await vaultApi.downloadAndInstallUpdate(
+              updateResult.downloadUrl,
+              updateResult.assetName,
+            );
+            showToast("安装包已启动，正在更新…");
+          } catch (err) {
+            setUpdateError(String(err));
+          } finally {
+            setDownloadingUpdate(false);
           }
         }}
       />

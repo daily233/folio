@@ -1,6 +1,6 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import type { DriveConfig, LibrarySnapshot } from "../types/vault";
+import type { DriveConfig, LibrarySnapshot, UpdateCheckResult } from "../types/vault";
 
 export function isTauriEnv(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -376,5 +376,27 @@ export const vaultApi = {
 
   async syncDriveNow(): Promise<LibrarySnapshot> {
     return invoke<LibrarySnapshot>("sync_drive_now");
+  },
+
+  async getAppVersion(): Promise<string> {
+    if (!isTauriEnv()) return "0.1.0";
+    return invoke<string>("get_app_version");
+  },
+
+  async checkForUpdates(): Promise<UpdateCheckResult> {
+    if (!isTauriEnv()) {
+      return {
+        currentVersion: "0.1.0",
+        latestVersion: "0.1.0",
+        hasUpdate: false,
+        releaseNotes: "",
+        releaseUrl: "https://github.com/daily233/folio/releases",
+      };
+    }
+    return invoke<UpdateCheckResult>("check_for_updates");
+  },
+
+  async downloadAndInstallUpdate(downloadUrl: string, assetName: string): Promise<string> {
+    return invoke<string>("download_and_install_update", { downloadUrl, assetName });
   },
 };

@@ -71,3 +71,21 @@ export interface LibrarySnapshot {
   driveConfig: DriveConfig;
   syncLogs: SyncLogEntry[];
 }
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseNotes: string;
+  publishedAt?: string | null;
+  releaseUrl: string;
+  downloadUrl?: string | null;
+  assetName?: string | null;
+  assetSize?: number | null;
+}
+
+export interface UpdateProgress {
+  downloaded: number;
+  total: number;
+  percent: number;
+}

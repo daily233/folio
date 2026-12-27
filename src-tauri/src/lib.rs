@@ -4,6 +4,7 @@ mod drag;
 mod drive_sync;
 mod models;
 mod scanner;
+mod updater;
 mod watcher;
 
 use commands::AppState;
@@ -36,6 +37,9 @@ pub fn run() {
             commands::update_drive_config,
             commands::start_google_oauth,
             commands::sync_drive_now,
+            updater::get_app_version,
+            updater::check_for_updates,
+            updater::download_and_install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Folio");
