@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from "react";
 import { FORMAT_ACCENT, formatBytes, formatDuration } from "../lib/fileTypes";
 import { flattenFolders, getFolderPathParts } from "../lib/folderTree";
-import type { Asset, DriveConfig, FolderNode } from "../types/vault";
+import type { Asset, DocumentSummary, DriveConfig, FolderNode } from "../types/vault";
 import { AssetThumbnail } from "./AssetCard";
 
 interface InspectorDrawerProps {
   selectedAssets: Asset[];
+  summary?: DocumentSummary;
   folders: FolderNode[];
   driveConfig: DriveConfig;
   vaultRoot: string;
@@ -24,7 +25,7 @@ interface InspectorDrawerProps {
 }
 
 export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
-  selectedAssets,
+  selectedAssets, summary,
   folders,
   driveConfig,
   vaultRoot,
@@ -270,6 +271,13 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
               {single.format}
             </span>
           </div>
+          {summary?.path === single.absPath && (
+            <div className="space-y-1">
+              {summary.title && <div className="truncate" title={summary.title}>{summary.title}</div>}
+              {summary.author && <div className="truncate text-zinc-400">作者 · {summary.author}</div>}
+              <div className="text-zinc-300">{summary.stats}</div>
+            </div>
+          )}
           <div className="flex items-center justify-between">
             <span className="text-zinc-500">规格</span>
             <span className="font-mono text-zinc-200">{dimText}</span>

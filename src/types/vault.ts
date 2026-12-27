@@ -90,3 +90,21 @@ export interface UpdateProgress {
   total: number;
   percent: number;
 }
+
+export interface DocumentPreview {
+  kind: "pdf" | "docx" | "spreadsheet" | "pptx" | "text" | "unsupported";
+  title?: string | null;
+  author?: string | null;
+  pageCount?: number | null;
+  wordCount?: number | null;
+  charCount?: number | null;
+  lineCount?: number | null;
+  textContent: string;
+  truncated: boolean;
+  paragraphs: { level: number; text: string }[];
+  sheets: { name: string; totalRows: number; totalCols: number; rows: string[][]; truncated: boolean }[];
+  slides: { index: number; title: string; texts: string[] }[];
+  pdfBase64?: string | null;
+}
+
+export type DocumentSummary = { path: string; title?: string | null; author?: string | null; stats: string };

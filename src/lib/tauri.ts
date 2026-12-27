@@ -1,6 +1,6 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import type { DriveConfig, LibrarySnapshot, UpdateCheckResult } from "../types/vault";
+import type { DocumentPreview, DriveConfig, LibrarySnapshot, UpdateCheckResult } from "../types/vault";
 
 export function isTauriEnv(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -343,11 +343,12 @@ export const vaultApi = {
     return invoke<LibrarySnapshot>("delete_assets", { assetIds });
   },
 
-  async importFiles(paths: string[], targetFolderId?: string | null): Promise<LibrarySnapshot> {
-    return invoke<LibrarySnapshot>("import_files", {
-      paths,
-      targetFolderId: targetFolderId ?? null,
-    });
+  readDocumentPreview(path: string) {
+    return invoke<DocumentPreview>("read_document_preview", { path });
+  },
+
+  importFiles(paths: string[], targetFolderId: string | null) {
+    return invoke<{ snapshot: LibrarySnapshot; files: number; directories: number; pending: boolean }>("import_files", { paths, targetFolderId });
   },
 
   async startNativeDrag(paths: string[]): Promise<void> {

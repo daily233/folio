@@ -1,11 +1,13 @@
+import { DocumentViewer } from "./DocumentViewer";
 import React, { useEffect, useRef, useState } from "react";
 import { FORMAT_ACCENT, formatBytes, formatDuration } from "../lib/fileTypes";
-import { isTauriEnv, toAssetUrl, vaultApi } from "../lib/tauri";
-import type { Asset } from "../types/vault";
+import { toAssetUrl } from "../lib/tauri";
+import type { Asset, DocumentSummary } from "../types/vault";
 import { AssetThumbnail } from "./AssetCard";
 
 interface InCanvasViewerProps {
   asset: Asset;
+  onSummary: (info: DocumentSummary) => void;
   onBack: () => void;
   onPrev: () => void;
   onNext: () => void;
@@ -16,7 +18,7 @@ interface InCanvasViewerProps {
 }
 
 export const InCanvasViewer: React.FC<InCanvasViewerProps> = ({
-  asset,
+  asset, onSummary,
   onBack,
   onPrev,
   onNext,
@@ -29,25 +31,10 @@ export const InCanvasViewer: React.FC<InCanvasViewerProps> = ({
   const mediaUrl = toAssetUrl(asset.absPath);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [videoError, setVideoError] = useState(false);
-  const [textContent, setTextContent] = useState<string>("");
   const [modelAngle, setModelAngle] = useState(24);
 
   useEffect(() => {
     setVideoError(false);
-    setTextContent("");
-    if (
-      asset.fileType === "doc" &&
-      ["TXT", "MD", "JSON", "CSV", "YAML", "YML"].includes(asset.format)
-    ) {
-      if (isTauriEnv()) {
-        vaultApi
-          .readTextPreview(asset.absPath)
-          .then(setTextContent)
-          .catch(() => setTextContent(""));
-      } else {
-        setTextContent(asset.demoText ?? "");
-      }
-    }
   }, [asset]);
 
   useEffect(() => {
@@ -94,7 +81,8 @@ export const InCanvasViewer: React.FC<InCanvasViewerProps> = ({
             <span className="w-1.5 h-1.5 rounded-full" style={{ background: accent }} />
             {asset.format}
           </span>
-          <span className="font-medium truncate text-zinc-100">{asset.name}</span>
+          <span onMouseDown={e => onStartPointerDrag(e, [asset.id])}
+            className="font-medium truncate text-zinc-100 cursor-grab">{asset.name}</span>
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
@@ -262,50 +250,34 @@ export const InCanvasViewer: React.FC<InCanvasViewerProps> = ({
           </div>
         )}
 
-        {/* Text / Document / Project Stage */}
-        {(asset.fileType === "doc" || asset.fileType === "project") && (
-          <>
-            {["TXT", "MD", "JSON", "CSV", "YAML", "YML"].includes(asset.format) ? (
-              <div
-                onMouseDown={(e) => {
-                  if (e.button === 0) onStartPointerDrag(e, [asset.id]);
-                }}
-                className="w-full max-w-3xl flex-1 rounded-2xl border border-white/10 bg-[#1d1d22] p-5 overflow-y-auto font-mono text-xs text-zinc-200 leading-relaxed whitespace-pre-wrap cursor-grab"
-              >
-                {textContent || "空文件"}
+        {asset.fileType === "doc" && (
+          <DocumentViewer key={asset.absPath + asset.modifiedAt} asset={asset} onSummary={onSummary}
+            onOpen={() => onOpenDefault(asset)} />
+        )}
+        {asset.fileType === "project" && (
+          <div
+            onMouseDown={(e) => {
+              if (e.button === 0) onStartPointerDrag(e, [asset.id]);
+            }}
+            className="w-full max-w-md rounded-2xl border border-white/10 bg-[#1d1d22] p-6 flex flex-col items-center gap-4 text-center cursor-grab"
+          >
+            <div className="w-48 aspect-[4/3] rounded-xl overflow-hidden border border-white/10">
+              <AssetThumbnail asset={asset} />
+            </div>
+            <div className="space-y-1">
+              <div className="text-sm font-semibold text-zinc-100">{asset.name}</div>
+              <div className="text-xs font-mono text-zinc-400">
+                {asset.format} · {formatBytes(asset.sizeBytes)}
               </div>
-            ) : asset.format === "PDF" && mediaUrl ? (
-              <iframe
-                src={mediaUrl}
-                title={asset.name}
-                className="w-full h-full max-w-4xl rounded-xl border border-white/10 bg-white"
-              />
-            ) : (
-              <div
-                onMouseDown={(e) => {
-                  if (e.button === 0) onStartPointerDrag(e, [asset.id]);
-                }}
-                className="w-full max-w-md rounded-2xl border border-white/10 bg-[#1d1d22] p-6 flex flex-col items-center gap-4 text-center cursor-grab"
-              >
-                <div className="w-48 aspect-[4/3] rounded-xl overflow-hidden border border-white/10">
-                  <AssetThumbnail asset={asset} />
-                </div>
-                <div className="space-y-1">
-                  <div className="text-sm font-semibold text-zinc-100">{asset.name}</div>
-                  <div className="text-xs font-mono text-zinc-400">
-                    {asset.format} · {formatBytes(asset.sizeBytes)}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onOpenDefault(asset)}
-                  className="px-4 py-2 rounded-lg bg-white/8 hover:bg-white/14 border border-white/12 text-xs font-medium text-zinc-100"
-                >
-                  在默认应用打开
-                </button>
-              </div>
-            )}
-          </>
+            </div>
+            <button
+              type="button"
+              onClick={() => onOpenDefault(asset)}
+              className="px-4 py-2 rounded-lg bg-white/8 hover:bg-white/14 border border-white/12 text-xs font-medium text-zinc-100"
+            >
+              在默认应用打开
+            </button>
+          </div>
         )}
       </div>
     </div>

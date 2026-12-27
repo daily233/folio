@@ -1,3 +1,4 @@
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { VaultSettingsModal } from "./components/VaultSettingsModal";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
@@ -14,6 +15,7 @@ import { FILE_TYPES, FILTER_FORMATS, FORMAT_ACCENT, formatBytes } from "./lib/fi
 import { collectSubtreeIds, findFolderNode, getFolderPathParts } from "./lib/folderTree";
 import { isTauriEnv, vaultApi } from "./lib/tauri";
 import type {
+  DocumentSummary,
   DriveConfig,
   LayoutMode,
   LibrarySnapshot,
@@ -389,18 +391,65 @@ export default function App() {
     }
   };
 
-  const handleImportFiles = async () => {
-    const paths = await vaultApi.pickImportFiles();
-    if (paths.length === 0) return;
-    const targetFolderId = activeNav.startsWith("folder:") ? activeNav.slice(7) : null;
+  const [externalDrop, setExternalDrop] = useState<string | null>(null);
+  const [summary, setSummary] = useState<DocumentSummary>();
+  const currentFolder = activeNav.startsWith("folder:") ? activeNav.slice(7) : null;
+  const importPaths = useCallback(async (paths: string[], folder: string | null) => {
+    if (!paths.length) return;
     try {
-      const next = await vaultApi.importFiles(paths, targetFolderId);
+      const { snapshot: next, files, directories: dirs, pending } = await vaultApi.importFiles(paths, folder);
       setSnapshot(next);
-      showToast(`✓ 已导入 ${paths.length} 个文件`);
+      showToast(files || dirs
+        ? `已导入 ${files} 个文件${dirs ? ` · ${dirs} 个目录` : ""}${pending ? " · Drive 待同步" : ""}`
+        : "已跳过库内或不可导入的路径");
     } catch (err) {
       showToast(`导入失败：${String(err)}`);
     }
-  };
+  }, [showToast]);
+
+  const handleImportFiles = async () => importPaths(await vaultApi.pickImportFiles(), currentFolder);
+
+  useEffect(() => {
+    const hit = (x: number, y: number) => document.elementFromPoint(x, y)
+      ?.closest<HTMLElement>("[data-drop-folder-id]")?.dataset.dropFolderId ?? "";
+    const leave = () => setExternalDrop(null);
+    if (isTauriEnv()) {
+      let disposed = false;
+      const off = getCurrentWebview().onDragDropEvent(({ payload }) => {
+        if (disposed) return;
+        if (payload.type === "leave") return leave();
+        const ratio = window.devicePixelRatio || 1;
+        const folder = hit(payload.position.x / ratio, payload.position.y / ratio);
+        if (payload.type === "drop") {
+          leave();
+          void importPaths(payload.paths, folder || currentFolder);
+        } else {
+          setExternalDrop(folder);
+        }
+      });
+      off.catch(e => showToast(String(e)));
+      return () => { disposed = true; void off.then(stop => stop()).catch(() => {}); };
+    }
+    const over = (e: DragEvent) => {
+      if (!e.dataTransfer?.types.includes("Files")) return;
+      e.preventDefault();
+      setExternalDrop(hit(e.clientX, e.clientY));
+    };
+    const drop = (e: DragEvent) => {
+      e.preventDefault();
+      leave();
+      showToast("请在桌面端导入本地文件");
+    };
+    const exit = (e: DragEvent) => { if (!e.relatedTarget) leave(); };
+    window.addEventListener("dragover", over);
+    window.addEventListener("dragleave", exit);
+    window.addEventListener("drop", drop);
+    return () => {
+      window.removeEventListener("dragover", over);
+      window.removeEventListener("dragleave", exit);
+      window.removeEventListener("drop", drop);
+    };
+  }, [currentFolder, importPaths, showToast]);
 
   const [vaultOpen, setVaultOpen] = useState(false);
   const handleSwitchVault = async (dir: string, migrate: boolean) => {
@@ -779,7 +828,7 @@ export default function App() {
             assets={assets}
             activeNav={activeNav}
             draggingAssetIds={draggingIds}
-            hoverDropFolderId={hoverDropFolderId}
+            hoverDropFolderId={externalDrop ?? hoverDropFolderId}
             onSelectNav={(nav) => {
               setActiveNav(nav);
               setExpandedId(null);
@@ -794,9 +843,18 @@ export default function App() {
         )}
 
         {/* Center Canvas: Either In-Canvas Expanded Preview OR Asset Waterfall / Grid / List */}
+        <section className="relative flex flex-1 min-h-0 min-w-0">
+        {externalDrop !== null && (
+          <div className={`pointer-events-none absolute inset-0 z-20 ${externalDrop ? "" : "ring-1 ring-inset ring-sky-400/80"}`}>
+            <span className="absolute top-3 left-3 bg-[#20344a] border border-sky-400/40 rounded-lg text-xs text-sky-100 px-3 py-1.5 shadow-lg">
+              松手导入到{externalDrop ? "该文件夹" : currentFolder ? "当前目录" : "根目录"}
+            </span>
+          </div>
+        )}
         {expandedAsset ? (
           <InCanvasViewer
             asset={expandedAsset}
+            onSummary={setSummary}
             onBack={() => setExpandedId(null)}
             onPrev={() => {
               const idx = visibleAssets.findIndex((a) => a.id === expandedAsset.id);
@@ -858,7 +916,7 @@ export default function App() {
                         }
                         const already = selectedIds.length === 1 && selectedIds[0] === a.id;
                         setSelectedIds([a.id]);
-                        if (a.fileType === "video" || already) setExpandedId(a.id);
+                        if (a.fileType !== "image" || already) setExpandedId(a.id);
                       }}
                       onContextMenu={(e) => {
                         e.preventDefault();
@@ -961,8 +1019,10 @@ export default function App() {
           </main>
         )}
 
+        </section>
         {inspectorOpen && (
           <InspectorDrawer
+            summary={summary}
             selectedAssets={selectedAssets}
             folders={folders}
             driveConfig={driveConfig}

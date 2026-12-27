@@ -1,3 +1,4 @@
+mod documents;
 mod storage;
 mod commands;
 mod db;
@@ -38,6 +39,7 @@ pub fn run() {
             commands::save_video_cover,
             commands::save_captured_frame,
             commands::read_text_preview,
+            documents::read_document_preview,
             commands::update_drive_config,
             commands::start_google_oauth,
             commands::sync_drive_now,

@@ -557,82 +557,177 @@ pub async fn delete_assets(
     get_library(state.clone())
 }
 
+#[derive(Default)]
+struct Imported {
+    paths: std::collections::HashSet<String>,
+    files: usize,
+}
+
+fn import_tree(root: &Path, target: &Path, paths: Vec<String>) -> Result<Imported, String> {
+    use std::fs;
+    let root = dunce::canonicalize(root).map_err(|e| e.to_string())?;
+    let target = dunce::canonicalize(target).map_err(|e| e.to_string())?;
+    if !target.starts_with(&root) {
+        return Err("目标目录不在库内".into());
+    }
+    let mut imported = Imported::default();
+    for path in paths {
+        if Path::new(&path).is_symlink() {
+            continue;
+        }
+        let src = dunce::canonicalize(path).map_err(|e| e.to_string())?;
+        if src.starts_with(&root) || root.starts_with(&src) {
+            continue;
+        }
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        let dest = unique_dest_path(&target, &name.to_string_lossy());
+        let entries = walkdir::WalkDir::new(&src).into_iter().filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !name.starts_with('.') && name != "Thumbs.db" && !e.path_is_symlink()
+        });
+        for item in entries {
+            let entry = item.map_err(|e| e.to_string())?;
+            let source = entry.path();
+            let dst = if entry.depth() == 0 {
+                dest.clone()
+            } else {
+                dest.join(source.strip_prefix(&src).map_err(|e| e.to_string())?)
+            };
+            if entry.file_type().is_dir() {
+                fs::create_dir(&dst).map_err(|e| e.to_string())?;
+            } else if entry.file_type().is_file() {
+                let mut input = fs::File::open(source).map_err(|e| e.to_string())?;
+                // Publish only complete files. A failed copy drops its hidden temporary file.
+                let mut out =
+                    tempfile::NamedTempFile::new_in(&target).map_err(|e| e.to_string())?;
+                std::io::copy(&mut input, &mut out).map_err(|e| e.to_string())?;
+                out.persist_noclobber(&dst).map_err(|e| e.to_string())?;
+                imported.files += 1;
+            } else {
+                continue;
+            }
+            imported.paths.insert(normalize_rel_path(
+                dst.strip_prefix(&root).map_err(|e| e.to_string())?,
+            ));
+        }
+    }
+    Ok(imported)
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportResult {
+    snapshot: LibrarySnapshot,
+    files: usize,
+    directories: usize,
+    pending: bool,
+}
+
 #[tauri::command]
 pub async fn import_files(
     app: AppHandle,
     state: State<'_, AppState>,
     paths: Vec<String>,
     target_folder_id: Option<String>,
-) -> Result<LibrarySnapshot, String> {
+) -> Result<ImportResult, String> {
     let _operation = state.operations.lock().await;
-    let (copied_items, target_rel, mut drive_cfg) = {
+    let (copied, enabled) = {
         let guard = state.runtime.lock().map_err(|e| e.to_string())?;
         let rt = guard.as_ref().ok_or("库尚未初始化")?;
-
-        let target_rel = match target_folder_id.as_deref() {
-            Some(fid) if !fid.is_empty() => rt
-                .db
-                .get_folder_by_id(fid)?
-                .map(|f| f.relative_path)
-                .unwrap_or_default(),
-            _ => String::new(),
+        let target = match target_folder_id {
+            Some(id) => rt.root_path.join(
+                rt.db
+                    .get_folder_by_id(&id)?
+                    .ok_or("目标目录不存在")?
+                    .relative_path,
+            ),
+            None => rt.root_path.clone(),
         };
-        let target_dir = if target_rel.is_empty() {
-            rt.root_path.clone()
-        } else {
-            rt.root_path
-                .join(target_rel.replace('/', std::path::MAIN_SEPARATOR_STR))
-        };
-        std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
-
-        let mut copied = Vec::new();
-        for p in paths {
-            let src = PathBuf::from(&p);
-            if !src.is_file() {
-                continue;
-            }
-            let fname = src
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "file".into());
-            let dst = unique_dest_path(&target_dir, &fname);
-            std::fs::copy(&src, &dst).map_err(|e| format!("导入复制失败: {e}"))?;
-            copied.push((dst, fname));
+        let copied = import_tree(&rt.root_path, &target, paths)?;
+        if copied.paths.is_empty() {
+            return Ok(ImportResult {
+                snapshot: snapshot_from_runtime(rt)?,
+                files: 0,
+                directories: 0,
+                pending: false,
+            });
         }
-
         scan_vault(&rt.root_path, &rt.db)?;
-        rt.db
-            .append_sync_log("import", &format!("已导入 {} 个文件", copied.len()), "ok")?;
-        let cfg = rt.db.get_drive_config()?;
-        (copied, target_rel, cfg)
+        rt.db.append_sync_log(
+            "import",
+            &format!(
+                "导入 {} 个文件，{} 个目录",
+                copied.files,
+                copied.paths.len() - copied.files
+            ),
+            "ok",
+        )?;
+        (copied, rt.db.get_drive_config()?.enabled)
     };
-
-    if drive_cfg.enabled {
-        let client = DriveClient::new(&state);
-        for (dst_path, fname) in copied_items {
-            if let Ok(did) = client
-                .upload_file(&mut drive_cfg, &dst_path, &fname, &target_rel, None)
-                .await
-            {
-                if let Ok(guard) = state.runtime.lock() {
-                    if let Some(rt) = guard.as_ref() {
-                        if let Ok(assets) = rt.db.list_assets() {
-                            if let Some(found) = assets
-                                .into_iter()
-                                .find(|a| Path::new(&a.abs_path) == dst_path)
-                            {
-                                let _ =
-                                    rt.db.set_asset_drive_state(&found.id, Some(&did), "synced");
-                            }
-                        }
-                    }
-                }
-            }
+    let mut pending = false;
+    if enabled {
+        if let Err(error) = sync_items(&state, Some(&copied.paths)).await {
+            pending = true;
+            let guard = state.runtime.lock().map_err(|e| e.to_string())?;
+            guard
+                .as_ref()
+                .ok_or("库尚未初始化")?
+                .db
+                .append_sync_log("import", &error, "error")?;
         }
     }
-
     let _ = app.emit("folio://sync-updated", ());
-    get_library(state.clone())
+    Ok(ImportResult {
+        snapshot: get_library(state.clone())?,
+        files: copied.files,
+        directories: copied.paths.len() - copied.files,
+        pending,
+    })
+}
+
+#[test]
+fn recursive_import() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("vault");
+    let target = root.join("target");
+    let source = tmp.path().join("素材");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::create_dir_all(source.join("sub/empty")).unwrap();
+    std::fs::write(source.join("sub/a.txt"), "中文").unwrap();
+    let paths = |p: &Path| vec![p.to_str().unwrap().to_string()];
+    let result = import_tree(&root, &target, paths(&source)).unwrap();
+    assert_eq!(result.files, 1);
+    assert!(result.paths.contains("target/素材/sub/empty"));
+    let db = VaultDb::open(&root.join(".folio/folio.db")).unwrap();
+    scan_vault(&root, &db).unwrap();
+    assert_eq!(
+        db.list_assets().unwrap()[0].relative_path,
+        "target/素材/sub/a.txt"
+    );
+    for path in [
+        &root,
+        &target,
+        &target.join("素材/sub/a.txt"),
+        &tmp.path().to_owned(),
+    ] {
+        assert!(import_tree(&root, &target, paths(path))
+            .unwrap()
+            .paths
+            .is_empty());
+    }
+    import_tree(&root, &target, paths(&source)).unwrap();
+    assert!(target.join("素材 (1)/sub/a.txt").exists());
+    let mut mixed = paths(&target.join("素材/sub/a.txt"));
+    mixed.extend(paths(&source.join("sub/a.txt")));
+    mixed.extend(paths(&source.join("sub/a.txt")));
+    let imported = import_tree(&root, &target, mixed).unwrap();
+    assert_eq!(imported.files, 2);
+    assert_eq!(
+        std::fs::read_to_string(target.join("a (1).txt")).unwrap(),
+        "中文"
+    );
 }
 
 #[tauri::command]
@@ -881,6 +976,16 @@ pub async fn sync_drive_now(
     state: State<'_, AppState>,
 ) -> Result<LibrarySnapshot, String> {
     let _operation = state.operations.lock().await;
+    sync_items(&state, None).await?;
+    let _ = app.emit("folio://sync-updated", ());
+    get_library(state.clone())
+}
+
+async fn sync_items(
+    state: &AppState,
+    only: Option<&std::collections::HashSet<String>>,
+) -> Result<(), String> {
+    let included = |path: &str| only.is_none_or(|set| set.contains(path));
     let (folders, assets, mut cfg) = {
         let guard = state.runtime.lock().map_err(|e| e.to_string())?;
         let rt = guard.as_ref().ok_or("库尚未初始化")?;
@@ -891,11 +996,11 @@ pub async fn sync_drive_now(
         (rt.db.list_folder_tree()?, rt.db.list_assets()?, cfg)
     };
 
-    let client = DriveClient::new(&state);
+    let client = DriveClient::new(state);
     let mut flat_folders = Vec::new();
     flatten_folders(&folders, &mut flat_folders);
     for f in flat_folders {
-        if f.drive_folder_id.is_none() {
+        if included(&f.relative_path) && f.drive_folder_id.is_none() {
             let did = client
                 .ensure_nested_folder(&mut cfg, &f.relative_path)
                 .await?;
@@ -910,7 +1015,7 @@ pub async fn sync_drive_now(
 
     let mut uploaded = 0usize;
     for a in assets {
-        if a.drive_file_id.is_none() {
+        if included(&a.relative_path) && a.drive_file_id.is_none() {
             let folder_rel = Path::new(&a.relative_path)
                 .parent()
                 .map(normalize_rel_path)
@@ -933,14 +1038,13 @@ pub async fn sync_drive_now(
             let _ = rt.db.save_drive_config(&cfg);
             let _ = rt.db.append_sync_log(
                 "sync",
-                &format!("全量同步完成（新增上传 {} 项）", uploaded),
+                &format!("同步完成（新增上传 {} 项）", uploaded),
                 "ok",
             );
         }
     }
 
-    let _ = app.emit("folio://sync-updated", ());
-    get_library(state.clone())
+    Ok(())
 }
 
 fn flatten_folders(nodes: &[FolderNode], out: &mut Vec<FolderNode>) {

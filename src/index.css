@@ -62,3 +62,20 @@ body,
     linear-gradient(to bottom, rgba(34, 211, 238, 0.08) 1px, transparent 1px);
   background-size: 18px 18px;
 }
+
+.reader-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: #b9b9c3;
+}
+.reader button {
+  border-radius: 6px;
+  padding: 5px 8px;
+  background: #ffffff0d;
+  color: #eeeef2;
+}
+.reader button:disabled { opacity: .4; }
+.reader button:enabled:hover, .reader button[aria-pressed="true"] { background: #ffffff20; }
+.reader th { position: sticky; top: 0; background: #303038; }

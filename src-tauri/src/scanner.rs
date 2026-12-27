@@ -12,7 +12,7 @@ pub fn classify_extension(ext: &str) -> (&'static str, String) {
         | "RAW" | "DNG" | "CR2" | "CR3" | "NEF" | "ARW" | "ICO" | "HEIC" => "image",
         "MP4" | "MOV" | "MKV" | "WEBM" | "AVI" | "M4V" | "WMV" | "FLV" | "TS" => "video",
         "PDF" | "XLSX" | "XLS" | "CSV" | "PPTX" | "PPT" | "TXT" | "MD" | "DOCX" | "DOC"
-        | "RTF" | "JSON" | "YAML" | "YML" => "doc",
+        | "ODS" | "XML" | "LOG" | "INI" | "TOML" | "RTF" | "JSON" | "YAML" | "YML" => "doc",
         "BLEND" | "GLB" | "GLTF" | "FBX" | "OBJ" | "STL" | "USDZ" | "C4D" | "MAX" => "model3d",
         "PSD" | "PSB" | "AI" | "AEP" | "PRPROJ" | "FIG" | "SKETCH" | "XD" | "CDR" | "CLIP" => {
             "project"

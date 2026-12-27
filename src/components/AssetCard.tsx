@@ -148,7 +148,7 @@ export const AssetThumbnail: React.FC<AssetThumbnailProps> = ({ asset, compact =
     );
   }
 
-  if (asset.format === "XLSX" || asset.format === "XLS" || asset.format === "CSV") {
+  if (asset.format === "XLSX" || asset.format === "XLS" || asset.format === "ODS" || asset.format === "CSV") {
     return (
       <div className={`w-full h-full bg-[#1e1e23] ${pad} flex flex-col justify-between relative overflow-hidden`}>
         <div className="absolute top-0 inset-x-0 h-[2px]" style={{ background: accent }} />
