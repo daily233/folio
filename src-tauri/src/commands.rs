@@ -222,7 +222,7 @@ pub async fn create_folder(
 
     // Mirror subfolder to Google Drive if enabled
     if drive_cfg.enabled {
-        let client = DriveClient::new(&state);
+        let client = DriveClient::new(&state)?;
         match client.ensure_nested_folder(&mut drive_cfg, &rel_path).await {
             Ok(drive_folder_id) => {
                 if let Ok(guard) = state.runtime.lock() {
@@ -309,7 +309,7 @@ pub async fn delete_folder(
     };
 
     if drive_cfg.enabled && drive_cfg.sync_deletions {
-        let client = DriveClient::new(&state);
+        let client = DriveClient::new(&state)?;
         for did in drive_ids {
             let _ = client.delete_file(&mut drive_cfg, &did).await;
         }
@@ -405,7 +405,7 @@ pub async fn move_assets_to_folder(
     };
 
     if drive_cfg.enabled {
-        let client = DriveClient::new(&state);
+        let client = DriveClient::new(&state)?;
         for (aid, did, dst_path, fname) in moved_drive_items {
             let res = if !did.is_empty() {
                 client
@@ -488,7 +488,7 @@ pub async fn update_asset_meta(
 
     if drive_cfg.enabled {
         if let Some((did, new_name)) = renamed_drive {
-            let client = DriveClient::new(&state);
+            let client = DriveClient::new(&state)?;
             let _ = client.rename_file(&mut drive_cfg, &did, &new_name).await;
         }
     }
@@ -533,7 +533,7 @@ pub async fn delete_assets(
     };
 
     if drive_cfg.enabled && drive_cfg.sync_deletions && !removed_drive_ids.is_empty() {
-        let client = DriveClient::new(&state);
+        let client = DriveClient::new(&state)?;
         for did in removed_drive_ids {
             let _ = client.delete_file(&mut drive_cfg, &did).await;
         }
@@ -913,61 +913,86 @@ pub async fn start_google_oauth(
     root_folder_name: String,
 ) -> Result<LibrarySnapshot, String> {
     let _operation = state.operations.lock().await;
-    let mut cfg = state
-        .runtime
-        .lock()
-        .map_err(|e| e.to_string())?
-        .as_ref()
-        .ok_or("库尚未初始化")?
-        .db
-        .get_drive_config()?;
-    let previous = (cfg.account_email.clone(), cfg.root_folder_id.clone());
-    cfg.client_id = client_id.trim().into();
-    cfg.client_secret = client_secret.trim().into();
-    cfg.root_folder_name = root_folder_name.trim().into();
-    if cfg.root_folder_name.is_empty() {
-        cfg.root_folder_name = "FolioVault".into()
+    let result = async {
+        let mut cfg = state
+            .runtime
+            .lock()
+            .map_err(|e| e.to_string())?
+            .as_ref()
+            .ok_or("库尚未初始化")?
+            .db
+            .get_drive_config()?;
+        cfg.client_id = client_id.trim().into();
+        cfg.client_secret = client_secret.trim().into();
+        cfg.root_folder_name = root_folder_name.trim().into();
+        if cfg.root_folder_name.is_empty() {
+            cfg.root_folder_name = "FolioVault".into()
+        }
+        let auth = crate::drive_sync::Authorization::new(&cfg)?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("绑定本地登录回调失败: {e}"))?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+
+        let auth_url = auth.url(&redirect_uri);
+        app.opener()
+            .open_url(&auth_url, None::<&str>)
+            .map_err(|e| e.to_string())?;
+        complete_oauth(
+            &state,
+            DriveClient::new(&state)?,
+            cfg,
+            &auth,
+            listener,
+            redirect_uri,
+        )
+        .await
     }
-    let auth = crate::drive_sync::Authorization::new(&cfg)?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| format!("bind oauth loopback: {e}"))?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+    .await;
+    if let Err(error) = &result {
+        if let Ok(guard) = state.runtime.lock() {
+            if let Some(rt) = guard.as_ref() {
+                let _ = rt.db.append_sync_log("oauth", error, "error");
+            }
+        }
+    } else if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+    result
+}
 
-    let auth_url = auth.url(&redirect_uri);
-    app.opener()
-        .open_url(&auth_url, None::<&str>)
-        .map_err(|e| e.to_string())?;
-    let code = tokio::time::timeout(std::time::Duration::from_secs(120), auth.receive(listener))
-        .await
-        .map_err(|_| "Google 登录超时")??;
-    let client = DriveClient::new(&state);
-    client
-        .exchange_auth_code(&mut cfg, &code, &redirect_uri, &auth.verifier)
-        .await?;
-
-    {
+pub(crate) async fn complete_oauth(
+    state: &AppState,
+    client: DriveClient<'_>,
+    mut cfg: DriveConfig,
+    auth: &crate::drive_sync::Authorization,
+    listener: tokio::net::TcpListener,
+    redirect_uri: String,
+) -> Result<LibrarySnapshot, String> {
+    let previous = (cfg.account_email.clone(), cfg.root_folder_id.clone());
+    auth.receive(listener, |code| async move {
+        client
+            .exchange_auth_code(&mut cfg, &code, &redirect_uri, &auth.verifier)
+            .await
+            .map_err(|e| format!("Google 登录失败：{e}"))?;
+        let email = cfg.account_email.clone().ok_or("未获取到账号邮箱")?;
         let guard = state.runtime.lock().map_err(|e| e.to_string())?;
         let rt = guard.as_ref().ok_or("库尚未初始化")?;
-        if previous.1 != cfg.root_folder_id
-            || (previous.0.is_some() && previous.0 != cfg.account_email)
-        {
-            rt.db.reset_drive_mapping(&cfg)?
-        } else {
-            rt.db.save_drive_config(&cfg)?
-        }
-        rt.db.append_sync_log(
-            "oauth",
-            &format!(
-                "已连接 Google Drive ({})",
-                cfg.account_email.as_deref().unwrap_or("已授权")
-            ),
-            "ok",
-        )?;
-    }
-
-    get_library(state.clone())
+        let reset = previous.1 != cfg.root_folder_id
+            || (previous.0.is_some() && previous.0 != cfg.account_email);
+        let snapshot = rt
+            .db
+            .commit_drive_config(&cfg, reset, || {
+                rt.db
+                    .append_sync_log("oauth", &format!("已连接 Google Drive ({email})"), "ok")?;
+                snapshot_from_runtime(rt)
+            })
+            .map_err(|e| format!("保存登录状态失败：{e}"))?;
+        Ok((snapshot, email))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -996,7 +1021,7 @@ async fn sync_items(
         (rt.db.list_folder_tree()?, rt.db.list_assets()?, cfg)
     };
 
-    let client = DriveClient::new(state);
+    let client = DriveClient::new(state)?;
     let mut flat_folders = Vec::new();
     flatten_folders(&folders, &mut flat_folders);
     for f in flat_folders {

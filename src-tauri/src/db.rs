@@ -722,12 +722,24 @@ impl VaultDb {
         tx.commit().map_err(|e| e.to_string())
     }
     pub fn reset_drive_mapping(&self, cfg: &DriveConfig) -> Result<(), String> {
+        self.commit_drive_config(cfg, true, || Ok(()))
+    }
+    pub fn commit_drive_config<T>(
+        &self,
+        cfg: &DriveConfig,
+        reset: bool,
+        finish: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
         let tx = self
             .conn
             .unchecked_transaction()
             .map_err(|e| e.to_string())?;
-        tx.execute_batch("UPDATE folders SET drive_folder_id=NULL; UPDATE assets SET drive_file_id=NULL,sync_status='local';").map_err(|e|e.to_string())?;
+        if reset {
+            tx.execute_batch("UPDATE folders SET drive_folder_id=NULL; UPDATE assets SET drive_file_id=NULL,sync_status='local';").map_err(|e|e.to_string())?;
+        }
         self.save_drive_config(cfg)?;
-        tx.commit().map_err(|e| e.to_string())
+        let result = finish()?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(result)
     }
 }

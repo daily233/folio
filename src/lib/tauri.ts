@@ -270,6 +270,7 @@ export const vaultApi = {
     return invoke<LibrarySnapshot>("disconnect_google_drive");
   },
 
+  getLibrary: () => invoke<LibrarySnapshot>("get_library"),
   async initLibrary(rootPath?: string): Promise<LibrarySnapshot> {
     if (!isTauriEnv()) return structuredClone(DEMO_SNAPSHOT);
     return invoke<LibrarySnapshot>("init_library", { rootPath: rootPath ?? null });
@@ -406,15 +407,15 @@ export const vaultApi = {
   },
 
   async getAppVersion(): Promise<string> {
-    if (!isTauriEnv()) return "0.2.3";
+    if (!isTauriEnv()) return "0.2.4";
     return invoke<string>("get_app_version");
   },
 
   async checkForUpdates(): Promise<UpdateCheckResult> {
     if (!isTauriEnv()) {
       return {
-        currentVersion: "0.2.3",
-        latestVersion: "0.2.3",
+        currentVersion: "0.2.4",
+        latestVersion: "0.2.4",
         hasUpdate: false,
         releaseNotes: "",
         releaseUrl: "https://github.com/daily233/folio/releases",

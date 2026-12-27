@@ -2,6 +2,8 @@ import React, { useEffect, useState } from "react";
 import type { DriveConfig, SyncLogEntry } from "../types/vault";
 
 interface DriveSyncModalProps {
+  oauthError: string;
+  clearOAuthError: () => void;
   open: boolean;
   config: DriveConfig;
   logs: SyncLogEntry[];
@@ -15,6 +17,7 @@ interface DriveSyncModalProps {
 }
 
 export const DriveSyncModal: React.FC<DriveSyncModalProps> = ({
+  oauthError, clearOAuthError,
   open,
   config,
   logs,
@@ -33,6 +36,7 @@ export const DriveSyncModal: React.FC<DriveSyncModalProps> = ({
   const [missing, setMissing] = useState(false);
   const connected = Boolean(config.connected || config.accountEmail);
   const login = () => {
+    clearOAuthError();
     if (!clientId.trim() && !config.hasBuiltInOAuth) {
       setAdvanced(true);
       setMissing(true);
@@ -64,6 +68,7 @@ export const DriveSyncModal: React.FC<DriveSyncModalProps> = ({
           </div>
         </div>
 
+        {oauthError && <p role="alert" className="rounded-lg border border-rose-400/20 bg-rose-400/5 p-2 text-xs break-words text-rose-300">{oauthError}</p>}
         <fieldset disabled={syncing} className="min-w-0 space-y-3">
           <div className="p-3 rounded-xl bg-[#16161a] border border-white/8 space-y-3">
             {connected ? <>
@@ -155,7 +160,10 @@ export const DriveSyncModal: React.FC<DriveSyncModalProps> = ({
           />
           <button className="text-sky-400" onClick={() => {
             if (connected) login();
-            else onUpdateConfig({ ...config, clientId: clientId.trim(), clientSecret: clientSecret.trim() });
+            else {
+              clearOAuthError();
+              onUpdateConfig({ ...config, clientId: clientId.trim(), clientSecret: clientSecret.trim() });
+            }
           }}>{connected ? "重新授权并保存" : "保存凭据"}</button>
           </>}
         </div>

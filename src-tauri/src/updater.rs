@@ -1,5 +1,6 @@
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tokio::io::AsyncWriteExt;
 
@@ -102,6 +103,8 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
     let api_url = format!("https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/latest");
 
     let client = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
         .user_agent(format!("Folio/{current}"))
         .build()
         .map_err(|e| format!("init http client: {e}"))?;
@@ -182,6 +185,8 @@ pub async fn download_and_install_update(
     let dest_path = updates_dir.join(&file_name);
 
     let client = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
         .user_agent(format!("Folio/{}", current_app_version()))
         .build()
         .map_err(|e| e.to_string())?;
