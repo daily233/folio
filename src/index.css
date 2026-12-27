@@ -104,7 +104,7 @@ body,
 
 .studio { font-size: 12px; color: #e4e4e7; }
 .studio .tools { display:flex; align-items:center; flex-wrap:wrap; gap:2px; padding:4px; border-bottom:1px solid #ffffff12; }
-.studio button { padding:5px 7px; border-radius:5px; cursor:pointer; }
-.studio button:hover { background-color:#ffffff14; }
-.studio button[aria-pressed=true] { background-color:#254169; color:#dbeafe; }
+.studio button:where(:not([data-board-tool])) { padding:5px 7px; border-radius:5px; cursor:pointer; }
+.studio button:where(:not([data-board-tool])):hover { background-color:#ffffff14; }
+.studio button:where(:not([data-board-tool]))[aria-pressed=true] { background-color:#254169; color:#dbeafe; }
 .studio select { background:#27272a; }

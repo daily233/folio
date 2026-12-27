@@ -78,7 +78,7 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
 
   // App Updates
-  const [appVersion, setAppVersion] = useState("0.2.7");
+  const [appVersion, setAppVersion] = useState("0.2.8");
 
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [downloadingUpdate, setDownloadingUpdate] = useState(false);
@@ -609,13 +609,12 @@ export default function App() {
 
   const studio = useStudio(snapshot?.rootPath, assets, selectedAssets, setContextMenu, () => {
     setExpandedId(null);
-    setSelectedIds([]);
   }, showToast);
 
   // ---------- Keyboard Shortcuts ----------
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (studio.busy) return;
+      if (studio.busy || contextMenu) return;
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
         if (!settingsTab) {
@@ -656,7 +655,7 @@ export default function App() {
         const prev = visibleAssets[(idx - 1 + visibleAssets.length) % visibleAssets.length];
         setExpandedId(prev.id);
         setSelectedIds([prev.id]);
-      } else if (e.code === "Space" && selectedIds.length === 1) {
+      } else if (e.code === "Space" && expandedAsset?.fileType !== "video" && selectedIds.length === 1) {
         e.preventDefault();
         setExpandedId((cur) => (cur ? null : selectedIds[0]));
       } else if ((e.key === "Delete" || e.key === "Backspace") && !expandedId && selectedIds.length > 0) {
@@ -669,7 +668,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [studio.busy, expandedId, selectedIds, selectedAssets, visibleAssets, settingsTab, settingsLocked, copyImage]);
+  }, [studio.busy, contextMenu, expandedAsset, expandedId, selectedIds, selectedAssets, visibleAssets, settingsTab, settingsLocked, copyImage]);
 
   // Breadcrumb parts
   const breadcrumbParts = useMemo(() => {
@@ -701,11 +700,12 @@ export default function App() {
         </div>
         <div data-tauri-drag-region className="flex-1 min-w-0 flex items-center justify-between gap-2 px-3">
           <div data-tauri-drag-region className="flex min-w-0 items-center gap-1.5 text-xs">
-            <span data-tauri-drag-region className="truncate font-medium" title={breadcrumbParts.join(" / ")}>{breadcrumbParts.join(" / ")}</span>
-            <span data-tauri-drag-region className="font-mono text-zinc-500 shrink-0">({visibleAssets.length})</span>
+            <span data-tauri-drag-region className="truncate font-medium" title={studio.board?.name ?? breadcrumbParts.join(" / ")}>{studio.board?.name ?? breadcrumbParts.join(" / ")}</span>
+            {!studio.board && <span data-tauri-drag-region className="font-mono text-zinc-500 shrink-0">({visibleAssets.length})</span>}
           </div>
 
           <div data-tauri-drag-region className="flex items-center gap-1.5 shrink-0">
+            {!studio.board && <>
             {/* Layout mode: Waterfall / Grid / List */}
             <div className="h-7 inline-flex items-center p-0.5 rounded-md bg-[#16161a] border border-white/10">
               {(["waterfall", "grid", "list"] as LayoutMode[]).map((m) => (
@@ -781,6 +781,7 @@ export default function App() {
               />
             </div>
 
+            </>}
             <button title={syncing ? "设置 · Google Drive 同步中" : "设置"}
               onClick={() => setSettingsTab(updateResult?.hasUpdate ? "updates" : "drive")}
               className={iconButton + " bg-[#16161a] border-white/10 text-zinc-400 hover:text-zinc-100"}>
@@ -810,7 +811,7 @@ export default function App() {
       </header>
 
       {/* Collapsible Filter Strip */}
-      {filterOpen && (
+      {!studio.board && filterOpen && (
         <div className="px-3.5 py-2 border-b border-white/8 bg-[#19191e] flex flex-wrap items-center gap-x-4 gap-y-2 text-xs shrink-0">
           <div className="flex items-center gap-1.5 flex-wrap">
             <span className="text-zinc-500">格式</span>
@@ -909,12 +910,12 @@ export default function App() {
             return (
               <button key={side} type="button" title={label} aria-label={label}
                 disabled={dragging} onClick={() => toggle((value) => !value)}
-                className={`group absolute top-1/2 -translate-y-1/2 z-30 flex items-center h-20 w-5 opacity-0 transition-opacity duration-150
+                className={`group absolute top-1/2 -translate-y-1/2 z-30 flex items-center h-28 w-7 opacity-0 transition-opacity duration-150
                   ${left ? "left-0 justify-start" : "right-0 justify-end"}
                   ${dragging ? "pointer-events-none invisible" : "hover:opacity-100 focus-visible:opacity-100"}`}>
-                <span className={`grid h-11 w-3.5 place-items-center border-y border-white/8 bg-[#1d1d22] text-zinc-500 transition-colors group-hover:border-white/15 group-hover:bg-[#24242b] group-hover:text-zinc-200
+                <span className={`grid h-16 w-2.5 place-items-center border-y border-white/8 bg-[#1d1d22] text-zinc-500 transition-colors group-hover:border-white/15 group-hover:bg-[#24242b] group-hover:text-zinc-200
                   ${left ? "-ml-px rounded-r-md border-r" : "-mr-px rounded-l-md border-l"}`}>
-                  <svg aria-hidden="true" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">
+                  <svg aria-hidden="true" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">
                     <path d={left === open ? "M10 3 5 8l5 5" : "M6 3l5 5-5 5"} />
                   </svg>
                 </span>
@@ -932,6 +933,7 @@ export default function App() {
         {studio.center ?? (expandedAsset ? (
           <InCanvasViewer
             key={expandedAsset.id}
+            menuOpen={!!contextMenu}
             asset={expandedAsset}
             onSummary={setSummary}
             onBack={() => setExpandedId(null)}
@@ -1105,18 +1107,30 @@ export default function App() {
         </section>
         {inspectorOpen && (
           <InspectorDrawer
+            boardMode={!!studio.board}
             onTagSearch={tag => {
               const query = /\s/.test(tag) ? '#"' + tag + '"' : '#' + tag;
               setSearch(prev => prev === query ? "" : query);
               setExpandedId(null);
             }}
             summary={summary}
-            selectedAssets={selectedAssets}
+            selectedAssets={studio.board ? studio.boardAssets : selectedAssets}
             folders={folders}
             driveConfig={driveConfig}
             vaultRoot={snapshot?.rootPath ?? ""}
             renameTrigger={renameTrigger}
-            onExpandAsset={(a) => setExpandedId(a.id)}
+            onExpandAsset={(a) => {
+              if (studio.board) {
+                studio.exit();
+                setActiveNav("all");
+                setSearch("");
+                setFilterTag("");
+                setFilterFormat("");
+                setFilterRating(0);
+                setSelectedIds([a.id]);
+              }
+              setExpandedId(a.id);
+            }}
             onUpdateMeta={handleUpdateMeta}
             onMoveAssets={handleMoveAssets}
             onDeleteAssets={handleDeleteAssets}

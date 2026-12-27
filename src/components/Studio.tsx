@@ -22,6 +22,7 @@ export function useStudio(
     [first, choose] = useState<Asset>();
   const [batch, send] = useState<Asset[]>(),
     [dialog, ask] = useState<{ name: string; id?: string; remove?: boolean }>();
+  const [boardIds, selectAssets] = useState<string[]>([]);
   const [fitOnOpen, fit] = useState(false);
   const [pin, pinned] = useState(false);
   function exit() {
@@ -69,6 +70,7 @@ export function useStudio(
     exit();
     clear();
     fit(!!batch);
+    selectAssets([]);
     open(id);
   }
   async function add(id: string) {
@@ -198,6 +200,7 @@ export function useStudio(
   const center = active ? (
     <InfiniteBoard
       key={active}
+      onSelection={selectAssets}
       fitOnOpen={fitOnOpen}
       id={active}
       assets={assets}
@@ -216,6 +219,8 @@ export function useStudio(
     <CompareViewer pair={pair} assets={assets} change={compare} exit={exit} />
   ) : null;
   return {
+    board: boards.find(b => b.id === active),
+    boardAssets: active ? assets.filter(a => boardIds.includes(a.id)) : [],
     sidebar,
     overlay,
     center,

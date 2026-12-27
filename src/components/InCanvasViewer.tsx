@@ -1,3 +1,4 @@
+import { VideoControls } from "./VideoControls";
 import {useVideoScrub} from "../lib/useVideoScrub";
 import { DocumentViewer } from "./DocumentViewer";
 import React, { useEffect, useRef, useState } from "react";
@@ -7,6 +8,7 @@ import type { Asset, DocumentSummary } from "../types/vault";
 import { AssetThumbnail } from "./AssetCard";
 
 interface InCanvasViewerProps {
+  menuOpen: boolean;
   asset: Asset;
   onSummary: (info: DocumentSummary) => void;
   onBack: () => void;
@@ -26,6 +28,7 @@ export const InCanvasViewer: React.FC<InCanvasViewerProps> = ({
   onOpenDefault,
   onStartPointerDrag,
   onContextMenu,
+  menuOpen,
   onRegisterVideoCapture,
 }) => {
   const accent = FORMAT_ACCENT[asset.format] ?? "#60a5fa";
@@ -35,12 +38,20 @@ export const InCanvasViewer: React.FC<InCanvasViewerProps> = ({
   const mediaUrl = video ? source : toAssetUrl(asset.absPath);
   const stage = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
-  const scrub = useVideoScrub(() => videoRef.current ? [videoRef.current] : [], () => {
+  const container = useRef<HTMLDivElement>(null);
+  const [full, setFull] = useState(false);
+  useEffect(() => {
+    const change = () => setFull(!!document.fullscreenElement && document.fullscreenElement === container.current);
+    document.addEventListener("fullscreenchange", change);
+    return () => document.removeEventListener("fullscreenchange", change);
+  }, []);
+  function toggle() {
     const v = videoRef.current;
-    if (v) v.paused ? void v.play() : v.pause();
-  });
+    if (v) v.paused ? void v.play().catch(() => {}) : v.pause();
+  }
+  const scrub = useVideoScrub(() => videoRef.current ? [videoRef.current] : [], toggle);
   const imageRef = useRef<HTMLImageElement>(null);
-  const [paused, setPaused] = useState(true);
+
   const [ready, setReady] = useState(false);
   const [{ scale, x, y }, setView] = useState({ scale: 1, x: 0, y: 0 });
   const drag = useRef<{ x: number; y: number } | null>(null);
@@ -61,7 +72,7 @@ export const InCanvasViewer: React.FC<InCanvasViewerProps> = ({
     if (width && height) zoom(Math.max(width / media.clientWidth, height / media.clientHeight));
   };
   const fullscreen = async () => {
-    const player = videoRef.current;
+    const player = container.current;
     if (!player) return;
     if (document.fullscreenElement) await document.exitFullscreen();
     else await player.requestFullscreen();
@@ -84,15 +95,17 @@ export const InCanvasViewer: React.FC<InCanvasViewerProps> = ({
     if (!video) return;
     const keydown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
-      if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.key.toLowerCase() !== "f"
-          || target.isContentEditable || target.closest?.("input,textarea,select")
+      if (menuOpen || e.ctrlKey || e.metaKey || e.altKey || (e.key.toLowerCase() !== "f" && e.code !== "Space")
+          || target.isContentEditable || target.closest?.("input:not([type=range]),textarea,select")
           || stage.current?.closest("[inert]")) return;
       e.preventDefault();
+      if (e.repeat) return;
+      if (e.code === "Space") return toggle();
       void fullscreen().catch(() => onOpenDefault(asset));
     };
     window.addEventListener("keydown", keydown);
     return () => window.removeEventListener("keydown", keydown);
-  }, [video, asset, onOpenDefault]);
+  }, [video, asset, onOpenDefault, menuOpen]);
 
   useEffect(() => {
     const node = stage.current;
@@ -163,12 +176,6 @@ export const InCanvasViewer: React.FC<InCanvasViewerProps> = ({
               <span className="w-9 text-center">{Math.round(scale * 100)}%</span>
               <button aria-label="放大" onClick={() => zoom(1.25, true)}>+</button>
               <button onClick={original} title="原尺寸">1:1</button>
-              {video && scale > 1 && (
-                <button onClick={() => paused ? void videoRef.current?.play() : videoRef.current?.pause()}>
-                  {paused ? "播放" : "暂停"}
-                </button>
-              )}
-              {video && <button title="全屏 (F)" onClick={() => void fullscreen().catch(() => onOpenDefault(asset))}>全屏</button>}
             </div>
           )}
           <button
@@ -215,23 +222,23 @@ export const InCanvasViewer: React.FC<InCanvasViewerProps> = ({
         {asset.fileType === "video" && (
           <>
             {mediaUrl !== null && !videoError ? (
-              <div className="relative w-full h-full flex items-center justify-center">
+              <div ref={container} className="relative w-full h-full flex items-center justify-center fullscreen:bg-black">
                 {!ready && <span className="absolute text-xs text-zinc-400">正在加载视频…</span>}
                 {mediaUrl && <video
                   ref={videoRef}
                   crossOrigin="anonymous"
                   src={mediaUrl}
-                  controls
                   autoPlay
                   playsInline
-                  onPlay={() => setPaused(false)}
-                  onPause={() => setPaused(true)}
                   onLoadedMetadata={() => setReady(true)}
                   onError={() => setVideoError(true)}
-                  style={mediaStyle}
+                  style={full ? undefined : mediaStyle}
                   className={`w-full h-full object-contain [&:fullscreen]:transform-none! ${ready ? "" : "opacity-0"}`}
                 />}
-                {ready && scale === 1 && <div className="absolute inset-0 bottom-14 touch-none" style={{cursor: scrub.hud ? "ew-resize" : "pointer"}} {...scrub.handlers}>{scrub.hud}</div>}
+                {ready && (scale === 1 || full) && <div className="absolute inset-0 touch-none" style={{cursor: scrub.hud ? "ew-resize" : "pointer"}} {...scrub.handlers}><div className="absolute inset-0 bottom-20 pointer-events-none">{scrub.hud}</div></div>}
+                {ready && videoRef.current && <VideoControls video={videoRef.current} full={full}
+                  toggle={toggle} scrubbing={!!scrub.hud}
+                  fullscreen={() => void fullscreen().catch(() => onOpenDefault(asset))} />}
               </div>
             ) : (
               /* Clean Unsupported-Codec / Demo Fallback (matching Eagle's style in user's screenshot) */

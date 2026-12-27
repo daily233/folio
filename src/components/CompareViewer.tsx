@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useEffect, useRef, useState } from "react";
 import type { Asset } from "../types/vault";
 import { toAssetUrl, videoSource, vaultApi } from "../lib/tauri";
 import { clamp } from "../lib/studio";
@@ -7,6 +7,7 @@ import { matchesPinyinFields } from "../lib/pinyinSearch";
 import { AssetThumbnail } from "./AssetCard";
 
 export function Picker({
+  anchor,
   assets,
   pick,
   close,
@@ -15,10 +16,32 @@ export function Picker({
   assets: Asset[];
   pick: (a: Asset) => void;
   close: () => void;
+  anchor?: { x: number; y: number };
   kind?: string;
 }) {
   const [query, set] = useState(""),
     [type, filter] = useState(kind ?? "");
+  const panel = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = panel.current;
+    if (!node || !anchor) return;
+    function place() {
+      if (!node || !anchor) return;
+      const { width, height } = node.getBoundingClientRect();
+      node.style.left =
+        Math.max(12, Math.min(anchor.x, innerWidth - width - 12)) + "px";
+      node.style.top =
+        Math.max(12, Math.min(anchor.y, innerHeight - height - 12)) + "px";
+    }
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(node);
+    window.addEventListener("resize", place);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", place);
+    };
+  }, [anchor]);
   const ghost = useRef<HTMLDivElement>(null);
   const origin = useRef<{ x: number; y: number } | undefined>(undefined);
   const [limit, more] = useState(48);
@@ -45,7 +68,14 @@ export function Picker({
         ),
   );
   return (
-    <div className="studio absolute top-12 left-1/2 -translate-x-1/2 z-40 w-96 max-w-full max-h-[75%] flex flex-col bg-zinc-900 border border-white/15 rounded-lg shadow-xl p-2">
+    <div
+      ref={panel}
+      className={`studio z-40 w-96 flex flex-col bg-zinc-900 border border-white/15 rounded-lg shadow-xl p-2 ${
+        anchor
+          ? "fixed max-w-[calc(100vw-24px)] max-h-[min(26rem,calc(100vh-24px))]"
+          : "absolute top-12 left-1/2 -translate-x-1/2 max-w-full max-h-[75%]"
+      }`}
+    >
       <div className="flex gap-1">
         <input
           autoFocus
@@ -97,7 +127,9 @@ export function Picker({
                   image?.cloneNode() ?? document.createTextNode(a.name),
                 );
               }
-              const parent = preview.parentElement!.getBoundingClientRect();
+              const parent = anchor
+                ? { left: 0, top: 0 }
+                : preview.parentElement!.getBoundingClientRect();
               Object.assign(preview.style, {
                 display: "block",
                 left: e.clientX - parent.left + 10 + "px",

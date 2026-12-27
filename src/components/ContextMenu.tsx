@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import { matchesPinyinFields, matchesPinyinText } from "../lib/pinyinSearch";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { flattenFolders } from "../lib/folderTree";
@@ -74,12 +75,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
-    const onClick = () => onClose();
     window.addEventListener("keydown", onKey);
-    window.addEventListener("mousedown", onClick);
     return () => {
       window.removeEventListener("keydown", onKey);
-      window.removeEventListener("mousedown", onClick);
     };
   }, [menu, onClose]);
 
@@ -222,7 +220,17 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   const clampedX = Math.min(menu.x, window.innerWidth - 268);
   const clampedY = Math.min(menu.y, window.innerHeight - (menu.actions ? 72 + menu.actions.length * 32 : 440));
 
-  return (
+  function dismiss(e: React.MouseEvent) {
+    e.preventDefault();
+    e.stopPropagation();
+    onClose();
+  }
+  return createPortal(
+    <>
+    <div className="fixed inset-0 z-40" onPointerDown={e => {
+      e.preventDefault();
+      e.stopPropagation();
+    }} onClick={dismiss} onContextMenu={dismiss} onAuxClick={dismiss} />
     <div
       style={{ left: Math.max(8, clampedX), top: Math.max(8, clampedY) }}
       onMouseDown={(e) => e.stopPropagation()}
@@ -325,5 +333,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         </div>
       )}
     </div>
+  </>,
+    document.fullscreenElement ?? document.body
   );
 };

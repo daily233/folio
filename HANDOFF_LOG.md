@@ -1,4 +1,18 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
+## [2026-12-27] v0.2.8 — 视频播控、画布检索与信息抽屉
+- **交付** 基于 [origin/main 1dbe246](https://github.com/daily233/folio/commit/1dbe246899bd63a3900d9892cc2ec4a4bc87565a)，[codex/v0.2.8-release 提交记录](https://github.com/daily233/folio/commits/codex/v0.2.8-release)。合并、Tag 和 Release 由外层处理。
+- **更新说明（待发布）**
+  - 视频按空格播放或暂停，Esc 返回。单击或右击菜单外部只关闭菜单。底部播控条自动淡出，支持缓冲显示、时间预览、拖动跳转、音量、倍速、循环和 F 全屏。全屏仍可划动审片。
+  - 画布内 Ctrl+F 或双击空白处就近检索，顶栏按钮下方也能打开，引用按打开位置落位。顶栏改用图标，隐藏资产库视图、筛选和搜索，选中元素时保持稳定，裁切时显示确认和取消。
+  - 画布选中图片或视频即可编辑右栏资料，多选可逐项切换，便签和空选不显示资产。退出画布恢复资产库选择。侧栏拉手改为 10×64px，热区扩大到 28×112px，拖动时停用。
+- **实现与关键文件** `src/components/InCanvasViewer.tsx`、`src/components/VideoControls.tsx` 复用 seekQueue，以播放器容器全屏。`src/components/ContextMenu.tsx` 将菜单和遮罩挂到全屏元素或 body。`src/components/CompareViewer.tsx` 按检索框实际尺寸钳制坐标。`src/components/InfiniteBoard.tsx`、`src/components/Studio.tsx`、`src/components/InspectorDrawer.tsx`、`src/App.tsx`、`src/index.css` 处理工具栏、独立选区和抽屉。App 与 `src/lib/tauri.ts`、`package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 同步为 0.2.8。
+- **校验与打包** Linux Cloud 加载 env.sh 后依次通过 npm run typecheck、npm run test:pinyin（23 项）、npm run build、cargo check --manifest-path src-tauri/Cargo.toml、cargo test --manifest-path src-tauri/Cargo.toml（36 项），零错误、零警告。临时 Chromium 组件测试模拟 Tauri 与 Range 服务，验证空格、菜单防穿透、全屏跳转与拖动、循环、显隐、检索锚点、落位及选中回调。未验证 Windows CI，未构建 NSIS。
+- **限制与下一步**
+  1. Windows WebView2 实测高码率视频连续拖动、全屏右键截帧、解码兜底和高 DPI 拉手。
+  2. 实库复核画布多选逐项编辑、重命名与 Drive 同步，以及退出画布后资产库选区恢复。
+
+---
+
 ## [2026-12-27] v0.2.7 — 视频划动定格、双屏对比与无限画布
 - **正式发布（已完成）**：Tag `v0.2.7` · https://github.com/daily233/folio/releases/tag/v0.2.7 · Windows CI（Run `52121249504`，前端 23 项 + Rust 36 项测试全部通过）与 `Build Windows Release`（Run `52121609567`）均已通过，已发布 `Folio_0.2.7_x64-setup.exe`（7.5 MB）并同步更新中文 Release Notes。
 - **交付** 基于 [origin/main 6345808](https://github.com/daily233/folio/commit/63458087a665a8a07883866246b45d94bf80ca67)，[codex/v0.2.7-release 提交记录](https://github.com/daily233/folio/commits/codex/v0.2.7-release)。合并、Tag、Release 和正式更新说明留给外层。
