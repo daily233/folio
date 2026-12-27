@@ -10,6 +10,12 @@ Local-first visual & media asset manager built with **Tauri v2 (Rust + React / T
 - **Searchable right-click context menu**: Instant search inside the context menu for video frame capture (`设置当前画面为视频封面`, `拷贝当前画面`, `保存当前画面`), open in default app, reveal in explorer, move to folder, pin, rename, copy file/path, and synced deletion.
 - **1:1 Local Disk ↔ Google Drive real-time sync**: Creating subfolders, moving, renaming, or deleting files mirrors directly on your local filesystem and Google Drive (with Trash or permanent deletion policy).
 - **Lightweight File-Type UI**: Unified visual cards & 1.65px outline icons for images, videos, PDF, Excel, PPT, TXT/MD, Blender/3D, audio, and design projects.
+- **Built-in Check for Updates**: Checks GitHub Releases automatically/manually and downloads + launches the Windows NSIS installer with live progress.
+
+## Collaboration & Release Rules
+
+- Read **[AGENTS.md](./AGENTS.md)** for UI/UX design invariants, SemVer bump rules, build/test commands, and Windows NSIS release instructions.
+- Read **[HANDOFF_LOG.md](./HANDOFF_LOG.md)** for newest-first release notes, modified files, known limitations, and the next roadmap items across sessions and AI models.
 
 ## Development
 

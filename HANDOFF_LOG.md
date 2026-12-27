@@ -1,0 +1,47 @@
+# HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
+
+> **规则**：最新记录始终追加在最顶部（倒序）。任何模型在开始开发前先读顶部记录；每次代码修改或发版后，必须按下方模板补充新条目并推送到 `main`，以确保后续窗口和其他模型能准确读取本次更新内容、打包状态与修改方向。
+
+### 条目模板
+```markdown
+## [YYYY-MM-DD] vX.Y.Z — 一句话标题
+- **Commit / Release**：`commit-hash` / Release 链接（如已发版）
+- **本次更新说明（同步至 Release Notes）**：
+  - 新增 / 优化 / 修复要点
+- **修改文件**：列出关键文件路径
+- **验证与打包状态**：typecheck / build / cargo check & test / Windows NSIS 安装包
+- **已知限制 / 注意事项**：不可破坏的约定或待补齐点
+- **下一步修改方向（供后续会话接续）**：按优先级列出 2–4 项
+```
+
+---
+
+## [2026-12-27] v0.1.0 — 初始版本落地 + 检查更新 + Windows x64 安装包发布
+- **Commit / Release**：`d44bddc` → `db3e3fe` · Tag `v0.1.0` · https://github.com/daily233/folio/releases/tag/v0.1.0
+- **本次更新说明（已同步至 Release Notes）**：
+  - **新增**：Eagle 风格三栏桌面工作台（Tauri v2 + Rust + React 19 + TS + Tailwind v4），支持瀑布流 / 网格 / 轻量列表视图与可折叠筛选条。
+  - **新增**：左侧「文件类型」分类 + 1.65px 彩色线性图标多级文件夹树；新建/移动/删除分类与文件均与本地磁盘目录及 Google Drive 1:1 镜像同步。
+  - **新增**：零按钮界面直拖——窗内拖至左侧文件夹完成物理归类，拖至窗口边缘自动交接 Rust 原生 `drag`（Windows OLE）向外部软件交付无损原文件。
+  - **新增**：单击视频/文档/3D/音频直接在**中间画布原地展开**，左侧分类栏与右侧信息/备注抽屉全程常驻；不兼容编码提供 `在默认应用打开` 兜底。
+  - **新增**：可搜索右键菜单（顶部实时搜索过滤），支持视频帧设封面/拷贝/保存、打开/定位、添加至文件夹、置顶、设文件夹封面、重命名、复制原文件/路径与云端同步删除。
+  - **新增**：非图/视频文件的轻量架构线框卡片 UI（PDF / XLSX / PPTX / TXT / BLEND / WAV / PSD）。
+  - **新增**：内置「检查更新」功能（`src-tauri/src/updater.rs` + `src/components/UpdateModal.tsx`），启动静默检测 + 手动检查 GitHub Releases 最新版本，支持流式下载 `.exe` 安装包（带进度条）并自动拉起 NSIS 覆盖安装。
+- **核心文件**：
+  - Rust 后端：`src-tauri/src/{lib.rs,models.rs,db.rs,scanner.rs,watcher.rs,drag.rs,drive_sync.rs,commands.rs,updater.rs}`
+  - React 前端：`src/{App.tsx,index.css,types/vault.ts,lib/{fileTypes.ts,folderTree.ts,tauri.ts},components/{Icons.tsx,Sidebar.tsx,AssetCard.tsx,InCanvasViewer.tsx,InspectorDrawer.tsx,ContextMenu.tsx,NewFolderModal.tsx,DriveSyncModal.tsx,UpdateModal.tsx}}`
+  - CI 与发布：`.github/workflows/{ci.yml,release-windows.yml}`、`src-tauri/tauri.conf.json`
+- **验证与打包状态**：
+  - `npm run typecheck` & `npm run build`：通过
+  - `cargo check` & `cargo test`（含 `db::tests::folder_tree_and_asset_crud` 与 `updater::tests::semver_comparison`）：0 警告通过
+  - GitHub Actions `CI`（Windows x64 Rust Check + Frontend Build）：通过
+  - GitHub Actions `Build Windows Release`（`v0.1.0`）：通过，已发布 `Folio_0.1.0_x64-setup.exe`（4.5 MB）
+- **已知限制 / 注意事项**：
+  - 视频缩略图与悬停划动目前依赖 WebView2 `<video>` 原生解码；对于 ProRes `.mov` / `.mkv` 等 WebView 不支持的编码，尚未集成 FFmpeg 后台抽帧/雪碧图（Sprite Sheet）生成。
+  - Google Drive 同步目前实现了 OAuth2 授权、目录镜像、上传/移动/重命名/删除（本地 → 云端）；云端到本机的增量双向拉取（`changes.list` 后台轮询与冲突合并）尚未开启。
+  - Excel / PPT 卡片与中间画布目前为轻量骨架占位，尚未解析真实表格单元格或首页缩略图。
+  - 文件夹右键菜单（重命名/改图标颜色/删除分类）尚未在左侧树节点上绑定。
+- **下一步修改方向（供后续会话优先接续，建议下一版 `v0.1.1` / `v0.2.0`）**：
+  1. **视频缩略图与 FFmpeg 抽帧管线（高优先级）**：检测本机或随包可选 FFmpeg，为所有视频（含 ProRes/MKV）后台生成静态封面与横向雪碧图，实现零延迟悬停划动抽帧（Hover Scrub）并自动读取真实时长/FPS/分辨率。
+  2. **左侧文件夹右键菜单 + 拖拽排序**：支持右键文件夹修改图标/颜色、重命名（同步本地磁盘 + Google Drive）、删除文件夹、在资源管理器打开目录。
+  3. **Google Drive 双向增量同步 & 后台队列**：增加 `changes.list`（`pageToken`）定时拉取云端新增/删除变更、上传进度队列与断网重试机制，并把标签/备注/评分元数据也同步到云端 `.folio/meta.json`。
+  4. **全局快捷搜索（`Ctrl+K`）与多维检索增强**：支持按色相相似度检索（结合已提取的 5 色主色板）、标签页集中管理、以及 PDF 首页缩略图 / Excel 真实表格预览。
