@@ -1,4 +1,20 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
+## [2026-12-27] v0.2.7 — 视频划动定格、双屏对比与无限画布
+- **交付** 基于 [origin/main 6345808](https://github.com/daily233/folio/commit/63458087a665a8a07883866246b45d94bf80ca67)，[codex/v0.2.7-release 提交记录](https://github.com/daily233/folio/commits/codex/v0.2.7-release)。合并、Tag、Release 和正式更新说明留给外层。
+- **更新说明（待发布）**
+  - 视频适应画布时单击切换播放，拖动查看时间码与画面，松手暂停定格。放大后保留平移，顶栏文件名可拖出原件。
+  - 图片、视频右键检索同类素材，在中间画布并排或卷帘对比，支持替换、互换、联动缩放和平移。双视频共用较短片长，独立静音，空格同步播放，拖动同步审片。
+  - 侧栏管理多个画布，右键批量送入或在画布内按 Ctrl+F 检索引用。支持框选、平移、缩放、排布、对齐、便签、撤销重做、黑白、镜像、无损裁切和窗口置顶。Delete 只移除引用。
+- **实现与关键文件**
+  - `src/components/InCanvasViewer.tsx`、`src/lib/useVideoScrub.tsx`、`src/lib/studio.ts`、`src/components/CompareViewer.tsx` 复用本机 Range 服务。每路只保留最新待解码目标，seeked 后再跳转，松手清队列并精确设置 currentTime。
+  - `src/App.tsx`、`src/components/ContextMenu.tsx`、`src/components/Sidebar.tsx`、`src/components/Studio.tsx`、`src/components/InfiniteBoard.tsx`、`src/lib/boards.ts`、`src/index.css` 接入检索、快捷键隔离、80 步历史与 300ms 防抖保存。视口外 120px 卸载媒体，图片显示超过 520px 加载原图，单路视频静音循环。
+  - `src-tauri/src/db.rs`、`src-tauri/src/db/boards.rs`、`src-tauri/src/models.rs`、`src-tauri/src/commands.rs`、`src-tauri/src/commands/boards.rs`、`src-tauri/src/lib.rs`、`src-tauri/capabilities/default.json` 新增两表、外键级联、事务保存、八个命令与置顶权限。App 与 `package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src/lib/tauri.ts` 同步至 0.2.7。
+- **校验与打包** Linux Cloud 按序通过 npm run typecheck、npm run test:pinyin（23 项，含 `tests/pinyinSearch.test.mjs` 的双路 seek、Pack 与缩放）、npm run build、cargo check --manifest-path src-tauri/Cargo.toml、cargo test --manifest-path src-tauri/Cargo.toml（36 项，含旧库迁移、画布 CRUD、元素回读、删除与重扫级联）。零错误、零警告。未验证 Windows CI，未构建 NSIS。
+- **限制与下一步**
+  1. 在 Windows WebView2 用不同 GOP 和帧率的 2K 视频实测连续划动、松手帧与音画同步，核对系统解码和默认应用兜底。尚无实机帧率数据。
+  2. 在高 DPI、窄窗口和百图混排场景验证缓存冷启动、内存、持续缩放、拖入、置顶及快速关窗时的最后一次保存。本轮未执行桌面交互验收。
+
+---
 
 ## [2026-12-27] v0.2.6 — 本机视频流、画布缩放、媒体信息与本地缩略图缓存
 - **交付** 基于 origin/main `998e7f4`，[代码提交 60a8757](https://github.com/daily233/folio/commit/60a87570d45a5dd39003db98d270f5ba697ac498) · [缩略图功能提交 25152c505cb77395d6e929150b475cc6afd0131e](https://github.com/daily233/folio/commit/25152c505cb77395d6e929150b475cc6afd0131e) · [交付分支 codex/v0.2.6-release](https://github.com/daily233/folio/tree/codex/v0.2.6-release)。合并、Tag 和 Release 由外层处理。

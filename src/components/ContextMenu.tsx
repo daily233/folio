@@ -9,6 +9,8 @@ export type ContextMenuState = { x: number; y: number } & (
 );
 
 interface ContextMenuProps {
+  onCompare: (a: Asset) => void;
+  onBoard: (a: Asset) => void;
   menu: ContextMenuState | null;
   folders: FolderNode[];
   onClose: () => void;
@@ -53,7 +55,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   onCopyImage,
   onCopyFile,
   onCopyPath,
-  onDelete,
+  onDelete, onCompare, onBoard,
 }) => {
   const [query, setQuery] = useState("");
   const [pickingFolder, setPickingFolder] = useState(false);
@@ -88,6 +90,12 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     const a = menu.asset;
     const list: MenuItemDef[] = [];
 
+    if (a.fileType === "image" || a.fileType === "video") {
+      list.push(
+        { id: "compare", label: a.fileType === "image" ? "对比图片…" : "对比视频…", group: 1, action: () => onCompare(a) },
+        { id: "board", label: "添加到画布…", group: 1, action: () => onBoard(a) },
+      );
+    }
     if (a.fileType === "video" && menu.hasLiveVideoFrame) {
       if (onSetVideoCover) {
         list.push({
@@ -205,7 +213,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     onCopyImage,
     onCopyFile,
     onCopyPath,
-    onDelete,
+    onDelete, onCompare, onBoard,
   ]);
 
   if (!menu) return null;

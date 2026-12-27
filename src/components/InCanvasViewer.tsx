@@ -1,3 +1,4 @@
+import {useVideoScrub} from "../lib/useVideoScrub";
 import { DocumentViewer } from "./DocumentViewer";
 import React, { useEffect, useRef, useState } from "react";
 import { FORMAT_ACCENT, formatBytes, formatDuration } from "../lib/fileTypes";
@@ -34,6 +35,10 @@ export const InCanvasViewer: React.FC<InCanvasViewerProps> = ({
   const mediaUrl = video ? source : toAssetUrl(asset.absPath);
   const stage = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const scrub = useVideoScrub(() => videoRef.current ? [videoRef.current] : [], () => {
+    const v = videoRef.current;
+    if (v) v.paused ? void v.play() : v.pause();
+  });
   const imageRef = useRef<HTMLImageElement>(null);
   const [paused, setPaused] = useState(true);
   const [ready, setReady] = useState(false);
@@ -226,6 +231,7 @@ export const InCanvasViewer: React.FC<InCanvasViewerProps> = ({
                   style={mediaStyle}
                   className={`w-full h-full object-contain [&:fullscreen]:transform-none! ${ready ? "" : "opacity-0"}`}
                 />}
+                {ready && scale === 1 && <div className="absolute inset-0 bottom-14 touch-none" style={{cursor: scrub.hud ? "ew-resize" : "pointer"}} {...scrub.handlers}>{scrub.hud}</div>}
               </div>
             ) : (
               /* Clean Unsupported-Codec / Demo Fallback (matching Eagle's style in user's screenshot) */

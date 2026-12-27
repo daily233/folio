@@ -1,3 +1,4 @@
+mod boards;
 use crate::models::{Asset, DriveConfig, FolderNode, SyncLogEntry};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -29,6 +30,10 @@ impl VaultDb {
                 "
                 PRAGMA journal_mode = WAL;
                 PRAGMA foreign_keys = ON;
+                CREATE TABLE IF NOT EXISTS boards (id TEXT PRIMARY KEY,name TEXT NOT NULL,viewport_json TEXT NOT NULL,global_grayscale INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS board_items (id TEXT PRIMARY KEY,board_id TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,kind TEXT NOT NULL,asset_id TEXT REFERENCES assets(id) ON DELETE CASCADE,x REAL NOT NULL,y REAL NOT NULL,width REAL NOT NULL,height REAL NOT NULL,z_index INTEGER NOT NULL,flip_x INTEGER NOT NULL DEFAULT 0,grayscale INTEGER NOT NULL DEFAULT 0,crop_json TEXT,note_text TEXT NOT NULL DEFAULT '');
+                CREATE INDEX IF NOT EXISTS by_board ON board_items(board_id);
+                CREATE INDEX IF NOT EXISTS by_asset ON board_items(asset_id);
 
                 CREATE TABLE IF NOT EXISTS folders (
                     id TEXT PRIMARY KEY,
@@ -676,6 +681,60 @@ mod tests {
         deleted.sort();
         assert_eq!(deleted, ["a_%", "a_%/child"]);
         assert!(db.get_folder_by_id("abc/child").unwrap().is_some());
+    }
+
+    #[test]
+    fn migrate_boards_and_preserve_assets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("library.db");
+        let db = VaultDb::open(&path).unwrap();
+        db.conn.execute_batch(r#"
+            DROP TABLE board_items; DROP TABLE boards;
+            INSERT INTO assets (id,name,relative_path,abs_path,folder_id,file_type,format,size_bytes,
+                rating,pinned,tags_json,note,palette_json,drive_file_id,sync_status,modified_at)
+            VALUES ('old','x.mov','x.mov','/x.mov','folder','video','MOV',123,
+                5,1,'["tag"]','note','[]','drive','synced','2026');
+        "#).unwrap();
+        drop(db);
+        let db = VaultDb::open(&path).unwrap();
+        use crate::models::BoardItem;
+        let asset = db.get_asset("old").unwrap().unwrap();
+        assert!(db.list_boards().unwrap().is_empty());
+        let id = db.create_board("A".into()).unwrap();
+        db.rename_board(id.clone(), "B".into()).unwrap();
+        assert_eq!(db.list_boards().unwrap()[0].name, "B");
+        let mut board = db.get_board_detail(id.clone()).unwrap();
+        board.global_grayscale = true;
+        board.viewport_json = r#"{"k":2}"#.into();
+        let reference = BoardItem {
+            id: "ref".into(), kind: "video".into(), asset_id: Some(asset.id.clone()),
+            x: -3., y: 5., width: 10., height: 20., z_index: 2, flip_x: true,
+            grayscale: true, crop_json: Some(r#"{"x":0,"y":0,"w":0.5,"h":1}"#.into()),
+            note_text: String::new(),
+        };
+        let note = BoardItem {
+            id: "note".into(), kind: "note".into(), asset_id: None, note_text: "镜头".into(),
+            ..reference.clone()
+        };
+        board.items = vec![reference.clone(), note.clone()];
+        db.save_board_state(board.clone()).unwrap();
+        let saved = db.get_board_detail(id.clone()).unwrap();
+        assert!(saved.global_grayscale);
+        assert_eq!(saved.viewport_json, board.viewport_json);
+        assert_eq!(saved.items, board.items);
+        db.remove_board_items(id.clone(), vec![note.id.clone()]).unwrap();
+        assert_eq!(db.get_board_detail(id.clone()).unwrap().items, [reference.clone()]);
+        db.delete_board(id.clone()).unwrap();
+        assert!(db.get_board_detail(id).is_err());
+        assert!(db.get_asset("old").unwrap().is_some());
+        let id = db.create_board("C".into()).unwrap();
+        db.add_assets_to_board(id.clone(), vec![reference.clone(), note.clone()]).unwrap();
+        db.delete_rows(std::slice::from_ref(&asset)).unwrap();
+        assert_eq!(db.get_board_detail(id.clone()).unwrap().items, [note.clone()]);
+        db.upsert_scanned_asset(&asset).unwrap();
+        db.add_assets_to_board(id.clone(), vec![reference]).unwrap();
+        db.prune_missing_assets(&[]).unwrap();
+        assert_eq!(db.get_board_detail(id).unwrap().items, [note]);
     }
 
     #[test]

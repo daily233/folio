@@ -5,6 +5,7 @@ import type { Asset, FolderNode } from "../types/vault";
 import { OutlineIcon } from "./Icons";
 
 interface SidebarProps {
+  boards: React.ReactNode;
   folders: FolderNode[];
   assets: Asset[];
   activeNav: string;
@@ -18,6 +19,7 @@ interface SidebarProps {
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
+  boards,
   folders,
   assets,
   activeNav,
@@ -191,6 +193,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           })}
         </div>
 
+        {boards}
         {/* Nested Folder Tree */}
         <div onContextMenu={e => onFolderMenu(e)} className="flex-1 space-y-0.5 pt-2 border-t border-white/8">
           <div className="px-2 pb-1 flex items-center justify-between text-zinc-500 font-medium">
