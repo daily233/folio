@@ -329,6 +329,7 @@ dependencies = [
  "chrono",
  "dunce",
  "image",
+ "percent-encoding",
  "rayon",
  "reqwest",
  "rusqlite",

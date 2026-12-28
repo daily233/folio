@@ -33,6 +33,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::init_library,
             commands::network::discover,
+            commands::network::site_search_url,
             commands::network::network_settings,
             commands::network::ingest,
             commands::get_storage_settings,

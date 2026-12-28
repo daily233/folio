@@ -50,13 +50,26 @@ pub async fn network_settings(
     )
 }
 #[tauri::command]
+pub async fn site_search_url(name: String, query: String, online: bool) -> Result<String, String> {
+    let site = discover::curated_sites()
+        .into_iter()
+        .flat_map(|g| g.1)
+        .find(|s| s.name == name)
+        .ok_or("未知外站")?;
+    let terms = discover::translate_query(&query, online).await;
+    Ok(discover::build_site_url(&site, &terms))
+}
+#[tauri::command]
 pub async fn discover(
     state: State<'_, AppState>,
     query: String,
     sources: Vec<String>,
     min_dimension: u32,
+    online: Option<bool>,
 ) -> Result<discover::Results, String> {
-    let mut results = discover::search(query, sources, min_dimension).await?;
+    let mut results =
+        discover::search_with_options(query, sources, min_dimension, online.unwrap_or(true))
+            .await?;
     state.read(|rt| {
         for row in &mut results.items {
             row.saved = row.clip.existing(&rt.db)?.is_some()

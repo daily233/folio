@@ -2,6 +2,11 @@
 ## [2026-12-28] v0.4.0 第一阶段 — CG 探索、精选外站、Chrome / Edge 剪藏与云盘优先
 
 - **交付** 基于 [origin/main 96e9a59](https://github.com/daily233/folio/commit/96e9a592423a006f55b9d3b9e7f8d3057562566f)，[功能提交 3f861a6](https://github.com/daily233/folio/commit/3f861a6d7b118bfdfb37075941ed978834f9ad86)，[分支提交记录](https://github.com/daily233/folio/commits/codex/v0.4.0-discover-clipper)。仅交付功能分支，未合并 main、打 Tag、发布 Release、运行 Windows CI 或生成 NSIS。
+- **2026-12-28 合并前补充 · 中文探索与外站带词搜索**
+  - 在 [b36a077](https://github.com/daily233/folio/commit/b36a077fc28ba78f431208022774bfaa7802bfce) 上继续开发，版本保持 0.4.0。选择「全部精选」后可一次向五源检索中英混排关键词。点击「英文检索词」回填微调。24 个胶囊按当前输入直达搜索，空输入打开精选首页，悬停显示当前行为。未按回车也能带词直达。
+  - `crates/folio-core/src/discover/{cg.tsv,translation.rs}` 内置 221 条最长优先术语。在线补译默认开启，可在探索页关闭并由 WebView 本地保存偏好。仅将未识别的中文片段发往 MyMemory，查询共用 2.5 秒预算，失败保留原片段。128 项内存 LRU 共享并发请求，失败结果短暂缓存。例「UE5 赛博朋克雨夜」得到「UE5 cyberpunk rain night」。
+  - `crates/folio-core/src/discover.rs` 增加 translatedQuery、CuratedSite.searchUrlTemplate 与 build_site_url，模板使用 UTF-8 百分号编码。Poly Haven 和 Civitai 的本地关键词过滤允许词序变化。适配文件为 `src-tauri/src/{commands/network,lib}.rs` 与 `src/components/DiscoverView.tsx`。GPUI 可直接复用核心接口。
+  - 补充后加载 env.sh，顺序通过 npm typecheck、test:pinyin（23）、build、core test（26）、Tauri check/test（40）、GPUI check，无错误或警告。新增覆盖混排、最长匹配、并发与 LRU 淘汰、超时回退、结果字段及 24 个模板编码。Cloud 代理访问 MyMemory、Midlibrary、Savee 和 Midjourney 返回 403，仍需联网确认各站查询参数、登录后跳转和真实翻译效果。
 - **用户可见变化**
   - 左栏未分类下新增 CG 探索。五个公开源独立返回，支持六组预设、关键词、来源、长边阈值（默认 1280 px）、目标文件夹、瀑布流、详情与 Prompt 复制。已收录卡片显示入库状态。三组共 24 个精选外站通过系统浏览器打开。
   - 设置 → 网络采集与剪藏显示本机端口与复制 Token。Chrome / Edge 开发者模式加载仓库的 `extensions/folio-clipper` 目录，弹窗填入端口、Token 后保存，可指定文件夹及悬停按钮。右键图片选择「收入 Folio」。扩展从可见页面及图片属性读取原图线索、作者、标签、Prompt 和参数，不转发登录 Cookie，不处理反爬挑战。

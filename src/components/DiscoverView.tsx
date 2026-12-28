@@ -6,11 +6,12 @@ import type { FolderNode } from "../types/vault";
 import { flattenFolders } from "../lib/folderTree";
 
 type Toast = (s: string) => void;
+type Site = { name: string; url: string; searchUrlTemplate: string | null };
 type Settings = {
   cloud: boolean;
   port: number | null;
   token: string;
-  sites: [string, [string, string][]][];
+  sites: [string, Site[]][];
 };
 type Item = {
   imageUrl: string;
@@ -29,7 +30,11 @@ type Item = {
   tags: string[];
   saved: boolean;
 };
-type Results = { items: Item[]; status: [string, string][] };
+type Results = {
+  translatedQuery: string | null;
+  items: Item[];
+  status: [string, string][];
+};
 const prefs = (cloud?: boolean) =>
   invoke<Settings>("network_settings", { cloud: cloud ?? null });
 const control =
@@ -102,6 +107,20 @@ export function DiscoverView({
 }) {
   const [s, set] = useState<Settings>();
   const [query, type] = useState("");
+  const [online, setOnline] = useState(
+    () => localStorage.getItem("folio.discover.online") !== "off",
+  );
+  const [translation, setTranslation] = useState<{
+    input: string;
+    online: boolean;
+    terms: string | null;
+  }>();
+  const translatedQuery =
+    translation?.input === query.trim() && translation.online === online
+      ? translation.terms
+      : null;
+  const searchTerms = translatedQuery || query.trim();
+
   const [index, choose] = useState(0);
   const [sources, filter] = useState(all);
   const [min, limit] = useState(1280);
@@ -144,10 +163,16 @@ export function DiscoverView({
         try {
           const result = await invoke<Results>("discover", {
             query: q,
+            online,
             sources: [source],
             minDimension: m,
           });
           if (seq.current !== id) return;
+          setTranslation({
+            input: q.trim(),
+            online,
+            terms: result.translatedQuery,
+          });
           for (const [site, err] of result.status)
             if (err) failures.push(site + " " + err);
           if (result.items.length) {
@@ -176,6 +201,20 @@ export function DiscoverView({
   function visit(link: string) {
     if (/^https:\/\//i.test(link))
       void openUrl(link).catch((e) => toast(String(e)));
+  }
+  async function visitSite(site: Site) {
+    if (!searchTerms || !site.searchUrlTemplate) return visit(site.url);
+    try {
+      visit(
+        await invoke<string>("site_search_url", {
+          name: site.name,
+          query: searchTerms,
+          online: online && !translatedQuery,
+        }),
+      );
+    } catch (e) {
+      toast(String(e));
+    }
   }
   async function save(item: Item) {
     saving(item.imageUrl);
@@ -224,7 +263,7 @@ export function DiscoverView({
           id="cg-search"
           className={control + " w-36 grow"}
           value={query}
-          placeholder="搜索素材 ↵"
+          placeholder="中文 / English ↵"
           onChange={(e) => type(e.target.value)}
         />
         <button className={control}>搜索</button>
@@ -302,27 +341,67 @@ export function DiscoverView({
           ))}
         </select>
       </form>
-      <details>
-        <summary className="cursor-pointer text-zinc-400 hover:text-white">
-          精选外站直达
-        </summary>
-        <div className="max-h-44 overflow-auto">
-          {s?.sites.map(([group, sites]) => (
-            <div key={group} className="flex items-center flex-wrap gap-1 mt-2">
-              <span className="text-zinc-400">{group}</span>
-              {sites.map(([name, link]) => (
-                <button
-                  key={name}
-                  className={control}
-                  onClick={() => visit(link)}
-                >
-                  {name} ↗
-                </button>
-              ))}
-            </div>
-          ))}
-        </div>
-      </details>
+      <div className="flex gap-3 items-start text-zinc-400">
+        <details className="flex-1 min-w-0">
+          <summary className="cursor-pointer text-zinc-400 hover:text-white">
+            精选外站直达
+          </summary>
+          <div className="max-h-44 overflow-auto">
+            {s?.sites.map(([group, sites]) => (
+              <div
+                key={group}
+                className="flex items-center flex-wrap gap-1 mt-2"
+              >
+                <span className="text-zinc-400">{group}</span>
+                {sites.map((site) => (
+                  <button
+                    key={site.name}
+                    className={control}
+                    title={
+                      searchTerms && site.searchUrlTemplate
+                        ? "按关键词搜该站 · " + searchTerms
+                        : "打开精选首页"
+                    }
+                    onClick={() => void visitSite(site)}
+                  >
+                    {site.name} ↗
+                  </button>
+                ))}
+              </div>
+            ))}
+          </div>
+        </details>
+        {translatedQuery && (
+          <button
+            type="button"
+            title={"填入搜索框 · " + translatedQuery}
+            className="max-w-[45%] truncate hover:text-sky-200"
+            onClick={() => {
+              type(translatedQuery);
+              document.getElementById("cg-search")?.focus();
+            }}
+          >
+            英文检索词：{translatedQuery}
+          </button>
+        )}
+        <label
+          className="flex gap-1 items-center hover:text-white"
+          title="仅将未识别的中文片段发送至 MyMemory"
+        >
+          <input
+            type="checkbox"
+            checked={online}
+            onChange={(e) => {
+              setOnline(e.target.checked);
+              localStorage.setItem(
+                "folio.discover.online",
+                e.target.checked ? "on" : "off",
+              );
+            }}
+          />
+          在线补译
+        </label>
+      </div>
       {status && (
         <div className="text-zinc-400 truncate" title={status}>
           {status}

@@ -3,53 +3,180 @@ use serde::Serialize;
 use serde_json::Value;
 use std::time::Duration;
 
-pub fn curated_sites() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
+mod translation;
+pub use translation::{offline_query, translate_query};
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CuratedSite {
+    pub name: &'static str,
+    pub url: &'static str,
+    pub search_url_template: Option<String>,
+}
+
+fn site(name: &'static str, url: &'static str, template: &str) -> CuratedSite {
+    CuratedSite {
+        name,
+        url,
+        search_url_template: Some(template.into()),
+    }
+}
+
+pub fn build_site_url(site: &CuratedSite, query: &str) -> String {
+    use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+    const COMPONENT: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~');
+    let query = query.trim();
+    if let Some(template) = site
+        .search_url_template
+        .as_ref()
+        .filter(|_| !query.is_empty())
+    {
+        return template.replace(
+            "{query}",
+            &utf8_percent_encode(query, COMPONENT).to_string(),
+        );
+    }
+    site.url.to_owned()
+}
+
+pub fn curated_sites() -> Vec<(&'static str, Vec<CuratedSite>)> {
     vec![
         (
             "虚幻引擎 / 3D / 材质",
             vec![
-                ("Fab (UE 商城)", "https://www.fab.com/"),
-                (
+                site(
+                    "Fab (UE 商城)",
+                    "https://www.fab.com/",
+                    "https://www.fab.com/search?q={query}",
+                ),
+                site(
                     "ArtStation Unreal",
                     "https://www.artstation.com/search?query=unreal",
+                    "https://www.artstation.com/search?sort_by=relevance&query={query}",
                 ),
-                ("80 Level", "https://80.lv/"),
-                ("Poly Haven", "https://polyhaven.com/"),
-                ("ambientCG", "https://ambientcg.com/"),
-                ("Quixel Megascans", "https://www.fab.com/sellers/Quixel"),
-                (
+                site(
+                    "80 Level",
+                    "https://80.lv/",
+                    "https://80.lv/articles/?search={query}",
+                ),
+                site(
+                    "Poly Haven",
+                    "https://polyhaven.com/",
+                    "https://polyhaven.com/all?s={query}",
+                ),
+                site(
+                    "ambientCG",
+                    "https://ambientcg.com/",
+                    "https://ambientcg.com/list?q={query}",
+                ),
+                site(
+                    "Quixel Megascans",
+                    "https://www.fab.com/sellers/Quixel",
+                    "https://www.fab.com/sellers/Quixel?q={query}",
+                ),
+                site(
                     "Sketchfab Staff Picks",
                     "https://sketchfab.com/models/staffpicks",
+                    "https://sketchfab.com/search?q={query}&type=models&staffpicked=true",
                 ),
-                ("TextureCan", "https://www.texturecan.com/"),
-                ("BlenderKit", "https://www.blenderkit.com/"),
-                ("CGTrader", "https://www.cgtrader.com/"),
+                site(
+                    "TextureCan",
+                    "https://www.texturecan.com/",
+                    "https://www.texturecan.com/search/{query}/",
+                ),
+                site(
+                    "BlenderKit",
+                    "https://www.blenderkit.com/",
+                    "https://www.blenderkit.com/asset-gallery?query={query}",
+                ),
+                site(
+                    "CGTrader",
+                    "https://www.cgtrader.com/",
+                    "https://www.cgtrader.com/3d-models?keywords={query}",
+                ),
             ],
         ),
         (
             "MJ / 提示词 & Sref",
             vec![
-                ("Midjourney Explore", "https://www.midjourney.com/explore"),
-                ("Midlibrary", "https://midlibrary.io/"),
-                ("PromptHero", "https://prompthero.com/"),
-                ("OpenArt", "https://openart.ai/"),
-                ("Lexica", "https://lexica.art/"),
-                ("Civitai", "https://civitai.com/"),
+                site(
+                    "Midjourney Explore",
+                    "https://www.midjourney.com/explore",
+                    "https://www.midjourney.com/explore?tab=top&search={query}",
+                ),
+                site(
+                    "Midlibrary",
+                    "https://midlibrary.io/",
+                    "https://midlibrary.io/search?q={query}",
+                ),
+                site(
+                    "PromptHero",
+                    "https://prompthero.com/",
+                    "https://prompthero.com/search?q={query}",
+                ),
+                site(
+                    "OpenArt",
+                    "https://openart.ai/",
+                    "https://openart.ai/search/{query}",
+                ),
+                site(
+                    "Lexica",
+                    "https://lexica.art/",
+                    "https://lexica.art/?q={query}",
+                ),
+                site(
+                    "Civitai",
+                    "https://civitai.com/",
+                    "https://civitai.com/images?query={query}",
+                ),
             ],
         ),
         (
             "概念原画 / 视觉 / 影视",
             vec![
-                ("Behance", "https://www.behance.net/"),
-                ("Cosmos.so", "https://www.cosmos.so/"),
-                ("Savee.it", "https://savee.it/"),
-                ("Are.na", "https://www.are.na/"),
-                ("Pinterest", "https://www.pinterest.com/"),
-                ("FilmGrab", "https://film-grab.com/"),
-                ("ShotDeck", "https://shotdeck.com/"),
-                (
+                site(
+                    "Behance",
+                    "https://www.behance.net/",
+                    "https://www.behance.net/search/projects/{query}",
+                ),
+                site(
+                    "Cosmos.so",
+                    "https://www.cosmos.so/",
+                    "https://www.cosmos.so/search?q={query}",
+                ),
+                site(
+                    "Savee.it",
+                    "https://savee.it/",
+                    "https://savee.it/search/?q={query}",
+                ),
+                site(
+                    "Are.na",
+                    "https://www.are.na/",
+                    "https://www.are.na/search/{query}",
+                ),
+                site(
+                    "Pinterest",
+                    "https://www.pinterest.com/",
+                    "https://www.pinterest.com/search/pins/?q={query}",
+                ),
+                site(
+                    "FilmGrab",
+                    "https://film-grab.com/",
+                    "https://film-grab.com/?s={query}",
+                ),
+                site(
+                    "ShotDeck",
+                    "https://shotdeck.com/",
+                    "https://shotdeck.com/browse/stills#/s/{query}",
+                ),
+                site(
                     "Character Design References",
                     "https://characterdesignreferences.com/",
+                    "https://characterdesignreferences.com/search?q={query}",
                 ),
             ],
         ),
@@ -64,6 +191,8 @@ pub struct Item {
 }
 #[derive(Serialize)]
 pub struct Results {
+    #[serde(rename = "translatedQuery")]
+    pub translated_query: Option<String>,
     pub items: Vec<Item>,
     pub status: Vec<(String, String)>,
 }
@@ -141,6 +270,14 @@ pub(crate) fn poly_file(v: &Value) -> Option<String> {
     }
     None
 }
+// Poly Haven and Civitai filter locally. Terms may be separated by tags or punctuation.
+fn matches_terms(text: &str, query: &str) -> bool {
+    let text = text.to_lowercase();
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .all(|term| text.contains(term))
+}
 fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, String> {
     let mut rows: Vec<(&str, &Value)> = if source == "polyhaven" {
         let mut v = data
@@ -188,7 +325,7 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
                 let matches = match q {
                     "PBR HDRI" => matches!(v["type"].as_u64(), Some(0 | 1)),
                     "environment" => v["type"] == 0 || haystack.contains(q),
-                    _ => haystack.contains(&q.to_lowercase()),
+                    _ => matches_terms(&haystack, q),
                 };
                 if !matches {
                     continue;
@@ -286,10 +423,7 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
                 if c.image_url.starts_with("https://image.civitai.com/") {
                     thumb = c.image_url.replace("/original=true/", "/width=640/");
                 }
-                if !format!("{} {}", c.prompt, c.model)
-                    .to_lowercase()
-                    .contains(&q.to_lowercase())
-                {
+                if !matches_terms(&format!("{} {}", c.prompt, c.model), q) {
                     continue;
                 }
             }
@@ -334,6 +468,16 @@ const SOURCES:[(&str,&str);5]=[
  ("civitai","https://civitai.com/api/v1/images?nsfw=None&sort=Most%20Reactions&limit=100"),
  ("lexica","https://lexica.art/api/v1/search")];
 pub async fn search(query: String, sources: Vec<String>, min: u32) -> Result<Results, String> {
+    search_with_options(query, sources, min, true).await
+}
+pub async fn search_with_options(
+    query: String,
+    sources: Vec<String>,
+    min: u32,
+    online: bool,
+) -> Result<Results, String> {
+    let translated = translate_query(&query, online).await;
+    let translated_query = (translated != query.trim()).then(|| translated.clone());
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
         .user_agent("Folio/0.4.0 (https://github.com/daily233/folio)")
@@ -344,7 +488,7 @@ pub async fn search(query: String, sources: Vec<String>, min: u32) -> Result<Res
         if !sources.iter().any(|s| s == source) {
             continue;
         }
-        let q = query.trim().to_owned();
+        let q = translated.clone();
         let mut req = http.get(url);
         if source == "ambientcg" && q != "PBR HDRI" {
             req = req.query(&[("q", &q)])
@@ -373,6 +517,7 @@ pub async fn search(query: String, sources: Vec<String>, min: u32) -> Result<Res
         });
     }
     let mut results = Results {
+        translated_query,
         items: vec![],
         status: vec![],
     };
@@ -402,6 +547,43 @@ pub async fn search(query: String, sources: Vec<String>, min: u32) -> Result<Res
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn mixed_query_matches_non_adjacent_terms() {
+        let q = offline_query("赛博朋克雨夜");
+        let data = json!({"items":[{"nsfw":false,"url":"https://example.org/city","meta":{"prompt":"Night skyline, cyberpunk, rain"}},{"nsfw":false,"url":"https://example.org/day","meta":{"prompt":"rainy day"}}]});
+        assert_eq!(parse("civitai", &data, &q, 0).unwrap().len(), 1);
+    }
+    #[test]
+    fn encoded_site_queries() {
+        let sites = curated_sites();
+        for site in sites.iter().flat_map(|g| &g.1) {
+            assert_eq!(build_site_url(site, "   "), site.url);
+            let link = build_site_url(site, "UE5 +&/#?雪%");
+            assert!(link.contains("UE5%20%2B%26%2F%23%3F%E9%9B%AA%25"), "{link}");
+            assert_eq!(
+                reqwest::Url::parse(&link).unwrap().host_str(),
+                reqwest::Url::parse(site.url).unwrap().host_str()
+            );
+        }
+        assert_eq!(
+            build_site_url(&sites[0].1[1], "a b"),
+            "https://www.artstation.com/search?sort_by=relevance&query=a%20b"
+        );
+        assert_eq!(
+            build_site_url(&sites[2].1[0], "a/b"),
+            "https://www.behance.net/search/projects/a%2Fb"
+        );
+    }
+    #[tokio::test]
+    async fn query_response() {
+        let r = search("赛博朋克雨夜".into(), vec![], 1280).await.unwrap();
+        assert_eq!(json!(r)["translatedQuery"], "cyberpunk rain night");
+        assert!(search("UE5".into(), vec![], 0)
+            .await
+            .unwrap()
+            .translated_query
+            .is_none());
+    }
     #[test]
     fn picks_original_files_within_ceiling() {
         let v = json!({"hdri":{"8k":{"hdr":{"url":"https://test/8","size":220000000}},"4k":{"hdr":{"url":"https://test/4"}}}});
