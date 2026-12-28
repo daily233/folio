@@ -8,8 +8,8 @@ use walkdir::WalkDir;
 pub fn classify_extension(ext: &str) -> (&'static str, String) {
     let upper = ext.to_ascii_uppercase();
     let file_type = match upper.as_str() {
-        "PNG" | "JPG" | "JPEG" | "WEBP" | "GIF" | "BMP" | "TIFF" | "TIF" | "SVG" | "AVIF"
-        | "RAW" | "DNG" | "CR2" | "CR3" | "NEF" | "ARW" | "ICO" | "HEIC" => "image",
+        "HDR" | "PNG" | "JPG" | "JPEG" | "WEBP" | "GIF" | "BMP" | "TIFF" | "TIF" | "SVG"
+        | "AVIF" | "RAW" | "DNG" | "CR2" | "CR3" | "NEF" | "ARW" | "ICO" | "HEIC" => "image",
         "MP4" | "MOV" | "MKV" | "WEBM" | "AVI" | "M4V" | "WMV" | "FLV" | "TS" => "video",
         "PDF" | "XLSX" | "XLS" | "CSV" | "PPTX" | "PPT" | "TXT" | "MD" | "DOCX" | "DOC" | "ODS"
         | "XML" | "LOG" | "INI" | "TOML" | "RTF" | "JSON" | "YAML" | "YML" => "doc",
@@ -72,7 +72,7 @@ pub fn scan_vault<C: Cleanup>(root: &Path, db: &Database<C>) -> Result<Vec<Asset
         .filter_entry(crate::import::visible)
         .map(|e| e.map(|entry| entry.into_path()).map_err(|e| e.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
-    index(root, db, paths, true)
+    index(root, db, paths, true, None)
 }
 
 pub fn scan_import<C: Cleanup>(
@@ -90,14 +90,15 @@ pub fn scan_import<C: Cleanup>(
     }
     let mut paths: Vec<_> = paths.iter().map(|p| root.join(p)).collect();
     paths.sort();
-    index(root, db, paths, false)
+    index(root, db, paths, false, None)
 }
 
-fn index<C: Cleanup>(
+pub(crate) fn index<C: Cleanup>(
     root: &Path,
     db: &Database<C>,
     paths: Vec<std::path::PathBuf>,
     full: bool,
+    clip: Option<(&crate::clip::Clip, Option<&str>)>,
 ) -> Result<Vec<Asset>, String> {
     let prints = if full {
         db.list_asset_fingerprints()?
@@ -222,6 +223,9 @@ fn index<C: Cleanup>(
             .map_err(|e| e.to_string())?;
         for a in &mut assets {
             a.id = db.upsert_scanned_asset(a)?;
+            if let Some((input, id)) = clip {
+                input.annotate(db, &a.id, id)?;
+            }
             if matches!(a.file_type.as_str(), "image" | "video") {
                 pending.execute([&a.id]).map_err(|e| e.to_string())?;
             }

@@ -1,3 +1,4 @@
+import { DiscoverView, NetworkSettings } from "./components/DiscoverView";
 import { useStudio } from "./components/Studio";
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
 import { FolioLogo } from "./components/FolioLogo";
@@ -106,7 +107,7 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
 
   // App Updates
-  const [appVersion, setAppVersion] = useState("0.3.0");
+  const [appVersion, setAppVersion] = useState("0.4.0");
 
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [downloadingUpdate, setDownloadingUpdate] = useState(false);
@@ -195,6 +196,7 @@ export default function App() {
       }, 180);
     };
     const silent = ["folio://sync-updated", "folio://enrichment-updated"].map(name => listen(name, refresh));
+    silent.push(listen<{message:string}>("folio://clipped",({payload})=>{refresh();showToast(payload.message)}));
     let unlistenProgress: (() => void) | undefined;
     listen("folio://fs-changed", () => {
       vaultApi
@@ -661,6 +663,7 @@ export default function App() {
         e.preventDefault();
         if (!settingsTab) {
           setContextMenu(null);
+          if (activeNav === "discover") document.getElementById("cg-search")?.focus();
           searchInputRef.current?.focus();
           searchInputRef.current?.select();
         }
@@ -670,6 +673,7 @@ export default function App() {
         if (e.key === "Escape" && !settingsLocked) setSettingsTab(null);
         return;
       }
+      if (activeNav === "discover" && !studio.board) return;
       if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "u") {
         e.preventDefault();
         setSettingsTab("updates");
@@ -710,10 +714,11 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [studio.busy, contextMenu, expandedAsset, expandedId, selectedIds, selectedAssets, visibleAssets, settingsTab, settingsLocked, copyImage]);
+  }, [activeNav, studio.board, studio.busy, contextMenu, expandedAsset, expandedId, selectedIds, selectedAssets, visibleAssets, settingsTab, settingsLocked, copyImage]);
 
   // Breadcrumb parts
   const breadcrumbParts = useMemo(() => {
+    if (activeNav === "discover") return ["CG 探索"];
     if (activeNav === "uncategorized") return ["未分类"];
     if (activeNav === "all") return ["全部"];
     if (activeNav.startsWith("type:")) {
@@ -729,6 +734,7 @@ export default function App() {
   const layoutLabels = { waterfall: "大缩略图", grid: "小缩略图", list: "列表" };
 
   const iconButton = "relative w-7 h-7 rounded-md border grid place-items-center transition-colors";
+  const discovering = activeNav === "discover" && !studio.board;
   const statusDot = <span className="absolute -right-0.5 -top-0.5 size-1.5 rounded-full bg-sky-400" />;
   const hasFilters = Boolean(filterTag || filterFormat || filterRating > 0);
 
@@ -743,11 +749,11 @@ export default function App() {
         <div data-tauri-drag-region className="flex-1 min-w-0 flex items-center justify-between gap-2 px-3">
           <div data-tauri-drag-region className="flex min-w-0 items-center gap-1.5 text-xs">
             <span data-tauri-drag-region className="truncate font-medium" title={studio.board?.name ?? breadcrumbParts.join(" / ")}>{studio.board?.name ?? breadcrumbParts.join(" / ")}</span>
-            {!studio.board && <span data-tauri-drag-region className="font-mono text-zinc-500 shrink-0">({visibleAssets.length})</span>}
+            {!discovering && !studio.board && <span data-tauri-drag-region className="font-mono text-zinc-500 shrink-0">({visibleAssets.length})</span>}
           </div>
 
           <div data-tauri-drag-region className="flex items-center gap-1.5 shrink-0">
-            {!studio.board && <>
+            {!discovering && !studio.board && <>
             {/* Layout mode: Waterfall / Grid / List */}
             <div className="h-7 inline-flex items-center p-0.5 rounded-md bg-[#16161a] border border-white/10">
               {(["waterfall", "grid", "list"] as LayoutMode[]).map((m) => (
@@ -853,7 +859,7 @@ export default function App() {
       </header>
 
       {/* Collapsible Filter Strip */}
-      {!studio.board && filterOpen && (
+      {!discovering && !studio.board && filterOpen && (
         <div className="px-3.5 py-2 border-b border-white/8 bg-[#19191e] flex flex-wrap items-center gap-x-4 gap-y-2 text-xs shrink-0">
           <div className="flex items-center gap-1.5 flex-wrap">
             <span className="text-zinc-500">格式</span>
@@ -932,6 +938,7 @@ export default function App() {
             onSelectNav={(nav) => {
               studio.exit();
               setActiveNav(nav);
+              if (nav === "discover") setSelectedIds([]);
               setExpandedId(null);
             }}
             onOpenNewFolder={(parentId) => setFolderModal({ open: true, parentId })}
@@ -944,6 +951,7 @@ export default function App() {
         {/* Center Canvas: Either In-Canvas Expanded Preview OR Asset Waterfall / Grid / List */}
         <section className="relative flex flex-1 min-h-0 min-w-0">
           {(["left", "right"] as const).map((side) => {
+            if (discovering && side === "right") return null;
             const left = side === "left";
             const open = left ? sidebarOpen : inspectorOpen;
             const toggle = left ? setSidebarOpen : setInspectorOpen;
@@ -973,7 +981,7 @@ export default function App() {
         )}
         <JobProgress />
         {studio.overlay}
-        {studio.center ?? (expandedAsset ? (
+        {studio.center ?? (discovering ? <DiscoverView key={snapshot?.rootPath} folders={folders} settingsOpen={!!settingsTab} toast={showToast}/> : expandedAsset ? (
           <InCanvasViewer
             key={expandedAsset.id}
             menuOpen={!!contextMenu}
@@ -1148,7 +1156,7 @@ export default function App() {
         ))}
 
         </section>
-        {inspectorOpen && (
+        {inspectorOpen && !discovering && (
           <InspectorDrawer
             boardMode={!!studio.board}
             onTagSearch={tag => {
@@ -1249,6 +1257,7 @@ export default function App() {
       </div>
       {settingsTab && <SettingsModal tab={settingsTab} locked={settingsLocked}
         hasUpdate={!!updateResult?.hasUpdate} onTab={setSettingsTab} onClose={() => setSettingsTab(null)}>
+        {settingsTab === "network" && <NetworkSettings toast={showToast}/>}
         {settingsTab === "storage" && <VaultSettingsModal root={snapshot?.rootPath ?? ""}
           onSwitch={handleSwitchVault} onClose={() => setSettingsTab(null)} />}
         <DriveSyncModal

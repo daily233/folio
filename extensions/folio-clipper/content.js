@@ -1,0 +1,220 @@
+(() => {
+  let last,
+    active,
+    enabled = false;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = "＋ Folio";
+  const toast = document.createElement("div");
+  for (const el of [button, toast])
+    el.style.cssText =
+      "all:initial;position:fixed;z-index:2147483647;background:#17191f;color:#fff;cursor:pointer;border-radius:7px;padding:7px 11px;font:13px system-ui;box-shadow:0 2px 14px #0006";
+  toast.style.right = "18px";
+  toast.style.bottom = "18px";
+  const sites = {
+    "midjourney.com": "Midjourney",
+    "artstation.com": "ArtStation",
+    "fab.com": "Fab",
+    "80.lv": "80 Level",
+    "behance.net": "Behance",
+    "cosmos.so": "Cosmos",
+    "savee.it": "Savee",
+    "pinterest.com": "Pinterest",
+    "civitai.com": "Civitai",
+    "film-grab.com": "FilmGrab",
+    "shotdeck.com": "ShotDeck",
+  };
+  function extract(img, src) {
+    const site = Object.keys(sites).find(
+      (k) => location.hostname === k || location.hostname.endsWith("." + k),
+    );
+    const sourceSite = sites[site] || location.hostname;
+    const root =
+      img?.closest(
+        'article,figure,[role="dialog"],[data-testid*="pin"],[class*="project"],[class*="card"]',
+      ) || document;
+    const read = (selector) =>
+      root.querySelector(selector)?.innerText?.trim() || "";
+    const meta = (name) =>
+      document.querySelector(
+        'meta[property="' + name + '"],meta[name="' + name + '"]',
+      )?.content || "";
+    const special = {
+      "fab.com": ['[class*="listingTitle"]', 'a[href*="/sellers/"]'],
+      "80.lv": ["h1", 'a[href*="/author/"]'],
+      "behance.net": ['[class*="ProjectTitle"]', '[class*="Owner"] a'],
+      "cosmos.so": ['[class*="title"]', 'a[href*="/user/"]'],
+      "savee.it": ['[class*="title"]', '[class*="user"] a'],
+      "pinterest.com": [
+        '[data-test-id="pinTitle"]',
+        '[data-test-id="creator-profile-name"]',
+      ],
+      "civitai.com": ["h1", 'a[href*="/user/"]'],
+      "film-grab.com": [".entry-title", ".author a"],
+      "shotdeck.com": ['[class*="film-title"]', '[class*="cinematographer"]'],
+      "artstation.com": [".project-title", ".artist-name"],
+      "midjourney.com": ["h1", 'a[href*="/profiles/"]'],
+    }[site];
+    const field = (i) =>
+      special
+        ? read(special[i]) ||
+          document.querySelector(special[i])?.innerText?.trim()
+        : "";
+    const title =
+      field(0) ||
+      read("h1,h2,figcaption") ||
+      meta("og:title") ||
+      img?.alt ||
+      document.title;
+    const author =
+      field(1) ||
+      read(
+        '[rel=author],[data-testid*=author],[class*=author],[class*=username],a[href*="/profile/"],a[href*="/users/"],a[href^="/@"]',
+      ) ||
+      meta("author") ||
+      meta("article:author");
+    const tags = [
+      ...root.querySelectorAll('a[href*="/tags/"],[rel=tag],[class*=software]'),
+    ]
+      .map((n) => n.innerText?.trim())
+      .filter((t) => t && t.length < 64)
+      .slice(0, 20);
+    const candidates = [
+      ...(img?.srcset || "").split(",").map((s) => s.trim().split(/\s+/)),
+    ].sort((a, b) => parseFloat(b[1]) - parseFloat(a[1]));
+    const link = img?.closest("a")?.href;
+    let raw =
+      img?.dataset.original ||
+      img?.dataset.full ||
+      img?.dataset.srcOriginal ||
+      (link && /\.(png|jpe?g|webp)(\?|$)/i.test(link) ? link : "") ||
+      candidates[0]?.[0] ||
+      src;
+    if (
+      site &&
+      root === document &&
+      meta("og:image") &&
+      new URL(meta("og:image"), location.href).pathname.split("/").pop() ===
+        new URL(src, location.href).pathname.split("/").pop() &&
+      +meta("og:image:width") > img?.naturalWidth
+    )
+      raw = meta("og:image");
+    const url = new URL(raw, location.href);
+    if (site === "behance.net" && url.hostname.endsWith(".behance.net"))
+      url.pathname = url.pathname.replace(/\/(?:404|808|1400)\//, "/max_3840/");
+    if (site === "fab.com" && url.hostname.endsWith(".epicgames.com")) {
+      for (const key of ["width", "height", "w", "h"])
+        url.searchParams.delete(key);
+    }
+    let prompt = read(
+      '[data-testid="prompt"],[class*="promptText"],[data-prompt]',
+    );
+    if (site === "midjourney.com") {
+      prompt =
+        prompt ||
+        read('[class*="prompt"],[class*="Prompt"]') ||
+        img?.alt ||
+        meta("og:description");
+      for (const flag of ["sref", "p", "ar", "stylize"]) {
+        const value = root
+          .querySelector('[data-parameter="' + flag + '"]')
+          ?.textContent?.trim();
+        if (value && !prompt.split(/\s+/).includes("--" + flag)) {
+          prompt += " --" + flag + " " + value.replace(/^--\S+\s*/, "");
+        }
+      }
+      if (url.hostname === "cdn.midjourney.com")
+        url.pathname = url.pathname.replace(
+          /_(?:384|640|1024)_[A-Za-z]+\.(webp|png|jpe?g)$/,
+          ".png",
+        );
+    }
+    if (site === "artstation.com") {
+      url.pathname = url.pathname.replace(
+        /\/(small|micro|medium|smaller|small_square|medium_square)\//,
+        "/large/",
+      );
+      tags.push(
+        ...(
+          (root.innerText || document.body.innerText).match(
+            /Unreal Engine(?: 5)?|Blender|ZBrush|Maya|Substance Painter/gi,
+          ) || []
+        ).slice(0, 10),
+      );
+    }
+    if (site === "pinterest.com" && url.hostname.endsWith(".pinimg.com"))
+      url.pathname = url.pathname.replace(/^\/\d+x[^/]*\//, "/originals/");
+    if (site === "civitai.com" && url.hostname === "image.civitai.com")
+      url.pathname = url.pathname.replace(/\/width=\d+\//, "/original=true/");
+    return {
+      imageUrl: url.href,
+      pageUrl: location.href,
+      title,
+      author,
+      sourceSite,
+      tags: [...new Set(tags)],
+      prompt,
+      negativePrompt: read('[class*="negativePrompt"]'),
+      sref: prompt.match(/--sref\s+(.+?)(?=\s+--|$)/s)?.[1] || "",
+    };
+  }
+  let timer;
+  async function collect(img, src) {
+    button.remove();
+    try {
+      const result = await chrome.runtime.sendMessage({
+        clip: extract(img, src),
+      });
+      toast.textContent =
+        result.error || (result.duplicate ? "✓ 已入库" : "✓ 已收入 Folio");
+    } catch {
+      toast.textContent = "剪藏失败，请检查 Folio";
+    }
+    document.documentElement.append(toast);
+    clearTimeout(timer);
+    timer = setTimeout(() => toast.remove(), 3000);
+  }
+  document.addEventListener(
+    "contextmenu",
+    (e) => {
+      last = e.target instanceof HTMLImageElement ? e.target : null;
+    },
+    true,
+  );
+  chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+    if (msg.collect) {
+      reply({ accepted: true });
+      void collect(last, msg.collect);
+    }
+  });
+  function refresh() {
+    chrome.runtime
+      .sendMessage({ hover: true })
+      .then((v) => {
+        enabled = v.hover;
+        if (!enabled) button.remove();
+      })
+      .catch(() => {});
+  }
+  refresh();
+  window.addEventListener("focus", refresh);
+  document.addEventListener(
+    "pointerover",
+    (e) => {
+      if (e.target === button) return;
+      button.remove();
+      if (!enabled || !(e.target instanceof HTMLImageElement)) return;
+      const rect = e.target.getBoundingClientRect();
+      if (rect.width < 120 || rect.height < 80) return;
+      active = e.target;
+      button.style.top = Math.max(4, rect.top + 6) + "px";
+      button.style.left = Math.min(innerWidth - 88, rect.right - 84) + "px";
+      document.documentElement.append(button);
+    },
+    true,
+  );
+  window.addEventListener("scroll", () => button.remove(), true);
+  button.onclick = (e) => {
+    if (e.isTrusted) void collect(active, active.currentSrc);
+  };
+})();

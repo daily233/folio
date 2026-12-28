@@ -159,6 +159,20 @@ impl<C: Cleanup> Database<C> {
                 )
                 .map_err(|e| e.to_string())?;
         }
+        if !self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('assets') WHERE name='source_url')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|e| e.to_string())?
+        {
+            self.conn
+                .execute("ALTER TABLE assets ADD COLUMN source_url TEXT", [])
+                .map_err(|e| e.to_string())?;
+        }
+        self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS assets_source ON assets(source_url) WHERE source_url IS NOT NULL",[]).map_err(|e|e.to_string())?;
         Ok(())
     }
 
@@ -835,6 +849,8 @@ mod tests {
         let path = tmp.path().join("library.db");
         let db = VaultDb::open(&path).unwrap();
         db.conn.execute_batch(r#"
+            DROP INDEX assets_source;
+            ALTER TABLE assets DROP COLUMN source_url;
             ALTER TABLE assets DROP COLUMN created_at;
             INSERT INTO assets (id,name,relative_path,abs_path,folder_id,file_type,format,size_bytes,
                 rating,pinned,tags_json,note,palette_json,drive_file_id,sync_status,modified_at)

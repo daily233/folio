@@ -1,5 +1,6 @@
 mod bulk;
 mod jobs;
+pub mod network;
 use folio_core::{delete::LocalDeleteMode, import::ImportMode};
 use jobs::{enqueue, DriveJob};
 pub mod boards;
@@ -148,6 +149,7 @@ pub async fn init_library(
     let _operation = state.operations.lock().await;
     state.drive.drain().await?;
     state.metadata.drain().await?;
+    let app_handle = app.clone();
     let path = config_path(&app)?;
     let cfg = AppConfig::load(&path);
     state.invalidate_media();
@@ -170,6 +172,7 @@ pub async fn init_library(
     .await
     .map_err(|e| e.to_string())??;
     *state.runtime.lock().map_err(|e| e.to_string())? = Some(rt);
+    network::start(&state, &app_handle);
     Ok(snap)
 }
 
