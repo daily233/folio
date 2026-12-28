@@ -1,4 +1,15 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
+## [2026-12-28] v0.4.0 第二阶段 — Rust + GPUI 主力桌面端
+
+- **交付**　基于 [633dd93](https://github.com/daily233/folio/commit/633dd93f0c3aba7de09cb8e653d7492cbe014857)，[功能分支及提交](https://github.com/daily233/folio/commits/codex/v0.4.0-gpui-full)。五处版本号保持 0.4.0。后续桌面功能优先落在 GPUI，未改 React 的 `src/`，未向 Tauri 引入 GPUI。未合并 main、打标签、发版或打包 NSIS。
+- **工作台**　`crates/folio-gpui/src/{main,ui,icons,controls,drawer,backend}.rs` 和 `crates/folio-gpui/icons/` 内嵌折页 F 与线性 SVG，显式设置 SVG 颜色。左右拉手使用 10×64 图形和 28×112 热区。顶栏提供搜索、网格/列表、折叠筛选与设置。素材、空白和文件夹右键菜单按拼音或中文检索。设置集中管理切库、最近目录、导入、删除、Drive 配置与云盘优先。右栏支持色板复制、文件改名、评分、置顶、移动、标签、失焦保存备注、规格和来源链接。文件移动检查库边界与同名冲突。持久化列表滚动句柄，方向键换项后返回可定位选中行。
+- **画布与剪贴板**　`crates/folio-gpui/src/{board,media}.rs` 复用共享库的 boards/board_items，采用 Tauri 的 x/y/k 视口与 x/y/w/h 归一化裁切。中键平移、滚轮 0.15–4 倍、适应/重置、Ctrl+F 或双击检索落位、便签、拖动缩放、多选、层级、翻转、灰度、裁切和删除。独立选区联动抽屉。`crates/folio-core/src/db/boards.rs` 单独更新视口，滚轮无需重写元素。Ctrl+C 为图片解码原始分辨率像素，非图片复制文件。右键分开提供原图、文件和路径，Windows 文件列表采用 arboard 的 CF_HDROP。
+- **阅读**　解析及 9 项测试从 `src-tauri/src/documents.rs` 迁入 `crates/folio-core/src/documents.rs`，原命令保留异步薄封装。DOCX 表格定位字段不进入 Tauri 序列化。`crates/folio-gpui/src/pdf.rs` 后台读取文档，支持 DOCX 正文筛选、工作表切换、PPTX 卡片、文本统计与复制。Windows 使用 Windows.Data.Pdf，提供翻页、缩放、适宽、四页缓存与正文切换。Linux 展示提取文本，保留默认应用入口。
+- **视频和对比**　`crates/folio-gpui/src/{mf,video}.rs` 实现 Windows MTA 线程和 Media Foundation RGB32 解码、时间戳定位、本机 FFmpeg 兜底、有界帧队列、悬停划帧、倍速/循环/拖动、设封面和双屏联动。Ctrl 或 Shift 选择两个视频或图片后点双屏对比，滚轮同步缩放，时轴共用秒数并按较短的已知时长停止。
+- **探索与保护**　`crates/folio-gpui/src/discover_ui.rs` 调用 core 五源、221 条术语、可关闭在线补译、六组预设、分辨率阈值及 24 个外站。虚拟网格按需加载预览，`crates/folio-core/src/clip.rs` 复用公网校验并限制预览为 8 MiB。最多四项并发入库，按来源去重并写备注和标签。网络收录读取共享 cloudFirstIngest，开启后要求 Drive 已启用、有访问令牌及目标目录映射，内存上传取得文件 ID 后才落盘，保存前复查设置和库路径。配置异常、上传失败拒绝写入素材。
+- **校验**　Linux Cloud 在开发 sysroot 补齐 libxkbcommon-x11 开发库及运行库，加载 env.sh，依次通过 npm run typecheck、test:pinyin（23）、build、core test（35）、Tauri check/test（31）、GPUI check/test（8 库 + 6 桌面），最终全量日志 0 错误、0 警告。Linux 桌面用隔离库和 Mesa 软件 Vulkan 实测 SVG、TXT 中栏、返回滚动偏移、右键、H.264 样片播放、画布创建和选区恢复。修复 X11 关闭回调重入后退出码为 0。用独立 x86_64-pc-windows-msvc 检查工程验证 windows 0.62.2 的 MF 和 WinRT PDF 字节读取调用。未验证完整 Windows 构建及实机，现有工作流不会因该功能分支普通 push 自动执行。
+- **限制与下一步**　① Windows 10/11 实测系统编解码器、PDF、输入法和跨应用剪贴板，N 版缺少媒体组件或专业编码仍可能需 FFmpeg。视频当前只播放画面。② Drive 依赖既有授权和映射，尚无 GPUI 登录、令牌刷新、常驻双向同步和文件监听，普通本地操作不会主动推送 Drive。真实外站、补译及授权直传还需联网联调。云盘优先仅约束网络素材收录。③ Office 属于结构化预览，表格最多 200 行 × 50 列，PDF 正文解析沿用 16 MiB 限制。画布快捷裁切居中保留 80%，再按还原。避免双客户端同时编辑同一画布。
+
 ## [2026-12-28] v0.4.0 第一阶段 — CG 探索、精选外站、Chrome / Edge 剪藏与云盘优先
 
 - **交付** 基于 [origin/main 96e9a59](https://github.com/daily233/folio/commit/96e9a592423a006f55b9d3b9e7f8d3057562566f)，[功能提交 3f861a6](https://github.com/daily233/folio/commit/3f861a6d7b118bfdfb37075941ed978834f9ad86)，[分支提交记录](https://github.com/daily233/folio/commits/codex/v0.4.0-discover-clipper)。仅交付功能分支，未合并 main、打 Tag、发布 Release、运行 Windows CI 或生成 NSIS。

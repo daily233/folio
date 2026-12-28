@@ -1,0 +1,59 @@
+use gpui::*;
+pub struct Icons;
+impl AssetSource for Icons {
+    fn list(&self, _: &str) -> anyhow::Result<Vec<SharedString>> {
+        Ok(vec![])
+    }
+    fn load(&self, path: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        let data: &'static [u8] = match path {
+            "grid" => include_bytes!("../icons/grid.svg"),
+            "list" => include_bytes!("../icons/list.svg"),
+            "filter" => include_bytes!("../icons/filter.svg"),
+            "search" => include_bytes!("../icons/search.svg"),
+            "settings" => include_bytes!("../icons/settings.svg"),
+            "min" => include_bytes!("../icons/min.svg"),
+            "max" => include_bytes!("../icons/max.svg"),
+            "restore" => include_bytes!("../icons/restore.svg"),
+            "close" => include_bytes!("../icons/close.svg"),
+            "left" => include_bytes!("../icons/left.svg"),
+            "right" => include_bytes!("../icons/right.svg"),
+            "down" => include_bytes!("../icons/down.svg"),
+            "add" => include_bytes!("../icons/add.svg"),
+            "all" => include_bytes!("../icons/all.svg"),
+            "loose" => include_bytes!("../icons/loose.svg"),
+            "cg" => include_bytes!("../icons/cg.svg"),
+            "board" => include_bytes!("../icons/board.svg"),
+            "image" => include_bytes!("../icons/image.svg"),
+            "video" => include_bytes!("../icons/video.svg"),
+            "doc" => include_bytes!("../icons/doc.svg"),
+            "model3d" => include_bytes!("../icons/model3d.svg"),
+            "project" => include_bytes!("../icons/project.svg"),
+            "audio" => include_bytes!("../icons/audio.svg"),
+            "folder" => include_bytes!("../icons/folder.svg"),
+            "star" => include_bytes!("../icons/star.svg"),
+            "pin" => include_bytes!("../icons/pin.svg"),
+            "delete" => include_bytes!("../icons/delete.svg"),
+            "open" => include_bytes!("../icons/open.svg"),
+            "locate" => include_bytes!("../icons/locate.svg"),
+            "minus" => include_bytes!("../icons/minus.svg"),
+            "base" => include_bytes!("../icons/base.svg"),
+            "letter" => include_bytes!("../icons/letter.svg"),
+            "fold" => include_bytes!("../icons/fold.svg"),
+            _ => return Ok(None),
+        };
+        Ok(Some(std::borrow::Cow::Borrowed(data)))
+    }
+}
+pub fn icon(n: &'static str) -> Svg {
+    svg()
+        .path(n)
+        .text_color(rgb(0xc9cbd5))
+        .size(px(16.))
+        .flex_shrink_0()
+}
+pub fn logo() -> Div {
+    div().relative().size(px(24.)).children(
+        [("base", 0x1d1d22), ("letter", 0xf4f4f5), ("fold", 0x38bdf8)]
+            .map(|(n, c)| icon(n).absolute().size_full().text_color(rgb(c))),
+    )
+}

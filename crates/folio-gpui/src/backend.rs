@@ -45,9 +45,21 @@ fn modes(v: &Value) -> Modes {
     )
 }
 fn save(path: &Path, root: &Path, m: Modes) -> Result<()> {
+    write_settings(path, root, m, None, false)
+}
+fn write_settings(
+    path: &Path,
+    root: &Path,
+    m: Modes,
+    cloud: Option<bool>,
+    switch: bool,
+) -> Result<()> {
     let mut v = read(path)?;
+    if let Some(on) = cloud {
+        v["cloudFirstIngest"] = json!(on);
+    }
     ensure!(
-        root_of(&v).is_none_or(|r| r == root),
+        switch || root_of(&v).is_none_or(|r| r == root),
         "资产库已切换，请重启"
     );
     let mut recent = v["recent_vaults"]
@@ -76,6 +88,11 @@ fn save(path: &Path, root: &Path, m: Modes) -> Result<()> {
     Ok(())
 }
 pub enum Command {
+    Switch(PathBuf),
+    Cloud(bool),
+    RemoveFolder(String),
+    Meta(String, Option<Vec<String>>, Option<String>, Option<u8>),
+    Relocate(String, Option<String>, Option<String>),
     Scan,
     Import(String, Vec<String>, ImportMode),
     Delete(HashSet<String>, LocalDeleteMode),
@@ -84,6 +101,7 @@ pub enum Command {
     Settings(Modes),
 }
 pub struct Library {
+    pub root: PathBuf,
     pub assets: Vec<Arc<Asset>>,
     pub folders: Vec<FolderNode>,
     pub index: Vec<Index>,
@@ -112,7 +130,14 @@ fn worker(rx: Receiver<Command>, out: &Sender<Event>) -> Result<()> {
     run(path, rx, out)
 }
 fn run(path: PathBuf, rx: Receiver<Command>, out: &Sender<Event>) -> Result<()> {
-    let v = read(&path)?;
+    loop {
+        if !session(&path, &rx, out)? {
+            return Ok(());
+        }
+    }
+}
+fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<bool> {
+    let v = read(path)?;
     let root = root_of(&v)
         .or_else(|| {
             dirs::document_dir()
@@ -149,6 +174,7 @@ fn run(path: PathBuf, rx: Receiver<Command>, out: &Sender<Event>) -> Result<()> 
             .map(|a| Index::new(&a.name, &a.note, &a.tags))
             .collect();
         let _ = out.send(Event::Data(Library {
+            root: root.clone(),
             assets: items.into_iter().map(Arc::new).collect(),
             folders: db.list_folder_tree()?,
             index,
@@ -157,13 +183,106 @@ fn run(path: PathBuf, rx: Receiver<Command>, out: &Sender<Event>) -> Result<()> 
     };
     // Keep a single writer. Yield between metadata batches so a large vault
     // cannot hold interactive imports, pins and deletes behind the full scan.
-    let mut commands = std::iter::once(Command::Scan).chain(&rx);
+    let mut commands = std::iter::once(Command::Scan).chain(rx);
     let mut queued = None;
     while let Some(cmd) = queued.take().or_else(|| commands.next()) {
+        if let Command::Switch(next) = cmd {
+            let result = (|| -> Result<()> {
+                ensure!(
+                    next.is_dir() && next.is_absolute() && !next.ends_with(".folio"),
+                    "无效目录"
+                );
+                VaultDb::open(&next.join(".folio/folio.db")).map_err(anyhow::Error::msg)?;
+                write_settings(path, &next, m, None, true)
+            })();
+            match result {
+                Ok(()) => return Ok(true),
+                Err(e) => {
+                    let _ = out.send(Event::Error(e.to_string()));
+                    continue;
+                }
+            }
+        }
         // If a batch partially succeeds, reconcile disk and index before reporting the failure.
         let reconcile = matches!(cmd, Command::Import(..) | Command::Delete(..));
         let result = (|| -> Result<(), String> {
             match cmd {
+                Command::Switch(_) => unreachable!(),
+                Command::Cloud(enabled) => write_settings(path, &root, m, Some(enabled), false)
+                    .map_err(|e| e.to_string())?,
+                Command::Meta(id, tags, note, rating) => db.update_asset_meta(
+                    &id,
+                    None,
+                    None,
+                    None,
+                    tags.as_deref(),
+                    note.as_deref(),
+                    rating,
+                    None,
+                )?,
+                Command::RemoveFolder(rel) => {
+                    validate_relative(&rel)?;
+                    let dir = root.join(&rel);
+                    if rel.is_empty()
+                        || dir.is_symlink()
+                        || !dir.is_dir()
+                        || !dir
+                            .canonicalize()
+                            .map_err(|e| e.to_string())?
+                            .starts_with(root.canonicalize().map_err(|e| e.to_string())?)
+                    {
+                        return Err("目录无效".into());
+                    }
+                    delete::delete_all(&[dir], LocalDeleteMode::Trash)?;
+                    scanner::scan_vault(&root, &db)?;
+                }
+                Command::Relocate(id, name, folder) => {
+                    let asset = db.get_asset(&id)?.ok_or("文件已移除")?;
+                    let from = checked_paths(&root, std::slice::from_ref(&asset))
+                        .map_err(|e| e.to_string())?
+                        .remove(0);
+                    let folder = folder.unwrap_or(asset.folder_id);
+                    let rel = if folder.is_empty() {
+                        String::new()
+                    } else {
+                        db.get_folder_by_id(&folder)?
+                            .ok_or("目录已移除")?
+                            .relative_path
+                    };
+                    validate_relative(&rel)?;
+                    let name = name.unwrap_or(asset.name);
+                    validate_relative(&name)?;
+                    if name.is_empty()
+                        || name.contains(['/', '\\', ':'])
+                        || name.ends_with([' ', '.'])
+                    {
+                        return Err("文件名无效".into());
+                    }
+                    let dir = root.join(&rel);
+                    let base = root.canonicalize().map_err(|e| e.to_string())?;
+                    let parent = dir.canonicalize().map_err(|e| e.to_string())?;
+                    if !parent.starts_with(&base) || parent.starts_with(base.join(".folio")) {
+                        return Err("目录越界".into());
+                    }
+                    let to = dir.join(&name);
+                    if from != to {
+                        if to.symlink_metadata().is_ok() {
+                            return Err("同名文件已存在".into());
+                        }
+                        fs::rename(&from, &to).map_err(|e| e.to_string())?;
+                        let relative = if rel.is_empty() {
+                            name
+                        } else {
+                            format!("{rel}/{name}")
+                        };
+                        if let Err(e) =
+                            db.update_asset_location(&id, &folder, &relative, &to.to_string_lossy())
+                        {
+                            fs::rename(to, from).map_err(|e| e.to_string())?;
+                            return Err(e);
+                        }
+                    }
+                }
                 Command::Scan => {
                     scanner::scan_vault(&root, &db)?;
                 }
@@ -241,7 +360,7 @@ fn run(path: PathBuf, rx: Receiver<Command>, out: &Sender<Event>) -> Result<()> 
             let _ = out.send(Event::Idle);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn validate_relative(rel: &str) -> Result<(), String> {
@@ -345,6 +464,27 @@ mod tests {
         assert!(crate::Filter::Folder(dir).accepts(a));
         tx.send(Command::Pin(a.id.clone(), true)).unwrap();
         assert!(receive().assets[0].pinned);
+        tx.send(Command::Meta(
+            a.id.clone(),
+            Some(vec!["中文".into()]),
+            Some("Prompt".into()),
+            Some(4),
+        ))
+        .unwrap();
+        let edited = receive();
+        assert_eq!(edited.assets[0].rating, 4);
+        assert_eq!(edited.assets[0].note, "Prompt");
+        tx.send(Command::Relocate(
+            a.id.clone(),
+            Some("新名字.png".into()),
+            Some(String::new()),
+        ))
+        .unwrap();
+        let moved = receive();
+        assert_eq!(moved.assets[0].id, a.id);
+        assert_eq!(moved.assets[0].tags, ["中文"]);
+        assert!(root.join("新名字.png").is_file());
+        assert!(!Path::new(&a.abs_path).exists());
         tx.send(Command::Delete(
             HashSet::from([a.id.clone()]),
             LocalDeleteMode::Permanent,
@@ -352,6 +492,14 @@ mod tests {
         .unwrap();
         assert!(receive().assets.is_empty());
         assert!(source.exists());
+        tx.send(Command::Cloud(true)).unwrap();
+        receive();
+        tx.send(Command::Switch(src.clone())).unwrap();
+        assert_eq!(receive().root, src);
+        assert_eq!(
+            read(&tmp.path().join("app_config.json")).unwrap()["cloudFirstIngest"],
+            true
+        );
         drop(tx);
         thread.join().unwrap().unwrap();
     }
@@ -389,4 +537,15 @@ mod tests {
             assert!(Filter::Kind("doc".into()).accepts(&a));
         }
     }
+}
+
+fn config_path() -> Result<PathBuf, String> {
+    Ok(dirs::config_dir()
+        .ok_or("配置目录不可用")?
+        .join("com.daily233.folio/app_config.json"))
+}
+pub fn config() -> Result<Value, String> {
+    let path = config_path()?;
+    let data = fs::read(path).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&data).map_err(|e| e.to_string())
 }

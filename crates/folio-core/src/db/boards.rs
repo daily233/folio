@@ -85,6 +85,13 @@ impl<C: Cleanup> Database<C> {
         }
         Ok(())
     }
+    pub fn update_board_viewport(&self, id: &str, viewport: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE boards SET viewport_json=?2,updated_at=CURRENT_TIMESTAMP WHERE id=?1",
+            params![id, viewport],
+        )?;
+        Ok(())
+    }
     pub fn save_board_state(&self, board: Board) -> rusqlite::Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("UPDATE boards SET viewport_json=?2,global_grayscale=?3,updated_at=CURRENT_TIMESTAMP WHERE id=?1",params![board.id,board.viewport_json,board.global_grayscale])?;

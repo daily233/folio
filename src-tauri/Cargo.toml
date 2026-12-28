@@ -13,6 +13,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+roxmltree = "0.21"
 folio-core = { path = "../crates/folio-core" }
 tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-dialog = "2"
@@ -35,12 +36,6 @@ ring = "0.17"
 tempfile = "3"
 dunce = "1"
 bytes = "1"
-calamine = "0.31"
-zip = {version="4",default-features=false,features=["deflate"] }
-roxmltree = "0.21"
-encoding_rs = "0.8"
-csv = "1"
-lopdf = {version="0.38",default-features=false}
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1","json"] }
 tokio-util = { version = "0.7", features = ["io"] }
 

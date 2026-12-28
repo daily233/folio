@@ -55,6 +55,10 @@ pub async fn download(raw: &str) -> Result<Vec<u8>, String> {
     }
     fetch(raw, 200 * 1024 * 1024).await
 }
+/// Use the same public-address and redirect checks as ingestion, with a smaller memory budget.
+pub async fn preview_bytes(url: &str) -> Result<Vec<u8>, String> {
+    fetch(url, 8 * 1024 * 1024).await
+}
 async fn fetch(raw: &str, limit: usize) -> Result<Vec<u8>, String> {
     let mut url = Url::parse(raw).map_err(|_| "无效网址")?;
     for _ in 0..5 {
@@ -102,7 +106,7 @@ async fn fetch(raw: &str, limit: usize) -> Result<Vec<u8>, String> {
         let mut bytes = vec![];
         while let Some(chunk) = res.chunk().await.map_err(|_| "下载中断")? {
             if bytes.len() + chunk.len() > limit {
-                return Err("素材超过 200 MiB".into());
+                return Err(format!("素材超过 {} MiB", limit / 1024 / 1024));
             }
             bytes.extend_from_slice(&chunk);
         }

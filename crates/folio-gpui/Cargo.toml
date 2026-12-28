@@ -12,6 +12,10 @@ default = ["desktop"]
 desktop = ["dep:gpui", "dep:gpui-component", "dep:rfd", "dep:open"]
 
 [dependencies]
+arboard="3.7"
+reqwest={version="0.12",default-features=false,features=["rustls-tls"]}
+tokio={version="1",features=["rt"]}
+uuid={version="1",features=["v4"]}
 folio-core = { path = "../folio-core" }
 gpui = { version = "=0.2.2", optional = true }
 gpui-component = { version = "=0.5.1", optional = true }
@@ -33,3 +37,6 @@ debug = 0
 # Remove when stacksafe releases a version without proc-macro-error2 E0365.
 [patch.crates-io]
 stacksafe-macro = { path = "vendor/stacksafe-macro" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version="0.62.2", features=["Data_Pdf","Storage","Storage_Streams","Foundation","Win32_System_WinRT","Win32_Media_MediaFoundation","Win32_System_Com","Win32_System_Com_StructuredStorage","Win32_System_Variant"] }

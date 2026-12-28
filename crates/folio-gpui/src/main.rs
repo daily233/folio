@@ -1,5 +1,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod controls;
+mod drawer;
+mod icons;
+#[cfg(windows)]
+mod mf;
+use icons::icon;
+mod board;
+mod discover_ui;
 mod media;
+mod pdf;
+mod video;
+type Completion = Box<dyn FnOnce(&mut Studio, &mut Context<Studio>) + Send>;
+use folio_core::db::VaultDb;
+use gpui_component::input::Input;
+use ui::{bar, button, stack};
+
 mod ui;
 use folio_core::{delete::LocalDeleteMode, import::ImportMode, models::Asset};
 use folio_gpui::{backend::*, *};
@@ -16,6 +31,28 @@ use std::{
 };
 
 struct Studio {
+    settings: Option<usize>,
+    popup: Option<controls::Menu>,
+    doc_filter: Entity<InputState>,
+    find: Entity<InputState>,
+    filters: controls::Filters,
+    cloud: bool,
+    scroll: UniformListScrollHandle,
+    reveal: bool,
+    toast: Option<(&'static str, std::time::Instant)>,
+    name: Entity<InputState>,
+    tag: Entity<InputState>,
+    notes: Entity<InputState>,
+    editing: String,
+
+    done: Sender<Completion>,
+    db: Option<VaultDb>,
+    board: board::CanvasState,
+    reader: pdf::Reader,
+    player: video::Player,
+    cg: discover_ui::Explore,
+    field: Entity<InputState>,
+
     tx: Sender<Command>,
     modes: Modes,
     library: Library,
@@ -40,7 +77,7 @@ impl Studio {
     fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         w.focus(&focus);
-        let input = cx.new(|cx| InputState::new(w, cx).placeholder("搜索 · 拼音 / #标签"));
+        let input = cx.new(|cx| InputState::new(w, cx).placeholder("搜索文件名 / 拼音 / #标签"));
         cx.subscribe(&input, |s, input, e: &InputEvent, cx| {
             if matches!(e, InputEvent::Change) {
                 s.query = input.read(cx).value().to_lowercase();
@@ -49,17 +86,124 @@ impl Studio {
             }
         })
         .detach();
+        let field = cx.new(|cx| InputState::new(w, cx).placeholder("输入关键词"));
+        cx.subscribe(&field, |s, _, e: &InputEvent, cx| {
+            if s.cg.open && matches!(e, InputEvent::PressEnter { .. }) {
+                s.explore(cx)
+            }
+            cx.notify()
+        })
+        .detach();
+        let doc_filter = cx.new(|cx| InputState::new(w, cx).placeholder("筛选正文"));
+        cx.subscribe(&doc_filter, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
+        let find = cx.new(|cx| InputState::new(w, cx).placeholder("搜索..."));
+        cx.subscribe(&find, |s, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::PressEnter { .. }) {
+                s.submit_name(cx)
+            }
+            cx.notify()
+        })
+        .detach();
+        let name = cx.new(|cx| InputState::new(w, cx));
+        let tag = cx.new(|cx| InputState::new(w, cx).placeholder("回车添加标签"));
+        let notes = cx.new(|cx| {
+            InputState::new(w, cx)
+                .multi_line(true)
+                .rows(5)
+                .placeholder("备注")
+        });
+        for (kind, field) in [name.clone(), tag.clone(), notes.clone()]
+            .into_iter()
+            .enumerate()
+        {
+            cx.subscribe_in(&field, w, move |s, input, e: &InputEvent, w, cx| {
+                let enter = matches!(e, InputEvent::PressEnter { .. });
+                if !(kind != 2 && enter || kind != 1 && matches!(e, InputEvent::Blur)) {
+                    return;
+                }
+                let Some(a) = s.library.assets.iter().find(|a| a.id == s.editing).cloned() else {
+                    return;
+                };
+                let v = input.read(cx).value().to_string();
+                match kind {
+                    0 if v != a.name => s.send(Command::Relocate(a.id.clone(), Some(v), None)),
+                    1 if !v.trim().is_empty() => {
+                        let mut tags = a.tags.clone();
+                        if !tags.contains(&v) {
+                            tags.push(v);
+                            s.send(Command::Meta(a.id.clone(), Some(tags), None, None));
+                        }
+                        input.update(cx, |i, cx| i.set_value("", w, cx));
+                    }
+                    2 if v != a.note => s.send(Command::Meta(a.id.clone(), None, Some(v), None)),
+                    _ => {}
+                }
+                if enter && kind == 1 {
+                    w.focus(&s.focus)
+                }
+            })
+            .detach();
+        }
+        let (done, completed) = std::sync::mpsc::channel::<Completion>();
         let (tx, events) = backend::start();
         cx.spawn(async move |view, cx| {
             loop {
-                Timer::after(Duration::from_millis(40)).await;
+                Timer::after(Duration::from_millis(12)).await;
                 if view
                     .update(cx, |s, cx| {
                         let mut changed = s.decoder.poll(cx);
+                        for f in completed.try_iter() {
+                            f(s, cx);
+                            changed = true;
+                        }
+                        changed |= s.player.poll(cx);
+                        if s.toast.is_some_and(|(_, t)| t.elapsed().as_secs() >= 2) {
+                            s.toast = None;
+                            changed = true;
+                        }
                         for event in events.try_iter() {
                             changed = true;
                             match event {
                                 Event::Data(lib) => {
+                                    s.cloud = backend::config()
+                                        .ok()
+                                        .and_then(|v| v["cloudFirstIngest"].as_bool())
+                                        .unwrap_or(false);
+                                    if s.library.root != lib.root {
+                                        s.leave();
+                                        s.db = None;
+                                        s.board = Default::default();
+                                        s.filter = Filter::All;
+                                        s.cg = Default::default();
+                                        s.selection = Default::default();
+                                        s.scroll = Default::default();
+                                        s.settings = None;
+                                        s.popup = None;
+                                    }
+                                    if s.db.is_none() {
+                                        match VaultDb::open(&lib.root.join(".folio/folio.db")) {
+                                            Ok(db) => {
+                                                s.db = Some(db);
+                                                s.boards();
+                                            }
+                                            Err(e) => s.error(e),
+                                        }
+                                    }
+                                    if !s.editing.is_empty()
+                                        && lib
+                                            .assets
+                                            .iter()
+                                            .find(|a| a.id == s.editing)
+                                            .map(|a| &a.name)
+                                            != s.library
+                                                .assets
+                                                .iter()
+                                                .find(|a| a.id == s.editing)
+                                                .map(|a| &a.name)
+                                    {
+                                        s.editing.clear();
+                                    }
                                     s.library = lib;
                                     s.refresh();
                                 }
@@ -83,9 +227,30 @@ impl Studio {
         })
         .detach();
         Self {
+            settings: None,
+            popup: None,
+            doc_filter,
+            find,
+            filters: Default::default(),
+            cloud: false,
+            scroll: Default::default(),
+            reveal: false,
+            toast: None,
+            name,
+            tag,
+            notes,
+            editing: String::new(),
+            done,
+            db: None,
+            board: Default::default(),
+            reader: Default::default(),
+            player: Default::default(),
+            cg: Default::default(),
+            field,
             tx,
             modes: Modes::default(),
             library: Library {
+                root: Default::default(),
                 assets: vec![],
                 folders: vec![],
                 index: vec![],
@@ -108,12 +273,38 @@ impl Studio {
             status: Some(("扫描资产库".into(), 0, 0)),
         }
     }
+    fn error(&mut self, e: impl ToString) {
+        self.status = Some((e.to_string(), 0, 0));
+    }
+    fn background<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> Result<T, String> + Send + 'static,
+        apply: impl FnOnce(&mut Studio, T, &mut Context<Studio>) + Send + 'static,
+    ) {
+        let tx = self.done.clone();
+        std::thread::spawn(move || {
+            let result = job();
+            let _ = tx.send(Box::new(move |s, cx| match result {
+                Ok(v) => apply(s, v, cx),
+                Err(e) => s.error(e),
+            }));
+        });
+    }
+    fn edit(&self, value: String, w: &mut Window, cx: &mut Context<Self>) {
+        self.field.update(cx, |i, cx| {
+            i.set_value(value, w, cx);
+            i.focus(w, cx);
+        });
+    }
+    fn value(&self, cx: &Context<Self>) -> String {
+        self.field.read(cx).value().to_string()
+    }
     fn refresh(&mut self) {
         self.visible.clear();
         self.counts.clear();
         let mut selected = HashSet::new();
         for (i, a) in self.library.assets.iter().enumerate() {
-            if !self.library.index[i].matches(&self.query) {
+            if !self.filters.accepts(a) || !self.library.index[i].matches(&self.query) {
                 continue;
             }
             for k in ["*", a.file_type.as_str()] {
@@ -183,18 +374,56 @@ impl Studio {
         self.send(Command::Delete(self.selection.ids.clone(), self.modes.1));
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if e.keystroke.key == "escape" {
+            self.settings = None;
+            self.popup = None;
+            self.leave();
+            w.focus(&self.focus);
+            cx.notify();
+            return;
+        }
+        if self.settings.is_some() || self.popup.is_some() {
+            return;
+        }
         if !self.focus.is_focused(w) {
             return;
         }
-        match e.keystroke.key.as_str() {
-            "escape" => {
-                self.preview = false;
-                self.confirm = false;
+        if e.keystroke.modifiers.control {
+            match e.keystroke.key.as_str() {
+                "f" => {
+                    if self.board.active.is_some() {
+                        self.pick(w, cx)
+                    } else if self.cg.open {
+                        self.field.update(cx, |i, cx| i.focus(w, cx))
+                    } else {
+                        self.input.update(cx, |i, cx| i.focus(w, cx))
+                    }
+                    cx.notify();
+                    return;
+                }
+                "c" => {
+                    if let Some(a) = self.selected_asset() {
+                        self.copy_asset(&a, true)
+                    }
+                    return;
+                }
+                _ => {}
             }
-            "space" => self.preview = !self.preview && self.current().is_some(),
+        }
+        if self.board.active.is_some() {
+            return;
+        }
+        if self.cg.open {
+            return;
+        }
+        match e.keystroke.key.as_str() {
+            "space" if self.player.has_video() && !e.is_held => self.player.toggle(),
+
+            "space" if !e.is_held => self.preview = !self.preview && self.current().is_some(),
             "f5" => self.send(Command::Scan),
             "delete" if !e.is_held && !self.confirm => self.delete(),
             "left" | "right" if !self.visible.is_empty() => {
+                self.reveal = true;
                 let pos = self.current().unwrap_or(0);
                 let i = if e.keystroke.key == "left" {
                     pos.saturating_sub(1)
@@ -211,12 +440,16 @@ impl Studio {
     }
 }
 fn main() {
-    Application::new().run(|cx| {
+    Application::new().with_assets(icons::Icons).run(|cx| {
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
-                cx.quit()
+                // X11 still holds the client borrow during the native close event.
+                cx.spawn(async move |cx| {
+                    let _ = cx.update(|cx| cx.quit());
+                })
+                .detach();
             }
         })
         .detach();

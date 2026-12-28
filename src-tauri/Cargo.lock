@@ -1406,16 +1406,12 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
- "calamine",
  "chrono",
- "csv",
  "dirs 5.0.1",
  "drag",
  "dunce",
- "encoding_rs",
  "folio-core",
  "image",
- "lopdf",
  "notify",
  "reqwest 0.12.28",
  "ring",
@@ -1434,19 +1430,23 @@ dependencies = [
  "uuid",
  "walkdir",
  "windows-sys 0.61.2",
- "zip",
 ]
 
 [[package]]
 name = "folio-core"
 version = "0.4.0"
 dependencies = [
+ "calamine",
  "chrono",
+ "csv",
  "dunce",
+ "encoding_rs",
  "image",
+ "lopdf",
  "percent-encoding",
  "rayon",
  "reqwest 0.12.28",
+ "roxmltree",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1454,6 +1454,7 @@ dependencies = [
  "trash",
  "uuid",
  "walkdir",
+ "zip",
 ]
 
 [[package]]

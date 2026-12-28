@@ -22,3 +22,4 @@ pub mod discover;
 #[cfg(test)]
 mod tests;
 pub mod upload;
+pub mod documents;
