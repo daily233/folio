@@ -1,5 +1,6 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 ## [2026-12-28] v0.4.0 完整版 — GPUI 独立运行与发布
+- **正式发布（已完成）**：Tag `v0.4.0` · https://github.com/daily233/folio/releases/tag/v0.4.0 · Windows `Folio GPUI Windows`（Run `52244390889`）与 `CI`（Run `52244390827`）均已通过，已发布 `Folio-GPUI_0.4.0_x64.exe`（35 MB）与浏览器剪藏插件压缩包并同步更新中文 Release Notes。
 
 - 基于 [6b823f4](https://github.com/daily233/folio/commit/6b823f4)，见[功能分支提交](https://github.com/daily233/folio/commits/codex/v0.4.0-gpui-full)。五份清单均为 0.4.0。GPUI 为主端，沿用共享配置、SQLite 和上一阶段的画布、文档、对比、探索与编辑界面。本轮未修改 React 或推送 main，未创建标签、Release 或安装包。
 - `crates/folio-core/src/drive.rs` 共享 OAuth 回环、PKCE、state、三级凭据、令牌刷新持久化、401 单次重试、分片和内存上传。`src-tauri/src/drive_sync.rs` 只保留适配层。`crates/folio-gpui/src/cloud.rs` 接入账号、根目录、删除策略、立即同步、日志和串行后台队列。本地导入、归类、改名、删除、建目录后异步镜像。
