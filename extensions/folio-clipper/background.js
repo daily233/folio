@@ -35,7 +35,13 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     return true;
   }
   if (!msg.clip && sender.tab) return false;
-  call(msg.clip).then(reply, (e) => reply({ error: e.message }));
+  call(msg.clip).then(reply, (e) =>
+    reply({
+      error: e.message,
+      retryImage: Boolean(msg.clip && !msg.clip.imageBase64 &&
+        /下载失败|\b(401|403|503)\b/.test(e.message)),
+    }),
+  );
   return true;
 });
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {

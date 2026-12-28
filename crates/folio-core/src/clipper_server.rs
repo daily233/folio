@@ -73,7 +73,7 @@ where
             "/api/clip",
             post(move |Json(input): Json<Clip>| async move { respond(save(input).await) }),
         )
-        .layer(axum::extract::DefaultBodyLimit::max(128 * 1024))
+        .layer(axum::extract::DefaultBodyLimit::max(48 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(token, authorize))
 }
 #[tokio::test]
@@ -104,7 +104,7 @@ async fn loopback_routes() {
                 json!({"version":env!("CARGO_PKG_VERSION"),"library":"test","folders":folders,"cloudFirstIngest":true}),
             )
         },
-        move |clip| {
+        move |mut clip| {
             let path = save_root.clone();
             async move {
                 let db = VaultDb::open(&path.join(".folio/folio.db"))?;
@@ -112,7 +112,7 @@ async fn loopback_routes() {
                 if let Some(id) = clip.existing(&db)? {
                     return Ok(json!({"assetId":id,"duplicate":true}));
                 }
-                let bytes = include_bytes!("../../../src-tauri/icons/32x32.png").to_vec();
+                let bytes = clip.bytes().await?;
                 let pending = Pending::prepare(clip, bytes, folder, true, &mut TestDrive).await?;
                 let (id, duplicate) = pending.save(&path, &db)?;
                 Ok(json!({"assetId":id,"duplicate":duplicate}))
@@ -162,12 +162,15 @@ async fn loopback_routes() {
         .unwrap();
     assert_eq!(status["cloudFirstIngest"], true);
     assert_eq!(status["folders"][0]["id"], "target");
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD
+        .encode(include_bytes!("../../../src-tauri/icons/32x32.png"));
     let mut id = String::new();
     for duplicate in [false, true] {
         let result=http.post(&base)
             .header("Origin",origin)
             .header("X-Folio-Token","secret")
-            .json(&json!({"imageUrl":"https://example.org/a.jpg","folderId":"target","prompt":"ocean","sourceSite":"MJ"}))
+            .json(&json!({"imageBase64":format!("data:image/png;base64,{encoded}"),"imageUrl":"https://example.org/a.jpg","folderId":"target","prompt":"ocean","sourceSite":"MJ"}))
             .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
         assert_eq!(result["duplicate"], duplicate);
         if duplicate {
@@ -178,6 +181,11 @@ async fn loopback_routes() {
     let asset = db.get_asset(&id).unwrap().unwrap();
     assert_eq!(asset.drive_file_id.as_deref(), Some("remote"));
     assert_eq!(asset.folder_id, "target");
+    assert!(!asset.note.contains(&encoded));
+    assert_eq!(
+        asset.source_url.as_deref(),
+        Some("https://example.org/a.jpg")
+    );
     assert!(asset.note.contains("Prompt ocean"));
     assert_eq!(std::fs::read_dir(root.join("CG")).unwrap().count(), 1);
     task.abort();

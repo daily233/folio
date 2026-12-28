@@ -134,12 +134,56 @@ async fn resolve(
     }
     terms.join(" ")
 }
-pub async fn translate_query(input: &str, online: bool) -> String {
+pub async fn translated(input: &str, enabled: bool) -> (String, String) {
     static CACHE: OnceLock<Cache> = OnceLock::new();
-    if !online {
-        return offline_query(input);
+    let input = input.trim();
+    if input.is_empty() {
+        return (String::new(), "推荐精选".into());
     }
-    resolve(input, CACHE.get_or_init(Cache::default), lookup).await
+    if !enabled {
+        return (input.into(), format!("自动英译已关闭，按原词检索：{input}"));
+    }
+    if !input.contains(han) {
+        return (
+            input.into(),
+            format!("当前关键词已是英文，直接检索：{input}"),
+        );
+    }
+    let cache = CACHE.get_or_init(Cache::default);
+    let cell = cache.entry(input);
+    let online = cell
+        .get_or_init(|| async {
+            let result = if input.len() <= 500 {
+                lookup(input).await
+            } else {
+                None
+            };
+            (Instant::now(), result)
+        })
+        .await
+        .1
+        .clone();
+    let (terms, source) = match online {
+        Some(v) => (v, "在线翻译"),
+        None => {
+            let terms = resolve(input, cache, lookup).await;
+            let method = if terms == offline_query(input) {
+                "离线词库"
+            } else {
+                "在线补译"
+            };
+            (terms, method)
+        }
+    };
+    let status = if terms == input {
+        format!("未找到译文，按原词检索：{input}")
+    } else {
+        format!("已自动英译：{input} → {terms}（{source}）")
+    };
+    (terms, status)
+}
+pub async fn translate_query(input: &str, online: bool) -> String {
+    translated(input, online).await.0
 }
 
 #[cfg(test)]
@@ -186,7 +230,7 @@ mod tests {
             resolve("机甲孤帆", &cache, async |_| None).await,
             "mecha robot 孤帆"
         );
-        assert_eq!(translate_query("机甲孤帆", false).await, "mecha robot 孤帆");
+        assert_eq!(translate_query("机甲孤帆", false).await, "机甲孤帆");
     }
     #[tokio::test]
     async fn stalled_translation_preserves_original_fragment() {

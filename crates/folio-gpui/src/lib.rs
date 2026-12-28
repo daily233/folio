@@ -15,7 +15,22 @@ pub enum ViewMode {
     CompactGrid,
     List,
 }
+#[test]
+fn view_cycle() {
+    let mut v = ViewMode::LargeGrid;
+    for expected in [ViewMode::CompactGrid, ViewMode::List, ViewMode::LargeGrid] {
+        v = v.next_mode();
+        assert!(v == expected);
+    }
+}
 impl ViewMode {
+    pub fn next_mode(self) -> Self {
+        match self {
+            Self::LargeGrid => Self::CompactGrid,
+            Self::CompactGrid => Self::List,
+            Self::List => Self::LargeGrid,
+        }
+    }
     pub fn columns(self, width: f32, step: i32) -> usize {
         let width_per_tile = match self {
             Self::LargeGrid => 220.,

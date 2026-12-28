@@ -1,4 +1,22 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
+
+## [2026-12-28] v0.4.2 — Windows 音频、剪藏与 CG 探索
+
+[分支提交](https://github.com/daily233/folio/commits/codex/v0.4.2-release) · 基于 origin/main cab4087。未打标签，未发布。
+
+### 更新说明
+
+- Windows 音频使用独立 MTA 解码线程和有界队列，依次协商 PCM16、默认 PCM 和 Float32。按实际消费帧计时，避免 rodio 0.20.1 按音源重置读数导致的跨块误差。MF 无输出且未停止时才启动 FFmpeg。
+- 剪藏补齐浏览器请求头，新增 MidLibrary 识别，下载失败后用浏览器会话或画布重试。图片字节限制 32 MiB，校验后复用云盘优先入库。已安装用户需更新并重新加载扩展。
+- 探索新增 Wallhaven 与 Artic，改善四个原有来源的召回。加入分页、来源开关、翻译提示和响应式卡片。顶栏合并视图按钮，统一返回位置。画布确认后创建，管理操作使用居中弹窗。
+- 标签按名称稳定配色，点击抽屉色点切换并保存。剪藏只读字段从备注分离，保留旧数据，原图链接可打开和复制。
+
+### 实现与验证
+
+- 核心文件为 crates/folio-core/src/{clip,clipper_server,db,models,discover}.rs、crates/folio-core/src/discover/translation.rs，客户端为 crates/folio-gpui/src/{audio,mf,video,ui,board,controls,main,drawer,cloud,discover_ui}.rs，扩展为 extensions/folio-clipper/{content,background}.js，兼容层为 src-tauri/src/commands/network.rs。
+- Linux 按 env.sh 运行 core check/test（57）、GPUI check/test（12 + 18）、Tauri check，零错误零警告。tests/clipper.mjs 覆盖 12 个站点及两条重试路径。无 actionlint，用 YAML 解析两份 Windows 工作流。冻结 src/，未运行 TS/Vite。
+- Windows GNU 目标单独检查 audio.rs、mf.rs 和测试通过。提交时完整 Windows CI 和 NSIS 尚未验证。下一步优先在无 FFmpeg 的 Windows 实测 AAC、多声道、变速与跳转，再核对实际站点和窄窗口。云环境代理拒绝站点连接，浏览器 CORS 与受污染画布仍可能限制导出。
+
 ## [2026-12-28] v0.4.1 Pass 2 — 安装升级、磁盘缓存、媒体预览与画布
 - **正式发布（已完成）**：Tag `v0.4.1` · https://github.com/daily233/folio/releases/tag/v0.4.1 · Windows `Folio GPUI Windows`（构建校验 Run `52291575244` + 发布 Run `52293425638`）与 `CI`（Run `52291575239`）均已全绿通过，已发布 `Folio_0.4.1_x64-setup.exe`（14.5 MB，sha256:8adca2bf228034fe406ebf3665c9805e977a75354f9803b2aee2cab518ece4b7）、`Folio-GPUI_0.4.1_x64.exe`（39.2 MB，sha256:96238431f1d7edac9e24d7b43cd608bcd8c667beade5b9f6a69a9fcde9c44ae4） 与 `Folio-Clipper-Extension_0.4.1.zip`（0.0 MB） 并同步更新中文 Release Notes。
 

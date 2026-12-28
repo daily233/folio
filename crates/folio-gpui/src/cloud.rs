@@ -197,7 +197,8 @@ impl Queue {
             clip.folder(&db)?;
             available(cloud, &db.get_drive_config()?)?;
         }
-        let bytes = folio_core::clip::download(&clip.image_url).await?;
+        let mut clip = clip;
+        let bytes = clip.bytes().await?;
         let (tx, rx) = oneshot::channel();
         self.send(root, Job::Clip(clip, bytes, cloud, tx))?;
         rx.await.map_err(|_| "收录服务已停止")?
@@ -735,6 +736,11 @@ fn embedded_extension() {
     extract(dir.path(), 43123, "secret-test").unwrap();
     extract(dir.path(), 43124, "updated-test").unwrap();
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 6);
+    let content = std::fs::read_to_string(dir.path().join("content.js")).unwrap();
+    assert!(content.contains("imageBase64") && content.contains("midlibrary.io"));
+    let manifest: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
     for name in ["popup.js", "background.js"] {
         let js = std::fs::read_to_string(dir.path().join(name)).unwrap();
         assert!(

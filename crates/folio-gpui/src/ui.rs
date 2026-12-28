@@ -258,12 +258,14 @@ fn structure(a: &Asset, mini: bool) -> Div {
     card
 }
 impl Studio {
-    pub fn grid_columns(&self, w: &Window) -> usize {
-        let width = f32::from(w.viewport_size().width)
+    fn center_width(&self, w: &Window) -> f32 {
+        f32::from(w.viewport_size().width)
             - 16.
             - if self.left { 228. } else { 0. }
-            - if self.right { 268. } else { 0. };
-        self.view.columns(width, self.zoom_step)
+            - if self.right { 268. } else { 0. }
+    }
+    pub fn grid_columns(&self, w: &Window) -> usize {
+        self.view.columns(self.center_width(w), self.zoom_step)
     }
     fn header(&self, w: &Window, cx: &Context<Self>) -> Div {
         let mut header = bar()
@@ -309,28 +311,20 @@ impl Studio {
                     .text_color(rgb(DIM))
                     .child(format!("({})", self.visible.len())),
             );
-            for (view, key) in [
-                (ViewMode::LargeGrid, "grid"),
-                (ViewMode::CompactGrid, "compact"),
-                (ViewMode::List, "list"),
-            ] {
-                header = header.child(
-                    button(key, "", cx, move |s, _, _| {
-                        s.view = view;
-                        s.reveal = true
-                    })
-                    .occlude()
-                    .when(self.view == view, |d| d.bg(rgba(0x38bdf81a)))
-                    .child(icon(key).when(self.view == view, |i| i.text_color(rgb(BLUE)))),
-                );
-            }
+        }
+        if self.preview || self.player.compare || self.cg.detail.is_some() {
             header = header.child(
-                button("filters", "", cx, |s, _, _| s.filters.open ^= true)
-                    .relative()
-                    .occlude()
-                    .child(icon("filter").when(self.filters.open, |i| i.text_color(rgb(BLUE))))
-                    .when(self.filters.active(), |b| b.child(dot())),
+                button("back", "返回", cx, |s, _, _| {
+                    s.preview = false;
+                    s.player.compare = false;
+                    s.cg.detail = None;
+                })
+                .occlude()
+                .child(icon("left")),
             );
+        }
+        header = header.child(div().flex_1());
+        if self.board.active.is_none() && !self.cg.open && !self.preview && !self.player.compare {
             if self.selection.ids.len() == 2
                 && self
                     .library
@@ -346,25 +340,6 @@ impl Studio {
                     })
                     .occlude(),
                 );
-            }
-            if self.view != ViewMode::List {
-                header = header
-                    .child(
-                        button("smaller", "", cx, |s, _, _| {
-                            s.zoom_step = (s.zoom_step - 1).max(-2);
-                            s.reveal = true
-                        })
-                        .occlude()
-                        .child(icon("minus")),
-                    )
-                    .child(
-                        button("larger", "", cx, |s, _, _| {
-                            s.zoom_step = (s.zoom_step + 1).min(2);
-                            s.reveal = true
-                        })
-                        .occlude()
-                        .child(icon("add")),
-                    );
             }
             header = header.child(
                 bar()
@@ -392,23 +367,49 @@ impl Studio {
                         )
                     }),
             );
+            header = header.child(
+                button("filters", "", cx, |s, _, _| s.filters.open ^= true)
+                    .relative()
+                    .occlude()
+                    .child(icon("filter").when(self.filters.open, |i| i.text_color(rgb(BLUE))))
+                    .when(self.filters.active(), |b| b.child(dot())),
+            );
+
+            let (key, label) = match self.view {
+                ViewMode::LargeGrid => ("grid", "大图"),
+                ViewMode::CompactGrid => ("compact", "小图"),
+                ViewMode::List => ("list", "列表"),
+            };
+            header = header.child(
+                button("view", label, cx, |s, _, _| {
+                    s.view = s.view.next_mode();
+                    s.reveal = true;
+                })
+                .occlude()
+                .child(icon(key)),
+            );
         }
         header
-            .child(div().flex_1())
             .child(
-                button("gear", "", cx, |s, w, cx| s.settings_tab(0, w, cx))
-                    .occlude()
-                    .relative()
-                    .child(icon("settings"))
-                    .when(self.update_available(), |b| b.child(dot())),
+                bar()
+                    .gap_0()
+                    .flex_shrink_0()
+                    .when(self.right, |v| v.w(px(268.)).child(div().flex_1()))
+                    .child(
+                        button("gear", "", cx, |s, w, cx| s.settings_tab(0, w, cx))
+                            .occlude()
+                            .relative()
+                            .child(icon("settings"))
+                            .when(self.update_available(), |b| b.child(dot())),
+                    )
+                    .child(caption("min", WindowControlArea::Min, "min"))
+                    .child(caption(
+                        "max",
+                        WindowControlArea::Max,
+                        if w.is_maximized() { "restore" } else { "max" },
+                    ))
+                    .child(caption("close", WindowControlArea::Close, "close")),
             )
-            .child(caption("min", WindowControlArea::Min, "min"))
-            .child(caption(
-                "max",
-                WindowControlArea::Max,
-                if w.is_maximized() { "restore" } else { "max" },
-            ))
-            .child(caption("close", WindowControlArea::Close, "close"))
             .when(cfg!(windows) && !w.is_maximized(), |h| {
                 h.child(
                     div()
@@ -613,7 +614,7 @@ impl Studio {
                         .find(|(p, _)| *p == s.filter.target())
                         .map(|(_, id)| id)
                         .unwrap_or_default();
-                    s.edit(String::new(), w, cx);
+                    s.edit(s.cg.query.clone(), w, cx);
                     if s.cg.empty() {
                         s.explore(cx)
                     }
@@ -887,7 +888,7 @@ impl Studio {
             return self.board_view(w.scale_factor(), cx);
         }
         if self.cg.open {
-            return self.discover_view(cx);
+            return self.discover_view(self.center_width(w), cx);
         }
         let center = stack().flex_1().min_w_0().h_full().p_2();
         if let Some(a) = current.filter(|_| self.preview) {
@@ -907,11 +908,7 @@ impl Studio {
                         )
                     }),
                 )
-                .child(
-                    bar()
-                        .child(button("back", "返回", cx, |s, _, _| s.preview = false))
-                        .child(div().flex_1().truncate().child(a.name.clone())),
-                )
+                .child(bar().child(div().flex_1().truncate().child(a.name.clone())))
                 .child(if a.file_type == "doc" {
                     self.document(a, w, cx)
                 } else {
@@ -1043,6 +1040,19 @@ impl Render for Studio {
             .text_size(px(13.))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                if s.board_modal_open() {
+                    match e.keystroke.key.as_str() {
+                        "escape" => s.board.panel = "",
+                        "enter" if !e.is_held => s.submit_board(cx),
+                        _ => return,
+                    }
+                    if !s.board_modal_open() {
+                        w.focus(&s.focus);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 let mods = e.keystroke.modifiers;
                 if mods.control
                     && mods.shift
@@ -1079,6 +1089,9 @@ impl Render for Studio {
                 }),
             )
             .on_drag_move::<ExternalPaths>(cx.listener(|s, _, _, cx| {
+                if s.board_modal_open() {
+                    return;
+                }
                 let target = s.filter.target();
                 if s.external.as_ref() != Some(&target) {
                     s.external = Some(target);
@@ -1087,14 +1100,20 @@ impl Render for Studio {
             }))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
                 s.external = None;
-                s.import(paths.paths());
+                if !s.board_modal_open() {
+                    s.import(paths.paths());
+                }
                 cx.notify();
             }))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::board_right))
             .on_mouse_up(MouseButton::Middle, cx.listener(|s, _, _, _| s.end_drag()))
             .child(self.header(w, cx))
             .when(
-                self.filters.open && self.board.active.is_none() && !self.cg.open,
+                self.filters.open
+                    && self.board.active.is_none()
+                    && !self.cg.open
+                    && !self.preview
+                    && !self.player.compare,
                 |v| v.child(self.filter_bar(cx)),
             )
             .child(body);
@@ -1188,6 +1207,9 @@ impl Render for Studio {
         }
         if let Some(m) = self.popup.clone() {
             root = root.child(self.context_menu(&m, w, cx));
+        }
+        if self.board_modal_open() {
+            root = root.child(self.board_modal(cx));
         }
         root
     }

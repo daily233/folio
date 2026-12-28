@@ -344,19 +344,13 @@ impl Studio {
     }
     pub fn board_list(&self, cx: &Context<Self>) -> Div {
         let mut list = stack().flex_shrink_0().child(
-            bar().child(icon("board")).child("参考画布").child(
+            bar().child(icon("board")).child(div().flex_1()).child(
                 button("create", "", cx, |s, w, cx| {
-                    if let Some(db) = &s.db {
-                        match db.create_board("新画布".into()) {
-                            Ok(id) => {
-                                s.boards();
-                                s.open_board(id);
-                                s.board.panel = "重命名";
-                                s.edit("新画布".into(), w, cx)
-                            }
-                            Err(e) => s.error(e),
-                        }
-                    }
+                    s.board.panel = "新建画布";
+                    s.board_name.update(cx, |i, cx| {
+                        i.set_value("新画布", w, cx);
+                        i.focus(w, cx);
+                    });
                 })
                 .child(icon("add")),
             ),
@@ -529,8 +523,91 @@ impl Studio {
         }
         self.save_board();
     }
-    fn submit_board(&mut self, cx: &Context<Self>) {
-        let value = self.value(cx);
+    pub fn board_modal_open(&self) -> bool {
+        matches!(
+            self.board.panel,
+            "新建画布" | "重命名" | "删除画布" | "编辑"
+        )
+    }
+    pub fn board_modal(&self, cx: &Context<Self>) -> Div {
+        let remove = self.board.panel == "删除画布";
+        let create = self.board.panel == "新建画布";
+        let mut box_ = ui::inset()
+            .w(px(380.))
+            .shadow_lg()
+            .child(ui::heading(self.board.panel));
+        if remove {
+            box_ = box_.child("将移除画布和便签，保留原素材。");
+        } else {
+            box_ = box_.child(Input::new(if create {
+                &self.board_name
+            } else {
+                &self.field
+            }));
+        }
+        stack()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(rgba(0x00000099))
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(
+                box_.child(
+                    bar()
+                        .justify_end()
+                        .child(button("cancel-board", "取消", cx, |s, _, _| {
+                            s.board.panel = ""
+                        }))
+                        .child(
+                            button(
+                                "save-board",
+                                if remove {
+                                    "确认删除"
+                                } else if create {
+                                    "创建"
+                                } else {
+                                    "保存"
+                                },
+                                cx,
+                                |s, _, cx| s.submit_board(cx),
+                            )
+                            .bg(rgb(if remove {
+                                0x873448
+                            } else {
+                                0x205678
+                            })),
+                        ),
+                ),
+            )
+    }
+    pub fn submit_board(&mut self, cx: &Context<Self>) {
+        if self.board.panel == "新建画布" {
+            let name = self.board_name.read(cx).value().trim().to_owned();
+            if name.is_empty() {
+                return;
+            }
+            if let Some(db) = &self.db {
+                match db.create_board(name) {
+                    Ok(id) => {
+                        self.boards();
+                        self.open_board(id)
+                    }
+                    Err(e) => self.error(e),
+                }
+            }
+            return;
+        }
+        let mut value = self.value(cx);
+        if self.board.panel == "重命名" {
+            value = value.trim().into();
+            if value.is_empty() {
+                return;
+            }
+        }
         let (Some(b), Some(db)) = (&mut self.board.active, &self.db) else {
             return;
         };
@@ -944,7 +1021,7 @@ impl Studio {
             );
         }
         let mut panel = stack().flex_1().min_w_0().child(tools);
-        if !state.panel.is_empty() {
+        if state.panel == "搜索" {
             let mut edit = stack()
                 .absolute()
                 .w(px(270.))
@@ -966,10 +1043,8 @@ impl Studio {
                                 .child(icon("close")),
                         ),
                 );
-            if state.panel != "删除画布" {
-                edit = edit.child(Input::new(&self.field));
-            }
-            if state.panel == "搜索" {
+            edit = edit.child(Input::new(&self.field));
+            {
                 let size = state.region.get().size;
                 edit = edit
                     .left(coord(
@@ -1025,21 +1100,6 @@ impl Studio {
                         ),
                     );
                 }
-            } else {
-                let remove = state.panel == "删除画布";
-                if remove {
-                    edit = edit.child("将移除画布和便签，保留原素材。")
-                }
-                edit = edit.child(
-                    button(
-                        "submit",
-                        if remove { "确认删除" } else { "保存" },
-                        cx,
-                        |s, _, cx| s.submit_board(cx),
-                    )
-                    .justify_center()
-                    .bg(rgb(if remove { 0x762b3a } else { 0x244763 })),
-                );
             }
             area = area.child(edit);
         }

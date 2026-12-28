@@ -8,10 +8,22 @@ use windows::{
     },
     core::{GUID, HSTRING},
 };
-struct Com;
+struct Com(bool);
+impl Com {
+    fn enter() -> anyhow::Result<Self> {
+        use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr != RPC_E_CHANGED_MODE {
+            hr.ok()?;
+        }
+        Ok(Self(hr == S_OK || hr == S_FALSE))
+    }
+}
 impl Drop for Com {
     fn drop(&mut self) {
-        unsafe { CoUninitialize() }
+        if self.0 {
+            unsafe { CoUninitialize() }
+        }
     }
 }
 struct Media;
@@ -37,8 +49,7 @@ pub fn stream(
 ) -> anyhow::Result<()> {
     // SAFETY: COM and MF are balanced in reverse order after releasing reader and samples.
     unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        let _com = Com;
+        let _com = Com::enter()?;
         MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
         let _mf = Media;
         let mut attrs = None;
@@ -121,19 +132,30 @@ pub fn audio(
     mut send: impl FnMut(u16, u32, Vec<i16>) -> bool,
 ) -> anyhow::Result<()> {
     unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        let _com = Com;
+        let _com = Com::enter()?;
         MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
         let _mf = Media;
         let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path), None)?;
         let index = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
         reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
         reader.SetStreamSelection(index, true)?;
-        let ty = MFCreateMediaType()?;
-        ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-        ty.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
-        ty.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-        reader.SetCurrentMediaType(index, None, &ty)?;
+        for (kind, bits) in [
+            (MFAudioFormat_PCM, 16),
+            (MFAudioFormat_PCM, 0),
+            (MFAudioFormat_Float, 32),
+        ] {
+            let ty = MFCreateMediaType()?;
+            ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            ty.SetGUID(&MF_MT_SUBTYPE, &kind)?;
+            if bits != 0 {
+                ty.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, bits)?;
+            }
+            match reader.SetCurrentMediaType(index, None, &ty) {
+                Ok(()) => break,
+                Err(e) if kind == MFAudioFormat_Float => return Err(e.into()),
+                Err(_) => continue,
+            }
+        }
         let target = (start * 1e7) as i64;
         if target > 0 {
             reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(target))?
@@ -152,27 +174,34 @@ pub fn audio(
                 break;
             }
             anyhow::ensure!(flags & MF_SOURCE_READERF_ERROR.0 as u32 == 0);
-            let Some(sample) = sample else { continue };
+            if sample.is_none() && flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 == 0 {
+                continue;
+            }
             let format = reader.GetCurrentMediaType(index)?;
             let rate = format.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?;
             let channels = format.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?;
+            anyhow::ensure!((1..=16).contains(&channels) && (8000..=384000).contains(&rate));
+            let kind = format.GetGUID(&MF_MT_SUBTYPE)?;
+            let bits = format.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE)?;
+            let float = kind == MFAudioFormat_Float;
             anyhow::ensure!(
-                (1..=16).contains(&channels)
-                    && (8000..=384000).contains(&rate)
-                    && format.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE)? == 16
+                (float && bits == 32)
+                    || (kind == MFAudioFormat_PCM && matches!(bits, 16 | 24 | 32))
             );
+            let width = bits / 8;
+            let Some(sample) = sample else { continue };
             let buf = sample.ConvertToContiguousBuffer()?;
             let (mut data, mut len) = (std::ptr::null_mut(), 0);
             buf.Lock(&mut data, None, Some(&mut len))?;
             let guard = Locked(&buf);
-            anyhow::ensure!(!data.is_null() && len % (channels * 2) == 0);
+            anyhow::ensure!(!data.is_null() && len % (channels * width) == 0);
             let skip = ((target.saturating_sub(stamp).max(0) as f64 / 1e7) * rate as f64) as usize;
             // Copy while locked. Never hold an MF buffer while waiting on WASAPI.
             let bytes = std::slice::from_raw_parts(data, len as usize);
             let pcm: Vec<_> = bytes
-                .chunks_exact(2)
+                .chunks_exact(width as usize)
                 .skip(skip.saturating_mul(channels as usize))
-                .map(|p| i16::from_le_bytes([p[0], p[1]]))
+                .map(|p| sample_i16(p, float))
                 .collect();
             drop(guard);
             if !pcm.is_empty() && !send(channels as u16, rate, pcm) {
@@ -180,5 +209,23 @@ pub fn audio(
             }
         }
         Ok(())
+    }
+}
+
+// Caller checks the negotiated subtype and width before locking the sample.
+fn sample_i16(p: &[u8], float: bool) -> i16 {
+    if float {
+        (f32::from_le_bytes(p.try_into().unwrap()) * 32768.).round() as i16
+    } else {
+        i16::from_le_bytes([p[p.len() - 2], p[p.len() - 1]])
+    }
+}
+#[test]
+fn negotiated_samples() {
+    for p in [&[0, 128][..], &[0, 0, 128], &[0, 0, 0, 128]] {
+        assert_eq!(sample_i16(p, false), i16::MIN);
+    }
+    for (v, expected) in [(1f32, i16::MAX), (-1., i16::MIN), (0.5, 16384)] {
+        assert_eq!(sample_i16(&v.to_le_bytes(), true), expected);
     }
 }

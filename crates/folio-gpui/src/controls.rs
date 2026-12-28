@@ -991,13 +991,21 @@ impl Studio {
         let mut tags: Vec<_> = tags.into_iter().collect();
         tags.sort_by_key(|(t, n)| (std::cmp::Reverse(*n), *t));
         for (i, (t, _)) in tags.into_iter().take(8).enumerate() {
+            let (_, color) = self.tag_color(t);
             let name = t.clone();
             d = d.child(
                 button(("tagfilter", i), format!("#{t}"), cx, move |s, _, _| {
                     toggle_value(&mut s.filters.tag, &name);
                     s.refresh()
                 })
-                .when(self.filters.tag == *t, |b| b.text_color(rgb(0x38bdf8))),
+                .rounded_full()
+                .text_color(rgb(color))
+                .bg(rgba(color << 8 | 0x18))
+                .border_1()
+                .border_color(rgba(color << 8 | 0x55))
+                .when(self.filters.tag == *t, |b| {
+                    b.border_color(rgb(color)).bg(rgba(color << 8 | 0x44))
+                }),
             );
         }
         d.child(button("reset", "重置", cx, |s, _, _| {

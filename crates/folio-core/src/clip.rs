@@ -8,6 +8,8 @@ use std::{io::Write, net::IpAddr, path::Path, time::Duration};
 #[serde(default, rename_all = "camelCase")]
 pub struct Clip {
     pub image_url: String,
+    #[serde(skip_serializing)]
+    pub image_base64: Option<String>,
     pub page_url: String,
     pub title: String,
     pub author: String,
@@ -88,11 +90,12 @@ pub async fn preview_bytes(url: &str) -> Result<Vec<u8>, String> {
     fetch(url, 8 * 1024 * 1024).await
 }
 async fn fetch(raw: &str, limit: usize) -> Result<Vec<u8>, String> {
-    fetch_with(raw, limit, reqwest::Client::builder).await
+    fetch_with(raw, limit, "", reqwest::Client::builder).await
 }
 async fn fetch_with(
     raw: &str,
     limit: usize,
+    page: &str,
     client_builder: impl Fn() -> reqwest::ClientBuilder,
 ) -> Result<Vec<u8>, String> {
     let mut url = Url::parse(raw).map_err(|_| "无效网址")?;
@@ -116,7 +119,7 @@ async fn fetch_with(
             return Err("禁止访问本地地址".into());
         }
         let client = client_builder()
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36 Folio/0.4.1")
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .connect_timeout(Duration::from_secs(8))
             .redirect(reqwest::redirect::Policy::none())
             .dns_resolver(std::sync::Arc::new(DestinationDns {host:host.to_owned(), https:url.scheme()=="https"}))
@@ -125,10 +128,7 @@ async fn fetch_with(
             .map_err(|e| e.to_string())?;
         let mut res = client
             .get(url.clone())
-            .header(
-                reqwest::header::ACCEPT,
-                "image/webp,image/png,image/jpeg,application/json,*/*;q=0.8",
-            )
+            .headers(image_headers(page, &url))
             .send()
             .await
             .map_err(|_| "下载失败")?;
@@ -155,7 +155,81 @@ async fn fetch_with(
     }
     Err("重定向过多".into())
 }
+fn image_headers(page: &str, url: &Url) -> reqwest::header::HeaderMap {
+    use reqwest::header::*;
+    let origin = Url::parse(page)
+        .ok()
+        .filter(|p| {
+            matches!(p.scheme(), "http" | "https")
+                && p.has_host()
+                && p.username().is_empty()
+                && p.password().is_none()
+        })
+        .unwrap_or_else(|| url.clone())
+        .origin()
+        .ascii_serialization();
+    let mut headers = HeaderMap::new();
+    if let Ok(value) = format!("{origin}/").parse() {
+        headers.insert(REFERER, value);
+    }
+    headers.insert(
+        ACCEPT,
+        HeaderValue::from_static("image/avif,image/webp,image/apng,image/*,*/*;q=0.8"),
+    );
+    headers.insert(
+        ACCEPT_LANGUAGE,
+        HeaderValue::from_static("zh-CN,zh;q=0.9,en;q=0.8"),
+    );
+    headers.insert("sec-fetch-dest", HeaderValue::from_static("image"));
+    headers.insert("sec-fetch-mode", HeaderValue::from_static("no-cors"));
+    headers
+}
 impl Clip {
+    pub async fn bytes(&mut self) -> Result<Vec<u8>, String> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        if let Some(encoded) = self.image_base64.take() {
+            const MAX: usize = 32 * 1024 * 1024;
+            let url = Url::parse(&self.image_url).map_err(|_| "无效图片网址")?;
+            if !matches!(url.scheme(), "http" | "https") {
+                return Err("无效图片网址".into());
+            }
+            let raw = if encoded.starts_with("data:") {
+                let (mime, data) = encoded.split_once(";base64,").ok_or("无效图片数据")?;
+                if !mime.starts_with("data:image/") {
+                    return Err("无效图片类型".into());
+                }
+                data
+            } else {
+                &encoded
+            };
+            if raw.len() > MAX.div_ceil(3) * 4 {
+                return Err("图片超过 32 MiB".into());
+            }
+            let bytes = STANDARD.decode(raw).map_err(|_| "无效 Base64")?;
+            if bytes.len() > MAX {
+                return Err("图片超过 32 MiB".into());
+            }
+            let format = image::guess_format(&bytes).map_err(|_| "无效图片")?;
+            image::ImageReader::with_format(std::io::Cursor::new(&bytes), format)
+                .into_dimensions()
+                .map_err(|_| "图片尺寸无效")?;
+            return Ok(bytes);
+        }
+        if self
+            .image_url
+            .starts_with("https://api.polyhaven.com/files/")
+        {
+            return download(&self.image_url).await;
+        }
+        fetch_with(
+            &self.image_url,
+            200 * 1024 * 1024,
+            &self.page_url,
+            reqwest::Client::builder,
+        )
+        .await
+    }
+
     pub fn existing<C: Cleanup>(&self, db: &Database<C>) -> Result<Option<String>, String> {
         db.conn
             .query_row(
@@ -396,7 +470,11 @@ mod tests {
                 "/preview",
                 get(|headers: HeaderMap| async move {
                     assert!(headers["accept"].to_str().unwrap().contains("image/"));
-                    assert!(headers["user-agent"].to_str().unwrap().contains("Mozilla"));
+                    let ua = headers["user-agent"].to_str().unwrap();
+                    assert!(ua.contains("Chrome/") && !ua.contains("Folio"));
+                    assert_eq!(headers["referer"], "https://midlibrary.io/");
+                    assert_eq!(headers["sec-fetch-mode"], "no-cors");
+                    assert!(headers.contains_key("accept-language"));
                     "picture"
                 }),
             )
@@ -407,15 +485,25 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
         let builder = || reqwest::Client::builder().proxy(reqwest::Proxy::all(&proxy).unwrap());
         assert_eq!(
-            fetch_with("http://cdn.invalid/preview", 32, builder)
-                .await
-                .unwrap(),
+            fetch_with(
+                "http://cdn.invalid/preview",
+                32,
+                "https://midlibrary.io/library?page=10",
+                builder
+            )
+            .await
+            .unwrap(),
             b"picture"
         );
         assert_eq!(
-            fetch_with("http://cdn.invalid/redirect", 32, builder)
-                .await
-                .unwrap_err(),
+            fetch_with(
+                "http://cdn.invalid/redirect",
+                32,
+                "https://midlibrary.io/library?page=10",
+                builder
+            )
+            .await
+            .unwrap_err(),
             "禁止访问本地地址"
         );
         server.abort();
@@ -570,5 +658,39 @@ mod tests {
         .unwrap();
         let (id, _) = p.save(tmp.path(), &db).unwrap();
         assert_eq!(db.get_asset(&id).unwrap().unwrap().sync_status, "local");
+    }
+}
+
+#[test]
+fn browser_headers() {
+    let url = Url::parse("https://cdn.example.org/x").unwrap();
+    let h = image_headers("https://midlibrary.io/library?page=10#topshelf", &url);
+    assert_eq!(h["referer"], "https://midlibrary.io/");
+    assert_eq!(h["sec-fetch-dest"], "image");
+    assert_eq!(
+        image_headers("", &url)["referer"],
+        "https://cdn.example.org/"
+    );
+}
+
+#[tokio::test]
+async fn raw_base64_validates_before_upload() {
+    use base64::Engine;
+    let image = include_bytes!("../../../src-tauri/icons/32x32.png");
+    let mut clip = Clip {
+        image_url: "https://cdn.example.org/a".into(),
+        image_base64: Some(base64::engine::general_purpose::STANDARD.encode(image)),
+        ..Default::default()
+    };
+    assert_eq!(clip.bytes().await.unwrap(), image);
+    assert!(clip.image_base64.is_none());
+    for raw in [
+        "data:text/plain;base64,AA==",
+        "invalid!",
+        "iVBORw0KGgo=",
+        "AA==",
+    ] {
+        clip.image_base64 = Some(raw.into());
+        assert!(clip.bytes().await.is_err());
     }
 }

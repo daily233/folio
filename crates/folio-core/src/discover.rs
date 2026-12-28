@@ -81,7 +81,7 @@ pub fn curated_sites() -> Vec<(&'static str, Vec<CuratedSite>)> {
                 site(
                     "Sketchfab Staff Picks",
                     "https://sketchfab.com/models/staffpicks",
-                    "https://sketchfab.com/search?q={query}&type=models&staffpicked=true",
+                    "https://sketchfab.com/search?q={query}&type=models",
                 ),
                 site(
                     "TextureCan",
@@ -193,6 +193,8 @@ pub struct Item {
 }
 #[derive(Serialize)]
 pub struct Results {
+    pub translation_status: String,
+    pub cursors: std::collections::HashMap<String, String>,
     #[serde(rename = "translatedQuery")]
     pub translated_query: Option<String>,
     pub items: Vec<Item>,
@@ -273,12 +275,13 @@ pub(crate) fn poly_file(v: &Value) -> Option<String> {
     None
 }
 // Poly Haven and Civitai filter locally. Terms may be separated by tags or punctuation.
-fn matches_terms(text: &str, query: &str) -> bool {
+fn score(text: &str, query: &str) -> usize {
     let text = text.to_lowercase();
     query
         .to_lowercase()
         .split_whitespace()
-        .all(|term| text.contains(term))
+        .filter(|term| text.contains(*term))
+        .count()
 }
 fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, String> {
     let mut rows: Vec<(&str, &Value)> = if source == "polyhaven" {
@@ -295,7 +298,7 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
             "ambientcg" => "foundAssets",
             "sketchfab" => "results",
             "civitai" => "items",
-            _ => "images",
+            _ => "data",
         }]
         .as_array()
         .ok_or("数据格式异常")?
@@ -315,7 +318,32 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
         let mut thumb = String::new();
         let mut detail = String::new();
         size(&mut c, v);
+        let mut rank = 0;
         match source {
+            "wallhaven" => {
+                if v["purity"] != "sfw" {
+                    continue;
+                }
+                c.image_url = string(&v["path"]);
+                thumb = string(&v["thumbs"]["large"]);
+                c.page_url = string(&v["url"]);
+                c.width = dimension(&v["dimension_x"]);
+                c.height = dimension(&v["dimension_y"]);
+                c.title = format!("Wallhaven · {}", string(&v["id"]));
+            }
+            "artic" => {
+                let image = string(&v["image_id"]);
+                if image.is_empty() {
+                    continue;
+                }
+                let base = format!("https://www.artic.edu/iiif/2/{image}/full");
+                thumb = format!("{base}/600,/0/default.jpg");
+                c.image_url = format!("{base}/1686,/0/default.jpg");
+                c.page_url = format!("https://www.artic.edu/artworks/{}", string(&v["id"]));
+                c.title = string(&v["title"]);
+                c.author = string(&v["artist_display"]).replace('\n', " ");
+                size(&mut c, &v["thumbnail"]);
+            }
             "polyhaven" => {
                 c.tags.extend(list(&v["categories"]));
                 let haystack = format!(
@@ -325,10 +353,11 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
                     string(&v["description"])
                 )
                 .to_lowercase();
+                rank = score(&haystack, q);
                 let matches = match q {
                     "PBR HDRI" => matches!(v["type"].as_u64(), Some(0 | 1)),
                     "environment" => v["type"] == 0 || haystack.contains(q),
-                    _ => matches_terms(&haystack, q),
+                    _ => q.is_empty() || rank > 0,
                 };
                 if !matches {
                     continue;
@@ -372,23 +401,31 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
                     c.width = res;
                     c.height = res;
                     c.tags.push("PBR ZIP".into());
-                } else if let Some(size) = [2048, 1024, 512, 256]
-                    .into_iter()
-                    .find(|n| previews[format!("{n}-PNG")].is_string())
+                } else if let Some((size, url)) =
+                    [2048, 1024, 512, 256].into_iter().find_map(|size| {
+                        ["PNG", "JPG"]
+                            .into_iter()
+                            .map(|ext| string(&previews[format!("{size}-{ext}")]))
+                            .find(|url| url.starts_with("https://"))
+                            .map(|url| (size, url))
+                    })
                 {
-                    c.image_url = string(&previews[format!("{size}-PNG")]);
+                    c.image_url = url;
                     c.width = size;
                     c.height = size;
                     c.tags.push("预览".into());
                 } else {
                     continue;
                 }
+                if thumb.is_empty() && c.tags.iter().any(|t| t == "预览") {
+                    thumb = c.image_url.clone();
+                }
                 if thumb.is_empty() {
                     thumb = format!("https://ambientcg.com/get?file={id}-PREVIEW.png")
                 }
             }
             "sketchfab" => {
-                if v["staffpicked"] == false || v["isStaffPicked"] == false || v["isNsfw"] == true {
+                if v["isNsfw"] == true {
                     continue;
                 }
                 let Some(images) = v["thumbnails"]["images"].as_array() else {
@@ -411,10 +448,11 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
                 c.page_url = string(&v["viewerUrl"]);
             }
             "civitai" => {
-                if !(v["nsfw"] == false || v["nsfw"] == "None")
-                    || !matches!(v["nsfwLevel"].as_str(), None | Some("None"))
-                    || v["nsfwLevel"].as_u64().is_some_and(|x| x > 1)
-                {
+                let level = &v["nsfwLevel"];
+                let rated = matches!(level.as_str(), Some("None" | "PG"))
+                    || level.as_u64().is_some_and(|n| n <= 1);
+                let safe = v["nsfw"] == false || v["nsfw"] == "None";
+                if (!safe && !(v["nsfw"].is_null() && rated)) || (!level.is_null() && !rated) {
                     continue;
                 }
                 let meta = &v["meta"];
@@ -432,23 +470,10 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
                 if c.image_url.starts_with("https://image.civitai.com/") {
                     thumb = c.image_url.replace("/original=true/", "/width=640/");
                 }
-                if !matches!(q, "concept art" | "Midjourney prompt")
-                    && !matches_terms(&format!("{} {}", c.prompt, c.model), q)
-                {
+                rank = score(&format!("{} {}", c.prompt, c.model), q);
+                if !matches!(q, "" | "concept art" | "Midjourney prompt") && rank == 0 {
                     continue;
                 }
-            }
-            "lexica" => {
-                if v["nsfw"] == true {
-                    continue;
-                }
-                c.prompt = string(&v["prompt"]);
-                c.negative_prompt = string(&v["negativePrompt"]);
-                c.seed = string(&v["seed"]);
-                c.model = string(&v["model"]);
-                c.image_url = string(&v["src"]);
-                thumb = string(&v["srcSmall"]);
-                c.page_url = format!("https://lexica.art/p/{}", string(&v["id"]));
             }
             _ => continue,
         }
@@ -478,24 +503,27 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
                 c.image_url.clone()
             };
         }
-        out.push(Item {
-            detail_preview: detail,
-            clip: c,
-            preview: thumb,
-            saved: false,
-        });
-        if out.len() == 36 {
-            break;
-        }
+        out.push((
+            std::cmp::Reverse(rank),
+            Item {
+                detail_preview: detail,
+                clip: c,
+                preview: thumb,
+                saved: false,
+            },
+        ));
     }
-    Ok(out)
+    out.sort_by_key(|r| r.0);
+    Ok(out.into_iter().take(60).map(|r| r.1).collect())
 }
-const SOURCES:[(&str,&str);5]=[
+const SOURCES:[(&str,&str);6]=[
+ ("wallhaven","https://wallhaven.cc/api/v1/search?purity=100&categories=111&sorting=relevance"),
+ ("artic","https://api.artic.edu/api/v1/artworks/search?fields=id,title,artist_display,image_id,thumbnail,date_display&limit=40"),
  ("polyhaven","https://api.polyhaven.com/assets"),
- ("ambientcg","https://ambientcg.com/api/v2/full_json?type=Material&include=previewData,downloadData&sort=Popular&limit=36"),
- ("sketchfab","https://api.sketchfab.com/v3/search?type=models&staffpicked=true&sort_by=-likeCount"),
- ("civitai","https://civitai.com/api/v1/images?nsfw=None&sort=Most%20Reactions&limit=100"),
- ("lexica","https://lexica.art/api/v1/search")];
+ ("ambientcg","https://ambientcg.com/api/v2/full_json?include=previewData,downloadData&sort=Popular&limit=60"),
+ ("sketchfab","https://api.sketchfab.com/v3/search?type=models&count=48"),
+ ("civitai","https://civitai.com/api/v1/images?nsfw=None&sort=Most%20Reactions&limit=100")];
+
 async fn source_data(
     source: &str,
     req: reqwest::RequestBuilder,
@@ -534,12 +562,22 @@ pub async fn search_with_options(
     min: u32,
     online: bool,
 ) -> Result<Results, String> {
-    let translated = translate_query(&query, online).await;
+    search_page(query, sources, min, online, 1, Default::default()).await
+}
+pub async fn search_page(
+    query: String,
+    sources: Vec<String>,
+    min: u32,
+    online: bool,
+    page: u32,
+    cursors: std::collections::HashMap<String, String>,
+) -> Result<Results, String> {
+    let (translated, translation_status) = translation::translated(&query, online).await;
     let translated_query = (translated != query.trim()).then(|| translated.clone());
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(18))
-        .user_agent("Folio/0.4.1 (https://github.com/daily233/folio)")
+        .user_agent("Folio/0.4.2 (https://github.com/daily233/folio)")
         .build()
         .map_err(|e| e.to_string())?;
     let mut tasks = tokio::task::JoinSet::new();
@@ -548,32 +586,76 @@ pub async fn search_with_options(
             continue;
         }
         let q = translated.clone();
-        let mut req = http
-            .get(url)
-            .header(reqwest::header::ACCEPT, "application/json");
-        if source == "ambientcg" && !q.is_empty() && q != "PBR HDRI" {
-            req = req.query(&[("q", &q)])
-        }
-        if (source == "sketchfab" && !q.is_empty()) || source == "lexica" {
-            req = req.query(&[(
-                "q",
-                if q.is_empty() && source == "lexica" {
-                    "concept art"
-                } else {
-                    &q
-                },
-            )])
+        let http = http.clone();
+        let cursor = if page > 1 {
+            cursors.get(source).cloned()
+        } else {
+            None
+        };
+        if page > 1
+            && (matches!(source, "polyhaven" | "civitai")
+                || (source == "sketchfab" && cursor.is_none()))
+        {
+            continue;
         }
         tasks.spawn(async move {
             let result = async {
-                let v = source_data(source, req).await?;
-                parse(source, &v, &q, min)
+                let request = |term: &str| {
+                    let mut req = http
+                        .get(url)
+                        .header(reqwest::header::ACCEPT, "application/json");
+                    match source {
+                        "wallhaven" | "artic" => {
+                            req = req.query(&[("page", page)]);
+                        }
+                        "ambientcg" => {
+                            req =
+                                req.query(&[("offset", page.saturating_sub(1).saturating_mul(60))]);
+                        }
+                        "sketchfab" => {
+                            if term.is_empty() {
+                                req = req.query(&[("staffpicked", "true")]);
+                            }
+                            if let Some(c) = &cursor {
+                                req = req.query(&[("cursor", c)]);
+                            }
+                        }
+                        _ => return req,
+                    }
+                    if !term.is_empty() && !(source == "ambientcg" && term == "PBR HDRI") {
+                        req = req.query(&[("q", term)]);
+                    }
+                    req
+                };
+                let mut v = source_data(source, request(&q)).await?;
+                if source == "ambientcg"
+                    && q.split_whitespace().count() > 1
+                    && v["foundAssets"].as_array().is_some_and(Vec::is_empty)
+                {
+                    if let Some(term) = q
+                        .split_whitespace()
+                        .find(|t| t.chars().any(char::is_alphanumeric))
+                    {
+                        v = source_data(source, request(term)).await?;
+                    }
+                }
+                let next = v["next"]
+                    .as_str()
+                    .and_then(|u| reqwest::Url::parse(u).ok())
+                    .and_then(|u| {
+                        u.query_pairs()
+                            .find(|(k, _)| k == "cursor")
+                            .map(|(_, v)| v.into_owned())
+                    });
+                parse(source, &v, &q, min).map(|rows| (rows, next))
             }
             .await;
             (source, result)
         });
     }
     let mut results = Results {
+        translation_status,
+        cursors: Default::default(),
         translated_query,
         items: vec![],
         status: vec![],
@@ -584,16 +666,22 @@ pub async fn search_with_options(
             continue;
         };
         let status = match result {
-            Ok(rows) if rows.is_empty() => "无匹配".to_owned(),
-            Ok(rows) => {
-                groups.push(rows.into_iter());
-                String::new()
+            Ok((rows, next)) => {
+                if let Some(c) = next {
+                    results.cursors.insert(source.into(), c);
+                }
+                if rows.is_empty() {
+                    "无匹配".to_owned()
+                } else {
+                    groups.push(rows.into_iter());
+                    String::new()
+                }
             }
             Err(e) => e,
         };
         results.status.push((source.into(), status))
     }
-    for _ in 0..36 {
+    for _ in 0..60 {
         results
             .items
             .extend(groups.iter_mut().filter_map(Iterator::next))
@@ -609,7 +697,31 @@ mod tests {
     fn mixed_query_matches_non_adjacent_terms() {
         let q = offline_query("赛博朋克雨夜");
         let data = json!({"items":[{"nsfw":false,"url":"https://example.org/city","meta":{"prompt":"Night skyline, cyberpunk, rain"}},{"nsfw":false,"url":"https://example.org/day","meta":{"prompt":"rainy day"}}]});
-        assert_eq!(parse("civitai", &data, &q, 0).unwrap().len(), 1);
+        let r = parse("civitai", &data, &q, 0).unwrap();
+        assert_eq!(r.len(), 2);
+        assert!(r[0].clip.image_url.ends_with("city"));
+        let p = parse(
+            "polyhaven",
+            &json!({"rock":{"name":"rock"},"snow":{"name":"snow rock"}}),
+            "snow rock",
+            0,
+        )
+        .unwrap();
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].clip.title, "snow rock");
+        for level in [json!("PG"), json!(1), json!("None")] {
+            assert_eq!(
+                parse(
+                    "civitai",
+                    &json!({"items":[{"nsfwLevel":level,"url":"https://a.org/x"}]}),
+                    "",
+                    0
+                )
+                .unwrap()
+                .len(),
+                1
+            );
+        }
     }
     #[test]
     fn encoded_site_queries() {
@@ -634,8 +746,14 @@ mod tests {
     }
     #[tokio::test]
     async fn query_response() {
-        let r = search("赛博朋克雨夜".into(), vec![], 1280).await.unwrap();
-        assert_eq!(json!(r)["translatedQuery"], "cyberpunk rain night");
+        let r = search_with_options("赛博朋克雨夜".into(), vec![], 0, false)
+            .await
+            .unwrap();
+        assert!(r.translation_status.contains("已关闭") && r.translated_query.is_none());
+        assert!(translation::translated("concept art", true)
+            .await
+            .1
+            .contains("已是英文"));
         assert!(search("UE5".into(), vec![], 0)
             .await
             .unwrap()
@@ -672,6 +790,8 @@ mod tests {
     }
     #[test]
     fn open_api_fixtures() {
+        let preview=parse("ambientcg",&json!({"foundAssets":[{"assetId":"studio","previewImage":{"1024-JPG":"https://a.com/studio.jpg"}}]}),"",0).unwrap();
+        assert_eq!(preview[0].clip.width, 1024);
         let cases = [
             (
                 "polyhaven",
@@ -683,15 +803,19 @@ mod tests {
             ),
             (
                 "sketchfab",
-                json!({"results":[{"thumbnails":{"images":[{"url":"https://a.com/x","width":2000},{"width":20}]}}]}),
+                json!({"results":[{"staffpicked":false,"thumbnails":{"images":[{"url":"https://a.com/x","width":2000},{"width":20}]}}]}),
             ),
             (
                 "civitai",
                 json!({"items":[{"width":2048,"url":"https://a.com/x","nsfw":false,"meta":{"Model":"test","seed":7,"prompt":"cat"}},{"width":2048,"url":"https://a.com/y","nsfw":true},{"width":2048,"url":"https://a.com/z","nsfw":false,"nsfwLevel":"X"}]}),
             ),
             (
-                "lexica",
-                json!({"images":[{"width":"2048","src":"https://a.com/x","prompt":"stars"},{"width":511,"src":"https://a.com/y"}]}),
+                "wallhaven",
+                json!({"data":[{"purity":"sfw","dimension_x":2048,"path":"https://a.com/x"},{"purity":"nsfw","dimension_x":2048,"path":"https://a.com/y"}]}),
+            ),
+            (
+                "artic",
+                json!({"data":[{"image_id":"a","thumbnail":{"width":2048}},{"image_id":null}]}),
             ),
         ];
         for (name, data) in cases {

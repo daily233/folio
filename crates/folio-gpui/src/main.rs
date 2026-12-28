@@ -64,6 +64,8 @@ struct Studio {
 
     done: Sender<Completion>,
     db: Option<VaultDb>,
+    tag_colors: HashMap<String, usize>,
+    board_name: Entity<InputState>,
     board: board::CanvasState,
     reader: pdf::Reader,
     player: video::Player,
@@ -170,7 +172,20 @@ impl Studio {
                         }
                         input.update(cx, |i, cx| i.set_value("", w, cx));
                     }
-                    2 if v != a.note => s.send(Command::Meta(a.id.clone(), None, Some(v), None)),
+                    2 => {
+                        let meta = folio_core::models::parse_asset_note_meta(
+                            &a.note,
+                            a.source_url.as_deref(),
+                        );
+                        if v != meta.body {
+                            s.send(Command::Meta(
+                                a.id.clone(),
+                                None,
+                                Some(meta.merge(&v)),
+                                None,
+                            ))
+                        }
+                    }
                     _ => {}
                 }
                 if enter && kind == 1 {
@@ -256,6 +271,7 @@ impl Studio {
                                     if s.db.is_none() {
                                         match VaultDb::open(&lib.root.join(".folio/folio.db")) {
                                             Ok(db) => {
+                                                s.tag_colors = db.tag_colors().unwrap_or_default();
                                                 s.db = Some(db);
                                                 s.boards();
                                             }
@@ -348,6 +364,8 @@ impl Studio {
             editing: String::new(),
             done,
             db: None,
+            tag_colors: Default::default(),
+            board_name: cx.new(|cx| InputState::new(w, cx).placeholder("画布名称")),
             board: Default::default(),
             reader: Default::default(),
             player: Default::default(),
@@ -511,7 +529,7 @@ impl Studio {
             cx.notify();
             return;
         }
-        if self.folder_edit.is_some() {
+        if self.board_modal_open() || self.folder_edit.is_some() {
             return;
         }
         if self.settings.is_some() || self.popup.is_some() {
