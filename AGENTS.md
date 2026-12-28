@@ -8,8 +8,8 @@
 
 **Folio** 是一款 Local-first 视觉与多媒体资产管理桌面软件，目标平台以 **Windows x64** 为主：
 
-- **桌面框架**：Tauri v2（Rust 后端 + WebView2）
-- **前端栈**：React 19 + TypeScript（strict）+ Vite 6 + Tailwind CSS v4
+- 桌面主端为纯 Rust + GPUI（`crates/folio-gpui`）。共享业务逻辑放在 `crates/folio-core`，独立运行不依赖 WebView 或 Tauri 进程。
+- 冻结 React 界面 `src/`。保留 `src-tauri` 兼容层，不引入 GPUI。沿用同一份配置与 `.folio/folio.db`。云盘优先开启时，网络素材必须先在内存中上传成功才允许写入本地，失败时中止。
 - **Rust 核心能力**：
   - `rusqlite`（bundled SQLite）：资产索引、目录树、标签、备注、评分、Google Drive 映射表
   - `notify`：实时监听本地目录变更
@@ -28,10 +28,10 @@
    - 筛选栏（格式/评分等）默认折叠，点击顶栏 `筛选` 才展开。
 2. **零按钮界面直拖（严禁加独立的「拖出/复制原图」按钮）**
    - 不在卡片表面或右侧抽屉放置专门的拖拽按钮。
-   - 窗内拖动卡片 → 高亮并拖入左侧文件夹完成分类与物理移动；拖至窗口边缘 → 自动移交 Rust `start_native_drag` 向外部软件（PS / Figma / 剪映 / 微信 / 资源管理器）交付本地无损原文件。
+   - 窗内拖动卡片 → 高亮并拖入左侧文件夹完成分类与物理移动；拖至窗口边缘 → 自动移交 GPUI `drag_out::native` 向外部软件（PS / Figma / 剪映 / 微信 / 资源管理器）交付本地无损原文件。
 3. **单击放大仅占中间画布（左右两栏必须常驻）**
    - 单击视频 / 文档 / 3D / 音频（或再次点击已选图片 / 按空格）直接在**中间画布原地展开预览**，不要要求双击，也不要用全屏遮罩挡住左侧栏与右侧抽屉。
-   - 无法被内置 WebView 解码的视频编码（如 ProRes `.mov`）必须保留优雅兜底与 `在默认应用打开` 按钮。
+   - 无法被原生视频引擎 解码的视频编码（如 ProRes `.mov`）必须保留优雅兜底与 `在默认应用打开` 按钮。
 4. **右侧抽屉专注元信息与备注**
    - 保留预览小图、5 色光谱条、可编辑文件名、文件夹选择、行内标签、**多行备注**、文件规格、Local ↔ Google Drive 镜像路径与删除按钮。
 5. **多级目录 1:1 镜像同步（本地系统 ↔ Google Drive）**
@@ -54,45 +54,33 @@
 任何代码改动提交前，必须全部通过以下检查且 **0 错误、0 警告**：
 
 ```bash
-npm run typecheck
-npm run build
+. /workspace/.folio-dev/env.sh
+cargo check --manifest-path crates/folio-core/Cargo.toml
+cargo test --manifest-path crates/folio-core/Cargo.toml
+cargo check --manifest-path crates/folio-gpui/Cargo.toml
+cargo test --manifest-path crates/folio-gpui/Cargo.toml
 cargo check --manifest-path src-tauri/Cargo.toml
-cargo test --manifest-path src-tauri/Cargo.toml
+actionlint .github/workflows/gpui-windows.yml .github/workflows/release-windows.yml
 ```
 
-### 第三步：版本号递进规则（SemVer）
-每次需要发布新版安装包时，按 SemVer 递增版本号（修 Bug / 小优化递增 Patch 如 `0.1.0 → 0.1.1`，新增核心能力递增 Minor 如 `0.1.x → 0.2.0`），并**同步修改以下 3 处版本号**（必须完全一致）：
-1. `package.json` → `"version"`
-2. `src-tauri/tauri.conf.json` → `"version"`
-3. `src-tauri/Cargo.toml` → `version`
+无 actionlint 时至少用 YAML 解析器检查语法。Windows API 变更须在 windows-latest 验证，并区分编译、自动测试和实机结果。
 
-### 第四步：提交、编译 Windows 安装包与发布 Release
-1. 提交代码并推送到 `main`：
-   ```bash
-   git add -A
-   git commit -m "feat/fix: 清晰的中文或英文改动说明"
-   git push origin main
-   ```
-2. 等待 `.github/workflows/ci.yml`（前端构建 + Windows Rust 校验）通过。
-3. 打上与版本号一致的 Tag 并推送，自动触发 `.github/workflows/release-windows.yml` 在 `windows-latest` 上编译 `Folio_X.Y.Z_x64-setup.exe`（NSIS）并发布到 GitHub Releases：
-   ```bash
-   git tag vX.Y.Z
-   git push origin vX.Y.Z
-   ```
-4. 监控打包完成并校验 Release 资产存在：
-   ```bash
-   gh run watch <run-id> -R daily233/folio --exit-status
-   gh release view vX.Y.Z -R daily233/folio
-   ```
-5. **务必更新该 Release 的清晰中文更新说明**（因为软件内「检查更新」弹窗会直接拉取并向用户展示 `release.body`！）：
-   ```bash
-   gh release edit vX.Y.Z -R daily233/folio --notes "### Folio vX.Y.Z 更新说明
-   - 新增：...
-   - 优化：...
-   - 修复：..."
-   ```
+### 第三步 版本管理
 
----
+按 SemVer 管理版本。保持 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`crates/folio-core/Cargo.toml` 与 `crates/folio-gpui/Cargo.toml` 五处一致。
+
+### 第四步 Windows 发布
+
+默认提交功能分支并走 PR。仅在用户明确授权发版后，从已确认的提交推送版本标签。Windows 本地构建与授权发布命令如下。
+
+```bash
+cargo build --release --manifest-path crates/folio-gpui/Cargo.toml
+version=$(node -p "require('./package.json').version")
+git tag "v$version"
+git push origin "refs/tags/v$version"
+```
+
+`gpui-windows.yml` 在 v 标签或手动指定匹配的 tag 时创建或更新 Release，上传 GPUI x64 便携版和剪藏扩展 ZIP。手动不填 tag 仅构建。仅在可信构建传入 Google OAuth 凭据，禁止写入仓库或日志。旧 NSIS 工作流仅手动启用。发布后核实两项资产及 EXE 的 SHA-256 摘要。
 
 ## 4. 强制交接记录与返回规范（多模型协作核心）
 

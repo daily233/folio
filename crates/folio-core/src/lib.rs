@@ -23,3 +23,6 @@ pub mod discover;
 mod tests;
 pub mod upload;
 pub mod documents;
+pub mod drive;
+pub mod watcher;
+pub mod clipper_server;

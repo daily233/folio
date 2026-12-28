@@ -774,7 +774,7 @@ pub async fn start_google_oauth(
             .map_err(|e| e.to_string())?;
         complete_oauth(
             &state,
-            DriveClient::new(&state)?,
+            DriveClient::new(&*state)?,
             cfg,
             &auth,
             listener,

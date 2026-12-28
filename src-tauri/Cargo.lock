@@ -1436,6 +1436,9 @@ dependencies = [
 name = "folio-core"
 version = "0.4.0"
 dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "bytes",
  "calamine",
  "chrono",
  "csv",
@@ -1443,15 +1446,18 @@ dependencies = [
  "encoding_rs",
  "image",
  "lopdf",
+ "notify",
  "percent-encoding",
  "rayon",
  "reqwest 0.12.28",
+ "ring",
  "roxmltree",
  "rusqlite",
  "serde",
  "serde_json",
  "tokio",
  "trash",
+ "urlencoding",
  "uuid",
  "walkdir",
  "zip",

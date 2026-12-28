@@ -1,0 +1,184 @@
+use crate::clip::Clip;
+#[cfg(test)]
+use crate::{clip::Pending, db::VaultDb};
+use axum::{
+    extract::{Request, State as HttpState},
+    http::StatusCode,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde_json::{json, Value};
+async fn authorize(HttpState(token): HttpState<String>, req: Request, next: Next) -> Response {
+    let origin = req.headers().get("origin").cloned();
+    if let Some(o) = &origin {
+        let valid = o
+            .to_str()
+            .ok()
+            .and_then(|s| s.split_once("://"))
+            .is_some_and(|(scheme, id)| {
+                matches!(
+                    scheme,
+                    "chrome-extension" | "edge-extension" | "moz-extension"
+                ) && !id.is_empty()
+                    && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+        if !valid {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    let mut response = if req.method() == "OPTIONS" {
+        StatusCode::NO_CONTENT.into_response()
+    } else if token.is_empty()
+        || req
+            .headers()
+            .get("x-folio-token")
+            .is_none_or(|v| v.as_bytes() != token.as_bytes())
+    {
+        StatusCode::UNAUTHORIZED.into_response()
+    } else {
+        next.run(req).await
+    };
+    if let Some(o) = origin {
+        let h = response.headers_mut();
+        h.insert("access-control-allow-origin", o);
+        h.insert(
+            "access-control-allow-methods",
+            "GET, POST, OPTIONS".parse().unwrap(),
+        );
+        h.insert(
+            "access-control-allow-headers",
+            "Content-Type, X-Folio-Token".parse().unwrap(),
+        );
+    }
+    response
+}
+pub fn router<F, G, Fut>(token: String, status: F, save: G) -> Router
+where
+    F: Fn() -> Result<Value, String> + Clone + Send + Sync + 'static,
+    G: Fn(Clip) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<Value, String>> + Send + 'static,
+{
+    let respond = |r: Result<Value, String>| {
+        r.map(Json)
+            .map_err(|error| (StatusCode::BAD_REQUEST, Json(json!({"error":error}))))
+    };
+    Router::new()
+        .route(
+            "/api/clip/status",
+            get(move || async move { respond(status()) }),
+        )
+        .route(
+            "/api/clip",
+            post(move |Json(input): Json<Clip>| async move { respond(save(input).await) }),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(128 * 1024))
+        .layer(middleware::from_fn_with_state(token, authorize))
+}
+#[tokio::test]
+async fn loopback_routes() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api/clip", listener.local_addr().unwrap());
+    // Use a fixed media response and Drive acknowledgement. Exercise the actual
+    // HTTP transport, JSON contract, folder lookup, SQLite and local file writes.
+    struct TestDrive;
+    impl crate::upload::Uploader for TestDrive {
+        async fn upload(&mut self, _: &[u8], _: &str, folder: &str) -> Result<String, String> {
+            assert_eq!(folder, "CG");
+            Ok("remote".into())
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_owned();
+    std::fs::create_dir(root.join("CG")).unwrap();
+    let db = VaultDb::open(&root.join(".folio/folio.db")).unwrap();
+    db.upsert_folder("target", None, "CG", "CG", "", "")
+        .unwrap();
+    let folders = db.list_folder_tree().unwrap();
+    let save_root = root.clone();
+    let routes = router(
+        "secret".into(),
+        move || {
+            Ok(
+                json!({"version":env!("CARGO_PKG_VERSION"),"library":"test","folders":folders,"cloudFirstIngest":true}),
+            )
+        },
+        move |clip| {
+            let path = save_root.clone();
+            async move {
+                let db = VaultDb::open(&path.join(".folio/folio.db"))?;
+                let folder = clip.folder(&db)?;
+                if let Some(id) = clip.existing(&db)? {
+                    return Ok(json!({"assetId":id,"duplicate":true}));
+                }
+                let bytes = include_bytes!("../../../src-tauri/icons/32x32.png").to_vec();
+                let pending = Pending::prepare(clip, bytes, folder, true, &mut TestDrive).await?;
+                let (id, duplicate) = pending.save(&path, &db)?;
+                Ok(json!({"assetId":id,"duplicate":duplicate}))
+            }
+        },
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("{base}/status");
+    assert_eq!(http.get(&url).send().await.unwrap().status(), 401);
+    assert_eq!(
+        http.post(&base)
+            .header("X-Folio-Token", "bad")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        http.get(&url)
+            .header("X-Folio-Token", "secret")
+            .header("Origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let origin = "chrome-extension://abcdefgh";
+    let options = http
+        .request(reqwest::Method::OPTIONS, &base)
+        .header("Origin", origin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(options.status(), 204);
+    assert_eq!(options.headers()["access-control-allow-origin"], origin);
+    let status = http
+        .get(url)
+        .header("X-Folio-Token", "secret")
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(status["cloudFirstIngest"], true);
+    assert_eq!(status["folders"][0]["id"], "target");
+    let mut id = String::new();
+    for duplicate in [false, true] {
+        let result=http.post(&base)
+            .header("Origin",origin)
+            .header("X-Folio-Token","secret")
+            .json(&json!({"imageUrl":"https://example.org/a.jpg","folderId":"target","prompt":"ocean","sourceSite":"MJ"}))
+            .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+        assert_eq!(result["duplicate"], duplicate);
+        if duplicate {
+            assert_eq!(result["assetId"], id)
+        }
+        id = result["assetId"].as_str().unwrap().to_owned();
+    }
+    let asset = db.get_asset(&id).unwrap().unwrap();
+    assert_eq!(asset.drive_file_id.as_deref(), Some("remote"));
+    assert_eq!(asset.folder_id, "target");
+    assert!(asset.note.contains("Prompt ocean"));
+    assert_eq!(std::fs::read_dir(root.join("CG")).unwrap().count(), 1);
+    task.abort();
+}

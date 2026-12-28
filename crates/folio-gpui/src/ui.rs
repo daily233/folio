@@ -1,4 +1,5 @@
 use super::*;
+use drag_out::{Badge, Originals};
 use folio_core::models::FolderNode;
 use gpui_component::input::Input;
 use media::Media;
@@ -178,6 +179,11 @@ impl Studio {
     }
     fn nav(&self, key: &str, title: &str, f: Filter, cx: &Context<Self>) -> Stateful<Div> {
         let selected = self.filter == f && self.board.active.is_none() && !self.cg.open;
+        let target = match &f {
+            Filter::Loose => Some(String::new()),
+            Filter::Folder(p) => Some(p.clone()),
+            _ => None,
+        };
         let label = title.to_string();
         let count = self.counts.get(key).copied().unwrap_or_default();
         button(
@@ -201,6 +207,23 @@ impl Studio {
         )
         .flex_1()
         .min_w_0()
+        .when_some(target, |d, path| {
+            d.drag_over::<Originals>(|style, _, _, _| style.bg(rgb(0x30546b)))
+                .on_drop(cx.listener(move |s, items: &Originals, _, cx| {
+                    if let Some((_, id)) = s.paths().into_iter().find(|(p, _)| *p == path) {
+                        let ids: Vec<_> = items
+                            .0
+                            .iter()
+                            .filter(|a| a.folder_id != id)
+                            .map(|a| a.id.clone())
+                            .collect();
+                        if !ids.is_empty() {
+                            s.send(Command::Move(ids, id));
+                        }
+                        cx.notify();
+                    }
+                }))
+        })
         .when(selected, |d| d.bg(rgba(0x38bdf81c)).text_color(rgb(BLUE)))
         .when(key == "*" || key.is_empty(), |b| {
             b.child(icon(if key == "*" { "all" } else { "loose" }))
@@ -359,8 +382,19 @@ impl Studio {
         let id = a.id.clone();
         let picture = a.file_type == "image";
         let context = a.clone();
+        let drag = Originals(if selected && self.selection.ids.len() > 1 {
+            self.library
+                .assets
+                .iter()
+                .filter(|a| self.selection.ids.contains(&a.id))
+                .cloned()
+                .collect()
+        } else {
+            vec![a.clone()]
+        });
         let mut tile = div()
             .id(("tile", i))
+            .on_drag(drag, |items, _, _, cx| cx.new(|_| Badge(items.0.len())))
             .flex()
             .p_1()
             .gap_2()
@@ -618,6 +652,13 @@ impl Render for Studio {
             .child(self.header(w, cx))
             .when(self.filters.open, |v| v.child(self.filter_bar(cx)))
             .child(body);
+        #[cfg(windows)]
+        {
+            root = root.on_drag_move::<Originals>(drag_out::native);
+        }
+        if let Some(tab) = self.settings {
+            root = root.child(self.settings_panel(tab, cx));
+        }
         let popup = stack()
             .absolute()
             .bottom_4()
@@ -672,9 +713,6 @@ impl Render for Studio {
                     .bg(rgb(CARD))
                     .child(label),
             );
-        }
-        if let Some(tab) = self.settings {
-            root = root.child(self.settings_panel(tab, cx));
         }
         if let Some(m) = &self.popup {
             root = root.child(self.context_menu(m, w, cx));

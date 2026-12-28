@@ -1,9 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod cloud;
 mod controls;
+mod drag_out;
 mod drawer;
 mod icons;
 #[cfg(windows)]
 mod mf;
+mod updater;
 use icons::icon;
 mod board;
 mod discover_ui;
@@ -31,6 +34,8 @@ use std::{
 };
 
 struct Studio {
+    update: updater::Update,
+    services: cloud::Panel,
     settings: Option<usize>,
     popup: Option<controls::Menu>,
     doc_filter: Entity<InputState>,
@@ -165,7 +170,18 @@ impl Studio {
                         for event in events.try_iter() {
                             changed = true;
                             match event {
+                                Event::Changed(root, paths) => {
+                                    let _ = s.tx.send(Command::Changed(root, paths));
+                                }
+                                Event::Mirror(root, job) => {
+                                    if let Err(e) =
+                                        s.services.queue.send(root, cloud::Job::Sync(job))
+                                    {
+                                        s.error(e)
+                                    }
+                                }
                                 Event::Data(lib) => {
+                                    s.serve();
                                     s.cloud = backend::config()
                                         .ok()
                                         .and_then(|v| v["cloudFirstIngest"].as_bool())
@@ -178,6 +194,7 @@ impl Studio {
                                         s.cg = Default::default();
                                         s.selection = Default::default();
                                         s.scroll = Default::default();
+                                        s.services.busy = false;
                                         s.settings = None;
                                         s.popup = None;
                                     }
@@ -226,7 +243,9 @@ impl Studio {
             }
         })
         .detach();
-        Self {
+        let mut studio = Self {
+            update: Default::default(),
+            services: cloud::Panel::new(done.clone(), w, cx),
             settings: None,
             popup: None,
             doc_filter,
@@ -271,7 +290,9 @@ impl Studio {
             query: String::new(),
             decoder: Decoder::new(),
             status: Some(("扫描资产库".into(), 0, 0)),
-        }
+        };
+        studio.check_update();
+        studio
     }
     fn error(&mut self, e: impl ToString) {
         self.status = Some((e.to_string(), 0, 0));
@@ -440,6 +461,8 @@ impl Studio {
     }
 }
 fn main() {
+    #[cfg(windows)]
+    updater::refresh_icons();
     Application::new().with_assets(icons::Icons).run(|cx| {
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);

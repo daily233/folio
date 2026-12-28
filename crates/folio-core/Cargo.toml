@@ -4,6 +4,12 @@ version = "0.4.0"
 edition = "2021"
 
 [dependencies]
+base64="0.22"
+ring="0.17"
+urlencoding="2"
+bytes="1"
+notify="7"
+axum = {version="0.8", default-features=false, features=["tokio","http1","json"]}
 calamine = "0.31"
 zip = {version="4",default-features=false,features=["deflate"] }
 roxmltree = "0.21"
@@ -11,8 +17,8 @@ encoding_rs = "0.8"
 csv = "1"
 lopdf = {version="0.38",default-features=false}
 percent-encoding = "2"
-reqwest = { version="0.12", default-features=false, features=["json","rustls-tls"] }
-tokio = {version="1", features=["rt","net","time","macros","sync"]}
+reqwest = { version="0.12", default-features=false, features=["json","rustls-tls","multipart","system-proxy"] }
+tokio = {version="1", features=["rt","net","time","macros","sync","fs","io-util"]}
 trash = "5"
 rayon = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -26,4 +32,3 @@ dunce = "1"
 
 [dev-dependencies]
 tempfile = "3"
-axum = {version="0.8", default-features=false, features=["tokio","http1"]}

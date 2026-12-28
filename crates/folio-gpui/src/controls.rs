@@ -377,42 +377,29 @@ impl Studio {
             s.refresh()
         }))
     }
-    fn drive_option(&mut self, n: usize) {
-        if let Some(db) = &self.db {
-            if let Err(e) = db.get_drive_config().and_then(|mut c| {
-                match n {
-                    0 => c.enabled ^= true,
-                    1 => c.sync_deletions ^= true,
-                    _ => {
-                        c.delete_mode = if c.delete_mode == "trash" {
-                            "permanent"
-                        } else {
-                            "trash"
-                        }
-                        .into()
-                    }
-                }
-                db.save_drive_config(&c)
-            }) {
-                self.error(e)
-            }
-        }
-    }
     pub fn settings_panel(&self, tab: usize, cx: &Context<Self>) -> Div {
         let mut tabs = bar();
-        for (i, title) in ["本地存储", "Google Drive & 采集", "关于与版本"]
-            .into_iter()
-            .enumerate()
+        for (i, title) in [
+            "本地存储",
+            "Google Drive",
+            "网络采集与剪藏",
+            "软件更新",
+            "关于与版本",
+        ]
+        .into_iter()
+        .enumerate()
         {
             tabs = tabs.child(
-                button(("tab", i), title, cx, move |s, _, _| s.settings = Some(i))
-                    .when(tab == i, |b| b.bg(rgb(0x334554))),
+                button(("tab", i), title, cx, move |s, w, cx| {
+                    s.settings_tab(i, w, cx)
+                })
+                .when(tab == i, |b| b.bg(rgb(0x334554))),
             );
         }
         let mut panel =
             stack()
                 .id("settings")
-                .w(px(560.))
+                .w(px(695.))
                 .max_h(px(540.))
                 .overflow_y_scroll()
                 .p_5()
@@ -498,55 +485,9 @@ impl Studio {
                     }
                 }
             }
-            1 => {
-                if let Some(c) = self.db.as_ref().and_then(|db| db.get_drive_config().ok()) {
-                    panel = panel.child(format!(
-                        "{}  {}  /{}",
-                        if c.access_token.is_some() {
-                            "已授权"
-                        } else {
-                            "未连接"
-                        },
-                        c.account_email.unwrap_or_default(),
-                        c.root_folder_name
-                    ));
-                    for (i, label) in [
-                        if c.enabled {
-                            "同步已启用"
-                        } else {
-                            "同步已关闭"
-                        },
-                        if c.sync_deletions {
-                            "同步删除"
-                        } else {
-                            "保留云端文件"
-                        },
-                        if c.delete_mode == "trash" {
-                            "云端回收站"
-                        } else {
-                            "云端永久删除"
-                        },
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        panel = panel.child(button(("drive", i), label, cx, move |s, _, _| {
-                            s.drive_option(i)
-                        }));
-                    }
-                }
-                panel = panel
-                    .child(button(
-                        "cloud",
-                        format!(
-                            "网络收录优先直传云盘（零落盘防加密）  {}",
-                            if self.cloud { "开" } else { "关" }
-                        ),
-                        cx,
-                        |s, _, _| s.send(Command::Cloud(!s.cloud)),
-                    ))
-                    .child("共用已有授权和同步配置。GPUI 当前仅执行网络收录直传。");
-            }
+            1 => panel = panel.child(self.google(cx)),
+            2 => panel = panel.child(self.clipper(cx)),
+            3 => panel = panel.child(self.update_view(cx)),
             _ => {
                 panel = panel
                     .child(concat!(

@@ -5,18 +5,20 @@ on:
     branches: [main]
     tags: ['v*']
     paths:
+      - 'extensions/folio-clipper/**'
       - 'crates/folio-core/**'
       - 'crates/folio-gpui/**'
       - '.github/workflows/gpui-windows.yml'
   pull_request:
     paths:
+      - 'extensions/folio-clipper/**'
       - 'crates/folio-core/**'
       - 'crates/folio-gpui/**'
       - '.github/workflows/gpui-windows.yml'
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag (optional)
+        description: Release tag matching the selected ref (optional)
         type: string
         required: false
 
@@ -35,8 +37,6 @@ jobs:
         with:
           workspaces: "crates/folio-gpui -> target"
           shared-key: "gpui-windows"
-      - run: cargo test --manifest-path crates/folio-core/Cargo.toml
-      - run: cargo test --manifest-path crates/folio-gpui/Cargo.toml
       - name: Locate DirectX shader compiler
         shell: pwsh
         run: |
@@ -44,7 +44,12 @@ jobs:
             Sort-Object FullName -Descending | Select-Object -First 1
           if (!$fxc) { throw 'Windows SDK fxc.exe unavailable' }
           "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+      - run: cargo test --manifest-path crates/folio-core/Cargo.toml
+      - run: cargo test --manifest-path crates/folio-gpui/Cargo.toml
       - run: cargo build --release --manifest-path crates/folio-gpui/Cargo.toml
+        env:
+          FOLIO_GOOGLE_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.FOLIO_GOOGLE_CLIENT_ID || '' }}
+          FOLIO_GOOGLE_CLIENT_SECRET: ${{ github.event_name != 'pull_request' && secrets.FOLIO_GOOGLE_CLIENT_SECRET || '' }}
       - name: Package portable exe
         shell: pwsh
         run: |
@@ -53,11 +58,13 @@ jobs:
           if (!$version) { throw 'Missing package version' }
           $exe = "Folio-GPUI_${version}_x64.exe"
           Copy-Item crates/folio-gpui/target/release/folio-gpui.exe $exe
-          "EXE=$exe" >> $env:GITHUB_ENV
+          Compress-Archive -Path extensions/folio-clipper -DestinationPath "Folio-Clipper-Extension_${version}.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: Folio-GPUI-windows-x64
-          path: ${{ env.EXE }}
+          path: |
+            Folio-GPUI_*_x64.exe
+            Folio-Clipper-Extension_*.zip
           if-no-files-found: error
 
   attach:
@@ -70,7 +77,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: Folio-GPUI-windows-x64
-      - name: Attach only the GPUI executable to an existing release
+      - name: Create or update GPUI release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -78,16 +85,16 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           $tag = $env:RELEASE_TAG.Trim()
-          if (!$tag -or $tag.StartsWith('-')) { throw 'Invalid release tag' }
-          $exe = @(Get-ChildItem -File Folio-GPUI_*_x64.exe)
-          if ($exe.Count -ne 1) { throw 'Expected one GPUI exe' }
-          $attempts = if ($env:GITHUB_EVENT_NAME -eq 'push') { 60 } else { 1 }
-          for ($i = 0; $i -lt $attempts; $i++) {
-            gh release view $tag --json tagName 2>$null
-            if ($LASTEXITCODE -eq 0) {
-              gh release upload $tag $exe[0].FullName --clobber
-              exit $LASTEXITCODE
-            }
-            if ($i + 1 -lt $attempts) { Start-Sleep -Seconds 30 }
+          if ($tag -cnotmatch '^v[0-9]+[.][0-9]+[.][0-9]+$') { throw 'Invalid release tag' }
+          $version = $tag.Substring(1)
+          $exe = (Get-Item "Folio-GPUI_${version}_x64.exe").FullName
+          $zip = (Get-Item "Folio-Clipper-Extension_${version}.zip").FullName
+          $existing = gh api "repos/$env:GH_REPO/commits/$tag" --jq '.sha' 2>$null
+          if ($LASTEXITCODE -eq 0 -and $existing -ne $env:GITHUB_SHA) { throw 'Select the matching tag or commit' }
+          gh release view $tag --json tagName 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $exe $zip --clobber
+          } else {
+            gh release create $tag $exe $zip --target $env:GITHUB_SHA --title "Folio $tag" --notes "Windows x64 请下载 GPUI 便携版。Chrome 或 Edge 请解压剪藏扩展并加载 folio-clipper 目录。" --generate-notes
           }
-          throw "Release $tag unavailable. Artifact retained for manual retry."
+          exit $LASTEXITCODE

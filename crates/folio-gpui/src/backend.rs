@@ -77,6 +77,9 @@ fn write_settings(
     for key in ["recent_vaults", "recentVaults"] {
         v[key] = json!(recent);
     }
+    if v["clipperToken"].as_str().is_none_or(str::is_empty) {
+        v["clipperToken"] = json!(uuid::Uuid::new_v4().simple().to_string())
+    }
     v["importMode"] = json!(m.0);
     v["localDeleteMode"] = json!(m.1);
     let dir = path.parent().unwrap();
@@ -88,6 +91,9 @@ fn write_settings(
     Ok(())
 }
 pub enum Command {
+    Refresh,
+    Move(Vec<String>, String),
+    Changed(PathBuf, folio_core::watcher::Changes),
     Switch(PathBuf),
     Cloud(bool),
     RemoveFolder(String),
@@ -107,6 +113,8 @@ pub struct Library {
     pub index: Vec<Index>,
 }
 pub enum Event {
+    Mirror(PathBuf, folio_core::drive::Mirror),
+    Changed(PathBuf, folio_core::watcher::Changes),
     Data(Library),
     Settings(Modes),
     Progress(String, usize, usize),
@@ -149,9 +157,23 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
     ensure!(root.is_absolute(), "库路径必须为绝对路径");
     fs::create_dir_all(root.join(".folio"))?;
     let db = VaultDb::open(&root.join(".folio/folio.db")).map_err(anyhow::Error::msg)?;
-    if root_of(&v).is_none() || v["vault_root"].is_null() {
+    if root_of(&v).is_none()
+        || v["vault_root"].is_null()
+        || v["clipperToken"].as_str().is_none_or(str::is_empty)
+    {
         save(&path, &root, m)?;
     }
+    let watcher = {
+        let sender = out.clone();
+        let watched = root.clone();
+        folio_core::watcher::VaultWatcher::start(root.clone(), move |paths| {
+            let _ = sender.send(Event::Changed(watched.clone(), paths));
+        })
+        .map_err(|e| {
+            let _ = out.send(Event::Error(format!("文件监听不可用，{e}")));
+        })
+        .ok()
+    };
     let _ = out.send(Event::Settings(m));
     let report = |p: ImportProgress| {
         let _ = out.send(Event::Progress(
@@ -205,8 +227,28 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
         }
         // If a batch partially succeeds, reconcile disk and index before reporting the failure.
         let reconcile = matches!(cmd, Command::Import(..) | Command::Delete(..));
+        let mut mirror = folio_core::drive::Mirror::default();
+        let sync = matches!(
+            cmd,
+            Command::Import(..)
+                | Command::Folder(..)
+                | Command::RemoveFolder(..)
+                | Command::Move(..)
+                | Command::Relocate(..)
+                | Command::Delete(..)
+                | Command::Changed(..)
+        );
+        let pause = (sync && !matches!(cmd, Command::Changed(..)))
+            .then(|| watcher.as_ref().map(|w| w.pause()));
         let result = (|| -> Result<(), String> {
             match cmd {
+                Command::Refresh => {}
+                Command::Changed(watched, paths) => {
+                    if watched != root {
+                        return Ok(());
+                    }
+                    folio_core::watcher::apply(&root, &db, paths, &mut mirror)?;
+                }
                 Command::Switch(_) => unreachable!(),
                 Command::Cloud(enabled) => write_settings(path, &root, m, Some(enabled), false)
                     .map_err(|e| e.to_string())?,
@@ -233,55 +275,40 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
                     {
                         return Err("目录无效".into());
                     }
+                    fn remote(nodes: Vec<FolderNode>, rel: &str) -> Option<String> {
+                        nodes.into_iter().find_map(|n| {
+                            if n.relative_path == rel {
+                                n.drive_folder_id
+                            } else {
+                                remote(n.children, rel)
+                            }
+                        })
+                    }
+                    if let Some(id) = remote(db.list_folder_tree()?, &rel) {
+                        mirror.removed.push(id);
+                    }
                     delete::delete_all(&[dir], LocalDeleteMode::Trash)?;
                     scanner::scan_vault(&root, &db)?;
                 }
+                Command::Move(ids, folder) => {
+                    let mut failures = Vec::new();
+                    for id in ids {
+                        match import::relocate(&root, &db, id.clone(), None, Some(folder.clone())) {
+                            Ok(_) => mirror.moved.push(id),
+                            Err(e) => failures.push(e),
+                        }
+                    }
+                    if let Some(e) = failures.first() {
+                        let _ = out.send(Event::Error(format!(
+                            "{} 项移动失败，{}",
+                            failures.len(),
+                            e
+                        )));
+                    }
+                }
                 Command::Relocate(id, name, folder) => {
-                    let asset = db.get_asset(&id)?.ok_or("文件已移除")?;
-                    let from = checked_paths(&root, std::slice::from_ref(&asset))
-                        .map_err(|e| e.to_string())?
-                        .remove(0);
-                    let folder = folder.unwrap_or(asset.folder_id);
-                    let rel = if folder.is_empty() {
-                        String::new()
-                    } else {
-                        db.get_folder_by_id(&folder)?
-                            .ok_or("目录已移除")?
-                            .relative_path
-                    };
-                    validate_relative(&rel)?;
-                    let name = name.unwrap_or(asset.name);
-                    validate_relative(&name)?;
-                    if name.is_empty()
-                        || name.contains(['/', '\\', ':'])
-                        || name.ends_with([' ', '.'])
-                    {
-                        return Err("文件名无效".into());
-                    }
-                    let dir = root.join(&rel);
-                    let base = root.canonicalize().map_err(|e| e.to_string())?;
-                    let parent = dir.canonicalize().map_err(|e| e.to_string())?;
-                    if !parent.starts_with(&base) || parent.starts_with(base.join(".folio")) {
-                        return Err("目录越界".into());
-                    }
-                    let to = dir.join(&name);
-                    if from != to {
-                        if to.symlink_metadata().is_ok() {
-                            return Err("同名文件已存在".into());
-                        }
-                        fs::rename(&from, &to).map_err(|e| e.to_string())?;
-                        let relative = if rel.is_empty() {
-                            name
-                        } else {
-                            format!("{rel}/{name}")
-                        };
-                        if let Err(e) =
-                            db.update_asset_location(&id, &folder, &relative, &to.to_string_lossy())
-                        {
-                            fs::rename(to, from).map_err(|e| e.to_string())?;
-                            return Err(e);
-                        }
-                    }
+                    import::relocate(&root, &db, id.clone(), name, folder)?;
+                    mirror.moved.push(id);
                 }
                 Command::Scan => {
                     scanner::scan_vault(&root, &db)?;
@@ -324,10 +351,17 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
                     delete::delete_with_progress(&paths, mode, |done| {
                         let _ = out.send(Event::Progress("删除".into(), done, paths.len()));
                     })?;
+                    mirror
+                        .removed
+                        .extend(items.iter().filter_map(|a| a.drive_file_id.clone()));
                     db.delete_rows(&items)?;
                 }
             }
+            drop(pause);
             let mut pending = snapshot()?;
+            if sync && db.get_drive_config()?.enabled {
+                let _ = out.send(Event::Mirror(root.clone(), mirror));
+            }
             if !pending.is_empty() {
                 let total = pending.len();
                 let mut completed = 0;

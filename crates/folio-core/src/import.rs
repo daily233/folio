@@ -213,3 +213,65 @@ pub fn import_tree(
     result.files = jobs.len();
     Ok(result)
 }
+
+/// Move one original within the vault. Keep the asset ID and compensate for SQL failures.
+pub fn relocate(
+    root: &std::path::Path,
+    db: &crate::db::VaultDb,
+    id: String,
+    name: Option<String>,
+    folder: Option<String>,
+) -> Result<(), String> {
+    fn validate_relative(s: &str) -> Result<(), String> {
+        if std::path::Path::new(s).components().all(|c|matches!(c,std::path::Component::Normal(n) if !n.to_string_lossy().starts_with('.'))){Ok(())}else{Err("路径无效".into())}
+    }
+    let asset = db.get_asset(&id)?.ok_or("文件已移除")?;
+    let from = root.join(&asset.relative_path);
+    validate_relative(&asset.relative_path)?;
+    if from.is_symlink()
+        || !from.is_file()
+        || !from
+            .canonicalize()
+            .map_err(|e| e.to_string())?
+            .starts_with(root.canonicalize().map_err(|e| e.to_string())?)
+    {
+        return Err("文件已变更".into());
+    }
+    let folder = folder.unwrap_or(asset.folder_id);
+    let rel = if folder.is_empty() {
+        String::new()
+    } else {
+        db.get_folder_by_id(&folder)?
+            .ok_or("目录已移除")?
+            .relative_path
+    };
+    validate_relative(&rel)?;
+    let name = name.unwrap_or(asset.name);
+    validate_relative(&name)?;
+    if name.is_empty() || name.contains(['/', '\\', ':']) || name.ends_with([' ', '.']) {
+        return Err("文件名无效".into());
+    }
+    let dir = root.join(&rel);
+    let base = root.canonicalize().map_err(|e| e.to_string())?;
+    let parent = dir.canonicalize().map_err(|e| e.to_string())?;
+    if !parent.starts_with(&base) || parent.starts_with(base.join(".folio")) {
+        return Err("目录越界".into());
+    }
+    let to = dir.join(&name);
+    if from != to {
+        if to.symlink_metadata().is_ok() {
+            return Err("同名文件已存在".into());
+        }
+        fs::rename(&from, &to).map_err(|e| e.to_string())?;
+        let relative = if rel.is_empty() {
+            name
+        } else {
+            format!("{rel}/{name}")
+        };
+        if let Err(e) = db.update_asset_location(&id, &folder, &relative, &to.to_string_lossy()) {
+            fs::rename(to, from).map_err(|e| e.to_string())?;
+            return Err(e);
+        }
+    }
+    Ok(())
+}

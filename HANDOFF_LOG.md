@@ -1,4 +1,15 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
+## [2026-12-28] v0.4.0 完整版 — GPUI 独立运行与发布
+
+- 基于 [6b823f4](https://github.com/daily233/folio/commit/6b823f4)，见[功能分支提交](https://github.com/daily233/folio/commits/codex/v0.4.0-gpui-full)。五份清单均为 0.4.0。GPUI 为主端，沿用共享配置、SQLite 和上一阶段的画布、文档、对比、探索与编辑界面。本轮未修改 React 或推送 main，未创建标签、Release 或安装包。
+- `crates/folio-core/src/drive.rs` 共享 OAuth 回环、PKCE、state、三级凭据、令牌刷新持久化、401 单次重试、分片和内存上传。`src-tauri/src/drive_sync.rs` 只保留适配层。`crates/folio-gpui/src/cloud.rs` 接入账号、根目录、删除策略、立即同步、日志和串行后台队列。本地导入、归类、改名、删除、建目录后异步镜像。
+- `crates/folio-core/src/clipper_server.rs` 提供带 Token 和扩展来源检查的回环路由。GPUI 首选 41595，端口占用时自动换端口，在设置查看并配置扩展。剪藏与 `crates/folio-gpui/src/discover_ui.rs` 共用下载、去重和备注标签流程。云盘优先时必须先在内存上传并取得远端 ID，授权或上传失败不保存素材。成功后刷新列表并提示。
+- `crates/folio-core/src/watcher.rs` 与 `crates/folio-gpui/src/backend.rs` 接入递归监听、暂停计数和 400ms 去抖。普通文件增量处理，目录和溢出事件重扫。明确配对的文件改名可保留 ID。未配对时可能按删除和新增处理。`crates/folio-gpui/src/ui.rs` 和 `drag_out.rs` 支持多选拖入文件夹或未分类，Windows 边缘交给 OLE 复制原文件。
+- `crates/folio-gpui/src/updater.rs` 启动检查最新 Release，用户确认后校验便携版下载长度与 GitHub SHA-256，移交隐藏 PowerShell 等待退出、复核摘要、原子替换、刷新图标和重启。缺少摘要时禁用安装。版本改变时另行通知 Windows Shell。
+- `.github/workflows/gpui-windows.yml` 负责凭据注入、便携版与扩展 ZIP 打包、按版本创建或更新 Release。手动指定标签时需选对应提交。`.github/workflows/release-windows.yml` 仅手动触发。`AGENTS.md` 已更新标准命令。
+- Linux Cloud 已加载环境并依次通过 core check、core test（44）、GPUI check、GPUI test（8 + 8）、Tauri check，零错误零警告。未安装 actionlint，两份工作流均通过 PyYAML 解析。未运行旧前端构建。
+- 优先验证 windows-latest 构建、Windows 实机 OLE 跨应用拖出、便携版替换回滚和图标刷新，再用测试账号联调 Google 登录及浏览器扩展。当前为本地向 Drive 的镜像，无远程变更回拉。队列在内存中，退出前应等待同步完成，中断的远程删除不会自动重放。
+
 ## [2026-12-28] v0.4.0 第二阶段 — Rust + GPUI 主力桌面端
 
 - **交付**　基于 [633dd93](https://github.com/daily233/folio/commit/633dd93f0c3aba7de09cb8e653d7492cbe014857)，[功能分支及提交](https://github.com/daily233/folio/commits/codex/v0.4.0-gpui-full)。五处版本号保持 0.4.0。后续桌面功能优先落在 GPUI，未改 React 的 `src/`，未向 Tauri 引入 GPUI。未合并 main、打标签、发版或打包 NSIS。

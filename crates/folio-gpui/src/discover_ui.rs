@@ -1,13 +1,8 @@
 use super::*;
 use folio_core::{
-    clip::{Clip, Pending, download},
+    clip::Clip,
     discover::{self, Item},
-    models::DriveConfig,
-    upload::{self, Transport, Uploader},
 };
-use reqwest::{Client, RequestBuilder, Response};
-use std::path::Path;
-
 #[derive(Default)]
 pub struct Explore {
     pub open: bool,
@@ -28,79 +23,6 @@ fn run<T>(f: impl std::future::Future<Output = Result<T, String>>) -> Result<T, 
         .build()
         .map_err(|e| e.to_string())?
         .block_on(f)
-}
-struct Drive {
-    token: String,
-    parent: String,
-}
-impl Transport for Drive {
-    async fn send(&mut self, r: RequestBuilder) -> Result<Response, String> {
-        r.bearer_auth(&self.token)
-            .send()
-            .await
-            .map_err(|_| "Drive 连接失败".into())
-    }
-}
-impl Uploader for Drive {
-    async fn upload(&mut self, data: &[u8], name: &str, _: &str) -> Result<String, String> {
-        let http = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(120))
-            .build()
-            .map_err(|e| e.to_string())?;
-        upload::upload_bytes(
-            &http,
-            "https://www.googleapis.com/upload/drive/v3/files",
-            data,
-            name,
-            &self.parent.clone(),
-            self,
-        )
-        .await
-    }
-}
-fn drive(cloud: bool, cfg: DriveConfig, parent: Option<String>) -> Result<Drive, String> {
-    let token = cfg.access_token.unwrap_or_default();
-    let parent = parent.unwrap_or_default();
-    if cloud && (!cfg.enabled || token.trim().is_empty() || parent.trim().is_empty()) {
-        return Err("云盘优先已开启，请先连接 Drive 并同步目标文件夹。未写入本地".into());
-    }
-    Ok(Drive { token, parent })
-}
-fn protect(root: &Path) -> Result<bool, String> {
-    let cfg = backend::config()?;
-    if cfg["vault_root"].as_str().map(Path::new) != Some(root) {
-        return Err("库路径已变更，已停止收录".into());
-    }
-    match cfg.get("cloudFirstIngest") {
-        None => Ok(false),
-        Some(v) => v.as_bool().ok_or("云盘配置异常，拒绝写盘".into()),
-    }
-}
-fn ingest(root: &Path, clip: Clip) -> Result<(), String> {
-    let db = VaultDb::open(&root.join(".folio/folio.db"))?;
-    if clip.existing(&db)?.is_some() {
-        return Ok(());
-    }
-    let cloud = protect(root)?;
-    let folder = clip.folder(&db)?;
-    let cfg = db.get_drive_config()?;
-    let parent = if folder.is_empty() {
-        cfg.root_folder_id.clone()
-    } else {
-        db.get_folder_by_id(&clip.folder_id)?
-            .and_then(|f| f.drive_folder_id)
-    };
-    let mut client = drive(cloud, cfg, parent)?;
-    let pending = run(async {
-        let bytes = download(&clip.image_url).await?;
-        Pending::prepare(clip, bytes, folder, cloud, &mut client).await
-    })?;
-    if protect(root)? && !cloud {
-        return Err("云盘优先设置已变化，已停止本地写入".into());
-    }
-    pending.save(root, &db)?;
-    Ok(())
 }
 impl Studio {
     pub fn explore(&mut self, cx: &Context<Self>) {
@@ -155,8 +77,9 @@ impl Studio {
             return;
         }
         let root = self.library.root.clone();
+        let queue = self.services.queue.clone();
         self.background(
-            move || Ok(ingest(&root, clip)),
+            move || Ok(run(queue.ingest(root, clip)).map(|_| ())),
             move |s, res, _| {
                 s.cg.pending.remove(&url);
                 match res {
@@ -166,7 +89,6 @@ impl Studio {
                                 item.saved = true
                             }
                         }
-                        s.send(Command::Scan)
                     }
                     Err(e) => s.error(e),
                 }
@@ -381,8 +303,8 @@ impl Studio {
 }
 #[core::prelude::v1::test]
 fn cloud_guard() {
-    assert!(drive(true, DriveConfig::default(), None).is_err());
-    assert!(drive(false, DriveConfig::default(), None).is_ok());
+    assert!(cloud::available(true, &Default::default()).is_err());
+    assert!(cloud::available(false, &Default::default()).is_ok());
     assert_eq!(
         discover::curated_sites()
             .iter()
