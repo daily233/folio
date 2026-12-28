@@ -7,12 +7,28 @@ use std::{
     time::Instant,
 };
 
-struct Frame {
+#[derive(Clone)]
+pub struct Frame {
     time: f64,
     duration: Option<f64>,
     pic: Arc<RenderImage>,
     w: u32,
     h: u32,
+}
+impl Frame {
+    fn rgba(&self) -> Result<image::RgbaImage, String> {
+        let mut bytes = self.pic.as_bytes(0).ok_or("没有可用画面")?.to_vec();
+        for pixel in bytes.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        image::RgbaImage::from_raw(self.w, self.h, bytes).ok_or_else(|| "画面尺寸错误".into())
+    }
+}
+enum FrameResult {
+    Cancelled,
+    Copied,
+    Saved,
+    Cover(std::path::PathBuf, std::path::PathBuf),
 }
 fn fps(a: &Asset) -> f64 {
     a.fps
@@ -180,6 +196,9 @@ fn seek_time(f: f32, len: f64) -> f64 {
     (f.clamp(0., 1.) as f64 * len).min((len - 0.04).max(0.))
 }
 impl Player {
+    pub fn frame(&self, id: &str) -> Option<Frame> {
+        self.tracks.iter().find(|t| t.a.id == id)?.current.clone()
+    }
     pub fn has_video(&self) -> bool {
         !self.tracks.is_empty()
     }
@@ -325,29 +344,68 @@ impl Studio {
             ));
         }))
     }
-    fn cover(&mut self, n: usize) {
-        let track = &self.player.tracks[n];
-        let Some(f) = &track.current else { return };
-        let (id, pic, w, h) = (track.a.id.clone(), f.pic.clone(), f.w, f.h);
-        let root = self.library.root.join(".folio/covers");
+    pub fn frame_action(&self, a: &Asset, f: Frame, action: &'static str) {
+        let id = a.id.clone();
+        let name = format!("{}-{:.3}.png", a.name, f.time);
+        let root = self.library.root.clone();
         self.background(
             move || {
-                std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-                let path = root.join(format!("{}.png", uuid::Uuid::new_v4()));
-                let mut bytes = pic.as_bytes(0).ok_or("无画面")?.to_vec();
-                for p in bytes.chunks_exact_mut(4) {
-                    p.swap(0, 2)
-                }
-                image::save_buffer(&path, &bytes, w, h, image::ColorType::Rgba8)
-                    .map_err(|e| e.to_string())?;
-                Ok((id, path))
-            },
-            |s, (id, path), _| {
-                if let Some(db) = &s.db {
-                    match db.set_asset_cover(&id, &path.to_string_lossy()) {
-                        Ok(()) => s.send(Command::Scan),
-                        Err(e) => s.error(e),
+                let image = f.rgba()?;
+                let path = match action {
+                    "拷贝当前画面" => {
+                        controls::clipboard(Some(image), &[]).map_err(|e| e.to_string())?;
+                        return Ok(FrameResult::Copied);
                     }
+                    "保存当前画面" => {
+                        let Some(path) = rfd::FileDialog::new()
+                            .set_file_name(name)
+                            .add_filter("PNG", &["png"])
+                            .save_file()
+                        else {
+                            return Ok(FrameResult::Cancelled);
+                        };
+                        image
+                            .save_with_format(path, image::ImageFormat::Png)
+                            .map_err(|e| e.to_string())?;
+                        return Ok(FrameResult::Saved);
+                    }
+                    _ => root
+                        .join(".folio/covers")
+                        .join(format!("{}.png", uuid::Uuid::new_v4())),
+                };
+                std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+                image.save(&path).map_err(|e| e.to_string())?;
+                Ok(FrameResult::Cover(root, path))
+            },
+            move |s, result, cx| {
+                let now = Instant::now();
+                let (root, path) = match result {
+                    FrameResult::Cancelled => return,
+                    FrameResult::Copied => {
+                        s.toast = Some(("已拷贝当前画面", now));
+                        return;
+                    }
+                    FrameResult::Saved => {
+                        s.toast = Some(("已保存当前画面", now));
+                        return;
+                    }
+                    FrameResult::Cover(root, path) => (root, path),
+                };
+                if root != s.library.root {
+                    return;
+                }
+                let Some(asset) = s.library.assets.iter_mut().find(|v| v.id == id) else {
+                    return;
+                };
+                let path = path.to_string_lossy().into_owned();
+                if let Some(db) = &s.db {
+                    if let Err(e) = db.set_asset_cover(&id, &path) {
+                        s.error(e);
+                        return;
+                    }
+                    Arc::make_mut(asset).cover_path = Some(path);
+                    s.decoder.invalidate(&id, cx);
+                    s.toast = Some(("视频封面已更新", now));
                 }
             },
         );
@@ -381,7 +439,23 @@ impl Studio {
         let mut views = bar().flex_1().min_h_0().overflow_hidden();
         for (n, a) in items.iter().enumerate() {
             let mut view = stack().flex_1().min_w_0().h_full().overflow_hidden();
+            let context = a.clone();
             let mut surface = div()
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                        cx.stop_propagation();
+                        s.selection.current = Some(context.id.clone());
+                        s.menu(
+                            "预览素材",
+                            Some(context.clone()),
+                            String::new(),
+                            e.position,
+                            w,
+                            cx,
+                        )
+                    }),
+                )
                 .flex()
                 .items_center()
                 .justify_center()
@@ -390,25 +464,16 @@ impl Studio {
                 .overflow_hidden()
                 .bg(rgb(0x101014));
             let mut visual = div().flex_shrink_0().size(relative(self.player.zoom));
-            if let Some((ix, t)) = self
-                .player
-                .tracks
-                .iter()
-                .enumerate()
-                .find(|(_, t)| t.a.id == a.id)
-            {
+            if let Some(t) = self.player.tracks.iter().find(|t| t.a.id == a.id) {
                 if let Some(f) = &t.current {
                     visual = visual.child(
                         img(f.pic.clone())
                             .size_full()
                             .object_fit(ObjectFit::Contain),
                     );
-                    view = view.child(button(("cover", n), "设为封面", cx, move |s, _, _| {
-                        s.cover(ix)
-                    }));
                 } else {
                     if t.ended {
-                        view = view.child("无法解码，请在默认应用打开");
+                        view = view.child(ui::fallback(a, n, cx));
                     }
                     visual = visual.child(self.artwork(a, true));
                 }
@@ -416,15 +481,11 @@ impl Studio {
                 visual = visual.child(self.artwork(a, true));
             }
             surface = surface.child(visual);
-            views = views.child(
-                view.child(surface)
-                    .child(
-                        div()
-                            .truncate()
-                            .child(format!("{}   {}", a.name, ui::spec(a))),
-                    )
-                    .child(self.actions(a, if n == 0 { "a" } else { "b" }, cx)),
-            );
+            views = views.child(view.child(surface).child(div().truncate().child(format!(
+                "{}   {}",
+                a.name,
+                ui::spec(a)
+            ))));
         }
         let p = &self.player;
         let mut tools =
@@ -498,4 +559,18 @@ fn synchronized_seek() {
     assert_eq!(seek_time(0.5, 12.), 6.);
     assert_eq!(seek_time(-1., 12.), 0.);
     assert!(seek_time(2., 12.) < 12.);
+}
+
+#[core::prelude::v1::test]
+fn captured_bgra_frame_preserves_alpha_and_channels() {
+    let pixels = image::RgbaImage::from_pixel(2, 1, image::Rgba([13, 24, 178, 207]));
+    let frame = Frame {
+        w: 2,
+        h: 1,
+        time: 0.,
+        duration: None,
+        pic: Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
+    };
+    assert_eq!(frame.rgba().unwrap().get_pixel(1, 0).0, [178, 24, 13, 207]);
+    assert_eq!(frame.pic.as_bytes(0).unwrap()[0], 13);
 }

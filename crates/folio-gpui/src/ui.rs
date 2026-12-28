@@ -22,7 +22,9 @@ pub(crate) fn button(
     cx: &Context<Studio>,
     action: impl Fn(&mut Studio, &mut Window, &mut Context<Studio>) + 'static,
 ) -> Stateful<Div> {
+    let label = label.into();
     bar()
+        .gap_1p5()
         .id(id)
         .h(px(30.))
         .px_2()
@@ -30,14 +32,92 @@ pub(crate) fn button(
         .cursor_pointer()
         .flex_shrink_0()
         .hover(|s| s.bg(line()).text_color(rgb(BLUE)))
-        .child(label.into())
+        .when(!label.is_empty(), |b| b.child(label))
         .on_click(cx.listener(move |s, _, w, cx| {
+            cx.stop_propagation();
             w.focus(&s.focus);
             action(s, w, cx);
             cx.notify();
         }))
 }
-fn size_label(a: &Asset) -> String {
+pub fn inset() -> Div {
+    stack()
+        .flex_shrink_0()
+        .bg(rgb(0x15151a))
+        .rounded_lg()
+        .border_1()
+        .border_color(rgba(0xffffff10))
+        .p_4()
+        .gap_3()
+}
+pub fn heading(text: &'static str) -> Div {
+    div().text_xs().text_color(rgb(0x8e92a4)).child(text)
+}
+pub fn primary(b: Stateful<Div>) -> Stateful<Div> {
+    b.bg(rgb(BLUE))
+        .text_color(rgb(0x082331))
+        .hover(|s| s.bg(rgb(0x7dd3fc)).text_color(rgb(0x082331)))
+}
+pub fn toggle(
+    id: impl Into<ElementId>,
+    title: &'static str,
+    hint: &'static str,
+    on: bool,
+    cx: &Context<Studio>,
+    f: impl Fn(&mut Studio, &mut Window, &mut Context<Studio>) + 'static,
+) -> Div {
+    bar()
+        .child(stack().flex_1().gap_1().child(title).child(heading(hint)))
+        .child(
+            button(id, "", cx, f)
+                .w(px(38.))
+                .h(px(22.))
+                .px(px(3.))
+                .rounded_full()
+                .bg(rgb(if on { BLUE } else { 0x32333d }))
+                .when(on, |b| b.justify_end())
+                .hover(|s| s.bg(rgb(if on { 0x7dd3fc } else { 0x474855 })))
+                .child(div().rounded_full().size(px(16.)).bg(rgb(0xffffff))),
+        )
+}
+// On Windows GPUI's native HTMAXBUTTON handles both SW_NORMAL and SW_MAXIMIZE.
+// Register no click listener there, so the NC mouse-up reaches the native handler.
+fn caption(id: &'static str, area: WindowControlArea, glyph: &'static str) -> Stateful<Div> {
+    bar()
+        .id(id)
+        .occlude()
+        .h_full()
+        .w(px(46.))
+        .flex_shrink_0()
+        .justify_center()
+        .hover(move |s| s.bg(rgb(if id == "close" { 0xe81123 } else { 0x36363f })))
+        .when(cfg!(windows), |d| d.window_control_area(area))
+        .when(!cfg!(windows), |d| {
+            d.on_click(move |_, w, _| match id {
+                "min" => w.minimize_window(),
+                "max" => w.zoom_window(),
+                _ => w.remove_window(),
+            })
+        })
+        .child(icon(glyph))
+}
+pub fn fallback(a: &Asset, n: usize, cx: &Context<Studio>) -> Div {
+    let path = a.abs_path.clone();
+    inset()
+        .items_center()
+        .justify_center()
+        .child(heading("此格式暂不支持内置预览"))
+        .child(primary(
+            button(("fallback", n), "", cx, move |s, _, _| {
+                if let Err(e) = open::that_detached(&path) {
+                    s.error(e)
+                }
+            })
+            .child(icon("open"))
+            .child("在默认应用打开"),
+        ))
+}
+pub fn size_label(a: &Asset) -> String {
     if a.size_bytes < 1048576 {
         format!("{:.1} KB", a.size_bytes as f64 / 1024.)
     } else {
@@ -56,7 +136,7 @@ pub(crate) fn spec(a: &Asset) -> String {
     info.extend(a.fps.clone());
     info.join("  ·  ")
 }
-fn color(t: &str) -> u32 {
+pub fn color(t: &str) -> u32 {
     match t {
         "video" => 0xc084fc,
         "doc" => BLUE,
@@ -66,81 +146,280 @@ fn color(t: &str) -> u32 {
         _ => 0x60a5fa,
     }
 }
+fn dot() -> Div {
+    div()
+        .absolute()
+        .right(px(4.))
+        .top(px(4.))
+        .size(px(7.))
+        .rounded_full()
+        .bg(rgb(BLUE))
+        .border_1()
+        .border_color(rgb(SIDE))
+}
+pub fn dimensions(a: &Asset) -> String {
+    let mut parts = vec![];
+    if let (Some(w), Some(h)) = (a.width, a.height) {
+        parts.push(format!("{w} × {h}"))
+    }
+    if let Some(d) = a.duration_sec {
+        let sec = d as u64;
+        parts.push(format!("{}:{:02}", sec / 60, sec % 60))
+    }
+    parts.join(" · ")
+}
+pub fn format_badge(a: &Asset) -> Div {
+    bar()
+        .flex_shrink_0()
+        .px_2()
+        .py(px(2.))
+        .bg(line())
+        .rounded_full()
+        .text_xs()
+        .child(
+            div()
+                .size(px(6.))
+                .rounded_full()
+                .bg(rgb(color(&a.file_type))),
+        )
+        .child(a.format.clone())
+}
+fn structure(a: &Asset, mini: bool) -> Div {
+    let tint = color(&a.file_type);
+    let mut card = stack()
+        .size_full()
+        .bg(rgb(0x19191f))
+        .rounded_md()
+        .overflow_hidden()
+        .border_t_2()
+        .border_color(rgb(tint))
+        .items_center()
+        .justify_center();
+    if mini {
+        return card.child(
+            div()
+                .text_size(px(10.))
+                .text_color(rgb(tint))
+                .child(a.format.clone()),
+        );
+    }
+    let mut drawing = stack().gap_1().w(px(64.)).items_center();
+    match a.file_type.as_str() {
+        "audio" => {
+            let mut wave = bar().h(px(32.)).gap(px(3.));
+            for h in [6., 14., 22., 9., 29., 18., 8., 22., 15., 8., 4.] {
+                wave = wave.child(div().w(px(2.)).h(px(h)).rounded_full().bg(rgb(tint)))
+            }
+            drawing = drawing.child(wave)
+        }
+        "model3d" | "project" => {
+            drawing = drawing.child(
+                icon(if a.file_type == "model3d" {
+                    "cube3d"
+                } else {
+                    "layers"
+                })
+                .size(px(32.))
+                .text_color(rgb(tint)),
+            )
+        }
+        _ if matches!(a.format.as_str(), "XLSX" | "XLS" | "CSV" | "ODS") => {
+            for i in 0..3 {
+                let mut row = bar();
+                for _ in 0..4 {
+                    row = row.child(div().w(px(11.)).h(px(6.)).rounded_sm().bg(rgb(if i == 0 {
+                        tint
+                    } else {
+                        0x404451
+                    })))
+                }
+                drawing = drawing.child(row)
+            }
+        }
+        _ => {
+            drawing = drawing.items_start();
+            for (i, width) in [36., 60., 54., 42.].into_iter().enumerate() {
+                drawing = drawing.child(
+                    div()
+                        .rounded_full()
+                        .w(px(width))
+                        .h(px(3.))
+                        .bg(rgb(if i == 0 { tint } else { 0x424451 })),
+                )
+            }
+        }
+    }
+    card = card.gap_2().child(drawing.opacity(0.8)).child(
+        div()
+            .text_xs()
+            .text_color(rgb(tint))
+            .child(a.format.clone()),
+    );
+    card
+}
 impl Studio {
+    pub fn grid_columns(&self, w: &Window) -> usize {
+        let width = f32::from(w.viewport_size().width)
+            - 16.
+            - if self.left { 228. } else { 0. }
+            - if self.right { 268. } else { 0. };
+        self.view.columns(width, self.zoom_step)
+    }
     fn header(&self, w: &Window, cx: &Context<Self>) -> Div {
         let mut header = bar()
             .h(px(46.))
-            .px_3()
+            .relative()
+            .pl_3()
+            .gap_0()
             .flex_shrink_0()
             .bg(rgb(SIDE))
+            // Occluding controls sit above the caption. Leave the top frame to WM_NCHITTEST.
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .top(px(if cfg!(windows) && !w.is_maximized() {
+                        6.
+                    } else {
+                        0.
+                    }))
+                    .window_control_area(WindowControlArea::Drag),
+            )
             .child(icons::logo())
             .child(
                 div()
-                    .w(px(154.))
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            )
-            .child(
-                button("grid", "", cx, |s, _, _| s.list = false)
-                    .child(icon("grid").when(!self.list, |b| b.text_color(rgb(BLUE)))),
-            )
-            .child(
-                button("list", "", cx, |s, _, _| s.list = true)
-                    .child(icon("list").when(self.list, |b| b.text_color(rgb(BLUE)))),
-            )
-            .child(
-                button("filters", "", cx, |s, _, _| s.filters.open ^= true)
-                    .child(icon("filter").when(self.filters.open, |b| b.text_color(rgb(BLUE)))),
+                    .ml_2()
+                    .mr_2()
+                    .min_w_0()
+                    .max_w(px(225.))
+                    .truncate()
+                    .child(if let Some(b) = &self.board.active {
+                        b.name.clone()
+                    } else if self.cg.open {
+                        "CG 探索".into()
+                    } else {
+                        self.title.clone()
+                    }),
             );
-        if self.selection.ids.len() == 2
-            && self
-                .library
-                .assets
-                .iter()
-                .filter(|a| self.selection.ids.contains(&a.id))
-                .all(|a| matches!(a.file_type.as_str(), "image" | "video"))
-        {
-            header = header.child(button("compare", "双屏对比", cx, |s, _, _| {
-                s.leave();
-                s.player.compare = true;
-            }));
-        }
-        header
-            .child(
+        if self.board.active.is_none() && !self.cg.open {
+            header = header.child(
+                div()
+                    .text_xs()
+                    .mr_3()
+                    .text_color(rgb(DIM))
+                    .child(format!("({})", self.visible.len())),
+            );
+            for (view, key) in [
+                (ViewMode::LargeGrid, "grid"),
+                (ViewMode::CompactGrid, "compact"),
+                (ViewMode::List, "list"),
+            ] {
+                header = header.child(
+                    button(key, "", cx, move |s, _, _| {
+                        s.view = view;
+                        s.reveal = true
+                    })
+                    .occlude()
+                    .when(self.view == view, |d| d.bg(rgba(0x38bdf81a)))
+                    .child(icon(key).when(self.view == view, |i| i.text_color(rgb(BLUE)))),
+                );
+            }
+            header = header.child(
+                button("filters", "", cx, |s, _, _| s.filters.open ^= true)
+                    .relative()
+                    .occlude()
+                    .child(icon("filter").when(self.filters.open, |i| i.text_color(rgb(BLUE))))
+                    .when(self.filters.active(), |b| b.child(dot())),
+            );
+            if self.selection.ids.len() == 2
+                && self
+                    .library
+                    .assets
+                    .iter()
+                    .filter(|a| self.selection.ids.contains(&a.id))
+                    .all(|a| matches!(a.file_type.as_str(), "image" | "video"))
+            {
+                header = header.child(
+                    button("compare", "双屏对比", cx, |s, _, _| {
+                        s.leave();
+                        s.player.compare = true;
+                    })
+                    .occlude(),
+                );
+            }
+            if self.view != ViewMode::List {
+                header = header
+                    .child(
+                        button("smaller", "", cx, |s, _, _| {
+                            s.zoom_step = (s.zoom_step - 1).max(-2);
+                            s.reveal = true
+                        })
+                        .occlude()
+                        .child(icon("minus")),
+                    )
+                    .child(
+                        button("larger", "", cx, |s, _, _| {
+                            s.zoom_step = (s.zoom_step + 1).min(2);
+                            s.reveal = true
+                        })
+                        .occlude()
+                        .child(icon("add")),
+                    );
+            }
+            header = header.child(
                 bar()
                     .bg(rgb(0x16161a))
                     .border_1()
                     .border_color(rgba(0xffffff1a))
                     .rounded_md()
                     .px_2()
-                    .w(px(345.))
+                    .occlude()
+                    .w(px(315.))
+                    .min_w(px(120.))
                     .child(icon("search"))
-                    .child(div().flex_1().child(Input::new(&self.input)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.input).appearance(false)),
+                    )
                     .when(!self.query.is_empty(), |b| {
                         b.child(
                             button("clear", "", cx, |s, w, cx| {
                                 s.input.update(cx, |i, cx| i.set_value("", w, cx))
                             })
+                            .occlude()
                             .child(icon("close")),
                         )
                     }),
-            )
+            );
+        }
+        header
+            .child(div().flex_1())
             .child(
-                div()
-                    .h_full()
-                    .flex_1()
-                    .window_control_area(WindowControlArea::Drag),
+                button("gear", "", cx, |s, _, _| s.settings = Some(0))
+                    .occlude()
+                    .relative()
+                    .child(icon("settings"))
+                    .when(self.update_available(), |b| b.child(dot())),
             )
-            .child(button("gear", "", cx, |s, _, _| s.settings = Some(0)).child(icon("settings")))
-            .child(button("min", "", cx, |_, w, _| w.minimize_window()).child(icon("min")))
-            .child(
-                button("max", "", cx, |_, w, _| w.zoom_window()).child(icon(if w.is_maximized() {
-                    "restore"
-                } else {
-                    "max"
-                })),
-            )
-            .child(button("close", "", cx, |_, w, _| w.remove_window()).child(icon("close")))
+            .child(caption("min", WindowControlArea::Min, "min"))
+            .child(caption(
+                "max",
+                WindowControlArea::Max,
+                if w.is_maximized() { "restore" } else { "max" },
+            ))
+            .child(caption("close", WindowControlArea::Close, "close"))
+            .when(cfg!(windows) && !w.is_maximized(), |h| {
+                h.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(5.))
+                        .occlude(),
+                )
+            })
     }
     fn handle(&self, left: bool, cx: &Context<Self>) -> Stateful<Div> {
         let visible = if left { self.left } else { self.right };
@@ -155,15 +434,18 @@ impl Studio {
             .items_center()
             .when(left, |d| d.left_0())
             .when(!left, |d| d.right_0().justify_end())
-            .opacity(0.08)
-            .hover(|d| d.opacity(1.))
+            .opacity(self.grips[left as usize].1)
+            .on_hover(cx.listener(move |s, hover: &bool, _, _| s.grips[left as usize].0 = *hover))
             .cursor_pointer()
             .child(
                 bar()
                     .w(px(10.))
                     .h(px(64.))
-                    .bg(rgb(0x373743))
-                    .rounded_full()
+                    .bg(rgb(SIDE))
+                    .border_1()
+                    .border_color(line())
+                    .when(left, |b| b.rounded_r_full().border_l_0())
+                    .when(!left, |b| b.rounded_l_full().border_r_0())
                     .child(icon(if visible == left { "left" } else { "right" }).size(px(10.))),
             )
             .on_click(cx.listener(move |s, _, _, cx| {
@@ -249,7 +531,7 @@ impl Studio {
                         .w(px(26.))
                         .text_center()
                         .text_color(rgb(BLUE))
-                        .child(icon("folder").text_color(rgb(tint))),
+                        .child(icons::folder(&node.icon).text_color(rgb(tint))),
                 );
             } else {
                 item = item
@@ -267,7 +549,7 @@ impl Studio {
                         .child(icon(if closed { "right" } else { "down" }))
                         .text_color(rgb(BLUE)),
                     )
-                    .child(icon("folder").text_color(rgb(tint)));
+                    .child(icons::folder(&node.icon).text_color(rgb(tint)));
             }
             let path = node.relative_path.clone();
             rows.push(
@@ -314,10 +596,14 @@ impl Studio {
                         .find(|(p, _)| *p == s.filter.target())
                         .map(|(_, id)| id)
                         .unwrap_or_default();
-                    s.edit(String::new(), w, cx)
+                    s.edit(String::new(), w, cx);
+                    if s.cg.empty() {
+                        s.explore(cx)
+                    }
                 })
                 .child(icon("cg").text_color(rgb(BLUE)))
                 .child("CG 探索")
+                .when(self.cg.open, |b| b.bg(rgba(0x38bdf81c)))
                 .text_color(rgb(BLUE)),
             )
             .child(bar().child(self.nav("*", "全部", Filter::All, cx)))
@@ -338,7 +624,8 @@ impl Studio {
                     .child(self.nav(key, title, Filter::Kind(key.into()), cx)),
             );
         }
-        side.child(self.board_list(cx))
+        side.child(div().my_2().h(px(1.)).bg(line()))
+            .child(self.board_list(cx))
             .child(
                 bar()
                     .mt_2()
@@ -346,13 +633,18 @@ impl Studio {
                     .text_color(rgb(DIM))
                     .child(div().flex_1().child("文件夹"))
                     .child(
-                        button("new", "", cx, |s, _, _| {
-                            s.send(Command::Folder(s.filter.target()))
-                        })
-                        .child(icon("add")),
+                        button("new", "", cx, |s, w, cx| s.folder_dialog("", false, w, cx))
+                            .child(icon("add")),
                     ),
             )
             .children(self.folders(&self.library.folders, 0., cx))
+            .child(div().flex_1().min_h(px(40.)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|s, e: &MouseDownEvent, w, cx| {
+                    s.menu("分类区", None, String::new(), e.position, w, cx)
+                }),
+            )
     }
     pub(crate) fn artwork(&mut self, a: &Arc<Asset>, large: bool) -> Div {
         let d = stack()
@@ -364,15 +656,7 @@ impl Studio {
             Some(Media::Picture(pic)) => {
                 d.child(img(pic).size_full().object_fit(ObjectFit::Contain))
             }
-            Some(Media::Fallback) => d
-                .gap_2()
-                .child(
-                    div()
-                        .text_lg()
-                        .text_color(rgb(color(&a.file_type)))
-                        .child(a.format.clone()),
-                )
-                .child(div().text_xs().text_color(rgb(DIM)).child(size_label(a))),
+            Some(Media::Fallback) => structure(a, false),
             None => d.text_color(rgb(DIM)).child("…"),
         }
     }
@@ -405,12 +689,15 @@ impl Studio {
             .bg(rgb(CARD))
             .border_1()
             .border_color(if selected { rgb(BLUE) } else { line() })
-            .hover(|d| d.bg(rgb(0x292931)))
+            .hover(|d| {
+                d.bg(rgb(0x292931))
+                    .border_color(rgb(if selected { BLUE } else { 0x525461 }))
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |s, e: &MouseDownEvent, w, cx| {
                     cx.stop_propagation();
-                    s.selection.select(context.id.clone(), false);
+                    s.selection.context(context.id.clone());
                     s.menu(
                         "素材",
                         Some(context.clone()),
@@ -425,45 +712,94 @@ impl Studio {
             .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
                 w.focus(&s.focus);
                 let multi = e.modifiers().control || e.modifiers().shift;
+                s.single = false;
                 s.preview = !multi && (!picture || s.selection.current.as_ref() == Some(&id));
                 s.selection.select(id.clone(), multi);
                 s.confirm = false;
                 cx.notify();
             }));
-        if self.list {
+        let details = dimensions(&a);
+        if self.view == ViewMode::List {
+            let thumb = if picture || a.cover_path.is_some() {
+                self.artwork(&a, false)
+            } else {
+                structure(&a, true)
+            };
             tile = tile
                 .items_center()
+                .py_0()
+                .gap_2()
                 .child(
                     div()
-                        .w(px(64.))
-                        .text_color(rgb(color(&a.file_type)))
-                        .child(a.format.clone()),
+                        .w(px(44.))
+                        .h(px(32.))
+                        .flex_shrink_0()
+                        .rounded_md()
+                        .overflow_hidden()
+                        .bg(rgb(0x16161a))
+                        .child(thumb),
                 )
-                .child(div().flex_1().truncate().child(a.name.clone()))
-                .child(div().text_color(rgb(DIM)).child(size_label(&a)));
+                .when(a.pinned, |d| {
+                    d.child(icon("star").text_color(rgb(0xfbbf24)))
+                })
+                .child(div().flex_1().min_w_0().truncate().child(a.name.clone()))
+                .child(
+                    div()
+                        .w(px(145.))
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(DIM))
+                        .child(details),
+                )
+                .child(format_badge(&a))
+                .child(
+                    div()
+                        .w(px(78.))
+                        .text_right()
+                        .text_xs()
+                        .text_color(rgb(DIM))
+                        .child(size_label(&a)),
+                );
         } else {
+            let big = self.view == ViewMode::LargeGrid;
+            let thumb = if a.file_type == "video" {
+                self.hover_video(a.clone(), cx)
+            } else {
+                self.artwork(&a, false)
+            };
             tile = tile
                 .flex_col()
-                .when(!picture, |d| {
-                    d.child(
-                        div()
-                            .w_full()
-                            .h(px(2.))
-                            .flex_shrink_0()
-                            .bg(rgb(color(&a.file_type))),
-                    )
-                })
-                .child(div().flex_1().min_h_0().child(if a.file_type == "video" {
-                    self.hover_video(a.clone(), cx)
-                } else {
-                    self.artwork(&a, false)
-                }))
+                .gap_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .rounded_md()
+                        .bg(rgb(0x18181d))
+                        .child(thumb),
+                )
                 .child(
                     bar()
                         .px_1()
                         .when(a.pinned, |d| d.child(icon("pin")))
-                        .child(div().flex_1().truncate().child(a.name.clone())),
-                );
+                        .child(div().flex_1().min_w_0().truncate().child(a.name.clone()))
+                        .when(big, |b| b.child(format_badge(&a))),
+                )
+                .when(big, |d| {
+                    d.child(
+                        div()
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .truncate()
+                            .child(if details.is_empty() {
+                                size_label(&a)
+                            } else {
+                                details
+                            }),
+                    )
+                });
         }
         tile
     }
@@ -474,26 +810,29 @@ impl Studio {
             .child(
                 button(
                     SharedString::from(format!("{area}-open")),
-                    "在默认应用打开",
+                    "",
                     cx,
                     move |s, _, _| {
                         if let Err(e) = open::that_detached(&path) {
-                            s.status = Some((e.to_string(), 0, 0));
+                            s.error(e);
                         }
                     },
                 )
                 .child(icon("open"))
+                .child("打开")
                 .bg(rgb(CARD))
                 .text_color(rgb(BLUE)),
             )
             .child(
                 button(
                     SharedString::from(format!("{area}-locate")),
-                    "在资源管理器定位",
+                    "",
                     cx,
                     move |_, _, cx| cx.reveal_path(std::path::Path::new(&reveal)),
                 )
-                .child(icon("locate")),
+                .child(icon("locate"))
+                .child("定位")
+                .bg(rgb(CARD)),
             )
     }
     fn center(&mut self, current: Option<&Arc<Asset>>, w: &Window, cx: &mut Context<Self>) -> Div {
@@ -515,14 +854,29 @@ impl Studio {
         }
         self.player.clear(cx);
         if self.board.active.is_some() {
-            return self.board_view(cx);
+            return self.board_view(w.scale_factor(), cx);
         }
         if self.cg.open {
             return self.discover_view(cx);
         }
         let center = stack().flex_1().min_w_0().h_full().p_2();
         if let Some(a) = current.filter(|_| self.preview) {
+            let context = a.clone();
             return center
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                        cx.stop_propagation();
+                        s.menu(
+                            "预览素材",
+                            Some(context.clone()),
+                            String::new(),
+                            e.position,
+                            w,
+                            cx,
+                        )
+                    }),
+                )
                 .child(
                     bar()
                         .child(button("back", "返回", cx, |s, _, _| s.preview = false))
@@ -531,10 +885,13 @@ impl Studio {
                 .child(if a.file_type == "doc" {
                     self.document(a, w, cx)
                 } else {
-                    div().flex_1().min_h_0().child(self.artwork(a, true))
+                    if matches!(self.decoder.get(a, true), Some(Media::Fallback)) {
+                        fallback(a, 0, cx).flex_1()
+                    } else {
+                        div().flex_1().min_h_0().child(self.artwork(a, true))
+                    }
                 })
-                .child(bar().justify_center().child(spec(a)))
-                .child(self.actions(a, "preview", cx).justify_center());
+                .child(bar().justify_center().text_color(rgb(DIM)).child(spec(a)));
         }
         let center = center
             .on_mouse_down(
@@ -563,11 +920,7 @@ impl Studio {
                     "没有匹配的素材"
                 });
         }
-        let width = f32::from(w.viewport_size().width)
-            - 16.
-            - if self.left { 228. } else { 0. }
-            - if self.right { 268. } else { 0. };
-        let cols = columns(width, self.list);
+        let cols = self.grid_columns(w);
         if self.reveal {
             if let Some(i) = self.current() {
                 self.scroll.scroll_to_item(i / cols, ScrollStrategy::Center);
@@ -582,8 +935,7 @@ impl Studio {
                 cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
                     range
                         .map(|r| {
-                            let mut d =
-                                div().flex().w_full().h(px(if s.list { 42. } else { 188. }));
+                            let mut d = div().flex().w_full().h(px(s.view.height(s.zoom_step)));
                             for i in row(r, cols, s.visible.len()) {
                                 d = d.child(
                                     div()
@@ -633,6 +985,28 @@ impl Render for Studio {
             .text_color(rgb(0xe4e4ed))
             .text_size(px(13.))
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                let mods = e.keystroke.modifiers;
+                if mods.control
+                    && mods.shift
+                    && e.keystroke.key.eq_ignore_ascii_case("u")
+                    && s.folder_edit.is_none()
+                {
+                    s.popup = None;
+                    w.focus(&s.focus);
+                    s.settings_tab(3, w, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                } else if e.keystroke.key == "escape" {
+                    s.key(e, w, cx);
+                    cx.stop_propagation()
+                }
+            }))
+            .capture_key_up(cx.listener(|s, e: &KeyUpEvent, _, _| {
+                if e.keystroke.key == "space" {
+                    s.board.space = false
+                }
+            }))
             .on_key_down(cx.listener(Self::key))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, _| {
                 if e.pressed_button == Some(MouseButton::Left) {
@@ -641,25 +1015,35 @@ impl Render for Studio {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|s, e: &MouseUpEvent, _, _| s.player.drag_seek(e.position.x, true)),
+                cx.listener(|s, e: &MouseUpEvent, _, cx| {
+                    s.player.drag_seek(e.position.x, true);
+                    s.end_drag();
+                    cx.notify()
+                }),
             )
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
                 s.import(paths.paths());
                 cx.notify();
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, _| s.end_drag()))
             .on_mouse_up(MouseButton::Middle, cx.listener(|s, _, _, _| s.end_drag()))
             .child(self.header(w, cx))
-            .when(self.filters.open, |v| v.child(self.filter_bar(cx)))
+            .when(
+                self.filters.open && self.board.active.is_none() && !self.cg.open,
+                |v| v.child(self.filter_bar(cx)),
+            )
             .child(body);
         #[cfg(windows)]
         {
             root = root.on_drag_move::<Originals>(drag_out::native);
         }
+        if let Some(change) = &self.folder_edit {
+            root = root.child(self.folder_panel(change, cx));
+        }
         if let Some(tab) = self.settings {
             root = root.child(self.settings_panel(tab, cx));
         }
         let popup = stack()
+            .occlude()
             .absolute()
             .bottom_4()
             .right_4()
@@ -687,10 +1071,22 @@ impl Render for Studio {
                     ),
             );
         } else if let Some((label, n, total)) = &self.status {
-            let mut panel =
-                popup.child(bar().child(div().flex_1().child(label.clone())).child(
-                    button("dismiss", "", cx, |s, _, _| s.status = None).child(icon("close")),
-                ));
+            let mut panel = popup.child(
+                bar()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .truncate()
+                            .child(label.clone()),
+                    )
+                    .child(
+                        button("dismiss", "", cx, |s, _, _| s.status = None)
+                            .occlude()
+                            .child(icon("close")),
+                    ),
+            );
             if *total > 0 {
                 panel = panel.child(format!("{n} / {total}")).child(
                     div().h(px(3.)).bg(line()).child(
@@ -708,10 +1104,20 @@ impl Render for Studio {
                 div()
                     .absolute()
                     .bottom_4()
-                    .left(relative(0.45))
-                    .p_3()
-                    .bg(rgb(CARD))
-                    .child(label),
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        bar()
+                            .rounded_full()
+                            .px_4()
+                            .py_2()
+                            .shadow_lg()
+                            .border_1()
+                            .border_color(line())
+                            .bg(rgb(CARD))
+                            .child(label),
+                    ),
             );
         }
         if let Some(m) = &self.popup {

@@ -1,6 +1,6 @@
 [package]
 name = "folio-gpui"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 
 [[bin]]
@@ -9,15 +9,15 @@ required-features = ["desktop"]
 
 [features]
 default = ["desktop"]
-desktop = ["dep:gpui", "dep:gpui-component", "dep:rfd", "dep:open"]
+desktop = ["dep:gpui", "dep:gpui-component", "dep:rfd", "dep:open", "dep:arboard", "dep:semver"]
 
 [dependencies]
-semver="1"
+semver={version="1",optional=true}
 ring="0.17"
 axum={version="0.8",default-features=false,features=["tokio","http1","json"]}
-arboard="3.7"
+arboard={version="3.7",optional=true}
 reqwest={version="0.12",default-features=false,features=["rustls-tls"]}
-tokio={version="1",features=["rt"]}
+tokio={version="1",features=["rt-multi-thread"]}
 uuid={version="1",features=["v4"]}
 folio-core = { path = "../folio-core" }
 gpui = { version = "=0.2.2", optional = true }

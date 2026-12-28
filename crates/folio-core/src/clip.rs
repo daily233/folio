@@ -45,6 +45,34 @@ fn public(ip: IpAddr) -> bool {
         }
     }
 }
+// Resolve at connect time. Direct connections use exactly the addresses checked here.
+// When a system proxy resolves the destination, only the configured proxy itself
+// is looked up locally (often localhost on Windows).
+struct DestinationDns {
+    host: String,
+    https: bool,
+}
+fn allowed_dns(ip: IpAddr, https: bool) -> bool {
+    public(ip) || (https && matches!(ip,IpAddr::V4(v) if matches!(v.octets(),[198,18|19,..])))
+}
+impl reqwest::dns::Resolve for DestinationDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let target = name
+            .as_str()
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(self.host.trim_end_matches('.'));
+        let https = self.https;
+        Box::pin(async move {
+            let addrs: Vec<_> = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            if addrs.is_empty()
+                || (target && addrs.iter().any(|addr| !allowed_dns(addr.ip(), https)))
+            {
+                return Err("禁止访问非公网地址".into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
 pub async fn download(raw: &str) -> Result<Vec<u8>, String> {
     if raw.starts_with("https://api.polyhaven.com/files/") {
         let manifest = fetch(raw, 2 * 1024 * 1024).await?;
@@ -60,6 +88,13 @@ pub async fn preview_bytes(url: &str) -> Result<Vec<u8>, String> {
     fetch(url, 8 * 1024 * 1024).await
 }
 async fn fetch(raw: &str, limit: usize) -> Result<Vec<u8>, String> {
+    fetch_with(raw, limit, reqwest::Client::builder).await
+}
+async fn fetch_with(
+    raw: &str,
+    limit: usize,
+    client_builder: impl Fn() -> reqwest::ClientBuilder,
+) -> Result<Vec<u8>, String> {
     let mut url = Url::parse(raw).map_err(|_| "无效网址")?;
     for _ in 0..5 {
         if !matches!(url.scheme(), "https" | "http")
@@ -69,25 +104,31 @@ async fn fetch(raw: &str, limit: usize) -> Result<Vec<u8>, String> {
             return Err("仅支持公网 HTTP(S)".into());
         }
         let host = url.host_str().ok_or("缺少域名")?;
-        let port = url.port_or_known_default().ok_or("缺少端口")?;
-        let addresses: Vec<_> = tokio::net::lookup_host((host.trim_matches(['[', ']']), port))
-            .await
-            .map_err(|_| "解析失败")?
-            .collect();
-        if addresses.is_empty() || addresses.iter().any(|a| !public(a.ip())) {
-            return Err("禁止访问非公网地址".into());
+
+        let name = host.trim_end_matches('.');
+        let literal = name.trim_matches(['[', ']']).parse::<IpAddr>().ok();
+        if literal.is_some_and(|ip| !public(ip))
+            || (literal.is_none()
+                && (!name.contains('.')
+                    || name.ends_with(".localhost")
+                    || name.ends_with(".local")))
+        {
+            return Err("禁止访问本地地址".into());
         }
-        // Pin validated DNS results for this hop. Never forward cookies or proxy credentials.
-        let client = reqwest::Client::builder()
-            .user_agent("Folio/0.4.0 (https://github.com/daily233/folio)")
-            .no_proxy()
+        let client = client_builder()
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36 Folio/0.4.1")
+            .connect_timeout(Duration::from_secs(8))
             .redirect(reqwest::redirect::Policy::none())
-            .resolve_to_addrs(host, &addresses)
-            .timeout(Duration::from_secs(90))
+            .dns_resolver(std::sync::Arc::new(DestinationDns {host:host.to_owned(), https:url.scheme()=="https"}))
+            .timeout(Duration::from_secs(if limit<=8*1024*1024{18}else{90}))
             .build()
             .map_err(|e| e.to_string())?;
         let mut res = client
             .get(url.clone())
+            .header(
+                reqwest::header::ACCEPT,
+                "image/webp,image/png,image/jpeg,application/json,*/*;q=0.8",
+            )
             .send()
             .await
             .map_err(|_| "下载失败")?;
@@ -302,10 +343,36 @@ mod tests {
         routing::{post, put},
         Router,
     };
+    #[test]
+    fn fake_ip_only_for_https_dns() {
+        for ip in ["198.18.0.1", "198.19.255.255"] {
+            let ip = ip.parse().unwrap();
+            assert!(allowed_dns(ip, true));
+            assert!(!allowed_dns(ip, false));
+            assert!(!public(ip));
+        }
+        for ip in [
+            "10.0.0.1",
+            "169.254.169.254",
+            "127.0.0.1",
+            "100.64.1.2",
+            "::ffff:10.0.0.1",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+        ] {
+            assert!(!allowed_dns(ip.parse().unwrap(), true));
+        }
+    }
     #[tokio::test]
     async fn private_urls() {
         for u in [
             "file:///etc/passwd",
+            "https://localhost",
+            "http://host.local.",
+            "https://user:pw@example.org",
+            "https://198.18.0.1",
+            "https://x.localhost",
             "http://127.0.0.1",
             "http://169.254.169.254",
             "https://[::1]",
@@ -318,6 +385,40 @@ mod tests {
             assert!(download(u).await.is_err(), "{u}")
         }
         assert!(public("8.8.8.8".parse().unwrap()))
+    }
+    #[tokio::test]
+    async fn proxy_preview_rechecks_redirects() {
+        use axum::{response::Redirect, routing::get};
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", socket.local_addr().unwrap());
+        let app = Router::new()
+            .route(
+                "/preview",
+                get(|headers: HeaderMap| async move {
+                    assert!(headers["accept"].to_str().unwrap().contains("image/"));
+                    assert!(headers["user-agent"].to_str().unwrap().contains("Mozilla"));
+                    "picture"
+                }),
+            )
+            .route(
+                "/redirect",
+                get(|| async { Redirect::temporary("http://127.0.0.1/private") }),
+            );
+        let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let builder = || reqwest::Client::builder().proxy(reqwest::Proxy::all(&proxy).unwrap());
+        assert_eq!(
+            fetch_with("http://cdn.invalid/preview", 32, builder)
+                .await
+                .unwrap(),
+            b"picture"
+        );
+        assert_eq!(
+            fetch_with("http://cdn.invalid/redirect", 32, builder)
+                .await
+                .unwrap_err(),
+            "禁止访问本地地址"
+        );
+        server.abort();
     }
     fn png() -> Vec<u8> {
         let mut bytes = std::io::Cursor::new(vec![]);
@@ -412,7 +513,10 @@ mod tests {
                 )
                 .layer(DefaultBodyLimit::max(8 * 1024 * 1024));
             let task = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
-            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let client = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(8))
+                .build()
+                .unwrap();
             let clip = Clip {
                 image_url: "https://example.org/a".into(),
                 prompt: "sky".into(),

@@ -11,17 +11,43 @@ use std::{
 
 #[derive(Default, Debug)]
 pub struct Effects(pub bool, pub bool, pub Option<String>);
-type Job = (String, Arc<Asset>, bool, Effects);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tier {
+    Thumb,
+    Medium,
+    High,
+}
+impl Tier {
+    pub fn screen(side: f64) -> Self {
+        if side <= 320. {
+            Self::Thumb
+        } else if side <= 1100. {
+            Self::Medium
+        } else {
+            Self::High
+        }
+    }
+}
+type Job = (String, Arc<Asset>, Tier, Effects);
 #[derive(Clone)]
 pub enum Media {
     Picture(Arc<RenderImage>),
 
     Fallback,
 }
-fn load(a: &Asset, large: bool, fx: Effects) -> Option<Media> {
+fn load(a: &Asset, large: Tier, fx: Effects) -> Option<Media> {
     if a.file_type == "image" || a.cover_path.is_some() {
-        let side = if large { 2048 } else { 300 };
-        let mut reader = image::ImageReader::open(a.cover_path.as_ref().unwrap_or(&a.abs_path))
+        let side = match large {
+            Tier::Thumb => 360,
+            Tier::Medium => 1280,
+            Tier::High => 3072,
+        };
+        let source = if a.file_type == "image" {
+            &a.abs_path
+        } else {
+            a.cover_path.as_ref()?
+        };
+        let mut reader = image::ImageReader::open(source)
             .ok()?
             .with_guessed_format()
             .ok()?;
@@ -63,10 +89,11 @@ fn load(a: &Asset, large: bool, fx: Effects) -> Option<Media> {
 }
 pub struct Decoder {
     small: Cache<Media>,
+    medium: Cache<Media>,
     large: Cache<Media>,
     pending: HashSet<String>,
     queues: Vec<SyncSender<Job>>,
-    results: Receiver<(String, bool, Media)>,
+    results: Receiver<(String, Tier, Media)>,
 }
 impl Decoder {
     pub fn new() -> Self {
@@ -90,22 +117,36 @@ impl Decoder {
             queues,
             results,
             pending: HashSet::new(),
-            small: Cache::new(128),
-            large: Cache::new(2),
+            small: Cache::new(160),
+            medium: Cache::new(40),
+            large: Cache::new(16),
         }
     }
-    fn cache(&mut self, large: bool) -> &mut Cache<Media> {
-        if large {
-            &mut self.large
-        } else {
-            &mut self.small
+    fn cache(&mut self, tier: Tier) -> &mut Cache<Media> {
+        match tier {
+            Tier::Thumb => &mut self.small,
+            Tier::Medium => &mut self.medium,
+            Tier::High => &mut self.large,
+        }
+    }
+    pub fn invalidate(&mut self, id: &str, cx: &mut App) {
+        let prefix = format!("{id}:");
+        self.pending.retain(|key| !key.starts_with(&prefix));
+        for cache in [&mut self.small, &mut self.medium, &mut self.large] {
+            for item in cache.remove_prefix(&prefix) {
+                if let Media::Picture(pic) = item {
+                    cx.drop_image(pic, None);
+                }
+            }
         }
     }
     pub fn poll(&mut self, cx: &mut App) -> bool {
         let mut changed = false;
         while let Ok((key, large, item)) = self.results.try_recv() {
             changed = true;
-            self.pending.remove(&key);
+            if !self.pending.remove(&key) {
+                continue;
+            }
             if let Some(Media::Picture(image)) = self.cache(large).put(key, item) {
                 cx.drop_image(image, None);
             }
@@ -113,21 +154,29 @@ impl Decoder {
         changed
     }
     pub fn get(&mut self, a: &Arc<Asset>, large: bool) -> Option<Media> {
-        self.effects(a, large, Effects::default())
+        self.effects(
+            a,
+            if large { Tier::High } else { Tier::Thumb },
+            Effects::default(),
+        )
     }
-    pub fn effects(&mut self, a: &Arc<Asset>, large: bool, fx: Effects) -> Option<Media> {
-        if !large && a.file_type != "image" && a.cover_path.is_none() {
+    pub fn effects(&mut self, a: &Arc<Asset>, large: Tier, fx: Effects) -> Option<Media> {
+        if large == Tier::Thumb && a.file_type != "image" && a.cover_path.is_none() {
             return Some(Media::Fallback);
         }
-        let key = format!(
-            "{}:{}:{}:{large}:{fx:?}:{:?}",
-            a.id, a.modified_at, a.size_bytes, a.cover_path
-        );
-        if let Some(m) = self.cache(large).get(&key) {
-            return Some(m.clone());
+        let key_for = |large: Tier| {
+            format!(
+                "{}:{}:{}:{large:?}:{fx:?}:{:?}",
+                a.id, a.modified_at, a.size_bytes, a.cover_path
+            )
+        };
+        let key = key_for(large);
+        let exact = self.cache(large).get(&key).cloned();
+        if matches!(exact, Some(Media::Picture(_))) {
+            return exact;
         }
-        if !self.pending.contains(&key) {
-            let workers = if large {
+        if exact.is_none() && !self.pending.contains(&key) {
+            let workers = if large != Tier::Thumb {
                 &self.queues[2..]
             } else {
                 &self.queues[..2]
@@ -146,6 +195,19 @@ impl Decoder {
                 }
             }
         }
-        None
+        for tier in [Tier::High, Tier::Medium, Tier::Thumb] {
+            if tier != large
+                && let Some(pic @ Media::Picture(_)) = self.cache(tier).get(&key_for(tier))
+            {
+                return Some(pic.clone());
+            }
+        }
+        exact
     }
+}
+#[core::prelude::v1::test]
+fn physical_tiers() {
+    assert_eq!(Tier::screen(320.), Tier::Thumb);
+    assert_eq!(Tier::screen(1100.), Tier::Medium);
+    assert_eq!(Tier::screen(1101.), Tier::High);
 }

@@ -8,6 +8,8 @@ pub struct Menu {
     asset: Option<Arc<Asset>>,
     path: String,
     pos: Point<Pixels>,
+    ids: Arc<HashSet<String>>,
+    frame: Option<video::Frame>,
 }
 #[derive(Default)]
 pub struct Filters {
@@ -16,20 +18,34 @@ pub struct Filters {
     pub stars: u8,
     pub tag: String,
 }
+fn toggle_value<T: PartialEq + Default + Clone>(slot: &mut T, value: &T) {
+    *slot = if slot == value {
+        T::default()
+    } else {
+        value.clone()
+    };
+}
+fn menu_ids(kind: &str, selection: &Selection, asset: Option<&str>) -> HashSet<String> {
+    if kind == "素材" && asset.is_some_and(|id| selection.ids.contains(id)) {
+        selection.ids.clone()
+    } else {
+        asset.into_iter().map(str::to_owned).collect()
+    }
+}
 impl Filters {
+    pub fn active(&self) -> bool {
+        self.stars > 0 || !self.format.is_empty() || !self.tag.is_empty()
+    }
     pub fn accepts(&self, a: &Asset) -> bool {
         (self.format.is_empty() || a.format == self.format)
-            && (self.stars == 0 || a.rating == self.stars)
+            && (self.stars == 0 || a.rating >= self.stars)
             && (self.tag.is_empty() || a.tags.contains(&self.tag))
     }
 }
-fn copy(path: String, image: bool) -> anyhow::Result<()> {
-    // Keep the X11 selection owner alive even after the decoding thread exits.
-    static CLIP: std::sync::OnceLock<std::sync::Mutex<arboard::Clipboard>> =
-        std::sync::OnceLock::new();
+fn copy(paths: Vec<String>, image: bool) -> anyhow::Result<()> {
     let pixels = if image {
         Some(
-            image::ImageReader::open(&path)?
+            image::ImageReader::open(&paths[0])?
                 .with_guessed_format()?
                 .decode()?
                 .into_rgba8(),
@@ -37,6 +53,12 @@ fn copy(path: String, image: bool) -> anyhow::Result<()> {
     } else {
         None
     };
+    clipboard(pixels, &paths)
+}
+pub fn clipboard(pixels: Option<image::RgbaImage>, paths: &[String]) -> anyhow::Result<()> {
+    // Keep the X11 selection owner alive even after the decoding thread exits.
+    static CLIP: std::sync::OnceLock<std::sync::Mutex<arboard::Clipboard>> =
+        std::sync::OnceLock::new();
     if CLIP.get().is_none() {
         let _ = CLIP.set(std::sync::Mutex::new(arboard::Clipboard::new()?));
     }
@@ -52,20 +74,239 @@ fn copy(path: String, image: bool) -> anyhow::Result<()> {
             bytes: buf.into_raw().into(),
         })?
     } else {
-        cb.set().file_list(&[path])?
+        cb.set().file_list(paths)?
     }
     Ok(())
 }
+pub fn node<'a>(nodes: &'a [FolderNode], path: &str) -> Option<&'a FolderNode> {
+    nodes.iter().find_map(|n| {
+        if n.relative_path == path {
+            Some(n)
+        } else {
+            node(&n.children, path)
+        }
+    })
+}
 impl Studio {
+    pub fn folder_dialog(
+        &mut self,
+        path: &str,
+        edit: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing = node(&self.library.folders, path);
+        let target = existing.filter(|_| edit);
+        if edit && target.is_none() {
+            self.error("找不到文件夹");
+            return;
+        }
+        let change = FolderChange {
+            id: target.map(|f| f.id.clone()),
+            parent: if edit {
+                path.rsplit_once('/').map_or("", |p| p.0)
+            } else {
+                path
+            }
+            .into(),
+            name: target.map(|f| f.name.clone()).unwrap_or_default(),
+            icon: existing.map_or("folder", |f| f.icon.as_str()).into(),
+            color: existing.map_or("#60a5fa", |f| f.color.as_str()).into(),
+        };
+        self.folder_name.update(cx, |i, cx| {
+            i.set_value(change.name.clone(), w, cx);
+            i.focus(w, cx)
+        });
+        self.folder_edit = Some(change);
+    }
+    pub fn submit_folder(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut change) = self.folder_edit.clone() else {
+            return;
+        };
+        change.name = self.folder_name.read(cx).value().trim().to_owned();
+        if !folio_core::drive::valid_component(&change.name) {
+            self.error("请输入有效的文件夹名称");
+            return;
+        }
+        if let Some(f) = node(&self.library.folders, &change.relative())
+            && Some(&f.id) != change.id.as_ref()
+        {
+            self.error("该名称已存在");
+            return;
+        }
+        if let Some(parent) = node(&self.library.folders, &change.parent) {
+            self.collapsed.remove(&parent.id);
+        }
+        self.send(Command::Folder(change));
+        self.folder_edit = None;
+        w.focus(&self.focus);
+    }
+    pub fn folder_panel(&self, change: &FolderChange, cx: &Context<Self>) -> Div {
+        let mut draft = change.clone();
+        draft.name = self.folder_name.read(cx).value().trim().to_string();
+        if draft.name.is_empty() {
+            draft.name = "新分类".into()
+        }
+        let rel = draft.relative();
+        let drive = self
+            .db
+            .as_ref()
+            .and_then(|db| db.get_drive_config().ok())
+            .map(|c| c.root_folder_name)
+            .unwrap_or_default();
+        let tint = |v: &str| u32::from_str_radix(v.trim_start_matches('#'), 16).unwrap_or(0x60a5fa);
+        let mut choices = ui::inset().child(ui::heading("分类图标"));
+        for group in icons::FOLDER_ICON_KEYS.chunks(7) {
+            let mut row = bar().gap_2();
+            for &key in group {
+                row = row.child(
+                    button(
+                        SharedString::from(format!("folder-{key}")),
+                        "",
+                        cx,
+                        move |s, _, _| {
+                            if let Some(d) = &mut s.folder_edit {
+                                d.icon = key.into()
+                            }
+                        },
+                    )
+                    .flex_1()
+                    .h(px(38.))
+                    .justify_center()
+                    .child(icon(key).size(px(19.)).text_color(rgb(tint(&draft.color))))
+                    .when(key == draft.icon, |b| {
+                        b.bg(rgba(0x38bdf820))
+                            .border_1()
+                            .border_color(rgb(0x38bdf8))
+                    }),
+                );
+            }
+            choices = choices.child(row)
+        }
+        let mut palette = bar().gap_2();
+        for color in icons::FOLDER_COLORS {
+            palette = palette.child(
+                button(color, "", cx, move |s, _, _| {
+                    if let Some(d) = &mut s.folder_edit {
+                        d.color = color.into()
+                    }
+                })
+                .flex_1()
+                .justify_center()
+                .child(
+                    div()
+                        .size(px(20.))
+                        .rounded_full()
+                        .bg(rgb(tint(color)))
+                        .when(draft.color == color, |d| {
+                            d.border_2().border_color(rgb(0xffffff))
+                        }),
+                ),
+            );
+        }
+        let edit = draft.id.is_some();
+        let mut paths = ui::inset().gap_1();
+        for (title, path) in [
+            ("本地", self.library.root.join(&rel).display().to_string()),
+            ("云端", format!("{drive}/{rel}")),
+        ] {
+            paths = paths.child(
+                bar()
+                    .child(ui::heading(title).w(px(36.)))
+                    .child(div().flex_1().min_w_0().text_xs().child(path)),
+            );
+        }
+        let card = stack()
+            .id("folder-panel")
+            .w(px(448.))
+            .max_h(px(530.))
+            .overflow_y_scroll()
+            .occlude()
+            .bg(rgb(0x1e1e24))
+            .rounded_xl()
+            .shadow_2xl()
+            .border_1()
+            .border_color(rgba(0xffffff1a))
+            .p_4()
+            .gap_3()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                bar()
+                    .gap_2()
+                    .child(icons::folder(&draft.icon).text_color(rgb(tint(&draft.color))))
+                    .child(if edit {
+                        "编辑分类文件夹"
+                    } else if draft.parent.is_empty() {
+                        "新建分类文件夹"
+                    } else {
+                        "新建子文件夹"
+                    }),
+            )
+            .child(Input::new(&self.folder_name))
+            .child(paths)
+            .child(choices.child(ui::heading("图标颜色")).child(palette))
+            .child(
+                bar()
+                    .justify_end()
+                    .child(button("cancel-folder", "取消", cx, |s, _, _| {
+                        s.folder_edit = None
+                    }))
+                    .child(ui::primary(button(
+                        "save-folder",
+                        if edit {
+                            "保存更改"
+                        } else {
+                            "创建文件夹"
+                        },
+                        cx,
+                        |s, w, cx| s.submit_folder(w, cx),
+                    ))),
+            );
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(rgba(0x00000099))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, _, w, cx| {
+                    s.folder_edit = None;
+                    w.focus(&s.focus);
+                    cx.notify()
+                }),
+            )
+            .child(card)
+    }
     pub fn copy_asset(&self, a: &Asset, original: bool) {
-        let image = original && a.file_type == "image";
-        let path = a.abs_path.clone();
+        let mut paths = vec![a.abs_path.clone()];
+        if let Some(b) = &self.board.active {
+            let ids: HashSet<_> = b
+                .items
+                .iter()
+                .filter(|i| self.board.selected.ids.contains(&i.id))
+                .filter_map(|i| i.asset_id.as_ref())
+                .collect();
+            paths.extend(
+                self.library
+                    .assets
+                    .iter()
+                    .filter(|v| v.id != a.id && ids.contains(&v.id))
+                    .map(|v| v.abs_path.clone()),
+            );
+        }
+        let image = original && a.file_type == "image" && paths.len() == 1;
+        let multiple = paths.len() > 1;
         self.background(
-            move || copy(path, image).map_err(|e| e.to_string()),
+            move || copy(paths, image).map_err(|e| e.to_string()),
             move |s, _, _| {
                 s.toast = Some((
                     if image {
                         "已复制原图"
+                    } else if multiple {
+                        "已复制所选原文件"
                     } else if original {
                         "非图片，已复制文件"
                     } else {
@@ -120,7 +361,14 @@ impl Studio {
         } else {
             String::new()
         };
+        let ids = menu_ids(kind, &self.selection, asset.as_ref().map(|a| a.id.as_str()));
+        let frame = asset
+            .as_ref()
+            .filter(|_| kind == "预览素材")
+            .and_then(|a| self.player.frame(&a.id));
         self.popup = Some(Menu {
+            ids: Arc::new(ids),
+            frame,
             kind,
             asset,
             path,
@@ -131,6 +379,18 @@ impl Studio {
             i.focus(w, cx);
         });
         cx.notify();
+    }
+    pub fn destination(
+        &mut self,
+        kind: &'static str,
+        ids: Arc<HashSet<String>>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu(kind, None, String::new(), w.mouse_position(), w, cx);
+        if let Some(menu) = &mut self.popup {
+            menu.ids = ids
+        }
     }
     pub fn submit_name(&mut self, cx: &Context<Self>) {
         if let Some(Menu {
@@ -149,26 +409,72 @@ impl Studio {
     }
     fn execute(&mut self, m: Menu, action: &'static str, w: &mut Window, cx: &mut Context<Self>) {
         self.popup = None;
+        if m.kind == "画布管理" {
+            if self.board.active.as_ref().is_none_or(|b| b.id != m.path) {
+                self.open_board(m.path.clone())
+            }
+            if self.board.active.as_ref().is_some_and(|b| b.id == m.path) {
+                self.action(
+                    if action == "重命名画布" {
+                        "重命名"
+                    } else {
+                        "删除画布"
+                    },
+                    w,
+                    cx,
+                )
+            }
+            return;
+        }
+        if matches!(m.kind, "画布" | "画布项") {
+            let op = match action {
+                "添加素材" => "搜索",
+                "新建便签" => "便签",
+                "适应视图" => "适应",
+                "重置缩放 (100%)" => "重置",
+                "全局黑白灰度" | "全局黑白灰度  ✓" => "全灰",
+                "重命名画布" => "重命名",
+                "置于顶层" => "置顶",
+                "置于底层" => "置底",
+                "水平翻转" => "翻转",
+                "黑白灰度" => "灰度",
+                "还原裁切" => "裁切",
+                "从画布移除" => "移除",
+                other => other,
+            };
+            if !matches!(op, "复制原图" | "复制文件" | "在资源管理器定位") {
+                self.action(op, w, cx);
+                return;
+            }
+        }
         let Menu {
             asset, path, pos, ..
         } = m;
         match action {
             "导入文件" | "导入到此文件夹" => self.choose(path, cx),
-            "新建文件夹" | "新建子文件夹" => self.send(Command::Folder(path)),
-            "新建同级文件夹" => self.send(Command::Folder(
-                Path::new(&path)
-                    .parent()
-                    .unwrap_or(Path::new(""))
-                    .to_string_lossy()
-                    .into(),
-            )),
-            "删除文件夹" | "重命名" | "添加至文件夹" | "加入画布" => {
-                self.menu(action, asset, path, pos, w, cx)
+            "新建分类文件夹" | "新建文件夹" | "新建子文件夹" => {
+                self.folder_dialog(&path, false, w, cx)
             }
+            "修改图标与颜色" | "重命名" if m.kind == "文件夹" => {
+                self.folder_dialog(&path, true, w, cx)
+            }
+            "新建同级文件夹" => {
+                self.folder_dialog(path.rsplit_once('/').map_or("", |p| p.0), false, w, cx)
+            }
+            "加入画布" | "添加至文件夹" => {
+                self.menu(action, asset, path, pos, w, cx);
+                if let Some(sub) = &mut self.popup {
+                    sub.ids = m.ids
+                }
+            }
+            "删除文件夹" | "重命名" => self.menu(action, asset, path, pos, w, cx),
             "确认移至回收站" => self.send(Command::RemoveFolder(path)),
             "刷新素材库" => {
                 self.boards();
                 self.send(Command::Scan)
+            }
+            "预览" => {
+                self.preview = true;
             }
             "打开设置" => self.settings = Some(0),
             "打开当前目录" => {
@@ -179,6 +485,14 @@ impl Studio {
             _ => {
                 if let Some(a) = asset {
                     match action {
+                        "设置当前画面为视频封面" | "拷贝当前画面" | "保存当前画面" => {
+                            if let Some(frame) = m.frame {
+                                self.frame_action(&a, frame, action)
+                            }
+                        }
+                        "设为文件夹封面" => {
+                            self.send(Command::FolderCover(a.folder_id.clone(), a.id.clone()))
+                        }
                         "复制原图" | "复制文件" => {
                             self.copy_asset(&a, action == "复制原图")
                         }
@@ -194,10 +508,9 @@ impl Studio {
                         "置顶" | "取消置顶" => {
                             self.send(Command::Pin(a.id.clone(), !a.pinned))
                         }
-                        "删除到回收站" => self.send(Command::Delete(
-                            HashSet::from([a.id.clone()]),
-                            LocalDeleteMode::Trash,
-                        )),
+                        "删除到回收站" => {
+                            self.send(Command::Delete((*m.ids).clone(), LocalDeleteMode::Trash))
+                        }
                         "从画布移除" => self.action("移除", w, cx),
                         _ => {}
                     }
@@ -209,13 +522,15 @@ impl Studio {
         let size = w.viewport_size();
         let mut menu = stack()
             .absolute()
-            .left(m.pos.x.min(size.width - px(270.)))
-            .top(m.pos.y.min(size.height - px(450.)).max(px(0.)))
+            .left(m.pos.x.min(size.width - px(270.)).max(px(0.)))
+            .top(m.pos.y.min(size.height - px(100.)).max(px(0.)))
             .w(px(265.))
             .p_2()
             .rounded_lg()
             .shadow_lg()
-            .bg(rgb(0x292932))
+            .bg(rgb(0x23232a))
+            .border_1()
+            .border_color(rgba(0xffffff1a))
             .occlude()
             .on_mouse_down_out(cx.listener(|s, _, _, cx| {
                 s.popup = None;
@@ -229,10 +544,11 @@ impl Studio {
         }
         let q = self.find.read(cx).value().to_lowercase();
         let matches = |label: &str| Index::new(label, "", &[]).matches(&q);
+        let mut height = 60.;
         let mut rows = stack().id("rows").max_h(px(390.)).overflow_y_scroll();
         if matches!(m.kind, "添加至文件夹" | "收录位置" | "加入画布") {
             let boards = m.kind == "加入画布";
-            let source = m.asset.clone();
+            let source = m.ids.clone();
             let options = if boards {
                 self.board
                     .list
@@ -254,20 +570,31 @@ impl Studio {
                 if !matches(&label) {
                     continue;
                 }
+                height += 30.;
                 let a = source.clone();
                 rows = rows.child(
                     button(("dest", n), label, cx, move |s, _, _| {
                         s.popup = None;
-                        if let Some(a) = &a {
-                            if boards {
-                                s.open_board(id.clone());
-                                s.add_item(Some(a));
-                                s.save_board();
-                            } else {
-                                s.send(Command::Relocate(a.id.clone(), None, Some(id.clone())))
-                            }
-                        } else {
+                        if a.is_empty() {
                             s.cg.folder = id.clone();
+                        } else if boards {
+                            let items: Vec<_> = s
+                                .library
+                                .assets
+                                .iter()
+                                .filter(|v| a.contains(&v.id))
+                                .cloned()
+                                .collect();
+                            s.add_to_board(id.clone(), items);
+                        } else {
+                            let ids = s
+                                .library
+                                .assets
+                                .iter()
+                                .filter(|v| a.contains(&v.id) && v.folder_id != id)
+                                .map(|v| v.id.clone())
+                                .collect();
+                            s.send(Command::Move(ids, id.clone()))
                         }
                     })
                     .truncate(),
@@ -275,7 +602,11 @@ impl Studio {
             }
         } else {
             let mut entries = match m.kind {
+                "画布管理" => vec!["重命名画布", "删除画布"],
+                "分类区" => vec!["新建分类文件夹"],
                 "文件夹" => vec![
+                    "修改图标与颜色",
+                    "重命名",
                     "新建子文件夹",
                     "新建同级文件夹",
                     "导入到此文件夹",
@@ -283,7 +614,12 @@ impl Studio {
                     "删除文件夹",
                 ],
                 "删除文件夹" => {
-                    menu = menu.child(format!("删除 {} 及全部内容？", m.path));
+                    height += 24.;
+                    menu = menu.child(
+                        div()
+                            .truncate()
+                            .child(format!("删除 {} 及全部内容？", m.path)),
+                    );
                     vec!["确认移至回收站"]
                 }
                 _ => vec![
@@ -296,6 +632,7 @@ impl Studio {
             };
             if let Some(a) = &m.asset {
                 entries = vec![
+                    "预览",
                     "在默认应用打开",
                     "在资源管理器定位",
                     "添加至文件夹",
@@ -303,6 +640,18 @@ impl Studio {
                     "加入画布",
                     "重命名",
                 ];
+                if m.kind == "预览素材" {
+                    entries.remove(0);
+                }
+                if !a.folder_id.is_empty() {
+                    entries.push("设为文件夹封面")
+                }
+                if m.frame.is_some() {
+                    entries.splice(
+                        0..0,
+                        ["设置当前画面为视频封面", "拷贝当前画面", "保存当前画面"],
+                    );
+                }
                 if a.file_type == "image" {
                     entries.push("复制原图")
                 }
@@ -316,17 +665,149 @@ impl Studio {
                     },
                 ]);
             }
+            if m.kind == "画布" {
+                entries = vec![
+                    "添加素材",
+                    "新建便签",
+                    "适应视图",
+                    "重置缩放 (100%)",
+                    if self
+                        .board
+                        .active
+                        .as_ref()
+                        .is_some_and(|b| b.global_grayscale)
+                    {
+                        "全局黑白灰度  ✓"
+                    } else {
+                        "全局黑白灰度"
+                    },
+                    "重命名画布",
+                    "删除画布",
+                ];
+            } else if m.kind == "画布项" {
+                let one = self.board.selected.ids.len() == 1;
+                let selected: Vec<_> = self
+                    .board
+                    .active
+                    .iter()
+                    .flat_map(|b| &b.items)
+                    .filter(|i| self.board.selected.ids.contains(&i.id))
+                    .collect();
+                let image = !selected.is_empty() && selected.iter().all(|i| i.kind == "image");
+                entries.clear();
+                if image {
+                    entries.push("复制原图")
+                }
+                if m.asset.is_some() {
+                    entries.push("复制文件")
+                } else if one && selected.first().is_some_and(|i| i.kind == "note") {
+                    entries.push("编辑便签")
+                }
+                entries.extend(["置于顶层", "置于底层"]);
+                if image {
+                    entries.extend(["水平翻转", "黑白灰度"]);
+                    if one {
+                        entries.push(if selected[0].crop_json.is_some() {
+                            "还原裁切"
+                        } else {
+                            "裁切"
+                        })
+                    }
+                }
+                if one && m.asset.is_some() {
+                    entries.push("在资源管理器定位")
+                }
+                entries.push("从画布移除");
+            }
+            let mut any = false;
             for (n, label) in entries.into_iter().enumerate().filter(|(_, l)| matches(l)) {
+                let danger =
+                    label.starts_with("删除") || matches!(label, "确认移至回收站" | "从画布移除");
+                if any
+                    && (danger
+                        || matches!(
+                            label,
+                            "在默认应用打开"
+                                | "置于顶层"
+                                | "适应视图"
+                                | "重命名画布"
+                                | "添加至文件夹"
+                                | "复制原图"
+                                | "刷新素材库"
+                        )
+                        || (m.kind == "画布项" && label == "在资源管理器定位"))
+                {
+                    height += 9.;
+                    rows = rows.child(
+                        div()
+                            .flex_shrink_0()
+                            .my(px(4.))
+                            .h(px(1.))
+                            .bg(rgba(0xffffff14)),
+                    );
+                }
+                any = true;
+                height += 32.;
+                let glyph = if danger {
+                    "delete"
+                } else {
+                    match label {
+                        "复制原图" | "水平翻转" | "黑白灰度" => "image",
+                        "添加素材" | "新建便签" | "导入文件" => "add",
+                        "在资源管理器定位" => "locate",
+                        "置顶" | "置于顶层" => "pin",
+                        "打开设置" => "settings",
+                        "预览" => "image",
+                        v if v.contains("画面") => "video",
+                        "在默认应用打开" => "open",
+                        "适应视图" | "重置缩放 (100%)" => "board",
+                        v if v.contains("文件夹") => "folder",
+                        _ => "doc",
+                    }
+                };
+                let shortcut = match label {
+                    "预览" => "Space",
+                    "重命名" if m.asset.is_some() => "Ctrl+R",
+                    "复制文件路径" => "Ctrl+Alt+C",
+                    "复制原图" if m.kind == "画布项" => "Ctrl+C",
+                    "复制原图" => "Ctrl+Shift+C",
+                    "从画布移除" | "删除到回收站" => "Delete",
+                    "添加素材" => "Ctrl+F",
+                    "刷新素材库" => "F5",
+                    _ => "",
+                };
                 let menu = m.clone();
-                rows = rows.child(button(("entry", n), label, cx, move |s, w, cx| {
-                    s.execute(menu.clone(), label, w, cx)
-                }));
+                rows = rows.child(
+                    button(("entry", n), "", cx, move |s, w, cx| {
+                        s.execute(menu.clone(), label, w, cx)
+                    })
+                    .h(px(32.))
+                    .gap_2()
+                    .child(icon(glyph).when(danger, |i| i.text_color(rgb(0xfb7185))))
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .child(ui::heading(shortcut))
+                    .when(danger, |b| {
+                        b.text_color(rgb(0xfb7185))
+                            .hover(|h| h.bg(rgba(0xfb71851a)).text_color(rgb(0xfda4af)))
+                    }),
+                );
             }
         }
-        menu.child(rows)
+        menu.top(
+            m.pos
+                .y
+                .min(size.height - px(f32::min(height, 450.)))
+                .max(px(0.)),
+        )
+        .child(rows)
     }
     pub fn filter_bar(&self, cx: &Context<Self>) -> Div {
-        let mut d = bar().flex_wrap().px_3().bg(rgb(0x222229));
+        let mut d = bar()
+            .flex_wrap()
+            .px_3()
+            .py_1()
+            .bg(rgb(0x222229))
+            .child(ui::heading("格式"));
         let mut formats = std::collections::BTreeSet::new();
         let mut tags = HashMap::new();
         for a in &self.library.assets {
@@ -339,23 +820,28 @@ impl Studio {
             let name = f.clone();
             d = d.child(
                 button(("fmt", i), f.clone(), cx, move |s, _, _| {
-                    s.filters.format = name.clone();
+                    toggle_value(&mut s.filters.format, &name);
                     s.refresh()
                 })
                 .when(self.filters.format == *f, |b| b.text_color(rgb(0x38bdf8))),
             );
         }
+        d = d.child(ui::heading("评分").ml_3());
         for i in 1usize..=5 {
             d = d.child(
-                button(("stars", i), i.to_string(), cx, move |s, _, _| {
-                    s.filters.stars = i as u8;
+                button(("stars", i), "", cx, move |s, _, _| {
+                    toggle_value(&mut s.filters.stars, &(i as u8));
                     s.refresh()
                 })
                 .child(icon("star"))
+                .child(format!("{i}+"))
                 .when(self.filters.stars == i as u8, |b| {
                     b.text_color(rgb(0xfbbf24))
                 }),
             );
+        }
+        if !tags.is_empty() {
+            d = d.child(ui::heading("标签").ml_3());
         }
         let mut tags: Vec<_> = tags.into_iter().collect();
         tags.sort_by_key(|(t, n)| (std::cmp::Reverse(*n), *t));
@@ -363,7 +849,7 @@ impl Studio {
             let name = t.clone();
             d = d.child(
                 button(("tagfilter", i), format!("#{t}"), cx, move |s, _, _| {
-                    s.filters.tag = name.clone();
+                    toggle_value(&mut s.filters.tag, &name);
                     s.refresh()
                 })
                 .when(self.filters.tag == *t, |b| b.text_color(rgb(0x38bdf8))),
@@ -378,131 +864,150 @@ impl Studio {
         }))
     }
     pub fn settings_panel(&self, tab: usize, cx: &Context<Self>) -> Div {
-        let mut tabs = bar();
-        for (i, title) in [
-            "本地存储",
-            "Google Drive",
-            "网络采集与剪藏",
-            "软件更新",
-            "关于与版本",
-        ]
-        .into_iter()
-        .enumerate()
+        let mut tabs = bar().bg(rgb(0x15151a)).p_1().rounded_lg().flex_shrink_0();
+        for (i, title) in ["常规", "谷歌硬盘", "浏览器剪藏", "更新"]
+            .into_iter()
+            .enumerate()
         {
             tabs = tabs.child(
                 button(("tab", i), title, cx, move |s, w, cx| {
                     s.settings_tab(i, w, cx)
                 })
-                .when(tab == i, |b| b.bg(rgb(0x334554))),
+                .flex_1()
+                .justify_center()
+                .when(i == tab, |b| b.bg(rgb(0x343641)).text_color(rgb(0x7dd3fc))),
             );
         }
-        let mut panel =
-            stack()
-                .id("settings")
-                .w(px(695.))
-                .max_h(px(540.))
-                .overflow_y_scroll()
-                .p_5()
-                .gap_3()
-                .bg(rgb(0x222229))
-                .rounded_xl()
-                .shadow_lg()
-                .child(tabs.child(div().flex_1()).child(
-                    button("done", "", cx, |s, _, _| s.settings = None).child(icon("close")),
-                ));
-        match tab {
-            0 => {
-                panel = panel
-                    .child(self.library.root.display().to_string())
-                    .child(
-                        bar()
-                            .child(button("reveal", "打开目录", cx, |s, _, _| {
-                                if let Err(e) = open::that_detached(&s.library.root) {
-                                    s.error(e)
-                                }
-                            }))
-                            .child(button("change", "浏览切换资产库", cx, |s, _, _| {
-                                s.background(
-                                    || Ok(rfd::FileDialog::new().pick_folder()),
-                                    |s, p, _| {
-                                        if let Some(p) = p {
-                                            s.send(Command::Switch(p))
-                                        }
-                                    },
-                                )
-                            })),
-                    )
-                    .child(button(
-                        "mode",
-                        if self.modes.0 == ImportMode::Copy {
-                            "复制入库"
-                        } else {
-                            "同盘移动入库"
-                        },
-                        cx,
-                        |s, _, _| {
-                            s.send(Command::Settings(Modes(
-                                if s.modes.0 == ImportMode::Copy {
-                                    ImportMode::Move
-                                } else {
-                                    ImportMode::Copy
-                                },
-                                s.modes.1,
-                            )))
-                        },
-                    ))
-                    .child(button(
-                        "trash",
-                        if self.modes.1 == LocalDeleteMode::Trash {
-                            "删除时移至回收站"
-                        } else {
-                            "永久删除"
-                        },
-                        cx,
-                        |s, _, _| {
-                            s.send(Command::Settings(Modes(
-                                s.modes.0,
-                                if s.modes.1 == LocalDeleteMode::Trash {
-                                    LocalDeleteMode::Permanent
-                                } else {
-                                    LocalDeleteMode::Trash
-                                },
-                            )))
-                        },
-                    ))
-                    .child("最近目录");
-                if let Ok(cfg) = backend::config() {
-                    if let Some(list) = cfg["recent_vaults"].as_array() {
-                        for (i, path) in list.iter().filter_map(|p| p.as_str()).enumerate() {
-                            let path = path.to_owned();
-                            panel = panel.child(button(
-                                ("recent", i),
-                                path.clone(),
-                                cx,
-                                move |s, _, _| s.send(Command::Switch(path.clone().into())),
-                            ));
-                        }
+        let page = match tab {
+            1 => self.google(cx),
+            2 => self.clipper(cx),
+            3 => self.update_view(cx),
+            _ => {
+                let mut recent = ui::inset().child(ui::heading("最近使用的资产库"));
+                if let Ok(cfg) = backend::config()
+                    && let Some(list) = cfg["recent_vaults"].as_array()
+                {
+                    for (i, path) in list.iter().filter_map(|p| p.as_str()).enumerate() {
+                        let label = path.to_owned();
+                        let path = label.clone();
+                        recent = recent.child(
+                            button(("recent", i), "", cx, move |s, _, _| {
+                                s.send(Command::Switch(path.clone().into()))
+                            })
+                            .child(icon("folder"))
+                            .child(div().min_w_0().truncate().child(label)),
+                        );
                     }
                 }
+                stack()
+                    .gap_3()
+                    .flex_shrink_0()
+                    .child(
+                        ui::inset()
+                            .child(ui::heading("当前资产库"))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .child(self.library.root.display().to_string()),
+                            )
+                            .child(
+                                bar()
+                                    .child(ui::primary(button(
+                                        "change",
+                                        "切换资产库",
+                                        cx,
+                                        |s, _, _| {
+                                            s.background(
+                                                || Ok(rfd::FileDialog::new().pick_folder()),
+                                                |s, p, _| {
+                                                    if let Some(p) = p {
+                                                        s.send(Command::Switch(p))
+                                                    }
+                                                },
+                                            )
+                                        },
+                                    )))
+                                    .child(
+                                        button("reveal", "打开目录", cx, |s, _, _| {
+                                            if let Err(e) = open::that_detached(&s.library.root) {
+                                                s.error(e)
+                                            }
+                                        })
+                                        .bg(rgb(0x23232a))
+                                        .border_1()
+                                        .border_color(rgba(0xffffff1a)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        ui::inset()
+                            .child(ui::heading("文件管理"))
+                            .child(ui::toggle(
+                                "mode",
+                                "复制入库",
+                                "关闭后，同一磁盘上的文件将移动到资产库",
+                                self.modes.0 == ImportMode::Copy,
+                                cx,
+                                |s, _, _| {
+                                    s.send(Command::Settings(Modes(
+                                        if s.modes.0 == ImportMode::Copy {
+                                            ImportMode::Move
+                                        } else {
+                                            ImportMode::Copy
+                                        },
+                                        s.modes.1,
+                                    )))
+                                },
+                            ))
+                            .child(ui::toggle(
+                                "trash",
+                                "删除时移至回收站",
+                                "关闭后将永久删除本地文件",
+                                self.modes.1 == LocalDeleteMode::Trash,
+                                cx,
+                                |s, _, _| {
+                                    s.send(Command::Settings(Modes(
+                                        s.modes.0,
+                                        if s.modes.1 == LocalDeleteMode::Trash {
+                                            LocalDeleteMode::Permanent
+                                        } else {
+                                            LocalDeleteMode::Trash
+                                        },
+                                    )))
+                                },
+                            )),
+                    )
+                    .child(recent)
             }
-            1 => panel = panel.child(self.google(cx)),
-            2 => panel = panel.child(self.clipper(cx)),
-            3 => panel = panel.child(self.update_view(cx)),
-            _ => {
-                panel = panel
-                    .child(concat!(
-                        "Folio v",
-                        env!("CARGO_PKG_VERSION"),
-                        "   Rust / GPUI"
-                    ))
-                    .child(if cfg!(windows) {
-                        "Media Foundation · Windows PDF · FFmpeg 兜底"
-                    } else {
-                        "FFmpeg · PDF 正文阅读"
-                    })
-                    .child("Ctrl+F 检索    Ctrl+C 复制    Space 预览或播放    Esc 返回    F5 刷新");
-            }
-        }
+        };
+        let card = stack()
+            .w(px(660.))
+            .max_h(px(640.))
+            .p_5()
+            .gap_3()
+            .bg(rgb(0x1e1e24))
+            .rounded_xl()
+            .border_1()
+            .border_color(rgba(0xffffff1a))
+            .shadow_2xl()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                bar()
+                    .gap_2()
+                    .child(icon("settings"))
+                    .child(div().text_lg().flex_1().child("设置"))
+                    .child(
+                        button("done", "", cx, |s, _, _| s.settings = None).child(icon("close")),
+                    ),
+            )
+            .child(tabs)
+            .child(
+                stack()
+                    .id(("settings", tab))
+                    .overflow_y_scroll()
+                    .child(page),
+            );
         div()
             .absolute()
             .inset_0()
@@ -511,6 +1016,53 @@ impl Studio {
             .flex()
             .items_center()
             .justify_center()
-            .child(panel)
+            .p_4()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, _, w, cx| {
+                    s.settings = None;
+                    w.focus(&s.focus);
+                    cx.stop_propagation();
+                    cx.notify()
+                }),
+            )
+            .child(card)
     }
+}
+
+#[core::prelude::v1::test]
+fn batch_menu_and_comparison_scope() {
+    let mut selection = Selection::default();
+    selection.select("one".into(), false);
+    selection.select("two".into(), true);
+    selection.context("one".into());
+    assert_eq!(menu_ids("素材", &selection, Some("one")), selection.ids);
+    assert_eq!(
+        menu_ids("预览素材", &selection, Some("two")),
+        HashSet::from(["two".into()])
+    );
+    selection.context("three".into());
+    assert_eq!(selection.ids, HashSet::from(["three".into()]));
+}
+#[core::prelude::v1::test]
+fn filter_threshold_and_toggle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = VaultDb::open(&tmp.path().join(".test.db")).unwrap();
+    std::fs::write(tmp.path().join("example.txt"), "text").unwrap();
+    folio_core::scanner::scan_import(tmp.path(), &db, &HashSet::from(["example.txt".into()]))
+        .unwrap();
+    let mut a = db.list_assets().unwrap().pop().unwrap();
+    a.rating = 4;
+    a.tags = vec!["标签".into()];
+    let mut filters = Filters::default();
+    toggle_value(&mut filters.stars, &3);
+    toggle_value(&mut filters.tag, &a.tags[0]);
+    toggle_value(&mut filters.format, &a.format);
+    assert!(filters.active() && filters.accepts(&a));
+    a.rating = 2;
+    assert!(!filters.accepts(&a));
+    toggle_value(&mut filters.stars, &3);
+    toggle_value(&mut filters.tag, &a.tags[0]);
+    toggle_value(&mut filters.format, &a.format);
+    assert!(!filters.active() && filters.accepts(&a));
 }

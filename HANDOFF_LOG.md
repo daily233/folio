@@ -1,4 +1,12 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
+## [2026-12-28] v0.4.1 Pass 1 — GPUI 工作台、文件夹与预览
+
+- [功能分支提交记录](https://github.com/daily233/folio/commits/codex/v0.4.1-gpui-polish) · 已纳入 origin/main 的交接记录 6aba3a0，保留第一轮全部修复。五份清单统一 0.4.1。仅交付分支，未推 main、打 Tag 或发布安装包。
+- 工作台恢复大图、小图、带缩略图的列表，补齐面包屑、筛选分组、快捷键、侧栏画布管理及多选抽屉。文件夹支持 14 个图标、7 色和路径预览，重命名保留子树、素材 ID、封面和 Drive 映射，待同步名称写入 SQLite。
+- 图片、文档、视频及双屏画面支持按目标右键操作。右键保留多选，支持批量移动、加入画布和回收。截帧取菜单打开时的画面，支持拷贝、保存 PNG、设置封面，封面只更新单条记录并清除该素材缓存。
+- 同步纳入首轮原生 Windows 标题栏、分组设置、内嵌剪藏、云端新增文件拉取、画布分级解码与框选、探索详情、代理和缓存修复。关键路径为 `crates/folio-core/src/{clip,db,discover,drive}.rs`、`crates/folio-gpui/src/{backend,board,cloud,controls,discover_ui,drawer,icons,lib,main,media,pdf,ui,updater,video}.rs` 和 `crates/folio-gpui/icons/`。
+- Linux Cloud 加载 env.sh 并补齐 sysroot 的 libxkbcommon-x11.so 链接。依次通过 core check/test（50）、GPUI check/test（9 + 14）、Tauri check，另通过 GPUI 无默认特性测试（9）、格式、SVG、actionlint 和 diff 检查。零错误零警告。未改 React 或 Tauri 功能，未运行 TS/Vite、Windows CI 或打包。
+- 下一步在 Windows 实测拖动、还原、PDF、视频截帧、浏览器扩展及 Drive 同步。Cloud 仅有 Linux 目标，五个探索 API 的实时请求被代理返回 403，代理和接口逻辑已用本地模拟及样本校验。Pass 2 继续图片缩放、视频自定义播控与卷帘对比、画布深修。
 
 ## [2026-12-28] v0.4.1 进行中（跨电脑交接）— GPUI 全面体验修复与 UI 重构
 - **当前状态**：第一轮大规模修复已由 Codex Cloud（`gpt-6.3-astra` / `medium`）在云端工作区完成约 98%（49 项 `folio-core` 单测通过 + `src-tauri` 兼容检查通过），在跑最后几项 GPUI 单测时触发 5 小时额度上限暂停，尚未 `git push`；本机定时任务已取消，方便换电脑在额度恢复后无缝续接。

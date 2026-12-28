@@ -99,6 +99,10 @@ impl<C: Cleanup> Database<C> {
                     cover_asset_id TEXT
                 );
 
+                CREATE TABLE IF NOT EXISTS pending_folder_names (
+                    id TEXT PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS assets (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -214,6 +218,60 @@ impl<C: Cleanup> Database<C> {
         Ok(id.to_string())
     }
 
+    /// Update paths in place to keep board links, metadata and Drive IDs intact.
+    /// Match a literal prefix including the separator, never SQL wildcards.
+    pub fn rename_folder_tree(
+        &self,
+        root: &Path,
+        id: &str,
+        old: &str,
+        new: &str,
+        name: &str,
+    ) -> Result<(), String> {
+        let prefix = format!("{old}/");
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id,relative_path FROM assets WHERE substr(relative_path,1,length(?1))=?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let paths = stmt
+            .query_map([&prefix], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let n = self
+            .conn
+            .execute(
+                "UPDATE folders SET name=?1,relative_path=?2 WHERE id=?3 AND relative_path=?4",
+                params![name, new, id, old],
+            )
+            .map_err(|e| e.to_string())?;
+        if n != 1 {
+            return Err("目录已变化，请刷新后重试".into());
+        }
+        self.conn.execute("UPDATE folders SET relative_path=?1 || substr(relative_path,length(?2)) WHERE substr(relative_path,1,length(?2))=?2",params![new,prefix]).map_err(|e|e.to_string())?;
+        let mut update = self
+            .conn
+            .prepare("UPDATE assets SET relative_path=?1,abs_path=?2 WHERE id=?3")
+            .map_err(|e| e.to_string())?;
+        for (asset, path) in paths {
+            let rel = format!("{new}{}", &path[old.len()..]);
+            let abs = rel.split('/').fold(root.to_path_buf(), |p, n| p.join(n));
+            update
+                .execute(params![rel, abs.to_string_lossy(), asset])
+                .map_err(|e| e.to_string())?;
+        }
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO pending_folder_names(id,name) VALUES(?1,?2)",
+                params![id, name],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
     pub fn update_folder_style(
         &self,
         folder_id: &str,
@@ -756,6 +814,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rename_folder_preserves_descendants_and_drive_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let db = VaultDb::open(&root.join(".test.db")).unwrap();
+        for dir in ["图_%", "图_%/child", "图ab"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+            db.upsert_folder(dir, None, dir, dir, "lamp", "#fff")
+                .unwrap();
+            db.set_folder_drive_id(dir, dir).unwrap();
+        }
+        std::fs::write(root.join("图_%/child/a.png"), "test").unwrap();
+        crate::scanner::scan_import(root, &db, &["图_%/child/a.png".into()].into()).unwrap();
+        let id = db.list_assets().unwrap()[0].id.clone();
+        db.batch(|| db.rename_folder_tree(root, "图_%", "图_%", "新名", "新名"))
+            .unwrap();
+        let child = db.get_folder_by_id("图_%/child").unwrap().unwrap();
+        assert_eq!(child.relative_path, "新名/child");
+        assert_eq!(child.drive_folder_id.as_deref(), Some("图_%/child"));
+        assert_eq!(
+            db.get_asset(&id).unwrap().unwrap().relative_path,
+            "新名/child/a.png"
+        );
+        assert_eq!(
+            db.get_folder_by_id("图ab").unwrap().unwrap().relative_path,
+            "图ab"
+        );
+        let queued: String = db
+            .conn
+            .query_row("SELECT name FROM pending_folder_names", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(queued, "新名");
+    }
+    #[test]
     fn delete_literal_folder_prefix() {
         let dir = tempfile::tempdir().unwrap();
         let db = VaultDb::open(&dir.path().join("test.db")).unwrap();
@@ -977,7 +1070,7 @@ impl<C: Cleanup> Database<C> {
             .unchecked_transaction()
             .map_err(|e| e.to_string())?;
         if reset {
-            tx.execute_batch("UPDATE folders SET drive_folder_id=NULL; UPDATE assets SET drive_file_id=NULL,sync_status='local';").map_err(|e|e.to_string())?;
+            tx.execute_batch("DELETE FROM pending_folder_names; UPDATE folders SET drive_folder_id=NULL; UPDATE assets SET drive_file_id=NULL,sync_status='local';").map_err(|e|e.to_string())?;
         }
         self.save_drive_config(cfg)?;
         let result = finish()?;

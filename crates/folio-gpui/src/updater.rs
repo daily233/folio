@@ -191,6 +191,12 @@ pub struct Update {
     error: Option<String>,
 }
 impl Studio {
+    pub fn update_available(&self) -> bool {
+        self.update
+            .release
+            .as_ref()
+            .is_some_and(|r| r.version > Version::parse(CURRENT).unwrap())
+    }
     pub fn check_update(&mut self) {
         if self.update.checking || self.update.progress.is_some() {
             return;
@@ -237,44 +243,80 @@ impl Studio {
     }
     pub fn update_view(&self, cx: &Context<Self>) -> Div {
         let u = &self.update;
-        let mut panel = stack().gap_2().flex_shrink_0().child(
-            bar().child(format!("当前版本 v{CURRENT}")).child(button(
-                "check",
-                if u.checking {
-                    "检查中…"
-                } else {
-                    "检查更新"
-                },
-                cx,
-                |s, _, _| s.check_update(),
-            )),
+        let mut panel = stack().gap_3().flex_shrink_0().child(
+            ui::inset().child(
+                bar()
+                    .gap_3()
+                    .child(icons::logo())
+                    .child(
+                        stack()
+                            .flex_1()
+                            .child(ui::heading("Folio · Windows"))
+                            .child(div().text_lg().child(format!("v{CURRENT}"))),
+                    )
+                    .child(ui::primary(button(
+                        "check",
+                        if u.checking {
+                            "检查中…"
+                        } else {
+                            "检查更新"
+                        },
+                        cx,
+                        |s, _, _| s.check_update(),
+                    ))),
+            ),
         );
         if let Some(e) = &u.error {
-            panel = panel.child(e.clone());
+            panel = panel.child(
+                ui::inset()
+                    .child(ui::heading("更新检查或下载失败"))
+                    .child(div().text_color(rgb(0xfda4af)).child(e.clone())),
+            );
         }
         if let Some(r) = &u.release {
-            panel = panel.child(format!("最新版本 v{}", r.version));
+            let mut latest = ui::inset()
+                .child(ui::heading("最新发布"))
+                .child(format!("v{}", r.version));
             if let Some(n) = u.progress {
-                panel = panel.child(format!("{n}%")).child(
-                    div().h(px(5.)).bg(rgb(0x393942)).child(
-                        div()
-                            .h_full()
-                            .w(relative(n as f32 / 100.))
-                            .bg(rgb(0x38bdf8)),
-                    ),
+                latest = latest.child(format!("{n}%")).child(
+                    div()
+                        .rounded_full()
+                        .overflow_hidden()
+                        .h(px(6.))
+                        .bg(rgb(0x393942))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(n as f32 / 100.))
+                                .bg(rgb(0x38bdf8)),
+                        ),
                 );
             } else if r.version > Version::parse(CURRENT).unwrap() {
                 if let Some(a) = r.asset.clone().filter(|_| cfg!(windows)) {
-                    panel = panel.child(button("install", "立即升级", cx, move |s, _, _| {
-                        s.install(a.clone())
-                    }));
+                    latest = latest.child(ui::primary(button(
+                        "install",
+                        "立即升级",
+                        cx,
+                        move |s, _, _| s.install(a.clone()),
+                    )));
                 } else {
-                    panel = panel.child("需要带 SHA-256 的 Windows x64 便携版");
+                    latest = latest.child("需要带 SHA-256 的 Windows x64 便携版");
                 }
             } else {
-                panel = panel.child("当前已是最新版本");
+                latest = latest.child("当前已是最新版本");
             }
-            panel = panel.child(r.notes.clone());
+            panel = panel.child(
+                latest.child(
+                    div()
+                        .id("notes-release")
+                        .max_h(px(250.))
+                        .overflow_y_scroll()
+                        .bg(rgb(0x202028))
+                        .rounded_md()
+                        .p_3()
+                        .child(r.notes.clone()),
+                ),
+            );
         }
         panel
     }

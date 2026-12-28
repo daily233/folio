@@ -1,6 +1,6 @@
 [package]
 name = "folio-core"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 
 [dependencies]
@@ -30,5 +30,4 @@ uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
 dunce = "1"
 
-[dev-dependencies]
 tempfile = "3"

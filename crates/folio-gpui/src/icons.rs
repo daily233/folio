@@ -39,6 +39,19 @@ impl AssetSource for Icons {
             "base" => include_bytes!("../icons/base.svg"),
             "letter" => include_bytes!("../icons/letter.svg"),
             "fold" => include_bytes!("../icons/fold.svg"),
+            "film" => include_bytes!("../icons/film.svg"),
+            "mountain" => include_bytes!("../icons/mountain.svg"),
+            "playBox" => include_bytes!("../icons/playBox.svg"),
+            "photos" => include_bytes!("../icons/photos.svg"),
+            "book" => include_bytes!("../icons/book.svg"),
+            "lamp" => include_bytes!("../icons/lamp.svg"),
+            "nib" => include_bytes!("../icons/nib.svg"),
+            "layers" => include_bytes!("../icons/layers.svg"),
+            "tray" => include_bytes!("../icons/tray.svg"),
+            "slides" => include_bytes!("../icons/slides.svg"),
+            "person" => include_bytes!("../icons/person.svg"),
+            "cube3d" => include_bytes!("../icons/cube3d.svg"),
+            "compact" => include_bytes!("../icons/compact.svg"),
             _ => return Ok(None),
         };
         Ok(Some(std::borrow::Cow::Borrowed(data)))
@@ -55,5 +68,21 @@ pub fn logo() -> Div {
     div().relative().size(px(24.)).children(
         [("base", 0x1d1d22), ("letter", 0xf4f4f5), ("fold", 0x38bdf8)]
             .map(|(n, c)| icon(n).absolute().size_full().text_color(rgb(c))),
+    )
+}
+pub const FOLDER_ICON_KEYS: [&str; 14] = [
+    "folder", "film", "mountain", "playBox", "photos", "book", "lamp", "nib", "layers", "tray",
+    "slides", "person", "cube3d", "audio",
+];
+pub const FOLDER_COLORS: [&str; 7] = [
+    "#f59e0b", "#4ade80", "#60a5fa", "#a78bfa", "#ec4899", "#f87171", "#22d3ee",
+];
+pub fn folder(key: &str) -> Svg {
+    icon(
+        FOLDER_ICON_KEYS
+            .iter()
+            .copied()
+            .find(|k| *k == key)
+            .unwrap_or("folder"),
     )
 }

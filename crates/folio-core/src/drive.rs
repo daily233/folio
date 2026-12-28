@@ -1119,6 +1119,33 @@ pub async fn mirror(root: &Path, job: Mirror) -> Result<(), String> {
             errors.push(e);
         }
     }
+    // Replay offline renames before resolving descendant paths. A concurrent
+    // newer rename must not be acknowledged by an earlier Drive response.
+    let renames = {
+        let mut stmt=db.conn.prepare("SELECT p.id,p.name,f.drive_folder_id FROM pending_folder_names p JOIN folders f ON p.id=f.id").map_err(|e|e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    for (id, name, remote) in renames {
+        if let Some(remote) = remote {
+            client.rename_file(&mut cfg, &remote, &name).await?;
+        }
+        db.conn
+            .execute(
+                "DELETE FROM pending_folder_names WHERE id=?1 AND name=?2",
+                rusqlite::params![id, name],
+            )
+            .map_err(|e| e.to_string())?;
+    }
     let mut folders = db.list_folder_tree()?;
     while let Some(f) = folders.pop() {
         folders.extend(f.children);
@@ -1212,4 +1239,238 @@ pub async fn mirror(root: &Path, job: Mirror) -> Result<(), String> {
     }
     db.append_sync_log("sync", &format!("同步完成，更新 {count} 个文件"), "ok")?;
     Ok(())
+}
+
+// Drive names are untrusted single path components, even on non-Windows hosts.
+pub fn valid_component(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_uppercase();
+    !stem.is_empty()
+        && !name.ends_with([' ', '.'])
+        && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        && !name.chars().any(char::is_control)
+        && !matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        && !((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.chars().count() == 4
+            && stem.ends_with(|c: char| c.is_numeric()))
+}
+
+/// Explicit, additive pull. Never replace local files or follow shortcuts.
+pub async fn pull_missing(root: &Path) -> Result<(), String> {
+    let path = root.join(".folio/folio.db");
+    pull_from(root, DriveClient::new(&path)?).await
+}
+async fn pull_from(root: &Path, client: DriveClient<'_>) -> Result<(), String> {
+    use crate::scanner::{normalize_rel_path, scan_import};
+    use std::{collections::HashSet, io::Write};
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Page {
+        files: Vec<Entry>,
+        next_page_token: Option<String>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Entry {
+        id: String,
+        name: String,
+        mime_type: String,
+        size: Option<String>,
+    }
+    let path = root.join(".folio/folio.db");
+    let db = VaultDb::open(&path)?;
+    let mut cfg = db.get_drive_config()?;
+    let mut pending = vec![(
+        cfg.root_folder_id
+            .clone()
+            .filter(|v| !v.is_empty())
+            .ok_or("请先连接云端根目录")?,
+        PathBuf::new(),
+    )];
+    let mut seen: HashSet<_> = db
+        .list_assets()?
+        .into_iter()
+        .filter_map(|v| v.drive_file_id)
+        .collect();
+    let base = root.canonicalize().map_err(|e| e.to_string())?;
+    let mut count = 0;
+    while let Some((parent, dir)) = pending.pop() {
+        if !seen.insert(parent.clone()) {
+            continue;
+        }
+        let mut token = String::new();
+        loop {
+            let url = format!("{}/files", client.api_base);
+            let query = format!(
+                "'{}' in parents and trashed=false",
+                parent.replace('\'', "\\'")
+            );
+            let page = client
+                .request(&mut cfg, || {
+                    let req = client.http.get(&url).query(&[
+                        ("q", query.as_str()),
+                        ("fields", "nextPageToken,files(id,name,mimeType,size)"),
+                        ("pageSize", "100"),
+                    ]);
+                    if token.is_empty() {
+                        req
+                    } else {
+                        req.query(&[("pageToken", &token)])
+                    }
+                })
+                .await?
+                .error_for_status()
+                .map_err(|e| e.to_string())?
+                .json::<Page>()
+                .await
+                .map_err(|e| e.to_string())?;
+            for entry in page.files {
+                if !valid_component(&entry.name) || seen.contains(&entry.id) {
+                    continue;
+                }
+                let rel = dir.join(&entry.name);
+                let dest = root.join(&rel);
+                if dest.parent().and_then(|p| p.canonicalize().ok()) != Some(base.join(&dir)) {
+                    continue;
+                }
+                let paths = HashSet::from([normalize_rel_path(&rel)]);
+                if entry.mime_type == "application/vnd.google-apps.folder" {
+                    if !dest.try_exists().map_err(|e| e.to_string())? {
+                        std::fs::create_dir(&dest).map_err(|e| e.to_string())?;
+                    }
+                    if dest.is_dir() && dest.canonicalize().ok() == Some(base.join(&rel)) {
+                        scan_import(root, &db, &paths)?;
+                        let folder: String = db
+                            .conn
+                            .query_row(
+                                "SELECT id FROM folders WHERE relative_path=?1",
+                                [normalize_rel_path(&rel)],
+                                |r| r.get(0),
+                            )
+                            .map_err(|e| e.to_string())?;
+                        if let Some(f) = db.get_folder_by_id(&folder)? {
+                            if f.drive_folder_id.as_ref().is_some_and(|id| id != &entry.id) {
+                                continue;
+                            }
+                            db.set_folder_drive_id(&folder, &entry.id)?;
+                        }
+                        pending.push((entry.id, rel));
+                    }
+                    continue;
+                }
+                if entry.mime_type.starts_with("application/vnd.google-apps.")
+                    || dest.exists()
+                    || !db.assets_at(&paths)?.is_empty()
+                {
+                    continue;
+                }
+                let Some(size) = entry.size.and_then(|s| s.parse::<u64>().ok()) else {
+                    continue;
+                };
+                let url = format!(
+                    "{}/files/{}?alt=media",
+                    client.api_base,
+                    urlencoding::encode(&entry.id)
+                );
+                let mut response = client
+                    .request(&mut cfg, || client.http.get(&url))
+                    .await?
+                    .error_for_status()
+                    .map_err(|e| e.to_string())?;
+                let mut tmp = tempfile::NamedTempFile::new_in(root.join(".folio"))
+                    .map_err(|e| e.to_string())?;
+                let mut remaining = size;
+                while let Some(buf) = response.chunk().await.map_err(|e| e.to_string())? {
+                    remaining = remaining
+                        .checked_sub(buf.len() as u64)
+                        .ok_or("云端文件大小已变化")?;
+                    tmp.write_all(&buf).map_err(|e| e.to_string())?;
+                }
+                if remaining != 0 {
+                    return Err("云端文件下载不完整".into());
+                }
+                if dest.parent().and_then(|p| p.canonicalize().ok()) != Some(base.join(&dir)) {
+                    continue;
+                }
+                tmp.persist_noclobber(dest).map_err(|e| e.to_string())?;
+                scan_import(root, &db, &paths)?;
+                if let Some(asset) = db.assets_at(&paths)?.first() {
+                    db.set_asset_drive_state(&asset.id, Some(&entry.id), "synced")?;
+                    seen.insert(entry.id);
+                    count += 1;
+                }
+            }
+            let Some(next) = page.next_page_token else {
+                break;
+            };
+            token = next;
+        }
+    }
+    db.append_sync_log("pull", &format!("拉取 {count} 个文件"), "ok")?;
+    Ok(())
+}
+#[test]
+fn drive_components() {
+    for name in [
+        "..", "../a", ".folio", "a/b", "a:b", "a\\b", "NUL.txt", "COM1", "abc.",
+    ] {
+        assert!(!valid_component(name));
+    }
+    assert!(valid_component("参考 01.png"));
+}
+
+#[tokio::test]
+async fn pull_preserves_local_and_indexes_new_files() {
+    use axum::{routing::get, Router};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join(".folio")).unwrap();
+    std::fs::write(root.join("existing.txt"), "keep").unwrap();
+    let path = root.join(".folio/folio.db");
+    let db = VaultDb::open(&path).unwrap();
+    db.save_drive_config(&DriveConfig {
+        enabled: true,
+        root_folder_id: Some("root".into()),
+        access_token: Some("test".into()),
+        token_expires_at: Some(i64::MAX),
+        ..Default::default()
+    })
+    .unwrap();
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = DriveClient::new(&path).unwrap();
+    client.api_base = format!("http://{}", socket.local_addr().unwrap());
+    let app = Router::new()
+        .route(
+            "/files",
+            get(|| async {
+                json!({"files":[
+                    {"id":"a","name":"existing.txt","size":"3","mimeType":"text/plain"},
+                    {"id":"b","name":"new.txt","size":"3","mimeType":"text/plain"}
+                ]})
+                .to_string()
+            }),
+        )
+        .route("/files/b", get(|| async { "new" }));
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    pull_from(root, client).await.unwrap();
+    server.abort();
+    assert_eq!(
+        std::fs::read_to_string(root.join("existing.txt")).unwrap(),
+        "keep"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("new.txt")).unwrap(),
+        "new"
+    );
+    assert_eq!(
+        db.list_assets().unwrap()[0].drive_file_id.as_deref(),
+        Some("b")
+    );
 }

@@ -15,6 +15,8 @@ pub enum Job {
     Logout,
     Option(usize),
     Root(String),
+    Pull,
+    SyncNow,
     Sync(Mirror),
     Clip(Clip, Vec<u8>, bool, oneshot::Sender<Result<Value, String>>),
 }
@@ -32,6 +34,7 @@ pub struct Panel {
     pub id: Entity<InputState>,
     pub secret: Entity<InputState>,
     pub busy: bool,
+    pub transfer: Option<&'static str>,
 }
 fn path(root: &Path) -> PathBuf {
     root.join(".folio/folio.db")
@@ -154,7 +157,12 @@ async fn execute(root: &Path, job: Job) -> Result<(), String> {
             }
             db.save_drive_config(&cfg)?;
         }
+        Job::Pull => {
+            available(true, &cfg)?;
+            drive::pull_missing(root).await?;
+        }
         Job::Sync(job) => drive::mirror(root, job).await?,
+        Job::SyncNow => drive::mirror(root, Mirror::default()).await?,
         Job::Clip(..) => unreachable!(),
     }
     Ok(())
@@ -195,6 +203,8 @@ impl Queue {
             };
             for (root, job) in rx {
                 let root: PathBuf = root;
+                let pull = matches!(job, Job::Pull);
+                let manual = matches!(job, Job::SyncNow);
                 let login = matches!(job, Job::Login(..));
                 let mut clipped = false;
                 let mut follow = false;
@@ -217,12 +227,21 @@ impl Queue {
                     if s.library.root != root {
                         return;
                     }
+                    if pull || manual {
+                        s.services.transfer = None;
+                    }
                     if login {
                         s.services.busy = false
                     }
                     if let Err(e) = result {
                         s.error(e);
                         return;
+                    }
+                    if manual {
+                        s.toast = Some(("同步完成", std::time::Instant::now()));
+                    }
+                    if pull {
+                        s.toast = Some(("已拉取云端新增文件", std::time::Instant::now()));
                     }
                     if clipped {
                         s.toast = Some(("已收录网络素材", std::time::Instant::now()));
@@ -252,6 +271,7 @@ impl Panel {
             advanced: false,
             started: false,
             busy: false,
+            transfer: None,
             port: None,
             name: cx.new(|cx| InputState::new(w, cx).placeholder("云端根目录名")),
             id: cx.new(|cx| InputState::new(w, cx).placeholder("Client ID（留空使用内置凭据）")),
@@ -265,7 +285,20 @@ impl Panel {
 }
 impl Studio {
     pub fn drive(&mut self, job: Job) {
+        let transfer = match job {
+            Job::Pull => Some("正在拉取…"),
+            Job::SyncNow => Some("正在同步…"),
+            _ => None,
+        };
+        if transfer.is_some() && self.services.transfer.is_some() {
+            return;
+        }
+        if transfer.is_some() {
+            self.services.transfer = transfer;
+        }
         if let Err(e) = self.services.queue.send(self.library.root.clone(), job) {
+            self.services.transfer = None;
+            self.services.busy = false;
             self.error(e)
         }
     }
@@ -344,154 +377,340 @@ impl Studio {
     }
     pub fn google(&self, cx: &Context<Self>) -> Div {
         let Some(db) = self.db.as_ref() else {
-            return div().child("正在打开资产库");
+            return ui::inset().child(ui::heading("正在打开资产库"));
         };
         let Ok(cfg) = db.get_drive_config() else {
-            return div().child("读取 Drive 配置失败");
+            return ui::inset().child(ui::heading("读取 Drive 配置失败"));
         };
-        let mut page = stack()
-            .gap_2()
-            .flex_shrink_0()
-            .child(
-                cfg.account_email
-                    .clone()
-                    .unwrap_or_else(|| "尚未连接 Google Drive".into()),
-            )
+        let connected = cfg.access_token.is_some();
+        let account = ui::inset()
+            .child(ui::heading("Google Drive"))
+            .child(badge(
+                connected,
+                cfg.account_email.unwrap_or_else(|| "尚未连接".into()),
+            ))
             .child(
                 bar()
-                    .child(
-                        button(
-                            "google",
-                            if self.services.busy {
-                                "等待浏览器授权…"
-                            } else if cfg.access_token.is_some() {
-                                "切换 Google 账号"
-                            } else {
-                                "使用 Google 账号登录"
-                            },
-                            cx,
-                            |s, _, cx| {
-                                if s.services.busy {
-                                    return;
-                                }
-                                let value = |i: &Entity<InputState>| i.read(cx).value().to_string();
-                                s.services.busy = true;
-                                s.drive(Job::Login(
-                                    value(&s.services.id),
-                                    value(&s.services.secret),
-                                    value(&s.services.name),
-                                ));
-                            },
+                    .child(ui::primary(button(
+                        "google",
+                        if self.services.busy {
+                            "等待浏览器授权…"
+                        } else if cfg.access_token.is_some() {
+                            "切换 Google 账号"
+                        } else {
+                            "使用 Google 账号登录"
+                        },
+                        cx,
+                        |s, _, cx| {
+                            if s.services.busy {
+                                return;
+                            }
+                            let value = |i: &Entity<InputState>| i.read(cx).value().to_string();
+                            s.services.busy = true;
+                            s.drive(Job::Login(
+                                value(&s.services.id),
+                                value(&s.services.secret),
+                                value(&s.services.name),
+                            ));
+                        },
+                    )))
+                    .when(connected, |b| {
+                        b.child(
+                            button("logout", "退出登录", cx, |s, _, _| s.drive(Job::Logout))
+                                .text_color(rgb(0xfb7185)),
                         )
-                        .text_color(rgb(0x38bdf8)),
-                    )
-                    .child(button("logout", "退出登录", cx, |s, _, _| {
-                        s.drive(Job::Logout)
-                    }))
-                    .child(button("sync", "立即同步", cx, |s, _, _| {
-                        s.drive(Job::Sync(Mirror::default()))
-                    })),
-            )
-            .child(
-                bar()
-                    .child(div().flex_1().child(Input::new(&self.services.name)))
-                    .child(button("save-root", "保存根目录名", cx, |s, _, cx| {
-                        s.drive(Job::Root(s.services.name.read(cx).value().to_string()))
-                    })),
+                    }),
             );
-        let mut options = bar();
-        for (i, label) in [
-            if cfg.enabled {
-                "同步已启用"
-            } else {
-                "同步已关闭"
-            },
-            if cfg.sync_deletions {
-                "同步删除"
-            } else {
-                "仅本地删除"
-            },
-            if cfg.delete_mode == "trash" {
-                "云端回收站"
-            } else {
-                "云端永久删除"
-            },
+        let safety = ui::inset().child(ui::toggle(
+            "cloud",
+            "公司防锁安全入库（先传云盘再写本地）",
+            "仅用于网络收录，云盘上传失败时取消入库。",
+            self.cloud,
+            cx,
+            |s, _, _| s.send(Command::Cloud(!s.cloud)),
+        ));
+        let mut sync = ui::inset().child(ui::heading("镜像同步")).child(
+            bar()
+                .child(div().flex_1().child(Input::new(&self.services.name)))
+                .child(
+                    button("save-root", "保存根目录名", cx, |s, _, cx| {
+                        s.drive(Job::Root(s.services.name.read(cx).value().to_string()))
+                    })
+                    .bg(rgb(0x282830)),
+                ),
+        );
+        for (i, (title, hint, on)) in [
+            ("启用同步", "同步本地文件及文件夹结构", cfg.enabled),
+            ("同步删除", "本地删除时同步移除云端副本", cfg.sync_deletions),
+            (
+                "云端回收站",
+                "关闭后将永久删除云端文件",
+                cfg.delete_mode == "trash",
+            ),
         ]
         .into_iter()
         .enumerate()
         {
-            options = options.child(button(("drive", i), label, cx, move |s, _, _| {
-                s.drive(Job::Option(i))
-            }));
+            sync = sync.child(ui::toggle(
+                ("drive", i),
+                title,
+                hint,
+                on,
+                cx,
+                move |s, _, _| s.drive(Job::Option(i)),
+            ));
         }
-        page = page.child(options).child(button(
-            "custom",
-            "高级 · 自定义 OAuth 凭据",
-            cx,
-            |s, _, _| s.services.advanced ^= true,
-        ));
+        sync = sync.child(
+            bar()
+                .child(ui::primary(button(
+                    "sync",
+                    "立即同步",
+                    cx,
+                    |s, _, _| s.drive(Job::SyncNow),
+                )))
+                .child(
+                    button("pull", "拉取新增文件", cx, |s, _, _| {
+                        s.drive(Job::Pull)
+                    })
+                    .bg(rgb(0x30303a)),
+                )
+                .child(ui::heading(
+                    self.services.transfer.unwrap_or("保留本地同名文件"),
+                )),
+        );
+        let mut advanced = ui::inset().child(
+            button("custom", "", cx, |s, _, _| s.services.advanced ^= true)
+                .child(icon(if self.services.advanced {
+                    "down"
+                } else {
+                    "right"
+                }))
+                .child("高级 · 自定义 OAuth 凭据"),
+        );
         if self.services.advanced {
-            page = page
+            advanced = advanced
                 .child(Input::new(&self.services.id))
                 .child(Input::new(&self.services.secret));
         }
-        page = page.child("同步动态");
-        for log in db.list_sync_logs().unwrap_or_default().into_iter().take(15) {
-            page = page.child(
-                div()
-                    .text_xs()
-                    .child(format!("{}  {}  {}", log.timestamp, log.status, log.detail)),
-            );
+        let mut page = stack()
+            .flex_shrink_0()
+            .gap_3()
+            .child(account)
+            .child(safety)
+            .child(sync)
+            .child(advanced);
+        let logs = db.list_sync_logs().unwrap_or_default();
+        if !logs.is_empty() {
+            let mut log_card = ui::inset().child(ui::heading("同步动态"));
+            for log in logs.into_iter().take(10) {
+                log_card = log_card.child(
+                    div()
+                        .text_xs()
+                        .child(format!("{}  {}  {}", log.timestamp, log.status, log.detail)),
+                );
+            }
+            page = page.child(log_card);
         }
         page
     }
     pub fn clipper(&self, cx: &Context<Self>) -> Div {
-        stack()
-            .gap_3()
-            .child(self.services.port.map_or_else(
-                || "剪藏服务未启动".into(),
-                |p| format!("运行中  ·  127.0.0.1:{p}"),
-            ))
+        let port = self.services.port;
+        let service = ui::inset()
+            .child(ui::heading("本地剪藏服务"))
             .child(
                 bar()
-                    .child(button("token", "复制 Token", cx, |s, _, cx| {
-                        if let Ok(v) = backend::config() {
-                            if let Some(token) = v["clipperToken"].as_str() {
-                                cx.write_to_clipboard(ClipboardItem::new_string(token.into()));
+                    .child(badge(
+                        port.is_some(),
+                        port.map_or("未启动".into(), |p| format!("运行中 :{p}")),
+                    ))
+                    .child(div().flex_1())
+                    .child(
+                        button("token", "复制 Token", cx, |s, _, cx| match token() {
+                            Ok(t) => {
+                                cx.write_to_clipboard(ClipboardItem::new_string(t));
                                 s.toast = Some(("已复制 Token", std::time::Instant::now()));
                             }
-                        }
-                    }))
-                    .child(button("folder-ext", "打开扩展目录", cx, |s, _, _| {
-                        let mut dir = std::env::current_exe().unwrap_or_default();
-                        dir.pop();
-                        for p in [
-                            dir.join("extensions/folio-clipper"),
-                            dir.join("folio-clipper"),
-                            dir.join(format!(
-                                "Folio-Clipper-Extension_{}/folio-clipper",
-                                env!("CARGO_PKG_VERSION")
-                            )),
-                            PathBuf::from("extensions/folio-clipper"),
-                        ] {
-                            if p.join("manifest.json").is_file() {
-                                if let Err(e) = open::that_detached(p) {
-                                    s.error(e)
+                            Err(e) => s.error(e),
+                        })
+                        .bg(rgb(0x292932)),
+                    ),
+            )
+            .child(ui::heading(if self.cloud {
+                "安全入库已开启 · 先传云盘再写本地"
+            } else {
+                "本地优先 · 可在谷歌硬盘页开启安全入库"
+            }));
+        let mut guide = ui::inset()
+            .child(ui::heading("Chrome  /  Edge"))
+            .child(
+                bar()
+                    .child(ui::primary(button(
+                        "extract",
+                        "一键释放插件并复制路径",
+                        cx,
+                        |s, _, cx| {
+                            let result = (|| -> anyhow::Result<PathBuf> {
+                                let path = clipper_dir()?;
+                                extract(
+                                    &path,
+                                    s.services
+                                        .port
+                                        .ok_or_else(|| anyhow::anyhow!("剪藏服务未启动"))?,
+                                    &token().map_err(anyhow::Error::msg)?,
+                                )?;
+                                Ok(path)
+                            })();
+                            match result {
+                                Ok(path) => {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        path.display().to_string(),
+                                    ));
+                                    s.toast =
+                                        Some(("已配置插件并复制路径", std::time::Instant::now()));
                                 }
-                                return;
+                                Err(e) => s.error(e),
                             }
+                        },
+                    )))
+                    .child(button("show-ext", "打开目录", cx, |s, _, _| {
+                        if let Err(e) = clipper_dir().and_then(|p| Ok(open::that_detached(p)?)) {
+                            s.error(e)
                         }
-                        s.error("请将剪藏扩展 ZIP 解压到程序旁的 folio-clipper 目录");
                     })),
             )
-            .child(button(
-                "cloud",
-                format!(
-                    "网络收录优先直传云盘（零落盘防加密）  {}",
-                    if self.cloud { "开" } else { "关" }
-                ),
-                cx,
-                |s, _, _| s.send(Command::Cloud(!s.cloud)),
-            ))
+            .child(ui::heading(
+                "目录含本机访问令牌，请勿分享。重新释放后请在浏览器中重新加载插件。",
+            ));
+        for (n, text) in [
+            "在地址栏输入 edge://extensions 或 chrome://extensions",
+            "开启右上角的「开发者模式」",
+            "选择「加载已解压的扩展程序」，粘贴路径并确认",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            guide = guide.child(
+                bar()
+                    .gap_3()
+                    .child(
+                        bar()
+                            .size(px(24.))
+                            .rounded_full()
+                            .justify_center()
+                            .bg(rgb(0x253946))
+                            .text_color(rgb(0x7dd3fc))
+                            .child((n + 1).to_string()),
+                    )
+                    .child(text),
+            );
+        }
+        stack().flex_shrink_0().gap_3().child(service).child(guide)
     }
+}
+fn badge(active: bool, label: String) -> Div {
+    bar()
+        .gap_2()
+        .rounded_full()
+        .bg(rgb(0x25252e))
+        .px_3()
+        .py_1()
+        .child(
+            div()
+                .size(px(7.))
+                .rounded_full()
+                .bg(rgb(if active { 0x34d399 } else { 0x757684 })),
+        )
+        .child(div().truncate().child(label))
+}
+fn token() -> Result<String, String> {
+    backend::config()?["clipperToken"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "缺少剪藏令牌".into())
+}
+fn clipper_dir() -> anyhow::Result<PathBuf> {
+    Ok(dirs::data_local_dir()
+        .ok_or_else(|| anyhow::anyhow!("未找到应用数据目录"))?
+        .join("Folio/Folio-Clipper"))
+}
+fn extract(dir: &Path, port: u16, token: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    let put = |name: &str, bytes: &[u8]| -> anyhow::Result<()> {
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(bytes)?;
+        tmp.persist(dir.join(name))?;
+        Ok(())
+    };
+    macro_rules! asset {
+        ($name:literal) => {
+            include_bytes!(concat!("../../../extensions/folio-clipper/", $name))
+        };
+    }
+    put("icon.png", asset!("icon.png"))?;
+    put("content.js", asset!("content.js"))?;
+    put("popup.html", asset!("popup.html"))?;
+    // Existing unpacked installs retain chrome.storage.local across reloads.
+    // Provision once per extraction, preserving later manual edits and folder preferences.
+    let revision = uuid::Uuid::new_v4();
+    for (name, data) in [
+        ("background.js", asset!("background.js").as_slice()),
+        ("popup.js", asset!("popup.js").as_slice()),
+    ] {
+        let source = std::str::from_utf8(data)?;
+        anyhow::ensure!(
+            source.contains("port: 41595") && source.contains(r#"token: """#),
+            "插件配置模板不匹配"
+        );
+        let configured = source
+            .replacen("port: 41595", &format!("port: {port}"), 1)
+            .replacen(
+                r#"token: """#,
+                &format!("token: {}", serde_json::to_string(token)?),
+                1,
+            );
+        let config = json!({"folioRevision":revision.to_string(),"port":port,"token":token});
+        let bootstrap = format!(
+            r#"const folioProvision = async () => {{
+  const config = {config};
+  const saved = await chrome.storage.local.get("folioRevision");
+  if (saved.folioRevision !== config.folioRevision) await chrome.storage.local.set(config);
+}};
+"#
+        );
+        let marker = if name == "popup.js" {
+            "async function load() {"
+        } else {
+            "async function call(clip) {"
+        };
+        anyhow::ensure!(configured.contains(marker), "插件初始化模板不匹配");
+        let script = bootstrap
+            + &configured.replacen(marker, &format!("{marker}\n  await folioProvision();"), 1);
+        put(name, script.as_bytes())?;
+    }
+    let mut manifest: Value = serde_json::from_slice(asset!("manifest.json"))?;
+    manifest["version"] = json!(env!("CARGO_PKG_VERSION"));
+    put("manifest.json", &serde_json::to_vec_pretty(&manifest)?)
+}
+#[core::prelude::v1::test]
+fn embedded_extension() {
+    let dir = tempfile::tempdir().unwrap();
+    extract(dir.path(), 43123, "secret-test").unwrap();
+    extract(dir.path(), 43124, "updated-test").unwrap();
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 6);
+    for name in ["popup.js", "background.js"] {
+        let js = std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert!(
+            js.contains("port: 43124")
+                && js.contains("updated-test")
+                && js.contains("await folioProvision();")
+                && !js.contains("secret-test")
+        );
+    }
+    assert!(
+        !std::fs::read_to_string(dir.path().join("content.js"))
+            .unwrap()
+            .contains("secret-test")
+    );
 }
