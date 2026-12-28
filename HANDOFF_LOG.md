@@ -1,4 +1,24 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
+## [2026-12-28] v0.3.0 第一阶段 — folio-core、并发导入与批量回收站删除
+
+- **交付** 基于 [origin/main b7a534f](https://github.com/daily233/folio/commit/b7a534fd4091fb2379e31628c9543555c9b3039f)，[代码提交 90e16dc1492afc0df3e75bb43ac064d79fa58ee7](https://github.com/daily233/folio/commit/90e16dc1492afc0df3e75bb43ac064d79fa58ee7)，[分支提交记录](https://github.com/daily233/folio/commits/codex/v0.3.0-core-engine)。仅交付功能分支，不合并 main，不打 Tag，不发布 Release。
+- **用户可见变化**
+  - 设置 → 本地存储新增文件导入和本地删除选项。默认复制、移至系统回收站。移动模式同盘重命名，跨盘复制成功后删除原件。过滤项留在原处，物理删除需主动选择。
+  - 导入、移动、删除和后台元数据处理在画布右下角显示进度。浏览、切换目录、搜索和预览不依赖任务完成。删除完成仅清理已删除项的选区。Drive 与色板、视频信息更新只刷新数据库快照。
+- **实现与关键文件**
+  - `crates/folio-core/Cargo.toml`、`src/lib.rs`（crate 内）独立构建，无 Tauri/WebView。原有 DB、画布表、模型、视频容器解析迁入 `crates/folio-core/src/{db.rs,db/boards.rs,models.rs,video_meta.rs}`。通过 Cleanup 接入 `src-tauri/src/thumbnails.rs` 缓存与封面清理。保留 Tauri 独立清单、锁文件和原 rust-cache 配置。
+  - `crates/folio-core/src/{import,delete}.rs` 先收集、避重、建目录，再以 4–8 个线程传输。复制独占创建文件，失败清理半成品。回收站调用一次 trash::delete_all，永久删除并行。进度按 75 ms 节流，系统回收站仅提供批次开始和结束。
+  - `crates/folio-core/src/{scanner,db,enrichment}.rs` 按本批相对路径增量入库，全扫跳过大小和修改时间不变的资产，兼容旧库分钟时间戳。WAL + NORMAL、内存临时表、约 32 MB 缓存、5 s busy timeout。扫描写入采用 BEGIN IMMEDIATE 和缓存 UPSERT。前台只读图像头，后台 3 个线程提取色板及视频信息，每 48 项提交，按 ID、路径、大小和时间防止过期覆盖。pending_metadata 支持重启续做。
+  - `src-tauri/src/{commands.rs,commands/bulk.rs,commands/jobs.rs,watcher.rs}` 在 spawn_blocking 中使用独立 WAL 连接，避免持 runtime 锁执行批量文件操作。Watcher 嵌套计数与 400 ms 冷却。Drive 通过单消费者队列串行处理，自动任务无需等待网络，手动同步等结果时释放本地操作锁。切库或切账号前等待相关队列完成。
+  - `src-tauri/src/{storage,lib}.rs`、`src/types/vault.ts`、`src/lib/tauri.ts`、`src/components/VaultSettingsModal.tsx`（SettingsModal 的本地存储页）、`src/App.tsx`、`src/components/InspectorDrawer.tsx` 接入配置、进度与静默刷新。package.json、package-lock.json、Tauri 配置和两套 Cargo 清单及锁文件同步 0.3.0。
+- **校验** Linux Cloud 加载 env.sh 后依次通过 npm run typecheck、npm run test:pinyin（23）、npm run build、folio-core cargo check/test（14）、src-tauri cargo check/test（38），零错误、零警告。原 40 项 Rust 测试中 6 项迁至 core。新增测试覆盖跨文件系统、同盘 inode、过滤、避重、批量回收站与永久删除、扫描事务回滚、指纹和异步补齐、串行队列、配置及 watcher。未执行 Windows CI 或 NSIS 打包。
+- **限制与下一步**
+  1. 优先在 Windows WebView2 实测大视频、机械盘、批量回收站恢复、搜索与对比预览。Linux 500 个 4 KiB 文件最终调试测试复制 21.3 ms、增量入库并读列表 16.0 ms、永久删除并删索引 2.8 ms，仅覆盖本机核心操作，不代表 Windows 性能。
+  2. 用真实 Drive 账号复核上传中移动或删除、断网、切库。Drive 队列驻内存，强退可能丢失待处理任务，后续考虑持久化重试。Watcher 暂停及冷却期间外部并发改动可能需要手动刷新。
+  3. 后续 GPUI 客户端可直接复用 folio-core，按需实现缓存清理和事件适配。
+
+---
+
 ## [2026-12-27] v0.2.8 — 大视频打开提速、视频播控、画布检索与信息抽屉
 - **正式发布（已完成）**：Tag `v0.2.8` · https://github.com/daily233/folio/releases/tag/v0.2.8 · Windows CI（Run `52126393927`，前端 23 项 + Rust 40 项测试全部通过）与 `main Build Windows Release`（Run `52126698522`，已在 `main` 作用域完成 Release Rust 缓存预热）均已通过，已发布 `Folio_0.2.8_x64-setup.exe`（7.5 MB）并同步更新中文 Release Notes。
 - **交付** 基于 [origin/main 1dbe246](https://github.com/daily233/folio/commit/1dbe246899bd63a3900d9892cc2ec4a4bc87565a)，[codex/v0.2.8-release 提交记录](https://github.com/daily233/folio/commits/codex/v0.2.8-release)。合并、Tag 和 Release 由外层处理。
