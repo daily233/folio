@@ -54,6 +54,7 @@ fn write_settings(
     cloud: Option<bool>,
     switch: bool,
 ) -> Result<()> {
+    let _lock = folio_core::thumbnails::CONFIG_WRITE.lock().unwrap();
     let mut v = read(path)?;
     if let Some(on) = cloud {
         v["cloudFirstIngest"] = json!(on);
@@ -90,6 +91,105 @@ fn write_settings(
     tmp.persist(path)?;
     Ok(())
 }
+#[derive(Clone)]
+pub struct FolderChange {
+    pub id: Option<String>,
+    pub parent: String,
+    pub name: String,
+    pub icon: String,
+    pub color: String,
+}
+impl FolderChange {
+    pub fn relative(&self) -> String {
+        if self.parent.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}/{}", self.parent, self.name)
+        }
+    }
+    fn apply(&self, root: &Path, db: &VaultDb) -> Result<(), String> {
+        validate_relative(&self.parent)?;
+        if !folio_core::drive::valid_component(&self.name) || self.name.trim() != self.name {
+            return Err("请输入有效文件夹名称".into());
+        }
+        let parent = root.join(&self.parent);
+        let base = root.canonicalize().map_err(|e| e.to_string())?;
+        if parent.canonicalize().map_err(|e| e.to_string())?
+            != self
+                .parent
+                .split('/')
+                .filter(|v| !v.is_empty())
+                .fold(base, |p, n| p.join(n))
+        {
+            return Err("父目录无效".into());
+        }
+        let rel = self.relative();
+        let dest = parent.join(&self.name);
+        let old = if let Some(id) = &self.id {
+            let node = db.get_folder_by_id(id)?.ok_or("文件夹不存在")?;
+            if node.relative_path.rsplit_once('/').map_or("", |p| p.0) != self.parent {
+                return Err("父目录已变化".into());
+            }
+            let path = root.join(&node.relative_path);
+            if !path.is_dir() || path.is_symlink() {
+                return Err("目录无效".into());
+            }
+            if node.relative_path == rel {
+                return db.update_folder_style(id, &self.icon, &self.color);
+            }
+            Some((node, path))
+        } else {
+            None
+        };
+        if fs::symlink_metadata(&dest).is_ok() {
+            return Err("同名文件或文件夹已存在".into());
+        }
+        if let Some((_, path)) = &old {
+            fs::rename(path, &dest)
+        } else {
+            fs::create_dir(&dest)
+        }
+        .map_err(|e| e.to_string())?;
+        let result = db.batch(|| {
+            if let Some((node, _)) = &old {
+                db.rename_folder_tree(root, &node.id, &node.relative_path, &rel, &self.name)?;
+                db.update_folder_style(&node.id, &self.icon, &self.color)?;
+            } else {
+                let mut nodes = db.list_folder_tree()?;
+                let mut parent_id = None;
+                while let Some(node) = nodes.pop() {
+                    if node.relative_path == self.parent {
+                        parent_id = Some(node.id);
+                        break;
+                    }
+                    nodes.extend(node.children);
+                }
+                if !self.parent.is_empty() && parent_id.is_none() {
+                    return Err("父目录已变化".into());
+                }
+                db.upsert_folder(
+                    &uuid::Uuid::new_v4().to_string(),
+                    parent_id.as_deref(),
+                    &self.name,
+                    &rel,
+                    &self.icon,
+                    &self.color,
+                )?;
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
+            let undo = if let Some((_, path)) = old {
+                fs::rename(&dest, path)
+            } else {
+                fs::remove_dir(&dest)
+            };
+            undo.map_err(|err| format!("{e}，还原目录失败：{err}"))?;
+            return Err(e);
+        }
+        Ok(())
+    }
+}
 pub enum Command {
     Refresh,
     Move(Vec<String>, String),
@@ -103,7 +203,8 @@ pub enum Command {
     Import(String, Vec<String>, ImportMode),
     Delete(HashSet<String>, LocalDeleteMode),
     Pin(String, bool),
-    Folder(String),
+    Folder(FolderChange),
+    FolderCover(String, String),
     Settings(Modes),
 }
 pub struct Library {
@@ -162,6 +263,11 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
         || v["clipperToken"].as_str().is_none_or(str::is_empty)
     {
         save(&path, &root, m)?;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            folio_core::thumbnails::initialize(&root, dir, path);
+        }
     }
     let watcher = {
         let sender = out.clone();
@@ -321,16 +427,8 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
                     let _ = out.send(Event::Settings(m));
                     saved.map_err(|e| e.to_string())?;
                 }
-                Command::Folder(rel) => {
-                    validate_relative(&rel)?;
-                    let parent = root.join(rel).canonicalize().map_err(|e| e.to_string())?;
-                    if !parent.starts_with(root.canonicalize().map_err(|e| e.to_string())?) {
-                        return Err("目录越界".into());
-                    }
-                    let dest = import::unique_dest_path(&parent, "新建文件夹", &mut HashSet::new());
-                    fs::create_dir(dest).map_err(|e| e.to_string())?;
-                    scanner::scan_vault(&root, &db)?;
-                }
+                Command::Folder(change) => change.apply(&root, &db)?,
+                Command::FolderCover(folder, id) => db.set_folder_cover(&folder, &id)?,
                 Command::Import(rel, paths, mode) => {
                     validate_relative(&rel)?;
                     let added =
@@ -482,7 +580,14 @@ mod tests {
             }
         };
         assert!(receive().assets.is_empty());
-        tx.send(Command::Folder(String::new())).unwrap();
+        tx.send(Command::Folder(FolderChange {
+            id: None,
+            parent: String::new(),
+            name: "素材_100%".into(),
+            icon: "film".into(),
+            color: "#4ade80".into(),
+        }))
+        .unwrap();
         let dir = receive().folders[0].relative_path.clone();
         tx.send(Command::Import(
             dir.clone(),
@@ -496,6 +601,25 @@ mod tests {
         assert_eq!(a.width, Some(5));
         assert!(!a.palette.is_empty());
         assert!(crate::Filter::Folder(dir).accepts(a));
+        let folder = &lib.folders[0];
+        assert_eq!(folder.icon, "film");
+        tx.send(Command::FolderCover(folder.id.clone(), a.id.clone()))
+            .unwrap();
+        receive();
+        tx.send(Command::Folder(FolderChange {
+            id: Some(folder.id.clone()),
+            parent: String::new(),
+            name: "新名".into(),
+            icon: "book".into(),
+            color: "#60a5fa".into(),
+        }))
+        .unwrap();
+        let renamed = receive();
+        assert_eq!(renamed.folders[0].cover_asset_id.as_ref(), Some(&a.id));
+        assert_eq!(renamed.folders[0].icon, "book");
+        assert_eq!(renamed.assets[0].id, a.id);
+        assert!(renamed.assets[0].relative_path.starts_with("新名/"));
+        assert!(Path::new(&renamed.assets[0].abs_path).is_file());
         tx.send(Command::Pin(a.id.clone(), true)).unwrap();
         assert!(receive().assets[0].pinned);
         tx.send(Command::Meta(

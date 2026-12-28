@@ -9,20 +9,62 @@ use std::{
 pub fn row(i: usize, n: usize, len: usize) -> Range<usize> {
     (i * n).min(len)..((i + 1) * n).min(len)
 }
-pub fn columns(width: f32, list: bool) -> usize {
-    if list {
-        1
-    } else {
-        (width / 172.).floor().max(1.) as usize
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    LargeGrid,
+    CompactGrid,
+    List,
+}
+impl ViewMode {
+    pub fn columns(self, width: f32, step: i32) -> usize {
+        let width_per_tile = match self {
+            Self::LargeGrid => 220.,
+            Self::CompactGrid => 136.,
+            Self::List => return 1,
+        };
+        (width / (width_per_tile + step as f32 * 12.))
+            .floor()
+            .max(1.) as usize
+    }
+    pub fn height(self, step: i32) -> f32 {
+        match self {
+            Self::LargeGrid => 232. + step as f32 * 12.,
+            Self::CompactGrid => 144. + step as f32 * 12.,
+            Self::List => 50.,
+        }
     }
 }
 #[derive(Default)]
 pub struct Selection {
+    pub anchor: Option<String>,
     pub ids: HashSet<String>,
     pub current: Option<String>,
 }
 impl Selection {
+    pub fn range(&mut self, ids: impl Iterator<Item = String>, end: usize, add: bool) {
+        let ids: Vec<_> = ids.collect();
+        let Some(id) = ids.get(end) else { return };
+        let start = ids
+            .iter()
+            .position(|v| Some(v) == self.anchor.as_ref())
+            .unwrap_or(end);
+        if !add {
+            self.ids.clear()
+        }
+        self.ids
+            .extend(ids[start.min(end)..=start.max(end)].iter().cloned());
+        self.current = Some(id.clone());
+        self.anchor = Some(ids[start].clone());
+    }
+    pub fn context(&mut self, id: String) {
+        if self.ids.contains(&id) {
+            self.current = Some(id)
+        } else {
+            self.select(id, false)
+        }
+    }
     pub fn select(&mut self, id: String, multi: bool) {
+        self.anchor = Some(id.clone());
         if !multi {
             self.ids.clear();
         }
@@ -72,6 +114,15 @@ impl<T> Cache<T> {
         self.0.push_back(pair);
         Some(&self.0.back()?.1)
     }
+    pub fn remove_prefix(&mut self, prefix: &str) -> Vec<T> {
+        let mut removed = Vec::new();
+        for index in (0..self.0.len()).rev() {
+            if self.0[index].0.starts_with(prefix) {
+                removed.push(self.0.remove(index).unwrap().1)
+            }
+        }
+        removed
+    }
     pub fn put(&mut self, key: String, item: T) -> Option<T> {
         self.0.push_back((key, item));
         if self.0.len() > self.1 {
@@ -86,17 +137,29 @@ mod tests {
     use super::*;
     #[test]
     fn grid() {
-        assert_eq!(columns(800., false), 4);
-        assert_eq!(columns(800., true), 1);
-        assert_eq!(columns(0., false), 1);
+        assert_eq!(ViewMode::LargeGrid.columns(800., 0), 3);
+        assert_eq!(ViewMode::CompactGrid.columns(800., 0), 5);
+        assert_eq!(ViewMode::List.columns(800., 0), 1);
+        assert_eq!(ViewMode::CompactGrid.columns(0., 0), 1);
         assert_eq!(row(2500, 4, 10002), 10000..10002);
         assert!(row(2, 4, 0).is_empty());
+    }
+    #[test]
+    fn cover_eviction_preserves_other_assets() {
+        let mut cache = Cache::new(3);
+        cache.put("abc:old".into(), 1);
+        cache.put("abcd:old".into(), 2);
+        cache.put("abc:other".into(), 3);
+        assert_eq!(cache.remove_prefix("abc:").len(), 2);
+        assert_eq!(cache.get("abcd:old"), Some(&2));
     }
     #[test]
     fn selection() {
         let mut s = Selection::default();
         s.select("a".into(), false);
         s.select("b".into(), true);
+        s.context("a".into());
+        assert_eq!(s.current.as_deref(), Some("a"));
         assert_eq!(s.ids.len(), 2);
         s.select("b".into(), true);
         assert_eq!(s.current.as_deref(), Some("a"));
@@ -111,4 +174,14 @@ mod tests {
         assert_eq!(c.get("a"), Some(&1));
         assert_eq!(c.put("c".into(), 3), Some(2));
     }
+}
+
+#[test]
+fn consecutive() {
+    let mut s = Selection::default();
+    s.select("3".into(), false);
+    s.range((0..6).map(|n| n.to_string()), 1, false);
+    assert_eq!(s.ids.len(), 3);
+    s.range((0..6).map(|n| n.to_string()), 4, false);
+    assert_eq!(s.ids.len(), 2);
 }

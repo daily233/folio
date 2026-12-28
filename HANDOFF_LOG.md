@@ -1,4 +1,35 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
+## [2026-12-28] v0.4.1 Pass 2 — 安装升级、磁盘缓存、媒体预览与画布
+
+[交付分支提交](https://github.com/daily233/folio/commits/codex/v0.4.1-gpui-polish) · 基于 [Pass 1 50a4cc7](https://github.com/daily233/folio/commit/50a4cc78130cd70fbe2da30aa142680ddafeb4d7)。五份版本清单均为 0.4.1。本次仅提交功能分支，未推 main、打标签或发布 Release。
+
+### 累计更新
+
+- 第一轮修复 Windows 原生标题栏拖动与最大化、工作区设置和菜单层级，内嵌浏览器剪藏，完善安全入库、Drive 拉取、画布分级图像与框选、探索代理兼容和详情预览。Pass 1 恢复三视图、目录面包屑、文件夹图标配色和子树管理、多选右键、抽屉元信息、图片 / PDF / 视频上下文菜单和三种截帧操作。
+- Pass 2 新增中英文当前用户 NSIS 安装向导、开始菜单和桌面快捷方式、卸载注册与图标刷新。工作流打包安装版、便携版及剪藏 ZIP。GitHub API 遇 403 / 429 时改读网页最新版本和 Atom。安装版等待退出后静默升级再启动，便携版原子替换。发布方提供 SHA-256 时强制匹配。网页回退缺少发布摘要时只能校验来源、文件格式及下载后交接前的一致性。
+- 图片和视频共用 480px 磁盘小图，优先使用安装目录配置，不可写时回退 AppData。可在常规设置管理缓存。删除、文件夹移除和重扫同步清理衍生文件。手动封面只刷新单条资产，阻止迟到首帧覆盖。图片支持缩放、平移和切图。视频新增图标播控、划动定格、音量、静音、倍速与循环，Windows 使用独立 MF PCM 线程、FFmpeg 兜底和 rodio/WASAPI。图片与视频均支持拼音选取对比、并排、卷帘和换位。
+- 画布新增右键拖动、等比四角手柄、无损裁切、紧密排布、80 步历史、指针附近缩略图检索、单条视频原地循环、延迟保存视口和 Windows 置顶。补齐分层 Esc、区间多选、标签全拼 / 首字母 / 多音字、Drive 凭据单独保存与登录失败提示、外部拖入目录提示。
+- 自查对照冻结的 src/App.tsx 与 src/components/*.tsx。额外修复筛选空结果误提示导入、抽屉带空格标签点击未加引号与长标签挤压、菜单外点击穿透和关闭后焦点、无匹配操作反馈。对比候选改为虚拟列表，取消固定数量截断。退出应用时补写未落盘视口。
+
+### 关键文件
+
+- 新增 crates/folio-gpui/installer.nsi，调整 .github/workflows/gpui-windows.yml、crates/folio-gpui/{Cargo.toml,Cargo.lock}。
+- crates/folio-core/src/{lib,db,thumbnails}.rs 和 crates/folio-gpui/src/{audio,backend,board,cloud,controls,drawer,icons,lib,main,media,mf,search,ui,updater,video}.rs，图标位于 crates/folio-gpui/icons/{mute,pause,play,repeat,volume}.svg。前两轮涉及的探索、网络、文档等文件见下方 Pass 1 记录。
+
+### 验证和 Windows 实测清单
+
+- 加载 env.sh 后按顺序通过 core check、core test（53）、GPUI check、GPUI test（11 + 17）、Tauri check，零错误零警告。另通过 GPUI 无默认特性测试（11）、rustfmt、SVG 解析、两份 Windows 工作流 actionlint 和 git diff --check。限流用本地 HTTP 模拟 JSON 和重定向两条路径。未改冻结前端或 Tauri 功能，未跑 TS / Vite。
+- Linux 上 makensis 3.11 使用正式图标和占位程序试编译通过。完整 x86_64-pc-windows-msvc 交叉检查在 ring 构建时因缺少 MSVC lib.exe 中止。独立 Windows 目标检查通过 MF 视频和音频、rodio 输出、以 HasWindowHandle 泛型验证的 SetWindowPos、更新交接与图标刷新。未运行 Windows CI、构建正式 Windows EXE 或在真机执行安装与音视频测试。
+- Windows 优先实测自定义中文含空格路径、首次与静默覆盖安装、快捷方式图标、升级重启、缓存和配置保留及只读回退。再测高 DPI 标题栏和置顶、4K 缩放与卷帘、MF / FFmpeg 有声和无声素材、无音频设备、倍速、循环、A/B 静音、切换后无残音和长片同步。最后复核画布裁切与撤销、外部拖入、PDF、Drive、剪藏和代理探索。
+
+## [2026-12-28] v0.4.1 Pass 1 — GPUI 工作台、文件夹与预览
+
+- [功能分支提交记录](https://github.com/daily233/folio/commits/codex/v0.4.1-gpui-polish) · 已纳入 origin/main 的交接记录 6aba3a0，保留第一轮全部修复。五份清单统一 0.4.1。仅交付分支，未推 main、打 Tag 或发布安装包。
+- 工作台恢复大图、小图、带缩略图的列表，补齐面包屑、筛选分组、快捷键、侧栏画布管理及多选抽屉。文件夹支持 14 个图标、7 色和路径预览，重命名保留子树、素材 ID、封面和 Drive 映射，待同步名称写入 SQLite。
+- 图片、文档、视频及双屏画面支持按目标右键操作。右键保留多选，支持批量移动、加入画布和回收。截帧取菜单打开时的画面，支持拷贝、保存 PNG、设置封面，封面只更新单条记录并清除该素材缓存。
+- 同步纳入首轮原生 Windows 标题栏、分组设置、内嵌剪藏、云端新增文件拉取、画布分级解码与框选、探索详情、代理和缓存修复。关键路径为 `crates/folio-core/src/{clip,db,discover,drive}.rs`、`crates/folio-gpui/src/{backend,board,cloud,controls,discover_ui,drawer,icons,lib,main,media,pdf,ui,updater,video}.rs` 和 `crates/folio-gpui/icons/`。
+- Linux Cloud 加载 env.sh 并补齐 sysroot 的 libxkbcommon-x11.so 链接。依次通过 core check/test（50）、GPUI check/test（9 + 14）、Tauri check，另通过 GPUI 无默认特性测试（9）、格式、SVG、actionlint 和 diff 检查。零错误零警告。未改 React 或 Tauri 功能，未运行 TS/Vite、Windows CI 或打包。
+- 下一步在 Windows 实测拖动、还原、PDF、视频截帧、浏览器扩展及 Drive 同步。Cloud 仅有 Linux 目标，五个探索 API 的实时请求被代理返回 403，代理和接口逻辑已用本地模拟及样本校验。Pass 2 继续图片缩放、视频自定义播控与卷帘对比、画布深修。
 
 ## [2026-12-28] v0.4.1 进行中（跨电脑交接）— GPUI 全面体验修复与 UI 重构
 - **当前状态**：第一轮大规模修复已由 Codex Cloud（`gpt-6.3-astra` / `medium`）在云端工作区完成约 98%（49 项 `folio-core` 单测通过 + `src-tauri` 兼容检查通过），在跑最后几项 GPUI 单测时触发 5 小时额度上限暂停，尚未 `git push`；本机定时任务已取消，方便换电脑在额度恢复后无缝续接。

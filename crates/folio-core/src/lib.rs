@@ -26,3 +26,4 @@ pub mod documents;
 pub mod drive;
 pub mod watcher;
 pub mod clipper_server;
+pub mod thumbnails;

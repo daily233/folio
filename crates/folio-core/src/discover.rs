@@ -187,6 +187,8 @@ pub struct Item {
     #[serde(flatten)]
     pub clip: Clip,
     pub preview: String,
+    #[serde(skip)]
+    pub detail_preview: String,
     pub saved: bool,
 }
 #[derive(Serialize)]
@@ -311,6 +313,7 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
             ..Default::default()
         };
         let mut thumb = String::new();
+        let mut detail = String::new();
         size(&mut c, v);
         match source {
             "polyhaven" => {
@@ -336,6 +339,7 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
                     .unwrap_or_default();
                 c.page_url = format!("https://polyhaven.com/a/{id}");
                 thumb = format!("https://cdn.polyhaven.com/asset_img/thumbs/{id}.png?width=640");
+                detail = thumb.replace("width=640", "width=1920");
                 c.image_url = format!("https://api.polyhaven.com/files/{id}");
                 c.tags.push(
                     match v["type"].as_u64() {
@@ -354,9 +358,14 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
                 c.page_url = format!("https://ambientcg.com/view?id={id}");
                 c.tags.extend(list(&v["tagsEn"]));
                 let previews = &v["previewImage"];
+                detail = ["2048-PNG", "1024-PNG", "2048-JPG", "1024-JPG"]
+                    .into_iter()
+                    .map(|k| string(&previews[k]))
+                    .find(|s| s.starts_with("https://"))
+                    .unwrap_or_default();
                 thumb = string(&previews["512-PNG"]);
                 if thumb.is_empty() {
-                    thumb = string(&previews["2048-PNG"])
+                    thumb = detail.clone()
                 }
                 if let Some((url, res)) = material_zip(v) {
                     c.image_url = url;
@@ -423,7 +432,9 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
                 if c.image_url.starts_with("https://image.civitai.com/") {
                     thumb = c.image_url.replace("/original=true/", "/width=640/");
                 }
-                if !matches_terms(&format!("{} {}", c.prompt, c.model), q) {
+                if !matches!(q, "concept art" | "Midjourney prompt")
+                    && !matches_terms(&format!("{} {}", c.prompt, c.model), q)
+                {
                     continue;
                 }
             }
@@ -441,7 +452,10 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
             }
             _ => continue,
         }
-        if c.width.max(c.height) < min || !c.image_url.starts_with("https://") {
+        if (c.width.max(c.height) < min
+            && !(source == "polyhaven" && c.width.max(c.height) == 0 && min <= 1280))
+            || !c.image_url.starts_with("https://")
+        {
             continue;
         }
         if !seen.insert(c.image_url.clone()) {
@@ -450,7 +464,22 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
         if !thumb.starts_with("https://") {
             thumb = c.image_url.clone()
         }
+        if c.title.trim().is_empty() {
+            c.title = if c.prompt.trim().is_empty() {
+                format!("{source} · {}", string(&v["id"]))
+            } else {
+                c.prompt.chars().take(72).collect()
+            };
+        }
+        if !detail.starts_with("https://") {
+            detail = if source == "ambientcg" {
+                thumb.clone()
+            } else {
+                c.image_url.clone()
+            };
+        }
         out.push(Item {
+            detail_preview: detail,
             clip: c,
             preview: thumb,
             saved: false,
@@ -467,6 +496,35 @@ const SOURCES:[(&str,&str);5]=[
  ("sketchfab","https://api.sketchfab.com/v3/search?type=models&staffpicked=true&sort_by=-likeCount"),
  ("civitai","https://civitai.com/api/v1/images?nsfw=None&sort=Most%20Reactions&limit=100"),
  ("lexica","https://lexica.art/api/v1/search")];
+async fn source_data(
+    source: &str,
+    req: reqwest::RequestBuilder,
+) -> Result<std::sync::Arc<Value>, String> {
+    use std::{sync::Arc, time::Instant};
+    static CATALOG: tokio::sync::Mutex<Option<(Instant, Arc<Value>)>> =
+        tokio::sync::Mutex::const_new(None);
+    let mut cache = None;
+    if source == "polyhaven" {
+        let guard = CATALOG.lock().await;
+        if let Some((time, data)) = &*guard {
+            if time.elapsed() < Duration::from_secs(900) {
+                return Ok(data.clone());
+            }
+        }
+        cache = Some(guard);
+    }
+    let response = req.send().await.map_err(|_| "连接失败")?;
+    if !response.status().is_success() {
+        return Err(format!("服务返回 {}", response.status().as_u16()));
+    }
+    let data = Arc::new(response.json::<Value>().await.map_err(|_| "响应无效")?);
+    if let Some(mut guard) = cache {
+        if data.as_object().is_some_and(|m| !m.is_empty()) {
+            *guard = Some((Instant::now(), data.clone()));
+        }
+    }
+    Ok(data)
+}
 pub async fn search(query: String, sources: Vec<String>, min: u32) -> Result<Results, String> {
     search_with_options(query, sources, min, true).await
 }
@@ -479,8 +537,9 @@ pub async fn search_with_options(
     let translated = translate_query(&query, online).await;
     let translated_query = (translated != query.trim()).then(|| translated.clone());
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .user_agent("Folio/0.4.0 (https://github.com/daily233/folio)")
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(18))
+        .user_agent("Folio/0.4.1 (https://github.com/daily233/folio)")
         .build()
         .map_err(|e| e.to_string())?;
     let mut tasks = tokio::task::JoinSet::new();
@@ -489,11 +548,13 @@ pub async fn search_with_options(
             continue;
         }
         let q = translated.clone();
-        let mut req = http.get(url);
-        if source == "ambientcg" && q != "PBR HDRI" {
+        let mut req = http
+            .get(url)
+            .header(reqwest::header::ACCEPT, "application/json");
+        if source == "ambientcg" && !q.is_empty() && q != "PBR HDRI" {
             req = req.query(&[("q", &q)])
         }
-        if source == "sketchfab" || source == "lexica" {
+        if (source == "sketchfab" && !q.is_empty()) || source == "lexica" {
             req = req.query(&[(
                 "q",
                 if q.is_empty() && source == "lexica" {
@@ -505,11 +566,7 @@ pub async fn search_with_options(
         }
         tasks.spawn(async move {
             let result = async {
-                let r = req.send().await.map_err(|_| "连接失败".to_owned())?;
-                if !r.status().is_success() {
-                    return Err(format!("HTTP {}", r.status()));
-                }
-                let v = r.json::<Value>().await.map_err(|_| "响应无效".to_owned())?;
+                let v = source_data(source, req).await?;
                 parse(source, &v, &q, min)
             }
             .await;
@@ -527,6 +584,7 @@ pub async fn search_with_options(
             continue;
         };
         let status = match result {
+            Ok(rows) if rows.is_empty() => "无匹配".to_owned(),
             Ok(rows) => {
                 groups.push(rows.into_iter());
                 String::new()
@@ -591,6 +649,26 @@ mod tests {
         let zip = "https://ambientcg.com/get?file=Clay_4K-JPG.zip";
         let material = json!({"downloadFolders":{"default":{"downloadFiletypeCategories":{"zip":{"downloads":[{"size":42000,"attribute":"4K-JPG","downloadLink":zip}]}}}}});
         assert_eq!(material_zip(&material), Some((zip.into(), 4096)));
+    }
+    #[tokio::test]
+    async fn catalog_shared_between_queries() {
+        use axum::{routing::get, Router};
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        let app = Router::new().route(
+            "/",
+            get(|| async { r#"{"sky":{"name":"Blue Sky","max_resolution":[2048,1024]}}"# }),
+        );
+        let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let first = source_data("polyhaven", http.get(&url)).await.unwrap();
+        server.abort();
+        let second = source_data("polyhaven", http.get(&url)).await.unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert_eq!(parse("polyhaven", &second, "sky", 1280).unwrap().len(), 1);
+        assert!(parse("polyhaven", &second, "wood", 1280)
+            .unwrap()
+            .is_empty());
     }
     #[test]
     fn open_api_fixtures() {

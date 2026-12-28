@@ -50,26 +50,148 @@ fn trim(i: &mut BoardItem) {
         i.height /= h;
         i.x -= i.width * if i.flip_x { 1. - x - w } else { x };
         i.y -= i.height * y;
-    } else {
-        i.x += i.width * 0.1;
-        i.y += i.height * 0.1;
-        i.width *= 0.8;
-        i.height *= 0.8;
-        i.crop_json = Some(json!({"x":0.1,"y":0.1,"w":0.8,"h":0.8}).to_string());
     }
+}
+fn apply_crop(i: &mut BoardItem, [l, t, r, b]: [f64; 4]) {
+    let [x, y, w, h] = crop(i.crop_json.as_deref().unwrap_or(""));
+    let start = if i.flip_x { 1. - r } else { l };
+    i.crop_json = Some(json!({"x":x+w*start,"y":y+h*t,"w":w*(r-l),"h":h*(b-t)}).to_string());
+    i.x += i.width * l;
+    i.y += i.height * t;
+    i.width *= r - l;
+    i.height *= b - t;
+}
+fn resize(i: &mut BoardItem, dx: f64, dy: f64, left: bool, top: bool) {
+    let (w, h) = (i.width, i.height);
+    let k = (1.
+        + (dx * w * if left { -1. } else { 1. } + dy * h * if top { -1. } else { 1. })
+            / (w * w + h * h))
+        .max(16. / w.min(h));
+    if left {
+        i.x += w * (1. - k)
+    }
+    if top {
+        i.y += h * (1. - k)
+    }
+    i.width *= k;
+    i.height *= k;
+}
+fn pack(items: &mut [BoardItem], ids: &HashSet<String>) {
+    let mut items: Vec<_> = items
+        .iter_mut()
+        .filter(|i| ids.len() < 2 || ids.contains(&i.id))
+        .collect();
+    items.sort_by(|a, b| b.height.total_cmp(&a.height));
+    let width = items
+        .iter()
+        .map(|i| (i.width + 8.) * (i.height + 8.))
+        .sum::<f64>()
+        .sqrt()
+        * 1.35;
+    let x0 = items.iter().map(|i| i.x).reduce(f64::min).unwrap_or(0.);
+    let mut y = items.iter().map(|i| i.y).reduce(f64::min).unwrap_or(0.);
+    let mut x = x0;
+    let mut height = 0.;
+    for i in items {
+        if x > x0 && x + i.width > x0 + width {
+            x = x0;
+            y += height + 8.;
+            height = 0.;
+        }
+        i.x = x;
+        i.y = y;
+        x += i.width + 8.;
+        height = f64::max(height, i.height);
+    }
+}
+#[cfg(windows)]
+fn pin(w: &Window, on: bool) -> anyhow::Result<()> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+    let RawWindowHandle::Win32(raw) = HasWindowHandle::window_handle(w)
+        .map_err(|_| anyhow::anyhow!("窗口句柄不可用"))?
+        .as_raw()
+    else {
+        anyhow::bail!("窗口句柄不可用")
+    };
+    // The handle belongs to the live GPUI window on this UI thread.
+    unsafe {
+        SetWindowPos(
+            HWND(raw.hwnd.get() as *mut _),
+            Some(if on { HWND_TOPMOST } else { HWND_NOTOPMOST }),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+        )?
+    }
+    Ok(())
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Gesture {
+    Pan,
+    Marquee,
+    Move,
+    Resize(bool, bool),
+    Crop(i8, i8),
 }
 #[derive(Default)]
 pub struct CanvasState {
+    undo: Vec<Board>,
+    redo: Vec<Board>,
+    checkpoint: Option<Board>,
+    pub dirty: Option<std::time::Instant>,
+    right: Option<(Point<Pixels>, Option<String>)>,
+    pub draft: Option<[f64; 4]>,
+    pub movie: Option<video::Reference>,
     pub list: Vec<Board>,
     pub active: Option<Board>,
     view: View,
-    selected: Selection,
+    pub selected: Selection,
+    pub space: bool,
+    anchor: (f64, f64),
+    base: HashSet<String>,
     region: Region,
     point: (f64, f64),
-    drag: Option<(&'static str, Point<Pixels>)>,
-    panel: &'static str,
+    drag: Option<(Gesture, Point<Pixels>)>,
+    pub panel: &'static str,
 }
 impl CanvasState {
+    pub fn cancel_drag(&mut self) {
+        self.drag = None;
+        self.right = None;
+    }
+    fn marquee(&mut self) {
+        let (x, y) = self.view.world(self.anchor);
+        let (u, v) = self.view.world(self.point);
+        self.selected.ids.clone_from(&self.base);
+        if let Some(b) = &self.active {
+            for i in &b.items {
+                if i.x <= x.max(u)
+                    && i.y <= y.max(v)
+                    && i.x + i.width >= x.min(u)
+                    && i.y + i.height >= y.min(v)
+                {
+                    self.selected.ids.insert(i.id.clone());
+                }
+            }
+            self.selected.current = b
+                .items
+                .iter()
+                .rev()
+                .find(|i| self.selected.ids.contains(&i.id))
+                .map(|i| i.id.clone());
+        }
+    }
+    fn focus_item(&mut self, id: &str) {
+        if !self.selected.ids.contains(id) {
+            self.selected.select(id.to_owned(), false)
+        } else {
+            self.selected.current = Some(id.to_owned())
+        }
+    }
+
     fn local(&self, p: Point<Pixels>) -> (f64, f64) {
         let d = p - self.region.get().origin;
         (f32::from(d.x) as f64, f32::from(d.y) as f64)
@@ -98,6 +220,13 @@ impl Studio {
         }
     }
     pub fn leave(&mut self) {
+        self.flush_view();
+        self.board.movie = None;
+        self.board.right = None;
+        self.board.draft = None;
+        self.cg.detail = None;
+        self.board.space = false;
+        self.board.drag = None;
         self.board.active = None;
         self.board.panel = "";
         self.cg.open = false;
@@ -106,6 +235,7 @@ impl Studio {
         self.confirm = false;
     }
     pub fn open_board(&mut self, id: String) {
+        self.flush_view();
         let Some(db) = &self.db else { return };
         match db.get_board_detail(id) {
             Err(e) => self.error(e),
@@ -118,6 +248,7 @@ impl Studio {
                         y: v["y"].as_f64().unwrap_or_default(),
                         k: v["k"].as_f64().unwrap_or(1.).clamp(0.15, 4.),
                     },
+                    checkpoint: Some(b.clone()),
                     active: Some(b),
                     list: std::mem::take(&mut self.board.list),
                     point: (80., 80.),
@@ -126,11 +257,86 @@ impl Studio {
             }
         }
     }
+    pub fn flush_view(&mut self) {
+        if self.board.dirty.take().is_none() {
+            return;
+        }
+        let v = self.board.view;
+        if let (Some(db), Some(b)) = (&self.db, &mut self.board.active) {
+            b.viewport_json = json!({"x":v.x,"y":v.y,"k":v.k}).to_string();
+            if let Err(e) = db.update_board_viewport(&b.id, &b.viewport_json) {
+                self.error(e)
+            }
+        }
+    }
+    pub fn history(&mut self, redo: bool) {
+        let st = &mut self.board;
+        let (src, dst) = if redo {
+            (&mut st.redo, &mut st.undo)
+        } else {
+            (&mut st.undo, &mut st.redo)
+        };
+        if let (Some(old), Some(b)) = (src.pop(), &mut st.active) {
+            dst.push(b.clone());
+            b.items = old.items;
+            b.global_grayscale = old.global_grayscale;
+            st.checkpoint = Some(b.clone());
+            st.selected = Default::default();
+            st.movie = None;
+            st.draft = None;
+            self.save_board()
+        }
+    }
+    pub fn board_right(&mut self, e: &MouseUpEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some((start, id)) = self.board.right.take() {
+            let d = e.position - start;
+            if f32::from(d.x).hypot(f32::from(d.y)) <= 4. {
+                self.board.point = self.board.local(e.position);
+                self.board.panel = "";
+                self.board.draft = None;
+                if let Some(id) = id {
+                    self.board.focus_item(&id);
+                    self.menu(
+                        "画布项",
+                        self.selected_asset(),
+                        String::new(),
+                        e.position,
+                        w,
+                        cx,
+                    )
+                } else {
+                    self.board.selected = Default::default();
+                    self.menu("画布", None, String::new(), e.position, w, cx)
+                }
+            }
+        } else if self.board.active.is_some() {
+            self.end_drag()
+        }
+        cx.notify()
+    }
     pub fn save_board(&mut self) {
+        self.board.dirty = None;
         let v = self.board.view;
         if let (Some(db), Some(b)) = (&self.db, &mut self.board.active) {
             b.viewport_json = json!({"x":v.x,"y":v.y,"k":v.k}).to_string();
             b.items.sort_by_key(|i| i.z_index);
+            if let Some(old) = self.board.checkpoint.replace(b.clone())
+                && (old.items != b.items || old.global_grayscale != b.global_grayscale)
+            {
+                self.board.redo.clear();
+                self.board.undo.push(old);
+                if self.board.undo.len() > 80 {
+                    self.board.undo.remove(0);
+                }
+            }
+            if self
+                .board
+                .movie
+                .as_ref()
+                .is_some_and(|m| !b.items.iter().any(|i| i.id == m.item))
+            {
+                self.board.movie = None
+            }
             if let Err(e) = db.save_board_state(b.clone()) {
                 self.error(e)
             }
@@ -158,39 +364,41 @@ impl Studio {
         for (n, b) in self.board.list.iter().enumerate() {
             let id = b.id.clone();
             let target = id.clone();
-            let mut row = bar().child(
-                button(("board", n), b.name.clone(), cx, move |s, _, _| {
-                    s.open_board(id.clone())
-                })
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .when(
-                    self.board.active.as_ref().is_some_and(|v| v.id == b.id),
-                    |d| d.bg(rgb(0x324659)),
-                ),
+            let row = button(("board", n), "", cx, move |s, _, _| {
+                s.open_board(id.clone())
+            })
+            .w_full()
+            .h_auto()
+            .min_h(px(32.))
+            .py_1()
+            .child(icon("board").size(px(14.)))
+            .child(div().flex_1().min_w_0().child(b.name.clone()))
+            .when(
+                self.board.active.as_ref().is_some_and(|v| v.id == b.id),
+                |d| d.bg(rgb(0x324659)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    s.menu("画布管理", None, target.clone(), e.position, w, cx)
+                }),
             );
-            if self.board.active.is_none() && !self.selection.ids.is_empty() {
-                row = row.child(button(("add", n), "加入画布", cx, move |s, _, _| {
-                    let items: Vec<_> = s
-                        .library
-                        .assets
-                        .iter()
-                        .filter(|a| s.selection.ids.contains(&a.id))
-                        .cloned()
-                        .collect();
-                    s.open_board(target.clone());
-                    for a in items {
-                        s.add_item(Some(&a));
-                        s.board.point.0 += 32.;
-                        s.board.point.1 += 32.;
-                    }
-                    s.save_board();
-                }));
-            }
             list = list.child(row);
         }
         list
+    }
+    pub fn add_to_board(&mut self, id: String, items: Vec<Arc<Asset>>) {
+        self.open_board(id.clone());
+        if self.board.active.as_ref().is_none_or(|b| b.id != id) {
+            return;
+        }
+        for a in items {
+            self.add_item(Some(&a));
+            self.board.point.0 += 32.;
+            self.board.point.1 += 32.;
+        }
+        self.save_board();
     }
     pub fn add_item(&mut self, a: Option<&Asset>) {
         let (x, y) = self.board.view.world(self.board.point);
@@ -268,8 +476,35 @@ impl Studio {
                     };
                 }
             }
+            "自动排布" => pack(&mut b.items, &state.selected.ids),
+            "裁切" if state.selected.ids.len() == 1 => {
+                if let Some(i) = b
+                    .items
+                    .iter_mut()
+                    .find(|i| state.selected.ids.contains(&i.id) && i.kind == "image")
+                {
+                    if let Some(rect) = state.draft.take() {
+                        apply_crop(i, rect)
+                    } else {
+                        state.draft = Some([0., 0., 1., 1.]);
+                        return;
+                    }
+                }
+            }
             "全灰" => b.global_grayscale ^= true,
-            "移除" => b.items.retain(|i| !state.selected.ids.contains(&i.id)),
+            "移除" => {
+                b.items.retain(|i| !state.selected.ids.contains(&i.id));
+                state.selected = Default::default();
+                state.panel = "";
+            }
+            "编辑便签" => {
+                if let Some(i) = b.items.iter().find(|i| state.selected.ids.contains(&i.id)) {
+                    state.panel = "编辑";
+                    let note = i.note_text.clone();
+                    self.edit(note, w, cx);
+                }
+                return;
+            }
             _ => {
                 let top = b.items.last().map_or(0, |i| i.z_index + 1);
                 let bottom = b.items.first().map_or(0, |i| i.z_index - 1);
@@ -283,7 +518,10 @@ impl Studio {
                         "置底" => i.z_index = bottom,
                         "翻转" => i.flip_x ^= true,
                         "灰度" => i.grayscale ^= true,
-                        "裁切" if i.kind == "image" => trim(i),
+                        "还原裁切" if i.kind == "image" => {
+                            state.draft = None;
+                            trim(i)
+                        }
                         _ => {}
                     }
                 }
@@ -327,30 +565,60 @@ impl Studio {
         }
         self.board.panel = "";
     }
-    pub fn board_view(&mut self, cx: &Context<Self>) -> Div {
+    pub fn board_view(&mut self, scale: f32, cx: &Context<Self>) -> Div {
         let state = &self.board;
         let b = state.active.as_ref().unwrap();
         let v = state.view;
-        let mut tools = bar().flex_wrap().child(format!("{:.0}%", v.k * 100.));
-        for name in [
-            "适应",
-            "重置",
-            "全灰",
-            "搜索",
-            "便签",
-            "置顶",
-            "置底",
-            "翻转",
-            "灰度",
-            "裁切",
-            "移除",
-            "重命名",
-            "删除画布",
-        ] {
-            tools = tools.child(button(name, name, cx, move |s, w, cx| {
-                s.action(name, w, cx)
-            }));
-        }
+        let tools = bar()
+            .h(px(42.))
+            .flex_shrink_0()
+            .px_2()
+            .bg(rgb(0x1b1b21))
+            .child(
+                button("board-name", b.name.clone(), cx, |s, w, cx| {
+                    s.action("重命名", w, cx)
+                })
+                .truncate(),
+            )
+            .child(div().flex_1())
+            .child(
+                button("fit", format!("{:.0}%", v.k * 100.), cx, |s, w, cx| {
+                    s.action("适应", w, cx)
+                })
+                .rounded_full()
+                .bg(rgb(0x292932)),
+            )
+            .child(button("pick", "", cx, |s, w, cx| s.pick(w, cx)).child(icon("add")));
+        #[cfg(windows)]
+        let tools = tools.child(
+            button("topmost", "", cx, |s, w, _| match pin(w, !s.pinned) {
+                Ok(()) => s.pinned ^= true,
+                Err(e) => s.error(e),
+            })
+            .child(icon("pin"))
+            .when(self.pinned, |d| d.bg(rgb(0x285579))),
+        );
+        let tools = if state.draft.is_some() {
+            bar()
+                .h(px(42.))
+                .px_2()
+                .child(ui::heading("无损裁切"))
+                .child(div().flex_1())
+                .child(button("reset-crop", "重置裁切", cx, |s, w, cx| {
+                    s.action("还原裁切", w, cx)
+                }))
+                .child(button("cancel-crop", "取消", cx, |s, _, _| {
+                    s.board.draft = None
+                }))
+                .child(ui::primary(button(
+                    "apply-crop",
+                    "确认裁切",
+                    cx,
+                    |s, w, cx| s.action("裁切", w, cx),
+                )))
+        } else {
+            tools
+        };
         let mut area = div()
             .relative()
             .flex_1()
@@ -361,22 +629,38 @@ impl Studio {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|s, e: &MouseDownEvent, w, cx| {
-                    s.menu("空白", None, s.filter.target(), e.position, w, cx)
+                    cx.stop_propagation();
+                    w.focus(&s.focus);
+                    s.board.right = Some((e.position, None));
                 }),
             )
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(|s, e: &MouseDownEvent, _, _| s.board.drag = Some(("pan", e.position))),
+                cx.listener(|s, e: &MouseDownEvent, _, _| {
+                    s.board.drag = Some((Gesture::Pan, e.position))
+                }),
             )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseDownEvent, w, cx| {
                     w.focus(&s.focus);
+                    if s.board.draft.is_some() {
+                        return;
+                    }
                     s.board.panel = "";
-                    s.board.selected = Default::default();
-                    s.board.point = s.board.local(e.position);
-                    if e.click_count == 2 {
+                    let st = &mut s.board;
+                    st.point = st.local(e.position);
+                    if st.space {
+                        st.drag = Some((Gesture::Pan, e.position));
+                    } else if e.click_count == 2 {
                         s.pick(w, cx)
+                    } else {
+                        if !e.modifiers.shift {
+                            st.selected = Default::default();
+                        }
+                        st.base = st.selected.ids.clone();
+                        st.anchor = st.point;
+                        st.drag = Some((Gesture::Marquee, e.position));
                     }
                     cx.notify();
                 }),
@@ -386,29 +670,37 @@ impl Studio {
                 let delta = f32::from(e.delta.pixel_delta(px(20.)).y);
                 let v = &mut s.board.view;
                 v.zoom(p, v.k * (delta as f64 * 0.002).exp());
-                if let (Some(db), Some(b)) = (&s.db, &mut s.board.active) {
-                    b.viewport_json = json!({"x":v.x,"y":v.y,"k":v.k}).to_string();
-                    if let Err(e) = db.update_board_viewport(&b.id, &b.viewport_json) {
-                        s.error(e);
-                    }
-                }
+                s.board.dirty = Some(std::time::Instant::now());
                 cx.notify();
             }))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
                 let st = &mut s.board;
-                if st.panel.is_empty() {
+                if st.panel.is_empty() && s.popup.is_none() {
                     st.point = st.local(e.position);
+                }
+                if let Some((start, _)) = &st.right {
+                    let d = e.position - *start;
+                    if e.pressed_button == Some(MouseButton::Right)
+                        && f32::from(d.x).hypot(f32::from(d.y)) > 4.
+                    {
+                        st.drag = Some((Gesture::Pan, *start));
+                        st.right = None
+                    } else if e.pressed_button.is_none() {
+                        st.right = None
+                    }
                 }
                 if let Some((mode, last)) = st.drag {
                     if e.pressed_button.is_none() {
-                        st.drag = None;
-                        s.save_board();
+                        s.end_drag();
+                        cx.notify();
                         return;
                     }
                     let delta = e.position - last;
                     st.drag = Some((mode, e.position));
                     let (x, y) = (f32::from(delta.x) as f64, f32::from(delta.y) as f64);
-                    if mode == "pan" {
+                    if mode == Gesture::Marquee {
+                        st.marquee();
+                    } else if mode == Gesture::Pan {
                         st.view.x += x;
                         st.view.y += y;
                     } else if let Some(b) = &mut st.active {
@@ -418,9 +710,21 @@ impl Studio {
                             .filter(|i| st.selected.ids.contains(&i.id))
                         {
                             let (dx, dy) = (x / st.view.k, y / st.view.k);
-                            if mode == "size" {
-                                i.width = (i.width + dx).max(25.);
-                                i.height = (i.height + dy).max(25.);
+                            if let Gesture::Resize(left, top) = mode {
+                                resize(i, dx, dy, left, top)
+                            } else if let Gesture::Crop(x, y) = mode {
+                                if let Some([l, t, r, b]) = &mut st.draft {
+                                    if x < 0 {
+                                        *l = (*l + dx / i.width).clamp(0., *r - 0.02)
+                                    } else if x > 0 {
+                                        *r = (*r + dx / i.width).clamp(*l + 0.02, 1.)
+                                    }
+                                    if y < 0 {
+                                        *t = (*t + dy / i.height).clamp(0., *b - 0.02)
+                                    } else if y > 0 {
+                                        *b = (*b + dy / i.height).clamp(*t + 0.02, 1.)
+                                    }
+                                }
                             } else {
                                 i.x += dx;
                                 i.y += dy;
@@ -463,10 +767,8 @@ impl Studio {
                     MouseButton::Right,
                     cx.listener(move |s, e: &MouseDownEvent, w, cx| {
                         cx.stop_propagation();
-                        s.board.selected.select(right.clone(), false);
-                        if let Some(a) = s.selected_asset() {
-                            s.menu("素材", Some(a), String::new(), e.position, w, cx)
-                        }
+                        w.focus(&s.focus);
+                        s.board.right = Some((e.position, Some(right.clone())));
                     }),
                 )
                 .on_mouse_down(
@@ -475,14 +777,26 @@ impl Studio {
                         cx.stop_propagation();
                         w.focus(&s.focus);
                         s.board.panel = "";
-                        let multi = e.modifiers.control || e.modifiers.shift;
-                        if multi || !s.board.selected.ids.contains(&id) {
-                            s.board.selected.select(id.clone(), multi);
-                        } else {
-                            s.board.selected.current = Some(id.clone());
+                        if s.board.space {
+                            s.board.drag = Some((Gesture::Pan, e.position));
+                            return;
                         }
-                        s.board.drag = Some(("move", e.position));
-                        if is_note && !multi {
+                        if s.board.draft.is_some() {
+                            return;
+                        }
+                        let multi = e.modifiers.control || e.modifiers.shift;
+                        if multi {
+                            s.board.selected.select(id.clone(), true);
+                            if !s.board.selected.ids.contains(&id) {
+                                cx.notify();
+                                return;
+                            }
+                        } else {
+                            s.board.focus_item(&id)
+                        }
+                        s.board.drag = Some((Gesture::Move, e.position));
+                        if is_note && !multi && e.click_count == 2 {
+                            s.board.drag = None;
                             s.board.panel = "编辑";
                             s.edit(note.clone(), w, cx);
                         }
@@ -497,9 +811,12 @@ impl Studio {
                 .iter()
                 .find(|a| Some(&a.id) == i.asset_id.as_ref())
             {
-                if let Some(media::Media::Picture(pic)) = self.decoder.effects(
+                let movie = state.movie.as_ref().filter(|m| m.item == i.id);
+                if let Some(pic) = movie.and_then(|m| m.pic()) {
+                    card = card.child(img(pic).size_full().object_fit(ObjectFit::Contain))
+                } else if let Some(media::Media::Picture(pic)) = self.decoder.effects(
                     a,
-                    false,
+                    media::Tier::screen(w.max(h) * scale as f64),
                     media::Effects(
                         i.flip_x,
                         i.grayscale || b.global_grayscale,
@@ -510,41 +827,144 @@ impl Studio {
                 } else {
                     card = card.child(a.name.clone());
                 }
+                if a.file_type == "video" {
+                    let asset = a.clone();
+                    let key = i.id.clone();
+                    let running = movie.is_some();
+                    card = card.child(
+                        button(
+                            SharedString::from(format!("movie-{key}")),
+                            "",
+                            cx,
+                            move |s, _, _| {
+                                s.board.movie = if running {
+                                    None
+                                } else {
+                                    Some(video::Reference::new(key.clone(), asset.clone()))
+                                }
+                            },
+                        )
+                        .absolute()
+                        .left_2()
+                        .bottom_2()
+                        .bg(rgba(0x121219cf))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(icon(if running {
+                            "pause"
+                        } else {
+                            "play"
+                        })),
+                    );
+                }
             }
             if chosen {
-                card = card.child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .right_0()
-                        .size(px(13.))
-                        .bg(rgb(0x38bdf8))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|s, e: &MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                s.board.drag = Some(("size", e.position));
-                            }),
-                        ),
-                );
+                let cropping = state.draft.is_some();
+                let [l, t, r, b] = state.draft.unwrap_or([0., 0., 1., 1.]);
+                if cropping {
+                    card = card.child(
+                        div()
+                            .absolute()
+                            .left(coord(l * w))
+                            .top(coord(t * h))
+                            .w(coord((r - l) * w))
+                            .h(coord((b - t) * h))
+                            .border_1()
+                            .border_color(rgb(0x38bdf8))
+                            .bg(rgba(0x38bdf814)),
+                    );
+                }
+                for (x, y) in [
+                    (-1, -1),
+                    (1, -1),
+                    (-1, 1),
+                    (1, 1),
+                    (0, -1),
+                    (0, 1),
+                    (-1, 0),
+                    (1, 0),
+                ] {
+                    if !cropping && (x == 0 || y == 0) {
+                        continue;
+                    }
+                    let pos = |a, b, k| {
+                        if k < 0 {
+                            a
+                        } else if k > 0 {
+                            b
+                        } else {
+                            (a + b) / 2.
+                        }
+                    };
+                    card = card.child(
+                        div()
+                            .absolute()
+                            .left(coord((pos(l, r, x) * w - 6.).clamp(0., (w - 14.).max(0.))))
+                            .top(coord((pos(t, b, y) * h - 6.).clamp(0., (h - 14.).max(0.))))
+                            .size(px(12.))
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(0x111116))
+                            .bg(rgb(0x7dd3fc))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                                    cx.stop_propagation();
+                                    w.focus(&s.focus);
+                                    s.board.drag = Some((
+                                        if s.board.space {
+                                            Gesture::Pan
+                                        } else if cropping {
+                                            Gesture::Crop(x, y)
+                                        } else {
+                                            Gesture::Resize(x < 0, y < 0)
+                                        },
+                                        e.position,
+                                    ))
+                                }),
+                            ),
+                    );
+                }
             }
             area = area.child(card);
+        }
+        if matches!(state.drag, Some((Gesture::Marquee, _))) {
+            let (x, y) = state.anchor;
+            let (u, v) = state.point;
+            area = area.child(
+                div()
+                    .absolute()
+                    .left(coord(x.min(u)))
+                    .top(coord(y.min(v)))
+                    .w(coord((x - u).abs()))
+                    .h(coord((y - v).abs()))
+                    .bg(rgba(0x38bdf826))
+                    .border_1()
+                    .border_color(rgb(0x38bdf8)),
+            );
         }
         let mut panel = stack().flex_1().min_w_0().child(tools);
         if !state.panel.is_empty() {
             let mut edit = stack()
                 .absolute()
                 .w(px(270.))
-                .bg(rgb(0x292932))
+                .bg(rgb(0x202028))
+                .gap_2()
+                .border_1()
+                .border_color(rgba(0xffffff1a))
+                .shadow_lg()
                 .rounded_lg()
-                .p_2()
+                .p_3()
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
-                    bar().child(state.panel).child(
-                        button("close-panel", "", cx, |s, _, _| s.board.panel = "")
-                            .child(icon("close")),
-                    ),
+                    bar()
+                        .justify_between()
+                        .child(ui::heading(state.panel))
+                        .child(
+                            button("close-panel", "", cx, |s, _, _| s.board.panel = "")
+                                .child(icon("close")),
+                        ),
                 );
             if state.panel != "删除画布" {
                 edit = edit.child(Input::new(&self.field));
@@ -563,7 +983,7 @@ impl Studio {
                         state
                             .point
                             .1
-                            .min(f32::from(size.height) as f64 - 340.)
+                            .min(f32::from(size.height) as f64 - 370.)
                             .max(0.),
                     ));
                 let q = self.value(cx).to_lowercase();
@@ -573,21 +993,53 @@ impl Studio {
                     .iter()
                     .enumerate()
                     .filter(|(_, i)| i.matches(&q))
-                    .take(8)
+                    .take(7)
                 {
                     let a = self.library.assets[n].clone();
                     edit = edit.child(
-                        button(("hit", n), a.name.clone(), cx, move |s, _, _| {
+                        button(("hit", n), "", cx, move |s, _, _| {
                             s.add_item(Some(&a));
                             s.save_board();
                         })
-                        .truncate(),
+                        .child(
+                            div()
+                                .w(px(36.))
+                                .h(px(28.))
+                                .rounded_sm()
+                                .overflow_hidden()
+                                .when_some(
+                                    self.decoder.get(&self.library.assets[n], false),
+                                    |d, m| match m {
+                                        media::Media::Picture(pic) => d.child(
+                                            img(pic).size_full().object_fit(ObjectFit::Contain),
+                                        ),
+                                        _ => d.child(icon("doc")),
+                                    },
+                                ),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(self.library.assets[n].name.clone()),
+                        ),
                     );
                 }
             } else {
-                edit = edit.child(button("submit", "确认", cx, |s, _, cx| {
-                    s.submit_board(cx)
-                }));
+                let remove = state.panel == "删除画布";
+                if remove {
+                    edit = edit.child("将移除画布和便签，保留原素材。")
+                }
+                edit = edit.child(
+                    button(
+                        "submit",
+                        if remove { "确认删除" } else { "保存" },
+                        cx,
+                        |s, _, cx| s.submit_board(cx),
+                    )
+                    .justify_center()
+                    .bg(rgb(if remove { 0x762b3a } else { 0x244763 })),
+                );
             }
             area = area.child(edit);
         }
@@ -595,8 +1047,14 @@ impl Studio {
         panel
     }
     pub fn end_drag(&mut self) {
-        if self.board.drag.take().is_some() {
-            self.save_board()
+        if let Some((mode, _)) = self.board.drag.take()
+            && !matches!(mode, Gesture::Marquee | Gesture::Crop(..))
+        {
+            if mode == Gesture::Pan {
+                self.board.dirty = Some(std::time::Instant::now());
+            } else {
+                self.save_board()
+            }
         }
     }
 }
@@ -631,13 +1089,68 @@ fn crop_roundtrip() {
         note_text: String::new(),
     };
     let before = item.clone();
-    trim(&mut item);
+    apply_crop(&mut item, [0.125, 0.25, 0.875, 0.75]);
     assert_eq!(
         crop(item.crop_json.as_deref().unwrap()),
-        [0.1, 0.1, 0.8, 0.8]
+        [0.125, 0.25, 0.75, 0.5]
     );
     trim(&mut item);
     assert!((item.x - before.x).abs() < 1e-8);
     assert_eq!(item.width, before.width);
     assert_eq!(item.height, before.height);
+    for (x, y) in [(true, true), (true, false), (false, true), (false, false)] {
+        resize(&mut item, 40., -10., x, y);
+        assert!((item.width / item.height - 200. / 120.).abs() < 1e-8);
+    }
+}
+
+#[core::prelude::v1::test]
+fn marquee_in_world_space_preserves_additive_selection() {
+    let item = |id: &str, x: f64, kind: &str| BoardItem {
+        id: id.into(),
+        kind: kind.into(),
+        asset_id: None,
+        x,
+        y: 10.,
+        width: 20.,
+        height: 20.,
+        z_index: 0,
+        flip_x: false,
+        grayscale: false,
+        crop_json: None,
+        note_text: String::new(),
+    };
+    let mut state = CanvasState {
+        active: Some(Board {
+            id: "a".into(),
+            name: "demo".into(),
+            viewport_json: String::new(),
+            global_grayscale: false,
+            items: vec![
+                item("p", 10., "image"),
+                item("n", 60., "note"),
+                item("other", 200., "note"),
+            ],
+        }),
+        view: View {
+            x: 5.,
+            y: 5.,
+            k: 2.,
+        },
+        anchor: (135., 55.),
+        point: (45., 45.),
+        ..Default::default()
+    };
+    state.marquee();
+    assert_eq!(state.selected.ids, HashSet::from(["p".into(), "n".into()]));
+    state.focus_item("p");
+    assert_eq!(state.selected.ids.len(), 2);
+    state.base = state.selected.ids.clone();
+    state.anchor = (400., 10.);
+    state.point = (430., 40.);
+    state.marquee();
+    assert_eq!(state.selected.ids.len(), 3);
+    state.base.clear();
+    state.marquee();
+    assert_eq!(state.selected.current.as_deref(), Some("other"));
 }

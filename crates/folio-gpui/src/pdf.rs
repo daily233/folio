@@ -77,7 +77,7 @@ fn cells<'a>(values: impl Iterator<Item = &'a str>) -> Div {
     })
 }
 impl Studio {
-    pub fn document(&mut self, a: &Asset, w: &Window, cx: &mut Context<Self>) -> Div {
+    pub fn document(&mut self, a: &Arc<Asset>, w: &Window, cx: &mut Context<Self>) -> Div {
         let path = a.abs_path.clone();
         let key = format!("{path}:{}", a.modified_at);
         if self.reader.key != key {
@@ -110,7 +110,21 @@ impl Studio {
                 },
             );
         }
-        let mut panel = stack().flex_1().min_w_0().gap_2();
+        let context = a.clone();
+        let mut panel = stack().flex_1().min_w_0().gap_2().on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                cx.stop_propagation();
+                s.menu(
+                    "预览素材",
+                    Some(context.clone()),
+                    String::new(),
+                    e.position,
+                    w,
+                    cx,
+                )
+            }),
+        );
         let Some(d) = self.reader.data.clone() else {
             return panel.child("读取中…");
         };
@@ -290,11 +304,11 @@ impl Studio {
                     );
                 }
             } else {
-                body = body.child(if d.text_content.is_empty() {
-                    "无可提取正文，请在默认应用打开".into()
+                body = if d.text_content.is_empty() {
+                    body.child(ui::fallback(a, 0, cx))
                 } else {
-                    d.text_content.clone()
-                });
+                    body.child(d.text_content.clone())
+                };
             }
         }
         panel = panel.child(tools).child(body);

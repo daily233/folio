@@ -1,4 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#[cfg(windows)]
+mod audio;
 mod cloud;
 mod controls;
 mod drag_out;
@@ -34,9 +36,19 @@ use std::{
 };
 
 struct Studio {
+    #[cfg(windows)]
+    pinned: bool,
+    external: Option<String>,
+    cache: Option<folio_core::thumbnails::Info>,
     update: updater::Update,
     services: cloud::Panel,
     settings: Option<usize>,
+    zoom_step: i32,
+    grips: [(bool, f32); 2],
+    folder_edit: Option<FolderChange>,
+    folder_name: Entity<InputState>,
+    single: bool,
+    notice: Option<std::time::Instant>,
     popup: Option<controls::Menu>,
     doc_filter: Entity<InputState>,
     find: Entity<InputState>,
@@ -69,7 +81,7 @@ struct Studio {
     selection: Selection,
     left: bool,
     right: bool,
-    list: bool,
+    view: ViewMode,
     preview: bool,
     confirm: bool,
     input: Entity<InputState>,
@@ -80,6 +92,12 @@ struct Studio {
 }
 impl Studio {
     fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.on_release(|s, _| s.flush_view()).detach();
+        cx.on_app_quit(|s, _| {
+            s.flush_view();
+            async {}
+        })
+        .detach();
         let focus = cx.focus_handle();
         w.focus(&focus);
         let input = cx.new(|cx| InputState::new(w, cx).placeholder("搜索文件名 / 拼音 / #标签"));
@@ -103,15 +121,26 @@ impl Studio {
         cx.subscribe(&doc_filter, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
         let find = cx.new(|cx| InputState::new(w, cx).placeholder("搜索..."));
-        cx.subscribe(&find, |s, _, e: &InputEvent, cx| {
+        cx.subscribe_in(&find, w, |s, _, e: &InputEvent, w, cx| {
             if matches!(e, InputEvent::PressEnter { .. }) {
-                s.submit_name(cx)
+                s.submit_name(cx);
+                if s.popup.is_none() {
+                    w.focus(&s.focus)
+                }
+            }
+            cx.notify()
+        })
+        .detach();
+        let folder_name = cx.new(|cx| InputState::new(w, cx).placeholder("分类名称"));
+        cx.subscribe_in(&folder_name, w, |s, _, e: &InputEvent, w, cx| {
+            if matches!(e, InputEvent::PressEnter { .. }) {
+                s.submit_folder(w, cx)
             }
             cx.notify()
         })
         .detach();
         let name = cx.new(|cx| InputState::new(w, cx));
-        let tag = cx.new(|cx| InputState::new(w, cx).placeholder("回车添加标签"));
+        let tag = cx.new(|cx| InputState::new(w, cx).placeholder("+ 标签"));
         let notes = cx.new(|cx| {
             InputState::new(w, cx)
                 .multi_line(true)
@@ -163,6 +192,27 @@ impl Studio {
                             changed = true;
                         }
                         changed |= s.player.poll(cx);
+                        if s.board
+                            .dirty
+                            .is_some_and(|i| i.elapsed() > Duration::from_millis(300))
+                        {
+                            s.flush_view()
+                        }
+                        if let Some(movie) = &mut s.board.movie {
+                            changed |= movie.poll(cx)
+                        }
+                        for (hover, opacity) in &mut s.grips {
+                            let next = (*opacity + if *hover { 0.12 } else { -0.12 }).clamp(0., 1.);
+                            if next != *opacity {
+                                *opacity = next;
+                                changed = true;
+                            }
+                        }
+                        if s.notice.is_some_and(|t| t.elapsed().as_secs() >= 6) {
+                            s.status = None;
+                            s.notice = None;
+                            changed = true;
+                        }
                         if s.toast.is_some_and(|(_, t)| t.elapsed().as_secs() >= 2) {
                             s.toast = None;
                             changed = true;
@@ -189,12 +239,17 @@ impl Studio {
                                     if s.library.root != lib.root {
                                         s.leave();
                                         s.db = None;
+                                        s.cache = None;
                                         s.board = Default::default();
                                         s.filter = Filter::All;
+                                        s.title = "全部".into();
+                                        s.folder_edit = None;
                                         s.cg = Default::default();
                                         s.selection = Default::default();
                                         s.scroll = Default::default();
+                                        s.services.login_error = None;
                                         s.services.busy = false;
+                                        s.services.transfer = None;
                                         s.settings = None;
                                         s.popup = None;
                                     }
@@ -221,14 +276,36 @@ impl Studio {
                                     {
                                         s.editing.clear();
                                     }
+                                    if let Filter::Folder(path) = &s.filter {
+                                        let id =
+                                            controls::node(&s.library.folders, path).map(|f| &f.id);
+                                        if let Some(id) = id {
+                                            let mut queue: Vec<_> = lib.folders.iter().collect();
+                                            let mut next = None;
+                                            while let Some(f) = queue.pop() {
+                                                if &f.id == id {
+                                                    next = Some(f.relative_path.clone());
+                                                    break;
+                                                }
+                                                queue.extend(&f.children);
+                                            }
+                                            s.filter = next.map(Filter::Folder).unwrap_or_default();
+                                            s.title = if let Filter::Folder(p) = &s.filter {
+                                                p.replace('/', "  /  ")
+                                            } else {
+                                                "全部".into()
+                                            };
+                                        }
+                                    }
                                     s.library = lib;
                                     s.refresh();
                                 }
                                 Event::Settings(m) => s.modes = m,
                                 Event::Progress(label, n, total) => {
+                                    s.notice = None;
                                     s.status = Some((label, n, total))
                                 }
-                                Event::Error(msg) => s.status = Some((msg, 0, 0)),
+                                Event::Error(msg) => s.error(msg),
                                 Event::Idle => s.status = None,
                             }
                         }
@@ -244,9 +321,19 @@ impl Studio {
         })
         .detach();
         let mut studio = Self {
+            #[cfg(windows)]
+            pinned: false,
+            external: None,
+            cache: None,
             update: Default::default(),
             services: cloud::Panel::new(done.clone(), w, cx),
             settings: None,
+            zoom_step: 0,
+            grips: [(false, 0.); 2],
+            folder_edit: None,
+            folder_name,
+            single: false,
+            notice: None,
             popup: None,
             doc_filter,
             find,
@@ -282,7 +369,7 @@ impl Studio {
             selection: Selection::default(),
             left: true,
             right: true,
-            list: false,
+            view: ViewMode::LargeGrid,
             preview: false,
             confirm: false,
             input,
@@ -295,6 +382,7 @@ impl Studio {
         studio
     }
     fn error(&mut self, e: impl ToString) {
+        self.notice = Some(std::time::Instant::now());
         self.status = Some((e.to_string(), 0, 0));
     }
     fn background<T: Send + 'static>(
@@ -366,16 +454,19 @@ impl Studio {
             .position(|i| self.library.assets[*i].id == *id)
     }
     fn send(&mut self, cmd: Command) {
-        let msg = if self.tx.send(cmd).is_ok() {
-            "处理中…"
-        } else {
-            "资产库不可用"
-        };
-        self.status = Some((msg.into(), 0, 0));
+        if self.tx.send(cmd).is_err() {
+            self.error("资产库不可用");
+            return;
+        }
+        self.notice = None;
+        self.status = Some(("处理中…".into(), 0, 0));
     }
     fn import(&mut self, paths: &[std::path::PathBuf]) {
+        self.import_to(paths, self.filter.target())
+    }
+    fn import_to(&mut self, paths: &[std::path::PathBuf], target: String) {
         self.send(Command::Import(
-            self.filter.target(),
+            target,
             paths
                 .iter()
                 .map(|p| p.to_string_lossy().into_owned())
@@ -396,11 +487,31 @@ impl Studio {
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         if e.keystroke.key == "escape" {
-            self.settings = None;
-            self.popup = None;
-            self.leave();
+            if self.popup.take().is_none()
+                && self.folder_edit.take().is_none()
+                && self.settings.take().is_none()
+                && !std::mem::take(&mut self.confirm)
+            {
+                if !self.board.panel.is_empty() {
+                    self.board.panel = ""
+                } else if self.board.active.is_some() {
+                    self.board.cancel_drag();
+                    if self.board.draft.take().is_none() {
+                        self.board.selected = Default::default()
+                    }
+                } else if self.cg.open {
+                    self.cg.detail = None;
+                } else if self.player.compare {
+                    self.player.compare = false;
+                } else {
+                    self.preview = false;
+                }
+            }
             w.focus(&self.focus);
             cx.notify();
+            return;
+        }
+        if self.folder_edit.is_some() {
             return;
         }
         if self.settings.is_some() || self.popup.is_some() {
@@ -409,7 +520,35 @@ impl Studio {
         if !self.focus.is_focused(w) {
             return;
         }
-        if e.keystroke.modifiers.control {
+        let mods = e.keystroke.modifiers;
+        if self.board.active.is_some() {
+            if !self.board.panel.is_empty() || e.is_held {
+                return;
+            }
+            let key = e.keystroke.key.to_lowercase();
+            if self.board.draft.is_some() && key != "c" {
+                return;
+            }
+            match (mods.control, key.as_str()) {
+                (true, "z") => self.history(mods.shift),
+                (true, "y") => self.history(true),
+                (true, "p") => self.action("自动排布", w, cx),
+                (false, "g") => self.action("灰度", w, cx),
+                (false, "h") => self.action("翻转", w, cx),
+                (false, "c") => self.action("裁切", w, cx),
+                _ => {
+                    self.other_keys(e, w, cx);
+                    return;
+                }
+            }
+            cx.notify();
+            return;
+        }
+        self.other_keys(e, w, cx)
+    }
+    fn other_keys(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let mods = e.keystroke.modifiers;
+        if mods.control {
             match e.keystroke.key.as_str() {
                 "f" => {
                     if self.board.active.is_some() {
@@ -422,9 +561,21 @@ impl Studio {
                     cx.notify();
                     return;
                 }
-                "c" => {
+                "r" if self.board.active.is_none() && !self.cg.open => {
                     if let Some(a) = self.selected_asset() {
-                        self.copy_asset(&a, true)
+                        self.menu("重命名", Some(a), String::new(), w.mouse_position(), w, cx)
+                    }
+                    return;
+                }
+                "c" | "C" if !self.cg.open => {
+                    if let Some(a) = self.selected_asset() {
+                        if mods.alt {
+                            cx.write_to_clipboard(ClipboardItem::new_string(a.abs_path.clone()));
+                            self.toast = Some(("已复制文件路径", std::time::Instant::now()));
+                            cx.notify()
+                        } else {
+                            self.copy_asset(&a, true)
+                        }
                     }
                     return;
                 }
@@ -432,6 +583,18 @@ impl Studio {
             }
         }
         if self.board.active.is_some() {
+            match e.keystroke.key.as_str() {
+                "space" => self.board.space = true,
+                "delete" | "backspace"
+                    if !e.is_held
+                        && self.board.panel.is_empty()
+                        && !self.board.selected.ids.is_empty() =>
+                {
+                    self.action("移除", w, cx)
+                }
+                _ => return,
+            }
+            cx.notify();
             return;
         }
         if self.cg.open {
@@ -443,13 +606,24 @@ impl Studio {
             "space" if !e.is_held => self.preview = !self.preview && self.current().is_some(),
             "f5" => self.send(Command::Scan),
             "delete" if !e.is_held && !self.confirm => self.delete(),
-            "left" | "right" if !self.visible.is_empty() => {
+            "left" | "right"
+                if self.preview
+                    && !self.player.compare
+                    && self
+                        .selected_asset()
+                        .is_some_and(|a| a.file_type == "image") =>
+            {
+                self.step_image(if e.keystroke.key == "left" { -1 } else { 1 })
+            }
+            "left" | "right" | "up" | "down" if !self.visible.is_empty() => {
                 self.reveal = true;
                 let pos = self.current().unwrap_or(0);
-                let i = if e.keystroke.key == "left" {
-                    pos.saturating_sub(1)
-                } else {
-                    (pos + 1).min(self.visible.len() - 1)
+                let stride = self.grid_columns(w);
+                let i = match e.keystroke.key.as_str() {
+                    "up" => pos.saturating_sub(stride),
+                    "down" => (pos + stride).min(self.visible.len() - 1),
+                    "left" => pos.saturating_sub(1),
+                    _ => (pos + 1).min(self.visible.len() - 1),
                 };
                 self.selection
                     .select(self.library.assets[self.visible[i]].id.clone(), false);
@@ -479,6 +653,9 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(1380.), px(880.)), cx);
         cx.open_window(
             WindowOptions {
+                is_movable: true,
+                is_resizable: true,
+                #[cfg(not(windows))]
                 window_decorations: Some(WindowDecorations::Client),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(1050.), px(600.))),

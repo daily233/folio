@@ -14,19 +14,150 @@ impl Studio {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let mut panel = stack()
+        let mut shell = stack()
             .id("details")
             .h_full()
             .w(px(268.))
             .flex_shrink_0()
+            .bg(rgb(0x1d1d22))
+            .border_l_1()
+            .border_color(rgba(0xffffff14));
+        let mut panel = stack()
+            .id("inspector-scroll")
+            .flex_1()
             .p_3()
-            .gap_2()
-            .overflow_y_scroll()
-            .bg(rgb(0x1d1d22));
+            .gap_3()
+            .overflow_y_scroll();
+        let board = self.board.active.is_some();
+        let ids = if let Some(b) = &self.board.active {
+            b.items
+                .iter()
+                .filter(|i| self.board.selected.ids.contains(&i.id))
+                .filter_map(|i| i.asset_id.clone())
+                .collect()
+        } else {
+            self.selection.ids.clone()
+        };
+        let count = ids.len();
+        let assets: Vec<_> = if count > 1 {
+            self.library
+                .assets
+                .iter()
+                .filter(|a| ids.contains(&a.id))
+                .cloned()
+                .collect()
+        } else {
+            vec![]
+        };
+        let current = current.or_else(|| assets.first());
         let Some(a) = current else {
             self.editing.clear();
-            return panel.child("素材信息");
+            return shell.child(
+                stack()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .child(
+                        icon(if board { "board" } else { "image" })
+                            .size(px(26.))
+                            .opacity(0.45),
+                    )
+                    .child(ui::heading("选择素材查看详情")),
+            );
         };
+        if count > 1 {
+            let single = self.single;
+            shell = shell.child(
+                bar()
+                    .p_3()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(rgba(0xffffff14))
+                    .child(format!("已选 {count} 项"))
+                    .child(
+                        button(
+                            "inspect-mode",
+                            if single {
+                                "批量操作"
+                            } else {
+                                "查看单条"
+                            },
+                            cx,
+                            |s, _, _| s.single ^= true,
+                        )
+                        .bg(rgb(0x283843))
+                        .text_color(rgb(0x7dd3fc)),
+                    ),
+            );
+            if !single {
+                self.editing.clear();
+                let total: u64 = assets.iter().map(|v| v.size_bytes).sum();
+                let mut groups = std::collections::BTreeMap::new();
+                for item in &assets {
+                    *groups.entry(item.format.clone()).or_insert(0usize) += 1
+                }
+                let mut summary = ui::inset().p_3().child(ui::heading("所选素材")).child(
+                    div()
+                        .text_lg()
+                        .child(format!("{:.2} MB", total as f64 / 1048576.)),
+                );
+                for (fmt, n) in groups {
+                    summary = summary.child(bar().justify_between().child(fmt).child(n.to_string()))
+                }
+                let ids = Arc::new(ids);
+                let mut actions = ui::inset().p_2();
+                for (label, key) in [("添加至文件夹", "folder"), ("加入画布", "board")] {
+                    let target = ids.clone();
+                    actions = actions.child(
+                        button(label, "", cx, move |s, w, cx| {
+                            s.destination(label, target.clone(), w, cx)
+                        })
+                        .child(icon(key))
+                        .child(label),
+                    )
+                }
+                return shell
+                    .child(panel.child(summary).child(actions))
+                    .child(if board {
+                        footer("从画布移除", cx, |s, w, cx| s.action("移除", w, cx))
+                    } else {
+                        footer("将所选移至回收站", cx, move |s, _, _| {
+                            s.send(Command::Delete((*ids).clone(), LocalDeleteMode::Trash))
+                        })
+                    });
+            }
+            let pos = assets.iter().position(|v| v.id == a.id).unwrap_or_default();
+            let mut nav = bar().justify_between();
+            for (key, ix) in [
+                ("left", (pos + count - 1) % count),
+                ("right", (pos + 1) % count),
+            ] {
+                let id = assets[ix].id.clone();
+                if key == "right" {
+                    nav = nav.child(format!("{} / {count}", pos + 1));
+                }
+                nav = nav.child(
+                    button(key, "", cx, move |s, _, _| {
+                        if let Some(b) = &s.board.active {
+                            s.board.selected.current = b
+                                .items
+                                .iter()
+                                .find(|i| {
+                                    s.board.selected.ids.contains(&i.id)
+                                        && i.asset_id.as_ref() == Some(&id)
+                                })
+                                .map(|i| i.id.clone());
+                        } else {
+                            s.selection.current = Some(id.clone());
+                            s.reveal = true;
+                        }
+                    })
+                    .child(icon(key)),
+                );
+            }
+            panel = panel.child(nav);
+        }
         if self.editing != a.id {
             self.editing = a.id.clone();
             for (input, value) in [
@@ -37,27 +168,30 @@ impl Studio {
                 input.update(cx, |i, cx| i.set_value(value, w, cx));
             }
         }
-        panel = panel.child(
-            div()
-                .h(px(145.))
-                .flex_shrink_0()
-                .child(self.artwork(a, false)),
-        );
-        let mut palette = bar()
-            .gap_0()
-            .h(px(14.))
+        let thumb = stack()
+            .rounded_lg()
+            .overflow_hidden()
             .flex_shrink_0()
-            .rounded_md()
-            .overflow_hidden();
+            .bg(rgb(0x141418))
+            .child(
+                div()
+                    .h(px(136.))
+                    .flex_shrink_0()
+                    .child(self.artwork(a, false)),
+            );
+        let mut palette = bar().gap_0().h(px(13.)).flex_shrink_0().overflow_hidden();
         for (i, hex) in a.palette.iter().enumerate() {
             if let Ok(code) = u32::from_str_radix(hex.trim_start_matches('#'), 16) {
                 let value = hex.clone();
                 palette = palette.child(
-                    button(("hex", i), "", cx, move |_, _, cx| {
+                    button(("hex", i), "", cx, move |s, _, cx| {
+                        s.toast = Some(("已复制色值", std::time::Instant::now()));
                         cx.write_to_clipboard(ClipboardItem::new_string(value.clone()))
                     })
                     .flex_1()
-                    .bg(rgb(code)),
+                    .rounded_none()
+                    .bg(rgb(code))
+                    .hover(|b| b.bg(rgb(code)).border_1().border_color(rgb(0xffffff))),
                 );
             }
         }
@@ -65,9 +199,10 @@ impl Studio {
         for n in 1usize..=5 {
             let id = a.id.clone();
             let active = n <= a.rating as usize;
+            let rating = if n as u8 == a.rating { 0 } else { n as u8 };
             stars = stars.child(
                 button(("rate-star", n), "", cx, move |s, _, _| {
-                    s.send(Command::Meta(id.clone(), None, None, Some(n as u8)))
+                    s.send(Command::Meta(id.clone(), None, None, Some(rating)))
                 })
                 .px_1()
                 .child(icon("star").text_color(rgb(if active { 0xfbbf24 } else { 0x868691 }))),
@@ -76,28 +211,20 @@ impl Studio {
         let pin = a.clone();
         let folder = a.clone();
         panel = panel
-            .child(palette)
-            .child(Input::new(&self.name))
+            .child(thumb.when(!a.palette.is_empty(), |b| b.child(palette)))
             .child(
-                stars.child(div().flex_1()).child(
-                    button("pin", "", cx, move |s, _, _| {
-                        s.send(Command::Pin(pin.id.clone(), !pin.pinned))
-                    })
-                    .child(icon("pin").when(a.pinned, |v| v.text_color(rgb(0x38bdf8))))
-                    .when(a.pinned, |b| b.text_color(rgb(0x38bdf8))),
-                ),
+                bar()
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.name)))
+                    .child(
+                        button("pin", "", cx, move |s, _, _| {
+                            s.send(Command::Pin(pin.id.clone(), !pin.pinned))
+                        })
+                        .child(icon("pin").when(a.pinned, |i| i.text_color(rgb(0x38bdf8)))),
+                    ),
             )
             .child(
-                button(
-                    "move",
-                    std::path::Path::new(&a.relative_path)
-                        .parent()
-                        .and_then(|p| p.to_str())
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or("根目录")
-                        .to_owned(),
-                    cx,
-                    move |s, w, cx| {
+                bar().child(ui::heading("文件夹").w(px(46.))).child(
+                    button("move", "", cx, move |s, w, cx| {
                         s.menu(
                             "添加至文件夹",
                             Some(folder.clone()),
@@ -106,26 +233,48 @@ impl Studio {
                             w,
                             cx,
                         )
-                    },
-                )
-                .child(icon("folder"))
-                .truncate(),
+                    })
+                    .flex_1()
+                    .min_w_0()
+                    .bg(rgb(0x15151a))
+                    .child(icon("folder"))
+                    .child(
+                        div().flex_1().min_w_0().truncate().child(
+                            a.relative_path
+                                .rsplit_once('/')
+                                .map_or("根目录", |p| p.0)
+                                .to_owned(),
+                        ),
+                    )
+                    .child(icon("down").size(px(12.))),
+                ),
             );
         let mut tags = bar().flex_wrap();
         for (n, t) in a.tags.iter().enumerate() {
-            let q = format!("#{t}");
+            let q = if t.contains(char::is_whitespace) {
+                format!("#\"{t}\"")
+            } else {
+                format!("#{t}")
+            };
             let id = a.id.clone();
             let mut next = a.tags.clone();
             next.remove(n);
             tags = tags.child(
                 bar()
                     .gap_0()
-                    .rounded_md()
+                    .rounded_full()
+                    .max_w_full()
+                    .overflow_hidden()
                     .bg(rgb(0x303039))
-                    .child(button(("tag", n), q.clone(), cx, move |s, w, cx| {
-                        s.leave();
-                        s.input.update(cx, |i, cx| i.set_value(q.clone(), w, cx))
-                    }))
+                    .child(
+                        button(("tag", n), "", cx, move |s, w, cx| {
+                            s.leave();
+                            s.input.update(cx, |i, cx| i.set_value(q.clone(), w, cx))
+                        })
+                        .flex_shrink()
+                        .min_w_0()
+                        .child(div().min_w_0().truncate().child(format!("#{t}"))),
+                    )
                     .child(
                         button(("untag", n), "", cx, move |s, _, _| {
                             s.send(Command::Meta(id.clone(), Some(next.clone()), None, None))
@@ -136,33 +285,97 @@ impl Studio {
             );
         }
         panel = panel
-            .child(tags)
-            .child(Input::new(&self.tag))
-            .child(Input::new(&self.notes).h(px(125.)));
+            .child(
+                tags.child(
+                    div()
+                        .w(px(98.))
+                        .child(Input::new(&self.tag).appearance(false)),
+                ),
+            )
+            .child(
+                stack()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .child(ui::heading("备注"))
+                    .child(Input::new(&self.notes).h(px(108.))),
+            )
+            .child(div().flex_shrink_0().h(px(1.)).bg(rgba(0xffffff14)));
+        let mut table = stack()
+            .gap_2()
+            .flex_shrink_0()
+            .child(
+                bar()
+                    .justify_between()
+                    .child(ui::heading("评分"))
+                    .child(stars),
+            )
+            .child(
+                bar()
+                    .justify_between()
+                    .child(ui::heading("类型"))
+                    .child(ui::format_badge(a)),
+            );
+        let date = |v: &str| v.split('.').next().unwrap_or_default().to_string();
+        for (k, v) in [
+            ("编码", a.codec.clone().unwrap_or_default()),
+            ("规格", ui::dimensions(a)),
+            ("大小", ui::size_label(a)),
+            ("创建时间", date(&a.created_at)),
+            ("修改时间", date(&a.modified_at)),
+        ] {
+            table = table.child(
+                bar().child(ui::heading(k).w(px(60.))).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_right()
+                        .text_xs()
+                        .truncate()
+                        .child(if v.is_empty() { "—".into() } else { v }),
+                ),
+            );
+        }
         let drive = self
             .db
             .as_ref()
             .and_then(|db| db.get_drive_config().ok())
             .map(|c| c.root_folder_name)
             .unwrap_or_default();
-        for (k, v) in [
-            ("规格", ui::spec(a)),
-            ("创建", a.created_at.clone()),
-            ("修改", a.modified_at.clone()),
+        let (label, tint) = match a.sync_status.as_str() {
+            "synced" => ("已同步", 0x34d399),
+            "error" | "failed" => ("同步失败", 0xfb7185),
+            "local" => ("仅本地", 0x989cab),
+            _ => ("待同步", 0x38bdf8),
+        };
+        let mut mirror = ui::inset().p_3().gap_2().child(
+            bar()
+                .child(div().size(px(7.)).rounded_full().bg(rgb(tint)))
+                .child(label)
+                .child(div().flex_1())
+                .child(ui::heading("镜像路径")),
+        );
+        for (key, path) in [
             ("本地", a.abs_path.clone()),
-            (
-                "Drive",
-                format!("{drive}/{}  ·  {}", a.relative_path, a.sync_status),
-            ),
+            ("Drive", format!("{drive}/{}", a.relative_path)),
         ] {
-            panel = panel.child(
-                stack()
-                    .flex_shrink_0()
-                    .gap_1()
-                    .child(div().text_color(rgb(0x9595a0)).child(k))
-                    .child(v),
+            let value = path.clone();
+            mirror = mirror.child(
+                bar().child(ui::heading(key).w(px(36.))).child(
+                    button(key, "", cx, move |s, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                        s.toast = Some(("已复制路径", std::time::Instant::now()))
+                    })
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(20.))
+                    .px_0()
+                    .child(div().min_w_0().truncate().text_xs().child(path)),
+                ),
             );
         }
+        panel = panel
+            .child(table)
+            .child(mirror.child(self.actions(a, "info", cx)));
         if let Some(url) = a
             .note
             .lines()
@@ -171,21 +384,40 @@ impl Studio {
         {
             let url = url.to_owned();
             panel = panel.child(
-                button("source", url.clone(), cx, move |_, _, cx| cx.open_url(&url))
-                    .truncate()
-                    .text_color(rgb(0x38bdf8)),
+                button("source", "查看来源", cx, move |_, _, cx| {
+                    cx.open_url(&url)
+                })
+                .truncate()
+                .text_color(rgb(0x38bdf8)),
             );
         }
         let id = a.id.clone();
-        panel.child(self.actions(a, "info", cx).flex_wrap()).child(
-            button("trash-asset", "移至回收站", cx, move |s, _, _| {
+        shell
+            .child(panel)
+            .child(footer("移至回收站", cx, move |s, _, _| {
                 s.send(Command::Delete(
                     HashSet::from([id.clone()]),
                     LocalDeleteMode::Trash,
                 ))
-            })
-            .child(icon("delete"))
-            .text_color(rgb(0xf78787)),
-        )
+            }))
     }
+}
+fn footer(
+    label: &'static str,
+    cx: &Context<Studio>,
+    action: impl Fn(&mut Studio, &mut Window, &mut Context<Studio>) + 'static,
+) -> Div {
+    stack()
+        .flex_shrink_0()
+        .border_t_1()
+        .border_color(rgba(0xffffff14))
+        .p_2()
+        .child(
+            button("trash-asset", "", cx, action)
+                .justify_center()
+                .text_color(rgb(0xfb7185))
+                .hover(|b| b.bg(rgba(0xfb718518)).text_color(rgb(0xfda4af)))
+                .child(icon("delete").text_color(rgb(0xfb7185)))
+                .child(label),
+        )
 }
