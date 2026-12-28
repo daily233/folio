@@ -1,4 +1,43 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
+
+## [2026-12-28] v0.4.1 进行中（跨电脑交接）— GPUI 全面体验修复与 UI 重构
+- **当前状态**：第一轮大规模修复已由 Codex Cloud（`gpt-6.3-astra` / `medium`）在云端工作区完成约 98%（49 项 `folio-core` 单测通过 + `src-tauri` 兼容检查通过），在跑最后几项 GPUI 单测时触发 5 小时额度上限暂停，尚未 `git push`；本机定时任务已取消，方便换电脑在额度恢复后无缝续接。
+- **Codex Cloud 续接关键信息**：
+  - **Environment ID**：`2dd55d9e-b3a7-4d4f-983d-e7d4394f7118~asenvcfg_24e5f6bbac68819181b2551a9bcf321c`
+  - **模型 / 推理档位**：`gpt-6.3-astra` / **`medium`**（用户已明确切换为中等思考，勿切回 `high`）
+  - **云端线程 ID**：`6b3213d3-65ec-83ec-8a6f-3744c72d510b`（基于 `origin/main` `69bdcab`，分支 `codex/v0.4.1-gpui-polish`）
+  - **额度恢复时间**：`2026-12-28 11:24 UTC`（北京时间 `19:24`）
+  - **续跑命令**（优先复用原线程保留第一轮全部改动）：
+    ```bash
+    codex exec resume --cloud 6b3213d3-65ec-83ec-8a6f-3744c72d510b -
+    ```
+    （注：`codex exec resume --cloud` 不接受 `--env` 和 `-m` 参数，自动沿用原线程环境与模型；若原线程失效再从 `main` 新建线程重做下方完整清单。）
+- **第一轮已在云端工作区完成的修复（待跑完 GPUI 单测后提交）**：
+  1. **Windows 窗口拖动与最大化/还原**：核对 `gpui 0.2.2` 源码证实 Windows 下 `zoom()` 永远发送 `SW_MAXIMIZE` 导致最大化后无法缩回；已改用对齐 `gpui-component` 的原生 `WindowControlArea::Max`（按 `IsZoomed` 切换 `SW_NORMAL`/`SW_MAXIMIZE`），同时保留顶部缩放热区，解决无法拖动与无法还原问题。
+  2. **无限画布高清显示、框选与菜单收敛**：
+     - 修复 `board.rs` 硬编码 `large = false`（300px 缩略图）及 `media.rs` 仅 `Cache::new(2)` 导致画布图片严重糊掉的根因，升级为按物理屏幕尺寸动态分级解码，并在高清解码期间保留已缓存画面不闪烁；
+     - 新增画布空白处左键拖拽框选（支持反向框选），删除画布顶部 13 个杂乱文字按钮，将操作收敛进选中项右键菜单（保留多选、支持便签、支持 `Delete` 删除）。
+  3. **CG 探索修复与详情预览**：
+     - 修复 `crates/folio-core/src/clip.rs` 强制 `.no_proxy()` 及拦截 `198.18.0.0/15` 导致代理/TUN 环境下预览图 100% 加载失败的问题（保留全部 SSRF 私有地址拦截测试通过，支持系统代理与 HTTPS Fake-IP）；
+     - `discover_ui.rs` 改用共享异步运行时 + 5 路并发拉取预览图、缓存 Poly Haven 目录、支持点击卡片打开大图详情预览（含完整 Prompt 复制与一键入库）；
+     - 移除把探索空结果塞进全局右下角弹窗的错误逻辑，全部状态内联在探索页展示；同时修复 `ui.rs` 右下角任务框缺少 `min_w_0()` 导致关闭按钮被挤出屏幕的问题。
+  4. **设置弹窗 UI 重构 + 内置浏览器剪藏插件 + Drive 安全拉取**：
+     - 重构设置弹窗分层暗色卡片与分段标签页，去掉输入框双层边框、移除图片预览/视频对比底部与右抽屉重复的打开/定位按钮；
+     - 将 `extensions/folio-clipper` 全部 6 个文件（含 `icon.png`）内置进 `Folio-GPUI.exe`，支持在设置中一键释放插件目录并自动预填端口与令牌；
+     - 新增 Google Drive 缺失文件安全拉取（保留同名本地文件不覆盖，已通过本地 Mock Drive 单测）。
+  5. **验证进度**：`folio-core` 49 项单测全部通过；`src-tauri` 兼容检查通过；Windows Workflows 通过 `actionlint`；仅剩 GPUI 单测收尾与 `git push`（Linux 云端无 Windows target，Windows 原生构建需靠 GitHub Actions `windows-latest` 最终验证）。
+- **本轮续跑必须追加的 4 项用户新需求（同一分支 `codex/v0.4.1-gpui-polish` 一并发布）**：
+  1. **右键新建文件夹 + 图标与颜色选择**（参照原版 `src/components/NewFolderModal.tsx` 与 `src/components/Icons.tsx`）：
+     - 左侧文件夹区空白处右键「新建分类文件夹」，已有文件夹右键「新建子文件夹 / 修改图标与颜色 / 重命名 / 删除文件夹」；
+     - 弹窗包含名称输入、本地/云端路径实时预览、7 列图标网格（把 `FOLDER_ICON_KEYS` 对应 SVG 补进 `crates/folio-gpui/icons/` 并在 `icons.rs` 注册）及 `FOLDER_COLORS` 色板，持久化 `icon`/`color` 并在侧边栏按颜色渲染对应图标。
+  2. **点开图片预览后支持右键菜单**（`crates/folio-gpui/src/ui.rs`）：居中展开图片预览时，右键画布即可唤起完整素材右键菜单（复制原图、复制文件、添加到画布、移动到文件夹、置顶、默认应用打开、资源管理器定位、删除）。
+  3. **点开视频（及文档）预览后支持右键菜单**（`crates/folio-gpui/src/video.rs`、`pdf.rs`）：单屏与双屏对比视频画面右键均可针对该视频唤起右键菜单（含「设当前帧为封面」、复制文件、添加到画布、移动到文件夹、置顶、默认应用打开、资源管理器定位、删除）。
+  4. **右抽屉栏信息完全对标原版重构**（`crates/folio-gpui/src/drawer.rs` 参照 `src/components/InspectorDrawer.tsx`）：
+     - 按原版清晰层次重排：顶部 16:9 缩略图 + 底部色卡条 → 可编辑标题 → 单行「文件夹」下拉选择器（禁止平铺一堆文件夹按钮）→ 标签胶囊行 + inline `+ 标签` → 备注框 → 分隔线 → 严格左右对齐键值属性表（评分 / 类型 / 编码 / 规格 / 大小 / 创建时间 / 修改时间）→ 镜像路径状态卡片（含同步状态点与紧凑打开/定位按钮）→ 底部固定删除按钮。
+- **下一台电脑接续步骤**：
+  1. 19:24（北京时间）额度恢复后，续跑线程 `6b3213d3-65ec-83ec-8a6f-3744c72d510b` 完成上述 4 项 + 剩余 GPUI 单测 + 5 份清单版本号升至 `0.4.1` + 推送 `codex/v0.4.1-gpui-polish`。
+  2. 将 `codex/v0.4.1-gpui-polish` 合并进 `main`，等待 GitHub Actions `Folio GPUI Windows`（`windows-latest`）编译通过（确保 `#[cfg(windows)]` 无编译错误）并发布 **`v0.4.1`** Release（`Folio-GPUI_0.4.1_x64.exe` + `Folio-Clipper-Extension_0.4.1.zip`）。
+  3. **持续约束**：不再更新旧版 Tauri 前端功能，仅保持 `src-tauri` 编译通过；本地只做只读排查不拉依赖，构建与测试全部在 Codex Cloud 及 GitHub Actions 完成。
 ## [2026-12-28] v0.4.0 完整版 — GPUI 独立运行与发布
 - **正式发布（已完成）**：Tag `v0.4.0` · https://github.com/daily233/folio/releases/tag/v0.4.0 · Windows `Folio GPUI Windows`（Run `52244390889`）与 `CI`（Run `52244390827`）均已通过，已发布 `Folio-GPUI_0.4.0_x64.exe`（35 MB）与浏览器剪藏插件压缩包并同步更新中文 Release Notes。
 
