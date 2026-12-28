@@ -54,6 +54,7 @@ fn write_settings(
     cloud: Option<bool>,
     switch: bool,
 ) -> Result<()> {
+    let _lock = folio_core::thumbnails::CONFIG_WRITE.lock().unwrap();
     let mut v = read(path)?;
     if let Some(on) = cloud {
         v["cloudFirstIngest"] = json!(on);
@@ -262,6 +263,11 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
         || v["clipperToken"].as_str().is_none_or(str::is_empty)
     {
         save(&path, &root, m)?;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            folio_core::thumbnails::initialize(&root, dir, path);
+        }
     }
     let watcher = {
         let sender = out.clone();

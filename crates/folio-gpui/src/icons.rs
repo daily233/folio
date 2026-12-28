@@ -6,6 +6,11 @@ impl AssetSource for Icons {
     }
     fn load(&self, path: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
         let data: &'static [u8] = match path {
+            "play" => include_bytes!("../icons/play.svg"),
+            "pause" => include_bytes!("../icons/pause.svg"),
+            "repeat" => include_bytes!("../icons/repeat.svg"),
+            "volume" => include_bytes!("../icons/volume.svg"),
+            "mute" => include_bytes!("../icons/mute.svg"),
             "grid" => include_bytes!("../icons/grid.svg"),
             "list" => include_bytes!("../icons/list.svg"),
             "filter" => include_bytes!("../icons/filter.svg"),

@@ -112,3 +112,73 @@ pub fn stream(
         Ok(())
     }
 }
+
+/// A separate synchronous source reader on the audio worker. Trim decoder
+/// preroll in complete interleaved sample frames before starting the sink.
+pub fn audio(
+    path: &str,
+    start: f64,
+    mut send: impl FnMut(u16, u32, Vec<i16>) -> bool,
+) -> anyhow::Result<()> {
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        let _com = Com;
+        MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+        let _mf = Media;
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path), None)?;
+        let index = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+        reader.SetStreamSelection(index, true)?;
+        let ty = MFCreateMediaType()?;
+        ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        ty.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+        ty.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+        reader.SetCurrentMediaType(index, None, &ty)?;
+        let target = (start * 1e7) as i64;
+        if target > 0 {
+            reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(target))?
+        }
+        loop {
+            let (mut flags, mut stamp, mut sample) = (0, 0, None);
+            reader.ReadSample(
+                index,
+                0,
+                None,
+                Some(&mut flags),
+                Some(&mut stamp),
+                Some(&mut sample),
+            )?;
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                break;
+            }
+            anyhow::ensure!(flags & MF_SOURCE_READERF_ERROR.0 as u32 == 0);
+            let Some(sample) = sample else { continue };
+            let format = reader.GetCurrentMediaType(index)?;
+            let rate = format.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?;
+            let channels = format.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?;
+            anyhow::ensure!(
+                (1..=16).contains(&channels)
+                    && (8000..=384000).contains(&rate)
+                    && format.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE)? == 16
+            );
+            let buf = sample.ConvertToContiguousBuffer()?;
+            let (mut data, mut len) = (std::ptr::null_mut(), 0);
+            buf.Lock(&mut data, None, Some(&mut len))?;
+            let guard = Locked(&buf);
+            anyhow::ensure!(!data.is_null() && len % (channels * 2) == 0);
+            let skip = ((target.saturating_sub(stamp).max(0) as f64 / 1e7) * rate as f64) as usize;
+            // Copy while locked. Never hold an MF buffer while waiting on WASAPI.
+            let bytes = std::slice::from_raw_parts(data, len as usize);
+            let pcm: Vec<_> = bytes
+                .chunks_exact(2)
+                .skip(skip.saturating_mul(channels as usize))
+                .map(|p| i16::from_le_bytes([p[0], p[1]]))
+                .collect();
+            drop(guard);
+            if !pcm.is_empty() && !send(channels as u16, rate, pcm) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}

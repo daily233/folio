@@ -1,4 +1,69 @@
 use super::*;
+use folio_core::thumbnails::{self, Action};
+impl Studio {
+    pub fn cache_action(&mut self, act: Action) {
+        let root = self.library.root.clone();
+        let active = root.clone();
+        self.background(
+            move || thumbnails::manage(&root, act).map_err(|e| e.to_string()),
+            move |s, v, _| {
+                if s.library.root == active {
+                    s.cache = Some(v)
+                }
+            },
+        );
+    }
+    fn storage(&self, cx: &Context<Self>) -> Div {
+        let mut d = ui::inset().child(ui::heading("本地存储"));
+        let Some(c) = &self.cache else {
+            return d.child("正在读取缓存配置…");
+        };
+        let enabled = c.enabled;
+        let dir = c.dir.clone();
+        let folder = dir.clone();
+        d = d
+            .child(ui::toggle(
+                "cache-enabled",
+                "缩略图缓存",
+                "图片与视频共用，清空不会移除手动封面",
+                enabled,
+                cx,
+                move |s, _, _| s.cache_action(Action::Change(dir.clone(), !enabled)),
+            ))
+            .child(div().text_xs().child(format!("配置  {}", c.file.display())))
+            .child(div().text_xs().child(format!("目录  {}", c.dir.display())))
+            .child(
+                bar()
+                    .child(div().flex_1().child(format!(
+                        "{} 项 · {:.1} MB",
+                        c.stats.count,
+                        c.stats.size_bytes as f64 / 1048576.
+                    )))
+                    .child(button("dir", "更改目录", cx, move |s, _, _| {
+                        s.background(
+                            || Ok(rfd::FileDialog::new().pick_folder()),
+                            move |s, path, _| {
+                                if let Some(p) = path {
+                                    s.cache_action(Action::Change(p, enabled))
+                                }
+                            },
+                        )
+                    }))
+                    .child(button("show-cache", "打开目录", cx, move |s, _, _| {
+                        if let Err(e) = open::that_detached(&folder) {
+                            s.error(e)
+                        }
+                    }))
+                    .child(
+                        button("empty", "清空缓存", cx, |s, _, _| {
+                            s.cache_action(Action::Clear)
+                        })
+                        .text_color(rgb(0xfb7185)),
+                    ),
+            );
+        d
+    }
+}
 use folio_core::models::FolderNode;
 use search::Index;
 use std::path::Path;
@@ -438,7 +503,7 @@ impl Studio {
                 "置于底层" => "置底",
                 "水平翻转" => "翻转",
                 "黑白灰度" => "灰度",
-                "还原裁切" => "裁切",
+
                 "从画布移除" => "移除",
                 other => other,
             };
@@ -461,7 +526,7 @@ impl Studio {
             "新建同级文件夹" => {
                 self.folder_dialog(path.rsplit_once('/').map_or("", |p| p.0), false, w, cx)
             }
-            "加入画布" | "添加至文件夹" => {
+            "对比图片…" | "对比视频…" | "加入画布" | "添加至文件夹" => {
                 self.menu(action, asset, path, pos, w, cx);
                 if let Some(sub) = &mut self.popup {
                     sub.ids = m.ids
@@ -476,7 +541,7 @@ impl Studio {
             "预览" => {
                 self.preview = true;
             }
-            "打开设置" => self.settings = Some(0),
+            "打开设置" => self.settings_tab(0, w, cx),
             "打开当前目录" => {
                 if let Err(e) = open::that_detached(self.library.root.join(path)) {
                     self.error(e)
@@ -518,7 +583,7 @@ impl Studio {
             }
         }
     }
-    pub fn context_menu(&self, m: &Menu, w: &Window, cx: &Context<Self>) -> Div {
+    pub fn context_menu(&mut self, m: &Menu, w: &Window, cx: &Context<Self>) -> Div {
         let size = w.viewport_size();
         let mut menu = stack()
             .absolute()
@@ -532,7 +597,9 @@ impl Studio {
             .border_1()
             .border_color(rgba(0xffffff1a))
             .occlude()
-            .on_mouse_down_out(cx.listener(|s, _, _, cx| {
+            .on_mouse_down_out(cx.listener(|s, _, w, cx| {
+                cx.stop_propagation();
+                w.focus(&s.focus);
                 s.popup = None;
                 cx.notify();
             }))
@@ -546,7 +613,70 @@ impl Studio {
         let matches = |label: &str| Index::new(label, "", &[]).matches(&q);
         let mut height = 60.;
         let mut rows = stack().id("rows").max_h(px(390.)).overflow_y_scroll();
-        if matches!(m.kind, "添加至文件夹" | "收录位置" | "加入画布") {
+        if matches!(m.kind, "对比图片…" | "对比视频…")
+            && let Some(a) = &m.asset
+        {
+            let peers: Vec<_> = self
+                .library
+                .assets
+                .iter()
+                .enumerate()
+                .filter(|(n, b)| {
+                    a.id != b.id && b.file_type == a.file_type && self.library.index[*n].matches(&q)
+                })
+                .map(|(_, b)| b.clone())
+                .collect();
+            let count = peers.len();
+            let first_id = a.id.clone();
+            if count > 0 {
+                let h = (40. * count as f32).min(380.);
+                return menu
+                    .top(m.pos.y.min(size.height - px(h + 65.)).max(px(0.)))
+                    .child(
+                        uniform_list(
+                            SharedString::from(format!("peers-{q}")),
+                            count,
+                            cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                                range
+                                    .map(|n| {
+                                        let b = &peers[n];
+                                        let first = first_id.clone();
+                                        let second = b.id.clone();
+                                        let mut thumb = div()
+                                            .w(px(42.))
+                                            .h(px(30.))
+                                            .rounded_md()
+                                            .bg(rgb(0x17171a))
+                                            .overflow_hidden();
+                                        if let Some(media::Media::Picture(pic)) =
+                                            s.decoder.get(b, false)
+                                        {
+                                            thumb = thumb.child(
+                                                img(pic).size_full().object_fit(ObjectFit::Contain),
+                                            )
+                                        }
+                                        button(("peer", n), "", cx, move |s, _, _| {
+                                            s.popup = None;
+                                            s.selection.select(first.clone(), false);
+                                            s.selection.select(second.clone(), true);
+                                            s.selection.current = Some(first.clone());
+                                            s.player.first = Some(first.clone());
+                                            s.player.compare = true;
+                                        })
+                                        .h(px(40.))
+                                        .child(thumb)
+                                        .child(div().min_w_0().truncate().child(b.name.clone()))
+                                    })
+                                    .collect::<Vec<_>>()
+                            }),
+                        )
+                        .h(px(h))
+                        .w_full(),
+                    );
+            }
+            rows = rows.child(ui::heading("没有匹配的对比素材"));
+            height += 36.;
+        } else if matches!(m.kind, "添加至文件夹" | "收录位置" | "加入画布") {
             let boards = m.kind == "加入画布";
             let source = m.ids.clone();
             let options = if boards {
@@ -640,6 +770,11 @@ impl Studio {
                     "加入画布",
                     "重命名",
                 ];
+                match a.file_type.as_str() {
+                    "image" => entries.insert(1, "对比图片…"),
+                    "video" => entries.insert(1, "对比视频…"),
+                    _ => (),
+                }
                 if m.kind == "预览素材" {
                     entries.remove(0);
                 }
@@ -670,6 +805,7 @@ impl Studio {
                     "添加素材",
                     "新建便签",
                     "适应视图",
+                    "自动排布",
                     "重置缩放 (100%)",
                     if self
                         .board
@@ -757,7 +893,8 @@ impl Studio {
                         "在资源管理器定位" => "locate",
                         "置顶" | "置于顶层" => "pin",
                         "打开设置" => "settings",
-                        "预览" => "image",
+                        "预览" | "对比图片…" => "image",
+                        "对比视频…" => "video",
                         v if v.contains("画面") => "video",
                         "在默认应用打开" => "open",
                         "适应视图" | "重置缩放 (100%)" => "board",
@@ -773,6 +910,10 @@ impl Studio {
                     "复制原图" => "Ctrl+Shift+C",
                     "从画布移除" | "删除到回收站" => "Delete",
                     "添加素材" => "Ctrl+F",
+                    "水平翻转" => "H",
+                    "黑白灰度" => "G",
+                    "裁切" => "C",
+                    "自动排布" => "Ctrl+P",
                     "刷新素材库" => "F5",
                     _ => "",
                 };
@@ -792,6 +933,10 @@ impl Studio {
                     }),
                 );
             }
+        }
+        if height == 60. {
+            rows = rows.child(div().p_2().child(ui::heading("无匹配操作")));
+            height += 36.
         }
         menu.top(
             m.pos
@@ -939,6 +1084,7 @@ impl Studio {
                                     ),
                             ),
                     )
+                    .child(self.storage(cx))
                     .child(
                         ui::inset()
                             .child(ui::heading("文件管理"))

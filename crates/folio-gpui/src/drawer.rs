@@ -251,7 +251,11 @@ impl Studio {
             );
         let mut tags = bar().flex_wrap();
         for (n, t) in a.tags.iter().enumerate() {
-            let q = format!("#{t}");
+            let q = if t.contains(char::is_whitespace) {
+                format!("#\"{t}\"")
+            } else {
+                format!("#{t}")
+            };
             let id = a.id.clone();
             let mut next = a.tags.clone();
             next.remove(n);
@@ -262,10 +266,15 @@ impl Studio {
                     .max_w_full()
                     .overflow_hidden()
                     .bg(rgb(0x303039))
-                    .child(button(("tag", n), q.clone(), cx, move |s, w, cx| {
-                        s.leave();
-                        s.input.update(cx, |i, cx| i.set_value(q.clone(), w, cx))
-                    }))
+                    .child(
+                        button(("tag", n), "", cx, move |s, w, cx| {
+                            s.leave();
+                            s.input.update(cx, |i, cx| i.set_value(q.clone(), w, cx))
+                        })
+                        .flex_shrink()
+                        .min_w_0()
+                        .child(div().min_w_0().truncate().child(format!("#{t}"))),
+                    )
                     .child(
                         button(("untag", n), "", cx, move |s, _, _| {
                             s.send(Command::Meta(id.clone(), Some(next.clone()), None, None))

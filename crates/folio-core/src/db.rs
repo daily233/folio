@@ -8,8 +8,8 @@ pub trait Cleanup {
     fn remove(cache: Option<&Self>, covers: Option<&Path>, ids: &[&str]) -> std::io::Result<()>;
 }
 impl Cleanup for () {
-    fn remove(_: Option<&Self>, _: Option<&Path>, _: &[&str]) -> std::io::Result<()> {
-        Ok(())
+    fn remove(_: Option<&Self>, covers: Option<&Path>, ids: &[&str]) -> std::io::Result<()> {
+        crate::thumbnails::remove(covers, ids)
     }
 }
 pub type VaultDb = Database<()>;
@@ -664,6 +664,30 @@ impl<C: Cleanup> Database<C> {
     }
 
     fn remove_thumbnails(&self, ids: &[&str]) -> Result<(), String> {
+        // Earlier GPUI covers used an independent UUID instead of the asset prefix.
+        if let Some(dir) = self
+            .covers
+            .as_ref()
+            .filter(|d| d.is_dir() && !d.is_symlink())
+        {
+            let mut query = self
+                .conn
+                .prepare("SELECT cover_path FROM assets WHERE id=?1")
+                .map_err(|e| e.to_string())?;
+            for id in ids {
+                if let Ok(Some(path)) = query.query_row([id], |r| r.get::<_, Option<String>>(0)) {
+                    let p = Path::new(&path);
+                    if p.parent() == Some(dir)
+                        && p.file_stem()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| uuid::Uuid::parse_str(n).is_ok())
+                        && p.is_file()
+                    {
+                        std::fs::remove_file(p).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
         C::remove(self.cache.as_ref(), self.covers.as_deref(), ids)
             .map_err(|e| format!("清理缩略图失败：{e}"))
     }

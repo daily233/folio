@@ -1,4 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#[cfg(windows)]
+mod audio;
 mod cloud;
 mod controls;
 mod drag_out;
@@ -34,6 +36,10 @@ use std::{
 };
 
 struct Studio {
+    #[cfg(windows)]
+    pinned: bool,
+    external: Option<String>,
+    cache: Option<folio_core::thumbnails::Info>,
     update: updater::Update,
     services: cloud::Panel,
     settings: Option<usize>,
@@ -86,6 +92,12 @@ struct Studio {
 }
 impl Studio {
     fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.on_release(|s, _| s.flush_view()).detach();
+        cx.on_app_quit(|s, _| {
+            s.flush_view();
+            async {}
+        })
+        .detach();
         let focus = cx.focus_handle();
         w.focus(&focus);
         let input = cx.new(|cx| InputState::new(w, cx).placeholder("搜索文件名 / 拼音 / #标签"));
@@ -109,9 +121,12 @@ impl Studio {
         cx.subscribe(&doc_filter, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
         let find = cx.new(|cx| InputState::new(w, cx).placeholder("搜索..."));
-        cx.subscribe(&find, |s, _, e: &InputEvent, cx| {
+        cx.subscribe_in(&find, w, |s, _, e: &InputEvent, w, cx| {
             if matches!(e, InputEvent::PressEnter { .. }) {
-                s.submit_name(cx)
+                s.submit_name(cx);
+                if s.popup.is_none() {
+                    w.focus(&s.focus)
+                }
             }
             cx.notify()
         })
@@ -177,6 +192,15 @@ impl Studio {
                             changed = true;
                         }
                         changed |= s.player.poll(cx);
+                        if s.board
+                            .dirty
+                            .is_some_and(|i| i.elapsed() > Duration::from_millis(300))
+                        {
+                            s.flush_view()
+                        }
+                        if let Some(movie) = &mut s.board.movie {
+                            changed |= movie.poll(cx)
+                        }
                         for (hover, opacity) in &mut s.grips {
                             let next = (*opacity + if *hover { 0.12 } else { -0.12 }).clamp(0., 1.);
                             if next != *opacity {
@@ -215,6 +239,7 @@ impl Studio {
                                     if s.library.root != lib.root {
                                         s.leave();
                                         s.db = None;
+                                        s.cache = None;
                                         s.board = Default::default();
                                         s.filter = Filter::All;
                                         s.title = "全部".into();
@@ -222,6 +247,7 @@ impl Studio {
                                         s.cg = Default::default();
                                         s.selection = Default::default();
                                         s.scroll = Default::default();
+                                        s.services.login_error = None;
                                         s.services.busy = false;
                                         s.services.transfer = None;
                                         s.settings = None;
@@ -295,6 +321,10 @@ impl Studio {
         })
         .detach();
         let mut studio = Self {
+            #[cfg(windows)]
+            pinned: false,
+            external: None,
+            cache: None,
             update: Default::default(),
             services: cloud::Panel::new(done.clone(), w, cx),
             settings: None,
@@ -432,8 +462,11 @@ impl Studio {
         self.status = Some(("处理中…".into(), 0, 0));
     }
     fn import(&mut self, paths: &[std::path::PathBuf]) {
+        self.import_to(paths, self.filter.target())
+    }
+    fn import_to(&mut self, paths: &[std::path::PathBuf], target: String) {
         self.send(Command::Import(
-            self.filter.target(),
+            target,
             paths
                 .iter()
                 .map(|p| p.to_string_lossy().into_owned())
@@ -454,14 +487,24 @@ impl Studio {
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         if e.keystroke.key == "escape" {
-            if self.folder_edit.take().is_none()
-                && self.popup.take().is_none()
+            if self.popup.take().is_none()
+                && self.folder_edit.take().is_none()
                 && self.settings.take().is_none()
+                && !std::mem::take(&mut self.confirm)
             {
                 if !self.board.panel.is_empty() {
                     self.board.panel = ""
-                } else if self.cg.detail.take().is_none() {
-                    self.leave()
+                } else if self.board.active.is_some() {
+                    self.board.cancel_drag();
+                    if self.board.draft.take().is_none() {
+                        self.board.selected = Default::default()
+                    }
+                } else if self.cg.open {
+                    self.cg.detail = None;
+                } else if self.player.compare {
+                    self.player.compare = false;
+                } else {
+                    self.preview = false;
                 }
             }
             w.focus(&self.focus);
@@ -477,6 +520,33 @@ impl Studio {
         if !self.focus.is_focused(w) {
             return;
         }
+        let mods = e.keystroke.modifiers;
+        if self.board.active.is_some() {
+            if !self.board.panel.is_empty() || e.is_held {
+                return;
+            }
+            let key = e.keystroke.key.to_lowercase();
+            if self.board.draft.is_some() && key != "c" {
+                return;
+            }
+            match (mods.control, key.as_str()) {
+                (true, "z") => self.history(mods.shift),
+                (true, "y") => self.history(true),
+                (true, "p") => self.action("自动排布", w, cx),
+                (false, "g") => self.action("灰度", w, cx),
+                (false, "h") => self.action("翻转", w, cx),
+                (false, "c") => self.action("裁切", w, cx),
+                _ => {
+                    self.other_keys(e, w, cx);
+                    return;
+                }
+            }
+            cx.notify();
+            return;
+        }
+        self.other_keys(e, w, cx)
+    }
+    fn other_keys(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let mods = e.keystroke.modifiers;
         if mods.control {
             match e.keystroke.key.as_str() {
@@ -536,6 +606,15 @@ impl Studio {
             "space" if !e.is_held => self.preview = !self.preview && self.current().is_some(),
             "f5" => self.send(Command::Scan),
             "delete" if !e.is_held && !self.confirm => self.delete(),
+            "left" | "right"
+                if self.preview
+                    && !self.player.compare
+                    && self
+                        .selected_asset()
+                        .is_some_and(|a| a.file_type == "image") =>
+            {
+                self.step_image(if e.keystroke.key == "left" { -1 } else { 1 })
+            }
             "left" | "right" | "up" | "down" if !self.visible.is_empty() => {
                 self.reveal = true;
                 let pos = self.current().unwrap_or(0);

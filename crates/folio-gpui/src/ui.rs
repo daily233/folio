@@ -396,7 +396,7 @@ impl Studio {
         header
             .child(div().flex_1())
             .child(
-                button("gear", "", cx, |s, _, _| s.settings = Some(0))
+                button("gear", "", cx, |s, w, cx| s.settings_tab(0, w, cx))
                     .occlude()
                     .relative()
                     .child(icon("settings"))
@@ -490,7 +490,24 @@ impl Studio {
         .flex_1()
         .min_w_0()
         .when_some(target, |d, path| {
-            d.drag_over::<Originals>(|style, _, _, _| style.bg(rgb(0x30546b)))
+            let dest = path.clone();
+            let over = path.clone();
+            d.drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(0x23536c)))
+                .on_drag_move::<ExternalPaths>(cx.listener(
+                    move |s, e: &DragMoveEvent<ExternalPaths>, _, cx| {
+                        if e.bounds.contains(&e.event.position) {
+                            s.external = Some(over.clone());
+                            cx.notify()
+                        }
+                    },
+                ))
+                .on_drop(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
+                    cx.stop_propagation();
+                    s.external = None;
+                    s.import_to(paths.paths(), dest.clone());
+                    cx.notify()
+                }))
+                .drag_over::<Originals>(|style, _, _, _| style.bg(rgb(0x30546b)))
                 .on_drop(cx.listener(move |s, items: &Originals, _, cx| {
                     if let Some((_, id)) = s.paths().into_iter().find(|(p, _)| *p == path) {
                         let ids: Vec<_> = items
@@ -714,13 +731,21 @@ impl Studio {
                 let multi = e.modifiers().control || e.modifiers().shift;
                 s.single = false;
                 s.preview = !multi && (!picture || s.selection.current.as_ref() == Some(&id));
-                s.selection.select(id.clone(), multi);
+                if e.modifiers().shift {
+                    s.selection.range(
+                        s.visible.iter().map(|n| s.library.assets[*n].id.clone()),
+                        i,
+                        e.modifiers().control,
+                    )
+                } else {
+                    s.selection.select(id.clone(), multi)
+                }
                 s.confirm = false;
                 cx.notify();
             }));
         let details = dimensions(&a);
         if self.view == ViewMode::List {
-            let thumb = if picture || a.cover_path.is_some() {
+            let thumb = if picture || a.file_type == "video" || a.cover_path.is_some() {
                 self.artwork(&a, false)
             } else {
                 structure(&a, true)
@@ -837,7 +862,7 @@ impl Studio {
     }
     fn center(&mut self, current: Option<&Arc<Asset>>, w: &Window, cx: &mut Context<Self>) -> Div {
         if self.player.compare {
-            let items: Vec<_> = self
+            let mut items: Vec<_> = self
                 .library
                 .assets
                 .iter()
@@ -845,11 +870,16 @@ impl Studio {
                 .cloned()
                 .collect();
             if items.len() == 2 {
+                if self.player.first.as_ref() == Some(&items[1].id) {
+                    items.reverse()
+                }
                 return self.cinema(items, cx);
             }
             self.player.compare = false;
         }
-        if let Some(a) = current.filter(|a| self.preview && a.file_type == "video") {
+        if let Some(a) =
+            current.filter(|a| self.preview && matches!(a.file_type.as_str(), "video" | "image"))
+        {
             return self.cinema(vec![a.clone()], cx);
         }
         self.player.clear(cx);
@@ -914,7 +944,7 @@ impl Studio {
                 .items_center()
                 .justify_center()
                 .text_color(rgb(DIM))
-                .child(if self.query.is_empty() {
+                .child(if self.query.is_empty() && !self.filters.active() {
                     "拖入文件或文件夹"
                 } else {
                     "没有匹配的素材"
@@ -978,6 +1008,33 @@ impl Render for Studio {
         if self.right {
             body = body.child(self.inspector(current.as_ref(), w, cx));
         }
+        if !cx.has_active_drag() {
+            self.external = None;
+        }
+        if let Some(target) = &self.external {
+            body =
+                body.relative().child(
+                    div()
+                        .absolute()
+                        .size_full()
+                        .border_2()
+                        .border_color(rgb(BLUE))
+                        .flex()
+                        .justify_center()
+                        .items_end()
+                        .pb_6()
+                        .child(div().rounded_full().bg(rgb(0x225472)).px_4().py_2().child(
+                            format!(
+                                "松手导入到 {}",
+                                if target.is_empty() {
+                                    "根目录"
+                                } else {
+                                    &target
+                                }
+                            ),
+                        )),
+                );
+        }
         let mut root = stack()
             .relative()
             .size_full()
@@ -1008,23 +1065,32 @@ impl Render for Studio {
                 }
             }))
             .on_key_down(cx.listener(Self::key))
-            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, _| {
+            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
                 if e.pressed_button == Some(MouseButton::Left) {
-                    s.player.drag_seek(e.position.x, false)
+                    s.player.motion(e.position, false, cx)
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseUpEvent, _, cx| {
-                    s.player.drag_seek(e.position.x, true);
+                    s.player.motion(e.position, true, cx);
                     s.end_drag();
                     cx.notify()
                 }),
             )
+            .on_drag_move::<ExternalPaths>(cx.listener(|s, _, _, cx| {
+                let target = s.filter.target();
+                if s.external.as_ref() != Some(&target) {
+                    s.external = Some(target);
+                    cx.notify()
+                }
+            }))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
+                s.external = None;
                 s.import(paths.paths());
                 cx.notify();
             }))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::board_right))
             .on_mouse_up(MouseButton::Middle, cx.listener(|s, _, _, _| s.end_drag()))
             .child(self.header(w, cx))
             .when(
@@ -1120,8 +1186,8 @@ impl Render for Studio {
                     ),
             );
         }
-        if let Some(m) = &self.popup {
-            root = root.child(self.context_menu(m, w, cx));
+        if let Some(m) = self.popup.clone() {
+            root = root.child(self.context_menu(&m, w, cx));
         }
         root
     }

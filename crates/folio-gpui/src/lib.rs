@@ -36,10 +36,26 @@ impl ViewMode {
 }
 #[derive(Default)]
 pub struct Selection {
+    pub anchor: Option<String>,
     pub ids: HashSet<String>,
     pub current: Option<String>,
 }
 impl Selection {
+    pub fn range(&mut self, ids: impl Iterator<Item = String>, end: usize, add: bool) {
+        let ids: Vec<_> = ids.collect();
+        let Some(id) = ids.get(end) else { return };
+        let start = ids
+            .iter()
+            .position(|v| Some(v) == self.anchor.as_ref())
+            .unwrap_or(end);
+        if !add {
+            self.ids.clear()
+        }
+        self.ids
+            .extend(ids[start.min(end)..=start.max(end)].iter().cloned());
+        self.current = Some(id.clone());
+        self.anchor = Some(ids[start].clone());
+    }
     pub fn context(&mut self, id: String) {
         if self.ids.contains(&id) {
             self.current = Some(id)
@@ -48,6 +64,7 @@ impl Selection {
         }
     }
     pub fn select(&mut self, id: String, multi: bool) {
+        self.anchor = Some(id.clone());
         if !multi {
             self.ids.clear();
         }
@@ -157,4 +174,14 @@ mod tests {
         assert_eq!(c.get("a"), Some(&1));
         assert_eq!(c.put("c".into(), 3), Some(2));
     }
+}
+
+#[test]
+fn consecutive() {
+    let mut s = Selection::default();
+    s.select("3".into(), false);
+    s.range((0..6).map(|n| n.to_string()), 1, false);
+    assert_eq!(s.ids.len(), 3);
+    s.range((0..6).map(|n| n.to_string()), 4, false);
+    assert_eq!(s.ids.len(), 2);
 }

@@ -9,6 +9,8 @@ use std::{
 
 #[derive(Clone)]
 pub struct Frame {
+    #[cfg(windows)]
+    ffmpeg: bool,
     time: f64,
     duration: Option<f64>,
     pic: Arc<RenderImage>,
@@ -30,6 +32,14 @@ enum FrameResult {
     Saved,
     Cover(std::path::PathBuf, std::path::PathBuf),
 }
+pub fn poster(a: Arc<Asset>) -> Option<image::DynamicImage> {
+    stream(a, 0., true)
+        .recv_timeout(Duration::from_secs(12))
+        .ok()?
+        .rgba()
+        .ok()
+        .map(image::DynamicImage::ImageRgba8)
+}
 fn fps(a: &Asset) -> f64 {
     a.fps
         .as_deref()
@@ -40,12 +50,14 @@ fn fps(a: &Asset) -> f64 {
 fn stream(a: Arc<Asset>, start: f64, once: bool) -> Receiver<Frame> {
     let (tx, rx) = mpsc::sync_channel(2);
     std::thread::spawn(move || {
-        let send = |w, h, raw, time, duration| {
+        let send = |w, h, raw, time, duration, _ffmpeg: bool| {
             let Some(buffer) = image::RgbaImage::from_raw(w, h, raw) else {
                 return false;
             };
             let pic = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
             tx.send(Frame {
+                #[cfg(windows)]
+                ffmpeg: _ffmpeg,
                 time,
                 pic,
                 w,
@@ -60,7 +72,7 @@ fn stream(a: Arc<Asset>, start: f64, once: bool) -> Receiver<Frame> {
             let mut sent = false;
             let result = crate::mf::stream(&a.abs_path, start, |w, h, b, t, duration| {
                 sent = true;
-                send(w, h, b, t, duration)
+                send(w, h, b, t, duration, false)
             });
             if sent && result.is_ok() {
                 return;
@@ -112,7 +124,9 @@ fn stream(a: Arc<Asset>, start: f64, once: bool) -> Receiver<Frame> {
             let mut t = start;
             loop {
                 let mut bytes = vec![0; (w * h * 4) as usize];
-                if pipe.read_exact(&mut bytes).is_err() || !send(w, h, bytes, t, a.duration_sec) {
+                if pipe.read_exact(&mut bytes).is_err()
+                    || !send(w, h, bytes, t, a.duration_sec, true)
+                {
                     break;
                 }
                 t += 1. / rate;
@@ -125,11 +139,44 @@ fn stream(a: Arc<Asset>, start: f64, once: bool) -> Receiver<Frame> {
     });
     rx
 }
+pub struct Reference {
+    pub item: String,
+    track: Track,
+    start: Option<Instant>,
+}
+impl Reference {
+    pub fn new(item: String, a: Arc<Asset>) -> Self {
+        Self {
+            item,
+            track: Track::new(a, 0.),
+            start: None,
+        }
+    }
+    pub fn pic(&self) -> Option<Arc<RenderImage>> {
+        Some(self.track.current.as_ref()?.pic.clone())
+    }
+    pub fn poll(&mut self, cx: &mut App) -> bool {
+        let t = self.start.map_or(0., |i| i.elapsed().as_secs_f64());
+        let changed = self.track.advance(t, cx);
+        if self.track.current.is_some() {
+            self.start.get_or_insert_with(Instant::now);
+            if self.track.ended {
+                self.track.rx = stream(self.track.a.clone(), 0., false);
+                self.track.ended = false;
+                self.start = None;
+            }
+        }
+        changed
+    }
+}
 struct Track {
     a: Arc<Asset>,
     rx: Receiver<Frame>,
     current: Option<Frame>,
     next: Option<Frame>,
+    #[cfg(windows)]
+    audio: Option<audio::Audio>,
+    fresh: bool,
     ended: bool,
 }
 impl Track {
@@ -139,6 +186,9 @@ impl Track {
             a,
             current: None,
             next: None,
+            #[cfg(windows)]
+            audio: None,
+            fresh: false,
             ended: false,
         }
     }
@@ -158,12 +208,13 @@ impl Track {
                     _ => break,
                 }
             }
-            if self.current.is_some() && self.next.as_ref().unwrap().time > t {
+            if self.fresh && self.next.as_ref().unwrap().time > t {
                 break;
             }
             if let Some(old) = self.current.take() {
                 cx.drop_image(old.pic, None);
             }
+            self.fresh = true;
             self.current = self.next.take();
             changed = true;
         }
@@ -173,6 +224,20 @@ impl Track {
 #[derive(Default)]
 pub struct Player {
     pub compare: bool,
+    pub first: Option<String>,
+    split: bool,
+    swapped: bool,
+    ratio: f32,
+    divider: bool,
+    stage: Region,
+    volume_region: Region,
+    volume_drag: bool,
+    volume: f32,
+    muted: [bool; 2],
+    pan: (f32, f32),
+    press: Option<(Point<Pixels>, f64, (f32, f32))>,
+    scrubbing: bool,
+    hint: Option<f32>,
     ids: Vec<String>,
     tracks: Vec<Track>,
     position: f64,
@@ -195,7 +260,106 @@ fn shared_duration(times: impl Iterator<Item = f64>) -> Option<f64> {
 fn seek_time(f: f32, len: f64) -> f64 {
     (f.clamp(0., 1.) as f64 * len).min((len - 0.04).max(0.))
 }
+fn clock(t: f64) -> String {
+    let t = t.max(0.) as u64;
+    format!("{:02}:{:02}", t / 60, t % 60)
+}
+fn fraction(region: &Region, x: Pixels) -> f32 {
+    let b = region.get();
+    (f32::from(x - b.origin.x) / f32::from(b.size.width).max(1.)).clamp(0., 1.)
+}
 impl Player {
+    fn zoom_to(&mut self, k: f32) {
+        self.zoom = k.clamp(0.5, 4.);
+        self.pan = (0., 0.)
+    }
+    fn stop_sound(&mut self) {
+        #[cfg(windows)]
+        for t in &mut self.tracks {
+            t.audio = None
+        }
+    }
+    #[cfg(windows)]
+    fn sound(&mut self) {
+        let mut master = None;
+        for (i, t) in self.tracks.iter_mut().enumerate() {
+            if t.ended || !t.fresh || self.muted[i] {
+                t.audio = None;
+                continue;
+            }
+            if t.audio.is_none() && self.playing {
+                t.audio = Some(audio::Audio::new(
+                    t.a.abs_path.clone(),
+                    self.position,
+                    self.speed,
+                    self.volume,
+                    t.current.as_ref().is_some_and(|f| f.ffmpeg),
+                ));
+            }
+            if let Some(a) = &t.audio {
+                let pos = a.update(self.playing, self.volume);
+                if master.is_none() {
+                    master = pos
+                }
+            }
+        }
+        if self.playing
+            && let Some(pos) = master
+            && (pos - self.position).abs() > 0.09
+        {
+            self.position = pos
+        }
+    }
+    pub fn motion(&mut self, pos: Point<Pixels>, finish: bool, cx: &mut Context<Studio>) {
+        if self.divider {
+            self.ratio = fraction(&self.stage, pos.x).clamp(0.02, 0.98);
+            self.divider = !finish
+        } else if self.volume_drag {
+            self.volume = fraction(&self.volume_region, pos.x);
+            self.volume_drag = !finish
+        } else if self.dragging {
+            self.drag_seek(pos.x, finish)
+        } else if let Some((start, t, pan)) = self.press {
+            let d = pos - start;
+            let (x, y) = (f32::from(d.x), f32::from(d.y));
+            if self.zoom > 1. {
+                let size = self.stage.get().size;
+                let limit = |v: f32, n: Pixels| {
+                    let bound = (self.zoom - 1.) * f32::from(n) / 2.;
+                    v.clamp(-bound, bound)
+                };
+                self.pan = (limit(pan.0 + x, size.width), limit(pan.1 + y, size.height));
+            } else if self.has_video() {
+                if self.scrubbing || x.abs() > 4. {
+                    self.scrubbing = true;
+                    self.playing = false;
+                    self.stop_sound();
+                    if finish
+                        || self
+                            .last_seek
+                            .is_none_or(|i| i.elapsed() > Duration::from_millis(75))
+                    {
+                        self.last_seek = Some(Instant::now());
+                        let width = f32::from(self.stage.get().size.width).max(1.);
+                        self.seek(seek_time(
+                            (t / self.duration) as f32 + x / width,
+                            self.duration,
+                        ));
+                    }
+                } else if finish {
+                    self.toggle()
+                }
+            }
+            if finish {
+                self.press = None;
+                self.scrubbing = false
+            }
+        } else {
+            return;
+        }
+        cx.notify();
+    }
+
     pub fn frame(&self, id: &str) -> Option<Frame> {
         self.tracks.iter().find(|t| t.a.id == id)?.current.clone()
     }
@@ -208,6 +372,8 @@ impl Player {
             self.seek(0.);
         }
         self.playing ^= true;
+        #[cfg(windows)]
+        self.sound();
         self.last = None;
     }
     pub fn clear(&mut self, cx: &mut App) {
@@ -217,14 +383,20 @@ impl Player {
             }
         }
         self.dragging = false;
+        self.press = None;
+        self.first = None;
+        self.divider = false;
+        self.volume_drag = false;
         self.ids.clear();
         self.playing = false;
     }
     fn seek(&mut self, t: f64) {
+        self.stop_sound();
         self.position = t;
         self.last = None;
         for tr in &mut self.tracks {
             tr.rx = stream(tr.a.clone(), t, false);
+            tr.fresh = false;
             tr.ended = false;
             tr.next = None;
         }
@@ -261,13 +433,15 @@ impl Player {
             return changed;
         }
         let now = Instant::now();
-        if self.playing && self.tracks.iter().all(|t| t.current.is_some() || t.ended) {
+        if self.playing && self.tracks.iter().all(|t| t.fresh || t.ended) {
             self.position += self
                 .last
                 .map_or(0., |i| now.duration_since(i).as_secs_f64())
                 * self.speed;
         }
         self.last = Some(now);
+        #[cfg(windows)]
+        self.sound();
         for tr in &mut self.tracks {
             changed |= tr.advance(self.position, cx);
         }
@@ -290,6 +464,7 @@ impl Player {
                 self.seek(0.);
             } else {
                 self.playing = false;
+                self.stop_sound();
             }
             changed = true;
         }
@@ -321,37 +496,52 @@ impl Studio {
         } else {
             d = d.child(self.artwork(&a, false));
         }
-        d.on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
-            let player = &mut s.player;
-            if player
-                .hover_time
-                .is_some_and(|i| i.elapsed().as_millis() < 160)
-            {
-                return;
-            }
-            let b = region.get();
-            let p = (f32::from(e.position.x - b.origin.x) / f32::from(b.size.width).max(1.))
-                .clamp(0., 1.);
-            player.hover_time = Some(Instant::now());
-            if let Some((_, _, _, Some(f))) = player.hover.take() {
-                cx.drop_image(f.pic, None);
-            }
-            player.hover = Some((
-                a.id.clone(),
-                p,
-                stream(a.clone(), seek_time(p, a.duration_sec.unwrap_or(0.)), true),
-                None,
-            ));
-        }))
+        let id = a.id.clone();
+        div().size_full().child(
+            d.id(SharedString::from(format!("hover-{id}")))
+                .on_hover(cx.listener(move |s, over: &bool, _, cx| {
+                    if !*over && s.player.hover.as_ref().is_some_and(|h| h.0 == id) {
+                        if let Some((_, _, _, Some(f))) = s.player.hover.take() {
+                            cx.drop_image(f.pic, None)
+                        }
+                        s.player.hover_time = None;
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
+                    let player = &mut s.player;
+                    if player
+                        .hover_time
+                        .is_some_and(|i| i.elapsed().as_millis() < 160)
+                    {
+                        return;
+                    }
+                    let b = region.get();
+                    let p = (f32::from(e.position.x - b.origin.x)
+                        / f32::from(b.size.width).max(1.))
+                    .clamp(0., 1.);
+                    player.hover_time = Some(Instant::now());
+                    if let Some((_, _, _, Some(f))) = player.hover.take() {
+                        cx.drop_image(f.pic, None);
+                    }
+                    player.hover = Some((
+                        a.id.clone(),
+                        p,
+                        stream(a.clone(), seek_time(p, a.duration_sec.unwrap_or(0.)), true),
+                        None,
+                    ));
+                })),
+        )
     }
     pub fn frame_action(&self, a: &Asset, f: Frame, action: &'static str) {
         let id = a.id.clone();
+        let target = id.clone();
         let name = format!("{}-{:.3}.png", a.name, f.time);
         let root = self.library.root.clone();
         self.background(
             move || {
                 let image = f.rgba()?;
-                let path = match action {
+                match action {
                     "拷贝当前画面" => {
                         controls::clipboard(Some(image), &[]).map_err(|e| e.to_string())?;
                         return Ok(FrameResult::Copied);
@@ -369,13 +559,11 @@ impl Studio {
                             .map_err(|e| e.to_string())?;
                         return Ok(FrameResult::Saved);
                     }
-                    _ => root
-                        .join(".folio/covers")
-                        .join(format!("{}.png", uuid::Uuid::new_v4())),
-                };
-                std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-                image.save(&path).map_err(|e| e.to_string())?;
-                Ok(FrameResult::Cover(root, path))
+                    _ => {
+                        let path = folio_core::thumbnails::set_cover(&root, &target, image)?;
+                        Ok(FrameResult::Cover(root, path.into()))
+                    }
+                }
             },
             move |s, result, cx| {
                 let now = Instant::now();
@@ -398,11 +586,7 @@ impl Studio {
                     return;
                 };
                 let path = path.to_string_lossy().into_owned();
-                if let Some(db) = &s.db {
-                    if let Err(e) = db.set_asset_cover(&id, &path) {
-                        s.error(e);
-                        return;
-                    }
+                {
                     Arc::make_mut(asset).cover_path = Some(path);
                     s.decoder.invalidate(&id, cx);
                     s.toast = Some(("视频封面已更新", now));
@@ -413,6 +597,7 @@ impl Studio {
     pub fn cinema(&mut self, items: Vec<Arc<Asset>>, cx: &mut Context<Self>) -> Div {
         let ids: Vec<_> = items.iter().map(|a| a.id.clone()).collect();
         if ids != self.player.ids {
+            let first = self.player.first.clone();
             let compare = self.player.compare;
             self.player.clear(cx);
             if let Some((_, _, _, Some(f))) = self.player.hover.take() {
@@ -432,15 +617,107 @@ impl Studio {
                 duration: duration.unwrap_or(1.),
                 zoom: 1.,
                 speed: 1.,
+                first,
+                volume: 0.8,
+                muted: [false, true],
+                ratio: 0.5,
                 playing: true,
                 ..Default::default()
             };
         }
-        let mut views = bar().flex_1().min_h_0().overflow_hidden();
-        for (n, a) in items.iter().enumerate() {
-            let mut view = stack().flex_1().min_w_0().h_full().overflow_hidden();
+        let p = &self.player;
+        let mut head = bar()
+            .flex_wrap()
+            .flex_shrink_0()
+            .min_h(px(40.))
+            .px_2()
+            .bg(rgb(0x1d1d22))
+            .child(button("exit", "返回", cx, |s, _, _| {
+                s.player.compare = false;
+                s.preview = false
+            }))
+            .child(div().flex_1().min_w_0().truncate().child(if p.compare {
+                "双屏对比".into()
+            } else {
+                items[0].name.clone()
+            }));
+        if p.compare {
+            head = head
+                .child(button(
+                    "split",
+                    if p.split {
+                        "左右并排"
+                    } else {
+                        "卷帘滑块"
+                    },
+                    cx,
+                    |s, _, _| s.player.split ^= true,
+                ))
+                .child(button("swap", "A ⇄ B", cx, |s, _, _| {
+                    s.player.swapped ^= true
+                }));
+        } else if !p.has_video() {
+            for (i, delta) in [-1, 1].into_iter().enumerate() {
+                head = head.child(
+                    button(("image-step", i), "", cx, move |s, _, _| {
+                        s.step_image(delta)
+                    })
+                    .child(icon(if i == 0 { "left" } else { "right" })),
+                );
+            }
+        }
+        let native = items[usize::from(p.swapped)]
+            .width
+            .zip(items[usize::from(p.swapped)].height);
+        head = head
+            .child(button("fit-media", "适应", cx, |s, _, _| {
+                s.player.zoom_to(1.)
+            }))
+            .child(button("zoom-out", "−", cx, |s, _, _| {
+                s.player.zoom_to(s.player.zoom / 1.2)
+            }))
+            .child(
+                div()
+                    .w(px(46.))
+                    .text_center()
+                    .child(format!("{:.0}%", p.zoom * 100.)),
+            )
+            .child(button("zoom-in", "+", cx, |s, _, _| {
+                s.player.zoom_to(s.player.zoom * 1.2)
+            }))
+            .child(button("native", "1:1", cx, move |s, w, _| {
+                let stage = s.player.stage.get().size;
+                if let Some((x, y)) = native {
+                    let scale = w.scale_factor();
+                    s.player.zoom_to(
+                        (x as f32 / f32::from(stage.width)).max(y as f32 / f32::from(stage.height))
+                            / scale,
+                    )
+                }
+            }));
+        let split = p.compare && p.split;
+        let swapped = p.swapped;
+        let ratio = p.ratio;
+        let mut views = div()
+            .flex()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .child(measure(p.stage.clone()));
+        for n in 0..items.len() {
+            let index = if swapped { 1 - n } else { n };
+            let a = &items[index];
             let context = a.clone();
+            let video = a.file_type == "video";
             let mut surface = div()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size_full()
+                .overflow_hidden()
+                .bg(rgb(0x101014))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |s, e: &MouseDownEvent, w, cx| {
@@ -456,100 +733,293 @@ impl Studio {
                         )
                     }),
                 )
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_1()
-                .min_h_0()
-                .overflow_hidden()
-                .bg(rgb(0x101014));
-            let mut visual = div().flex_shrink_0().size(relative(self.player.zoom));
-            if let Some(t) = self.player.tracks.iter().find(|t| t.a.id == a.id) {
-                if let Some(f) = &t.current {
-                    visual = visual.child(
-                        img(f.pic.clone())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                        w.focus(&s.focus);
+                        let p = &mut s.player;
+                        if e.click_count == 2 && !video {
+                            p.press = None;
+                            p.zoom_to(if p.zoom == 1. { 2. } else { 1. })
+                        } else {
+                            p.press = Some((e.position, p.position, p.pan))
+                        }
+                        cx.notify()
+                    }),
+                );
+            let p = &self.player;
+            let visual = div()
+                .relative()
+                .left(px(p.pan.0))
+                .top(px(p.pan.1))
+                .flex_shrink_0()
+                .size(relative(p.zoom));
+            let track = p.tracks.iter().find(|t| t.a.id == a.id);
+            if let Some(frame) = track.and_then(|t| t.current.as_ref()) {
+                surface = surface.child(
+                    visual.child(
+                        img(frame.pic.clone())
                             .size_full()
                             .object_fit(ObjectFit::Contain),
-                    );
-                } else {
-                    if t.ended {
-                        view = view.child(ui::fallback(a, n, cx));
-                    }
-                    visual = visual.child(self.artwork(a, true));
-                }
+                    ),
+                )
+            } else if track.is_some_and(|t| t.ended)
+                || (!video && matches!(self.decoder.get(a, true), Some(media::Media::Fallback)))
+            {
+                surface = surface.child(
+                    ui::fallback(a, n, cx)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                )
             } else {
-                visual = visual.child(self.artwork(a, true));
+                surface = surface.child(visual.child(self.artwork(a, true)))
             }
-            surface = surface.child(visual);
-            views = views.child(view.child(surface).child(div().truncate().child(format!(
-                "{}   {}",
-                a.name,
-                ui::spec(a)
-            ))));
-        }
-        let p = &self.player;
-        let mut tools =
-            bar()
-                .bg(rgb(0x202026))
-                .flex_wrap()
-                .child(button("exit", "返回", cx, |s, _, _| s.leave()));
-        if p.has_video() {
-            tools = tools
-                .child(button(
-                    "play",
-                    if p.playing { "暂停" } else { "播放" },
-                    cx,
-                    |s, _, _| s.player.toggle(),
-                ))
-                .child(format!("{:.1} / {:.1}s", p.position, p.duration))
-                .child(
+            if split {
+                let width = if n == 0 { ratio } else { 1. - ratio };
+                views = views.child(
                     div()
                         .relative()
-                        .flex_1()
-                        .min_w(px(90.))
-                        .h(px(14.))
-                        .bg(rgb(0x383840))
-                        .child(measure(p.region.clone()))
+                        .overflow_hidden()
+                        .flex_shrink_0()
+                        .h_full()
+                        .w(relative(width))
                         .child(
                             div()
+                                .absolute()
+                                .when(n == 0, |d| d.left_0())
+                                .when(n == 1, |d| d.right_0())
                                 .h_full()
-                                .w(relative((p.position / p.duration).clamp(0., 1.) as f32))
-                                .bg(rgb(0x38bdf8)),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|s, e: &MouseDownEvent, _, cx| {
-                                s.player.dragging = true;
-                                s.player.scrub(e.position.x);
-                                cx.notify();
-                            }),
+                                .w(relative(1. / width))
+                                .child(surface),
                         ),
                 );
-            for (i, v) in [0.5, 1., 1.5, 2.].into_iter().enumerate() {
-                tools = tools.child(
-                    button(("rate", i), format!("{v}x"), cx, move |s, _, _| {
-                        s.player.speed = v
-                    })
-                    .when(p.speed == v, |d| d.text_color(rgb(0x38bdf8))),
-                );
+            } else {
+                views = views.child(
+                    stack()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(div().flex_1().min_h_0().child(surface))
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(0x9ca3b4))
+                                .child(format!("{}   {}", a.name, ui::spec(a))),
+                        ),
+                )
             }
-            tools = tools.child(
-                button("loop", "循环", cx, |s, _, _| s.player.repeat ^= true)
-                    .when(p.repeat, |d| d.text_color(rgb(0x38bdf8))),
-            );
         }
-        stack()
+        if split {
+            views = views.child(
+                div()
+                    .absolute()
+                    .left(relative(ratio))
+                    .ml(px(-9.))
+                    .w(px(18.))
+                    .h_full()
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .cursor_col_resize()
+                    .occlude()
+                    .child(div().h_full().w(px(2.)).bg(rgb(0x7dd3fc)))
+                    .child(
+                        div()
+                            .absolute()
+                            .rounded_full()
+                            .bg(rgb(0x38bdf8))
+                            .w(px(18.))
+                            .h(px(36.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child("↔"),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, _, _, cx| {
+                            cx.stop_propagation();
+                            s.player.divider = true
+                        }),
+                    ),
+            )
+        }
+        let p = &self.player;
+        if p.scrubbing || p.dragging {
+            views = views.child(
+                div()
+                    .absolute()
+                    .left(relative(0.46))
+                    .bottom(px(45.))
+                    .rounded_full()
+                    .bg(rgba(0x000000bb))
+                    .px_3()
+                    .py_1()
+                    .child(clock(p.position)),
+            )
+        }
+        let mut panel = stack()
             .flex_1()
             .min_w_0()
+            .child(head)
             .child(
                 views.on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
-                    s.player.zoom = (s.player.zoom
-                        * (f32::from(e.delta.pixel_delta(px(20.)).y) * 0.003).exp())
-                    .clamp(0.2, 5.);
-                    cx.notify();
+                    s.player.zoom_to(
+                        s.player.zoom * (f32::from(e.delta.pixel_delta(px(20.)).y) * 0.003).exp(),
+                    );
+                    cx.notify()
                 })),
-            )
-            .child(tools)
+            );
+        if p.has_video() {
+            let progress = (p.position / p.duration).clamp(0., 1.) as f32;
+            let slider = |region: Region, f: f32| {
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .h(px(22.))
+                    .cursor_pointer()
+                    .child(measure(region))
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded_full()
+                            .bg(rgb(0x42434c))
+                            .h(px(4.))
+                            .child(
+                                div()
+                                    .rounded_full()
+                                    .w(relative(f))
+                                    .h_full()
+                                    .bg(rgb(0x38bdf8)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(relative(f))
+                            .ml(px(-5.))
+                            .size(px(10.))
+                            .rounded_full()
+                            .bg(rgb(0xdff6ff)),
+                    )
+            };
+            let mut tools =
+                bar()
+                    .bg(rgb(0x202026))
+                    .px_2()
+                    .py_1()
+                    .flex_wrap()
+                    .child(
+                        button("play", "", cx, |s, _, _| s.player.toggle())
+                            .child(icon(if p.playing { "pause" } else { "play" })),
+                    )
+                    .child(div().font_family("Consolas").text_xs().child(format!(
+                        "{} / {}",
+                        clock(p.position),
+                        clock(p.duration)
+                    )))
+                    .child(
+                        slider(p.region.clone(), progress)
+                            .id("timeline")
+                            .flex_1()
+                            .min_w(px(75.))
+                            .mx_2()
+                            .when_some(p.hint, |d, h| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .left(relative(h))
+                                        .ml(px(-21.))
+                                        .bottom(px(26.))
+                                        .bg(rgb(0x34343f))
+                                        .rounded_md()
+                                        .px_2()
+                                        .child(clock(h as f64 * p.duration)),
+                                )
+                            })
+                            .on_hover(cx.listener(|s, over: &bool, _, cx| {
+                                if !*over {
+                                    s.player.hint = None;
+                                    cx.notify()
+                                }
+                            }))
+                            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                                s.player.hint = Some(fraction(&s.player.region, e.position.x));
+                                cx.notify()
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                                    s.player.stop_sound();
+                                    s.player.playing = false;
+                                    s.player.dragging = true;
+                                    s.player.scrub(e.position.x);
+                                    cx.notify()
+                                }),
+                            ),
+                    );
+            for (i, t) in p.tracks.iter().enumerate() {
+                let label = if !p.compare {
+                    ""
+                } else if (t.a.id == items[0].id) ^ p.swapped {
+                    "A"
+                } else {
+                    "B"
+                };
+                tools = tools.child(
+                    button(("mute", i), "", cx, move |s, _, _| {
+                        s.player.muted[i] ^= true
+                    })
+                    .child(icon(if p.muted[i] { "mute" } else { "volume" }))
+                    .child(label),
+                )
+            }
+            tools = tools.child(
+                slider(p.volume_region.clone(), p.volume)
+                    .w(px(68.))
+                    .mx_2()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                            s.player.volume_drag = true;
+                            s.player.volume = fraction(&s.player.volume_region, e.position.x);
+                            cx.notify()
+                        }),
+                    ),
+            );
+            tools = tools
+                .child(button("rate", format!("{}×", p.speed), cx, |s, _, _| {
+                    let p = &mut s.player;
+                    p.speed = if p.speed >= 2. { 0.5 } else { p.speed + 0.5 };
+                    p.stop_sound()
+                }))
+                .child(
+                    button("loop", "", cx, |s, _, _| s.player.repeat ^= true)
+                        .child(icon("repeat").when(p.repeat, |i| i.text_color(rgb(0x38bdf8)))),
+                );
+            panel = panel.child(tools)
+        }
+        panel
+    }
+    pub fn step_image(&mut self, delta: isize) {
+        let Some(mut pos) = self.current() else {
+            return;
+        };
+        while let Some(n) = pos
+            .checked_add_signed(delta)
+            .filter(|n| *n < self.visible.len())
+        {
+            pos = n;
+            let a = &self.library.assets[self.visible[n]];
+            if a.file_type == "image" {
+                self.selection.select(a.id.clone(), false);
+                self.reveal = true;
+                break;
+            }
+        }
     }
 }
 #[core::prelude::v1::test]
@@ -565,6 +1035,8 @@ fn synchronized_seek() {
 fn captured_bgra_frame_preserves_alpha_and_channels() {
     let pixels = image::RgbaImage::from_pixel(2, 1, image::Rgba([13, 24, 178, 207]));
     let frame = Frame {
+        #[cfg(windows)]
+        ffmpeg: false,
         w: 2,
         h: 1,
         time: 0.,
@@ -573,4 +1045,16 @@ fn captured_bgra_frame_preserves_alpha_and_channels() {
     };
     assert_eq!(frame.rgba().unwrap().get_pixel(1, 0).0, [178, 24, 13, 207]);
     assert_eq!(frame.pic.as_bytes(0).unwrap()[0], 13);
+}
+
+#[core::prelude::v1::test]
+fn media_bounds_and_timecode() {
+    let mut p = Player::default();
+    p.zoom_to(12.);
+    assert_eq!(p.zoom, 4.);
+    p.pan = (100., 100.);
+    p.zoom_to(0.1);
+    assert_eq!(p.zoom, 0.5);
+    assert_eq!(p.pan, (0., 0.));
+    assert_eq!(clock(72.3), "01:12");
 }

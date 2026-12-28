@@ -35,26 +35,36 @@ pub enum Media {
 
     Fallback,
 }
-fn load(a: &Asset, large: Tier, fx: Effects) -> Option<Media> {
-    if a.file_type == "image" || a.cover_path.is_some() {
+fn load(a: &Arc<Asset>, large: Tier, fx: Effects) -> Option<Media> {
+    if a.file_type == "video" || a.file_type == "image" || a.cover_path.is_some() {
         let side = match large {
-            Tier::Thumb => 360,
+            Tier::Thumb => 480,
             Tier::Medium => 1280,
             Tier::High => 3072,
         };
-        let source = if a.file_type == "image" {
-            &a.abs_path
-        } else {
-            a.cover_path.as_ref()?
+        let decode = || {
+            if a.file_type == "video" && a.cover_path.is_none() {
+                return super::video::poster(a.clone());
+            }
+            let source = if a.file_type == "image" {
+                &a.abs_path
+            } else {
+                a.cover_path.as_ref()?
+            };
+            let mut reader = image::ImageReader::open(source)
+                .ok()?
+                .with_guessed_format()
+                .ok()?;
+            let mut limits = image::Limits::default();
+            limits.max_alloc = Some(256 << 20);
+            reader.limits(limits);
+            reader.decode().ok()
         };
-        let mut reader = image::ImageReader::open(source)
-            .ok()?
-            .with_guessed_format()
-            .ok()?;
-        let mut limits = image::Limits::default();
-        limits.max_alloc = Some(256 << 20);
-        reader.limits(limits);
-        let mut decoded = reader.decode().ok()?;
+        let mut decoded = if large == Tier::Thumb || a.file_type == "video" {
+            folio_core::thumbnails::thumbnail(a, decode)
+        } else {
+            decode()
+        }?;
         if let Some(json) = fx.2 {
             let [x, y, w, h] = super::board::crop(&json);
             let (a, b) = (decoded.width() as f64, decoded.height() as f64);
@@ -161,7 +171,11 @@ impl Decoder {
         )
     }
     pub fn effects(&mut self, a: &Arc<Asset>, large: Tier, fx: Effects) -> Option<Media> {
-        if large == Tier::Thumb && a.file_type != "image" && a.cover_path.is_none() {
+        if large == Tier::Thumb
+            && a.file_type != "image"
+            && a.file_type != "video"
+            && a.cover_path.is_none()
+        {
             return Some(Media::Fallback);
         }
         let key_for = |large: Tier| {

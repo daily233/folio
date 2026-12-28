@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use tokio::sync::{Semaphore, oneshot};
 
 pub enum Job {
+    Credentials(String, String),
     Login(String, String, String),
     Logout,
     Option(usize),
@@ -33,6 +34,7 @@ pub struct Panel {
     pub name: Entity<InputState>,
     pub id: Entity<InputState>,
     pub secret: Entity<InputState>,
+    pub login_error: Option<String>,
     pub busy: bool,
     pub transfer: Option<&'static str>,
 }
@@ -107,6 +109,14 @@ async fn execute(root: &Path, job: Job) -> Result<(), String> {
     let db = VaultDb::open(&file)?;
     let mut cfg = db.get_drive_config()?;
     match job {
+        Job::Credentials(id, secret) => {
+            if cfg.access_token.is_some() {
+                return Err("请退出账号后再修改凭据".into());
+            }
+            cfg.client_id = id.trim().into();
+            cfg.client_secret = secret.trim().into();
+            db.save_drive_config(&cfg)?;
+        }
         Job::Login(id, secret, name) => {
             cfg.client_id = id.trim().into();
             cfg.client_secret = secret.trim().into();
@@ -205,6 +215,7 @@ impl Queue {
                 let root: PathBuf = root;
                 let pull = matches!(job, Job::Pull);
                 let manual = matches!(job, Job::SyncNow);
+                let saving = matches!(job, Job::Credentials(..));
                 let login = matches!(job, Job::Login(..));
                 let mut clipped = false;
                 let mut follow = false;
@@ -231,11 +242,18 @@ impl Queue {
                         s.services.transfer = None;
                     }
                     if login {
-                        s.services.busy = false
+                        s.services.busy = false;
+                        s.services.login_error = result
+                            .as_ref()
+                            .err()
+                            .map(|e| format!("Google 登录失败，请检查网络和 OAuth 凭据。{e}"));
                     }
                     if let Err(e) = result {
                         s.error(e);
                         return;
+                    }
+                    if saving {
+                        s.toast = Some(("凭据已保存", std::time::Instant::now()));
                     }
                     if manual {
                         s.toast = Some(("同步完成", std::time::Instant::now()));
@@ -270,6 +288,7 @@ impl Panel {
             queue: Queue::start(done),
             advanced: false,
             started: false,
+            login_error: None,
             busy: false,
             transfer: None,
             port: None,
@@ -363,6 +382,9 @@ impl Studio {
     }
     pub fn settings_tab(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.settings = Some(i);
+        if i == 0 {
+            self.cache_action(folio_core::thumbnails::Action::Inspect)
+        }
         if i == 1 {
             if let Some(c) = self.db.as_ref().and_then(|db| db.get_drive_config().ok()) {
                 for (field, v) in [
@@ -406,6 +428,7 @@ impl Studio {
                                 return;
                             }
                             let value = |i: &Entity<InputState>| i.read(cx).value().to_string();
+                            s.services.login_error = None;
                             s.services.busy = true;
                             s.drive(Job::Login(
                                 value(&s.services.id),
@@ -490,17 +513,30 @@ impl Studio {
         if self.services.advanced {
             advanced = advanced
                 .child(Input::new(&self.services.id))
-                .child(Input::new(&self.services.secret));
+                .child(Input::new(&self.services.secret))
+                .child(ui::primary(button(
+                    "save-auth",
+                    "保存凭据",
+                    cx,
+                    |s, _, cx| {
+                        s.drive(Job::Credentials(
+                            s.services.id.read(cx).value().to_string(),
+                            s.services.secret.read(cx).value().to_string(),
+                        ))
+                    },
+                )));
         }
         let mut page = stack()
             .flex_shrink_0()
             .gap_3()
             .child(account)
-            .child(safety)
-            .child(sync)
-            .child(advanced);
+            .when_some(self.services.login_error.clone(), |d, e| {
+                d.child(div().text_color(rgb(0xfb7185)).child(e))
+            })
+            .when(connected, |d| d.child(safety).child(sync))
+            .when(!connected, |d| d.child(advanced));
         let logs = db.list_sync_logs().unwrap_or_default();
-        if !logs.is_empty() {
+        if connected && !logs.is_empty() {
             let mut log_card = ui::inset().child(ui::heading("同步动态"));
             for log in logs.into_iter().take(10) {
                 log_card = log_card.child(
