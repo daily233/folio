@@ -141,6 +141,8 @@ pub struct BoardItem {
     pub flip_x: bool,
     pub grayscale: bool,
     pub crop_json: Option<String>,
+    #[serde(default)]
+    pub grade_json: Option<String>,
     pub note_text: String,
 }
 

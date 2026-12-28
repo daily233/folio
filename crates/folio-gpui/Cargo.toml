@@ -9,7 +9,7 @@ required-features = ["desktop"]
 
 [features]
 default = ["desktop"]
-desktop = ["dep:rodio", "dep:gpui", "dep:gpui-component", "dep:rfd", "dep:open", "dep:arboard", "dep:semver", "dep:roxmltree"]
+desktop = ["dep:serde", "dep:rodio", "dep:gpui", "dep:gpui-component", "dep:rfd", "dep:open", "dep:arboard", "dep:semver", "dep:roxmltree"]
 
 [dependencies]
 rodio={version="0.20",default-features=false,optional=true}
@@ -29,6 +29,7 @@ open = { version = "5", optional = true }
 pinyin = "0.11"
 dirs = "6"
 serde_json = "1"
+serde={version="1",features=["derive"],optional=true}
 tempfile = "3"
 image = { version = "0.25", default-features = false }
 anyhow = "1"

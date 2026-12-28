@@ -2246,6 +2246,7 @@ dependencies = [
  "rodio",
  "roxmltree 0.21.3",
  "semver",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

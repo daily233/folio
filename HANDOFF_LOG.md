@@ -1,29 +1,48 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
-## [2026-12-28] v0.4.3 — 探索、素材浏览、播放与剪藏
+## [2026-12-28] v0.4.3 — 无限画布创作、探索、素材浏览、播放与剪藏
 
 [分支提交](https://github.com/daily233/folio/commits/codex/v0.4.3-release) · 基于 origin/main 9a908a8（v0.4.2）。仅交付评审分支，未打标签或发布。
 
+### 下一版 v0.4.4 既定开发计划（供另一台电脑无缝接手）
+
+**核心需求为画布内达芬奇风格 AI 深度贴图（Depth Map）**。以下是待开发计划，0.4.3 尚未包含模型或推理功能。换机后先确认已取得本条记录所在提交，阅读 AGENTS.md，核对评审分支是否已合入 main。
+
+1. 图片与视频均支持，仅在无限画布非破坏性生效，绝不修改源文件。优先采用真正的单目深度估计模型 Depth Anything V2 Small ONNX，通过 Rust `ort` 接入 Windows DirectML GPU 加速与 CPU 兜底。按需下载轻量模型到本地缓存，校验版本和摘要，不打进安装包。
+2. 在后台推理并缓存 0–1 深度通道。区分素材版本、模型版本和视频帧位置。将推理与实时调参分开，拖动参数时复用深度缓存。参考 `board/grading.rs` 的侧边面板、`media.rs` 的预览分级与画布撤销边界。
+3. 交互面板提供近平面 Near、远平面 Far、伽马过渡 Gamma、反相 Invert（近白远黑 ⇄ 远白近黑）、边缘平滑与羽化、叠加和纯深度通道预览切换。按画布项持久化参数，支持撤销、重做和复位。
+4. 图片支持无损原分辨率复制和导出调参后的深度通道图。视频支持当前帧实时预览调参，按当前远近等参数导出深度通道序列或视频。验收覆盖离线缓存、GPU 不可用时的 CPU 路径、源文件不变、输出尺寸与帧顺序。
+
 ### 更新说明
+
+- 无限画布便签新建和双击时在框内多行编辑，失焦或 Esc 保存。浮动工具条支持四种字体、11–48 字号、字色、背景含透明、加粗与左中右对齐。样式保存在 note 的 crop_json 中，画布管理仍使用阻塞弹窗。
+- 画笔 B、橡皮擦 E、箭头、矩形、六色和四档粗细。stroke 的 note_text 保存世界坐标与笔触参数，GPUI PathBuilder 渲染。橡皮擦沿移动轨迹命中整条笔迹，Esc 返回选择。笔迹、便签与调色共用画布撤销和重做。
+- 图片右键「调色盘…」打开侧边三色轮与主滑块，支持曝光、对比度、饱和度、色温、色调、双击复位和整体重置。旧库增量迁移可空 grade_json。拖动时合并预览请求，松手按屏幕分级刷新并落库。单图 Ctrl+C、右键复制原图和调色盘复制从原文件读取，依次裁切、水平翻转、调色、灰度，以裁切区域原分辨率复制 RGBA8，不改原件。
 
 - 探索默认使用 Wallhaven、Pinterest、Bilibili、Sketchfab、Artic 和 Civitai。移除默认材质源，保留外站链接和旧剪藏处理。B 站保留中文原词，Pinterest 支持游标翻页，两者缓存会话 15 分钟。详情支持全高画布、50%–400% 缩放、拖动、双击与原像素查看，信息栏提供作品介绍、配色、参数、复制和标签检索。
 - 顶栏保留 Logo 与 228px 对齐区，前进后退支持视图历史。视图切换只显示图标，搜索和筛选紧靠右侧。Windows 空白区通过 GPUI 命中测试和原生系统移动命令处理拖动，双击切换最大化，保留顶部缩放边缘。右键菜单按可用高度展开，置顶素材使用金色角标与描边。
 - 「全部」与文件夹只显示直属文件，再显示直属文件夹。搜索或启用筛选条件时穿透子目录。文件夹卡片支持进入、菜单、内部移动与外部导入。画布添加浮层可浏览分类和文件夹，推荐按图片、视频排序，@ 前缀搜索全类型。
 - 文档支持居中阅读、表格和幻灯片排版、选区复制与复制正文。音频接入现有播放器，支持进度拖动、音量、静音、倍速与循环，补齐 WMA、Opus 分类。Windows 优先使用 Media Foundation，非 Windows 播放及解码兜底依赖 FFmpeg，时长兜底依赖 ffprobe。
-- 设置新增 16 个可录制快捷键，检查冲突并支持恢复默认。快捷键保存在 app_config.json 同目录的 config.json。Drive 账号显示脱敏。
+- 设置提供 18 个可录制快捷键，检查冲突并支持恢复默认。快捷键保存在 app_config.json 同目录的 config.json。Drive 账号显示脱敏。
 - 固定目录剪藏插件随版本、端口或令牌变化自动同步，扩展启动、安装、每 30 分钟及状态请求时检查更新，同一版本只自动重载一次。MidLibrary 精确读取样图提示词，列表可同源补抓，剔除复制提示与 SREF 占位。
 
 ### 关键文件与验证
 
+- 本轮画布入口为 `crates/folio-gpui/src/board.rs`、`board/{notes,paint,grading}.rs`，像素管线见同目录 `grade.rs`、`media.rs`、`controls.rs`。迁移和读写见 `crates/folio-core/src/{models.rs,db.rs,db/boards.rs}`。已更新两份 README 和 AGENTS.md。新增测试覆盖旧库升级、旧 JSON、样式解析、世界坐标跨缩放擦除、色轮方向和范围、恒等与调色像素、全分辨率输出和源文件字节不变。
+
 - 核心改动在 crates/folio-core/src/{discover.rs,discover/web.rs,documents.rs,scanner.rs,db.rs}。桌面改动在 crates/folio-gpui/src/{main,ui,lib,navigation,discover_ui,controls,backend,shortcuts,cloud,board,pdf,audio,mf,video}.rs。扩展及测试在 extensions/folio-clipper/ 和 tests/clipper.mjs。六处清单和锁文件同步至 0.4.3。
-- Linux 使用 /workspace/.folio-dev/env.sh，core check/test（62）、GPUI check/test（14 + 26）、Tauri check、node tests/clipper.mjs 全通过，零错误零警告。补齐开发环境 xkbcommon-x11 链接与 ALSA 开发文件。扩展 JS 语法、版本、工作流 YAML 和 git diff --check 通过。冻结 src/，未运行 TS/Vite。
+- Linux 使用 /workspace/.folio-dev/env.sh，core check/test（63）、GPUI check/test（14 + 33）、Tauri check、node tests/clipper.mjs 全通过，零错误零警告。补齐开发环境 xkbcommon-x11 链接与 ALSA 开发文件。扩展 JS 语法、版本、工作流 YAML 和 git diff --check 通过。冻结 src/，未运行 TS/Vite。
 - Windows GNU 目标独立检查 audio.rs、mf.rs 和提取的原生拖窗函数（以 HasWindowHandle 泛型代替 GPUI 窗口）通过。Linux 使用虚拟 ALSA 输出验证 WAV、MP3 的时长、跳转起播和倍速解码至播放结束。没有运行 Windows workflow、整机交互、实体声卡试听、NSIS 或发布打包。
 
 ### 限制与下一步
 
 1. 在 Windows 实机复核标题栏拖动、缩放与控件点击、高 DPI 看图、文档划选和多格式音频。代理对两个新图源的会话请求返回 403，本轮通过本地 HTTP 和固定响应验证请求、解析与分页，待实站复核。
 2. Chrome / Edge 实测固定目录升级。旧版首次升级需手动重载一次，旧连接因端口或令牌变化无法访问服务时也需手动重载。固定目录含本机令牌，勿分享。
-3. 后续单独处理画布便签、绘制与调色盘。
+3. 待 Windows 实机验证便签中文输入与对齐、连续绘制与平移、调色拖动流畅度、其他软件粘贴 RGBA 和重启后画布还原。当前测试覆盖像素输出，未测试系统剪贴板跨应用粘贴。
+
+---
+
+以下为历史版本记录，现行架构和发布规范以 AGENTS.md 为准。
 
 ## [2026-12-28] v0.4.2 — Windows 音频、剪藏与 CG 探索
 

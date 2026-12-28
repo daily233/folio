@@ -107,14 +107,9 @@ impl Filters {
             && (self.tag.is_empty() || a.tags.contains(&self.tag))
     }
 }
-fn copy(paths: Vec<String>, image: bool) -> anyhow::Result<()> {
+fn copy(paths: Vec<String>, image: bool, fx: media::Effects) -> anyhow::Result<()> {
     let pixels = if image {
-        Some(
-            image::ImageReader::open(&paths[0])?
-                .with_guessed_format()?
-                .decode()?
-                .into_rgba8(),
-        )
+        Some(fx.original(&paths[0])?)
     } else {
         None
     };
@@ -363,9 +358,23 @@ impl Studio {
             );
         }
         let image = original && a.file_type == "image" && paths.len() == 1;
+        let fx = self
+            .board
+            .active
+            .as_ref()
+            .and_then(|b| {
+                b.items
+                    .iter()
+                    .find(|i| {
+                        Some(&i.id) == self.board.selected.current.as_ref()
+                            && i.asset_id.as_ref() == Some(&a.id)
+                    })
+                    .map(|i| media::Effects::from_item(i, b.global_grayscale))
+            })
+            .unwrap_or_default();
         let multiple = paths.len() > 1;
         self.background(
-            move || copy(paths, image).map_err(|e| e.to_string()),
+            move || copy(paths, image, fx).map_err(|e| e.to_string()),
             move |s, _, _| {
                 s.toast = Some((
                     if image {
@@ -503,7 +512,6 @@ impl Studio {
                 "置于底层" => "置底",
                 "水平翻转" => "翻转",
                 "黑白灰度" => "灰度",
-
                 "从画布移除" => "移除",
                 other => other,
             };
@@ -844,6 +852,7 @@ impl Studio {
                 if image {
                     entries.extend(["水平翻转", "黑白灰度"]);
                     if one {
+                        entries.push("调色盘…");
                         entries.push(if selected[0].crop_json.is_some() {
                             "还原裁切"
                         } else {

@@ -14,6 +14,7 @@ mod shortcuts;
 use navigation::NavSnapshot;
 mod board;
 mod discover_ui;
+mod grade;
 mod media;
 mod pdf;
 mod video;
@@ -71,6 +72,7 @@ struct Studio {
     done: Sender<Completion>,
     db: Option<VaultDb>,
     tag_colors: HashMap<String, usize>,
+    note_input: Entity<InputState>,
     board_name: Entity<InputState>,
     board: board::CanvasState,
     reader: pdf::Reader,
@@ -100,8 +102,15 @@ struct Studio {
 }
 impl Studio {
     fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
-        cx.on_release(|s, _| s.flush_view()).detach();
+        cx.on_release(|s, _| {
+            s.finish_note();
+            s.end_drag();
+            s.flush_view()
+        })
+        .detach();
         cx.on_app_quit(|s, _| {
+            s.finish_note();
+            s.end_drag();
             s.flush_view();
             async {}
         })
@@ -121,6 +130,16 @@ impl Studio {
         cx.subscribe(&field, |s, _, e: &InputEvent, cx| {
             if s.cg.open && matches!(e, InputEvent::PressEnter { .. }) {
                 s.explore(cx)
+            }
+            cx.notify()
+        })
+        .detach();
+        let note_input = cx.new(|cx| InputState::new(w, cx).multi_line(true).rows(4));
+        cx.subscribe(&note_input, |s, input, event: &InputEvent, cx| {
+            match event {
+                InputEvent::Change => s.note_changed(input.read(cx).value().to_string()),
+                InputEvent::Blur => s.finish_note(),
+                _ => return,
             }
             cx.notify()
         })
@@ -378,6 +397,7 @@ impl Studio {
             done,
             db: None,
             tag_colors: Default::default(),
+            note_input,
             board_name: cx.new(|cx| InputState::new(w, cx).placeholder("画布名称")),
             board: Default::default(),
             reader: Default::default(),
@@ -551,9 +571,21 @@ impl Studio {
                 && self.settings.take().is_none()
                 && !std::mem::take(&mut self.confirm)
             {
-                if !self.board.panel.is_empty() {
+                if self.board.editing.is_some() {
+                    self.finish_note()
+                } else if !self.board.panel.is_empty() {
                     self.board.panel = ""
                 } else if self.board.active.is_some() {
+                    if self.board.grading.take().is_some() {
+                        self.end_drag();
+                        cx.notify();
+                        return;
+                    }
+                    if self.board.drawing_active() {
+                        self.drawing(board::Tool::Off);
+                        cx.notify();
+                        return;
+                    }
                     self.board.cancel_drag();
                     if self.board.draft.take().is_none() {
                         self.board.selected = Default::default()
@@ -583,7 +615,10 @@ impl Studio {
         if board && !self.board.panel.is_empty() {
             return;
         }
-        let key = self.keys.action(&e.keystroke);
+        let key = self
+            .keys
+            .action(&e.keystroke)
+            .or_else(|| (board && e.keystroke.unparse() == "ctrl-c").then_some("copy"));
         if board && self.board.draft.is_some() && key != Some("crop") {
             return;
         }
@@ -628,6 +663,8 @@ impl Studio {
                     }
                 }
                 "delete" if !self.cg.open && !self.confirm => self.delete(),
+                "pen" if board => self.drawing(board::Tool::Pen),
+                "erase" if board => self.drawing(board::Tool::Erase),
                 "undo" | "redo" if board => self.history(action == "redo"),
                 "pack" if board => self.action("自动排布", w, cx),
                 "gray" if board => self.action("灰度", w, cx),

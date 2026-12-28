@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::{Value, json};
 
-const DEFAULTS: [(&str, &str, &str); 16] = [
+const DEFAULTS: [(&str, &str, &str); 18] = [
     ("focus", "聚焦检索", "ctrl-f"),
     ("preview", "预览 / 播放暂停", "space"),
     ("back", "后退", "alt-left"),
@@ -16,6 +16,8 @@ const DEFAULTS: [(&str, &str, &str); 16] = [
     ("gray", "黑白灰度", "g"),
     ("crop", "裁切", "c"),
     ("pack", "自动排布", "ctrl-p"),
+    ("pen", "绘制标注", "b"),
+    ("erase", "橡皮擦", "e"),
     ("undo", "撤销", "ctrl-z"),
     ("redo", "重做", "ctrl-y"),
 ];
