@@ -17,5 +17,8 @@ fn pool() -> Result<rayon::ThreadPool, String> {
         .map_err(|e| e.to_string())
 }
 
+pub mod clip;
+pub mod discover;
 #[cfg(test)]
 mod tests;
+pub mod upload;

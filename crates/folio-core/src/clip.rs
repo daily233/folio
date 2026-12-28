@@ -1,0 +1,466 @@
+use crate::db::{Cleanup, Database};
+use reqwest::Url;
+use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
+use std::{io::Write, net::IpAddr, path::Path, time::Duration};
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Clip {
+    pub image_url: String,
+    pub page_url: String,
+    pub title: String,
+    pub author: String,
+    pub prompt: String,
+    pub negative_prompt: String,
+    pub sref: String,
+    pub tags: Vec<String>,
+    pub folder_id: String,
+    pub source_site: String,
+    pub model: String,
+    pub sampler: String,
+    pub seed: String,
+    pub width: u32,
+    pub height: u32,
+}
+fn public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => !matches!(
+            ip.octets(),
+            [0 | 10 | 127, ..]
+                | [100, 64..=127, ..]
+                | [169, 254, ..]
+                | [172, 16..=31, ..]
+                | [192, 0 | 168 | 88, ..]
+                | [198, 18 | 19 | 51, ..]
+                | [203, 0, 113, _]
+                | [224..=255, ..]
+        ),
+        IpAddr::V6(ip) => {
+            matches!(ip.segments(), [0x2000..=0x3fff, ..])
+                && !matches!(
+                    ip.segments(),
+                    [0x2001, 0..=0x1ff | 0xdb8, ..] | [0x2002 | 0x3fff, ..]
+                )
+        }
+    }
+}
+pub async fn download(raw: &str) -> Result<Vec<u8>, String> {
+    if raw.starts_with("https://api.polyhaven.com/files/") {
+        let manifest = fetch(raw, 2 * 1024 * 1024).await?;
+        let data = serde_json::from_slice(&manifest).map_err(|_| "素材清单无效")?;
+        let url =
+            crate::discover::poly_file(&data).ok_or("无可直传的单文件，请从来源页查看完整资源")?;
+        return fetch(&url, 200 * 1024 * 1024).await;
+    }
+    fetch(raw, 200 * 1024 * 1024).await
+}
+async fn fetch(raw: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let mut url = Url::parse(raw).map_err(|_| "无效网址")?;
+    for _ in 0..5 {
+        if !matches!(url.scheme(), "https" | "http")
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err("仅支持公网 HTTP(S)".into());
+        }
+        let host = url.host_str().ok_or("缺少域名")?;
+        let port = url.port_or_known_default().ok_or("缺少端口")?;
+        let addresses: Vec<_> = tokio::net::lookup_host((host.trim_matches(['[', ']']), port))
+            .await
+            .map_err(|_| "解析失败")?
+            .collect();
+        if addresses.is_empty() || addresses.iter().any(|a| !public(a.ip())) {
+            return Err("禁止访问非公网地址".into());
+        }
+        // Pin validated DNS results for this hop. Never forward cookies or proxy credentials.
+        let client = reqwest::Client::builder()
+            .user_agent("Folio/0.4.0 (https://github.com/daily233/folio)")
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(host, &addresses)
+            .timeout(Duration::from_secs(90))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut res = client
+            .get(url.clone())
+            .send()
+            .await
+            .map_err(|_| "下载失败")?;
+        if res.status().is_redirection() {
+            url = res
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| url.join(v).ok())
+                .ok_or("无效跳转")?;
+            continue;
+        }
+        if !res.status().is_success() {
+            return Err(format!("下载失败 {}", res.status()));
+        }
+        let mut bytes = vec![];
+        while let Some(chunk) = res.chunk().await.map_err(|_| "下载中断")? {
+            if bytes.len() + chunk.len() > limit {
+                return Err("素材超过 200 MiB".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        return Ok(bytes);
+    }
+    Err("重定向过多".into())
+}
+impl Clip {
+    pub fn existing<C: Cleanup>(&self, db: &Database<C>) -> Result<Option<String>, String> {
+        db.conn
+            .query_row(
+                "SELECT id FROM assets WHERE source_url=?",
+                [&self.image_url],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+    pub fn note(&self) -> String {
+        let mut parts = vec![];
+        for (k, v) in [
+            ("标题", &self.title),
+            ("Prompt", &self.prompt),
+            ("Negative Prompt", &self.negative_prompt),
+            ("--sref", &self.sref),
+            ("Model", &self.model),
+            ("Sampler", &self.sampler),
+            ("Seed", &self.seed),
+            ("作者", &self.author),
+            ("来源", &self.page_url),
+            ("原图", &self.image_url),
+        ] {
+            if !v.is_empty() {
+                parts.push(format!("{k} {v}"))
+            }
+        }
+        if self.width > 0 {
+            parts.push(format!("{} × {}", self.width, self.height))
+        }
+        parts.join("\n")
+    }
+    pub(crate) fn annotate<C: Cleanup>(
+        &self,
+        db: &Database<C>,
+        id: &str,
+        drive: Option<&str>,
+    ) -> Result<(), String> {
+        let mut tags = self.tags.clone();
+        tags.push(self.source_site.clone());
+        tags.retain(|s| !s.is_empty());
+        tags.sort();
+        tags.dedup();
+        db.conn
+            .execute(
+                "UPDATE assets SET source_url=? WHERE id=?",
+                (&self.image_url, id),
+            )
+            .map_err(|e| e.to_string())?;
+        db.update_asset_meta(
+            id,
+            None,
+            None,
+            None,
+            Some(&tags),
+            Some(&self.note()),
+            None,
+            None,
+        )?;
+        if drive.is_some() {
+            db.set_asset_drive_state(id, drive, "synced")?
+        }
+        Ok(())
+    }
+    pub fn folder<C: Cleanup>(&self, db: &Database<C>) -> Result<String, String> {
+        if self.folder_id.is_empty() {
+            return Ok(String::new());
+        }
+        db.get_folder_by_id(&self.folder_id)?
+            .map(|f| f.relative_path)
+            .ok_or("目标文件夹不存在".into())
+    }
+}
+pub struct Pending {
+    clip: Clip,
+    bytes: Vec<u8>,
+    folder: String,
+    name: String,
+    drive: Option<String>,
+}
+impl Pending {
+    pub async fn prepare(
+        clip: Clip,
+        bytes: Vec<u8>,
+        folder: String,
+        cloud: bool,
+        cloud_client: &mut impl crate::upload::Uploader,
+    ) -> Result<Self, String> {
+        let poly = clip
+            .image_url
+            .starts_with("https://api.polyhaven.com/files/");
+        let ext = if poly && bytes.starts_with(b"glTF") {
+            "glb"
+        } else if poly && bytes.starts_with(b"Kaydara FBX Binary") {
+            "fbx"
+        } else if poly && bytes.starts_with(b"BLENDER") {
+            "blend"
+        } else if clip
+            .image_url
+            .starts_with("https://ambientcg.com/get?file=")
+            && bytes.starts_with(b"PK\x03\x04")
+        {
+            "zip"
+        } else {
+            let fmt = image::guess_format(&bytes).map_err(|_| "素材格式不支持或原图不可访问")?;
+            image::ImageReader::with_format(std::io::Cursor::new(&bytes), fmt)
+                .into_dimensions()
+                .map_err(|_| "图片无效或格式不支持")?;
+            *fmt.extensions_str().first().ok_or("未知格式")?
+        };
+        let name = format!("Folio-{}.{}", uuid::Uuid::new_v4().simple(), ext);
+        let drive = if cloud {
+            let id = cloud_client
+                .upload(&bytes, &name, &folder)
+                .await
+                .map_err(|e| format!("云盘直传失败，未保存本地文件：{e}"))?;
+            if id.trim().is_empty() {
+                return Err("云盘未返回文件 ID".into());
+            }
+            Some(id)
+        } else {
+            None
+        };
+        Ok(Self {
+            clip,
+            bytes,
+            folder,
+            name,
+            drive,
+        })
+    }
+    pub fn save<C: Cleanup>(
+        &self,
+        root: &Path,
+        db: &Database<C>,
+    ) -> Result<(String, bool), String> {
+        if let Some(id) = self.clip.existing(db)? {
+            return Ok((id, true));
+        }
+        let dir = root.join(&self.folder);
+        if self.clip.folder(db)? != self.folder
+            || !dir
+                .canonicalize()
+                .map_err(|e| e.to_string())?
+                .starts_with(root.canonicalize().map_err(|e| e.to_string())?)
+        {
+            return Err("目标目录无效".into());
+        }
+        let path = dir.join(&self.name);
+        let mut file = std::fs::File::create_new(&path).map_err(|e| e.to_string())?;
+        let result = file.write_all(&self.bytes).map_err(|e| e.to_string());
+        drop(file);
+        let result = result
+            .and_then(|_| {
+                crate::scanner::index(
+                    root,
+                    db,
+                    vec![path.clone()],
+                    false,
+                    Some((&self.clip, self.drive.as_deref())),
+                )
+            })
+            .and_then(|v| {
+                v.first()
+                    .map(|a| (a.id.clone(), false))
+                    .ok_or("索引失败".into())
+            });
+        if result.is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::VaultDb;
+    use axum::{
+        body::Bytes,
+        extract::DefaultBodyLimit,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::{post, put},
+        Router,
+    };
+    #[tokio::test]
+    async fn private_urls() {
+        for u in [
+            "file:///etc/passwd",
+            "http://127.0.0.1",
+            "http://169.254.169.254",
+            "https://[::1]",
+            "http://[::ffff:127.0.0.1]",
+            "http://2130706433",
+            "http://100.64.0.1",
+            "http://192.168.1.2",
+            "http://10.0.0.3",
+        ] {
+            assert!(download(u).await.is_err(), "{u}")
+        }
+        assert!(public("8.8.8.8".parse().unwrap()))
+    }
+    fn png() -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(vec![]);
+        image::DynamicImage::new_rgba8(3, 2)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    }
+    struct MockDrive {
+        client: reqwest::Client,
+        endpoint: String,
+    }
+    impl crate::upload::Transport for MockDrive {
+        async fn send(
+            &mut self,
+            req: reqwest::RequestBuilder,
+        ) -> Result<reqwest::Response, String> {
+            req.send().await.map_err(|e| e.to_string())
+        }
+    }
+    impl crate::upload::Uploader for MockDrive {
+        async fn upload(&mut self, bytes: &[u8], name: &str, _: &str) -> Result<String, String> {
+            assert!(!self.endpoint.is_empty());
+            crate::upload::upload_bytes(
+                &self.client.clone(),
+                &self.endpoint.clone(),
+                bytes,
+                name,
+                "parent",
+                self,
+            )
+            .await
+        }
+    }
+    #[tokio::test]
+    async fn drive_before_disk() {
+        for (large, fail) in [(false, false), (true, false), (false, true), (true, true)] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("vault");
+            std::fs::create_dir(&root).unwrap();
+            let db = VaultDb::open(&temp.path().join("db")).unwrap();
+            let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}/files", socket.local_addr().unwrap());
+            let session = format!("{endpoint}/session");
+            let mut data = png();
+            if large {
+                data.resize(6 * 1024 * 1024, 4)
+            }
+            let first = root.clone();
+            let second = root.clone();
+            let router = Router::new()
+                .route(
+                    "/files",
+                    post(move |h: HeaderMap, b: Bytes| async move {
+                        assert_eq!(std::fs::read_dir(first).unwrap().count(), 0);
+                        if large {
+                            return (StatusCode::OK, [("Location", session)]).into_response();
+                        }
+                        assert!(h["content-type"]
+                            .to_str()
+                            .unwrap()
+                            .starts_with("multipart/related"));
+                        assert!(b.windows(8).any(|s| s == &png()[..8]));
+                        if fail {
+                            return StatusCode::FORBIDDEN.into_response();
+                        }
+                        r#"{"id":"drive"}"#.into_response()
+                    }),
+                )
+                .route(
+                    "/files/session",
+                    put(move |h: HeaderMap, b: Bytes| {
+                        let dir = second.clone();
+                        async move {
+                            assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+                            if h["content-range"] == "bytes 0-4194303/6291456" {
+                                assert_eq!(b.len(), 4194304);
+                                return (
+                                    StatusCode::PERMANENT_REDIRECT,
+                                    [("Range", "bytes=0-4194303")],
+                                )
+                                    .into_response();
+                            }
+                            assert_eq!(h["content-range"], "bytes 4194304-6291455/6291456");
+                            assert_eq!(b.len(), 2097152);
+                            if fail {
+                                return StatusCode::FORBIDDEN.into_response();
+                            }
+                            r#"{"id":"drive"}"#.into_response()
+                        }
+                    }),
+                )
+                .layer(DefaultBodyLimit::max(8 * 1024 * 1024));
+            let task = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let clip = Clip {
+                image_url: "https://example.org/a".into(),
+                prompt: "sky".into(),
+                sref: "12".into(),
+                source_site: "MJ".into(),
+                ..Default::default()
+            };
+            let result = Pending::prepare(
+                clip,
+                data.clone(),
+                String::new(),
+                true,
+                &mut MockDrive { client, endpoint },
+            )
+            .await;
+            task.abort();
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+            if fail {
+                assert!(result.is_err());
+                assert!(db.list_assets().unwrap().is_empty());
+                continue;
+            }
+            let pending = result.unwrap();
+            let (id, duplicate) = pending.save(&root, &db).unwrap();
+            assert!(!duplicate);
+            let a = db.get_asset(&id).unwrap().unwrap();
+            assert_eq!(a.drive_file_id.as_deref(), Some("drive"));
+            assert_eq!(a.sync_status, "synced");
+            assert_eq!(std::fs::read(a.abs_path).unwrap(), data);
+            assert!(a.note.contains("Prompt sky\n--sref 12"));
+            assert_eq!(a.tags, ["MJ"]);
+            assert_eq!(pending.save(&root, &db).unwrap(), (id, true));
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1)
+        }
+    }
+    #[tokio::test]
+    async fn local_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = VaultDb::open(&tmp.path().join("db")).unwrap();
+        let p = Pending::prepare(
+            Clip::default(),
+            png(),
+            String::new(),
+            false,
+            &mut MockDrive {
+                client: reqwest::Client::new(),
+                endpoint: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let (id, _) = p.save(tmp.path(), &db).unwrap();
+        assert_eq!(db.get_asset(&id).unwrap().unwrap().sync_status, "local");
+    }
+}

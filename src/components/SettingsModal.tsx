@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 
-const tabs = { drive: "Google Drive", storage: "本地存储", updates: "软件更新" };
+const tabs = { network: "网络采集与剪藏", drive: "Google Drive", storage: "本地存储", updates: "软件更新" };
 export type SettingsTab = keyof typeof tabs;
 
 interface Props {

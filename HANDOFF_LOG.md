@@ -1,4 +1,29 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
+## [2026-12-28] v0.4.0 第一阶段 — CG 探索、精选外站、Chrome / Edge 剪藏与云盘优先
+
+- **交付** 基于 [origin/main 96e9a59](https://github.com/daily233/folio/commit/96e9a592423a006f55b9d3b9e7f8d3057562566f)，[功能提交 3f861a6](https://github.com/daily233/folio/commit/3f861a6d7b118bfdfb37075941ed978834f9ad86)，[分支提交记录](https://github.com/daily233/folio/commits/codex/v0.4.0-discover-clipper)。仅交付功能分支，未合并 main、打 Tag、发布 Release、运行 Windows CI 或生成 NSIS。
+- **2026-12-28 合并前补充 · 中文探索与外站带词搜索**
+  - 在 [b36a077](https://github.com/daily233/folio/commit/b36a077fc28ba78f431208022774bfaa7802bfce) 上继续开发，版本保持 0.4.0。选择「全部精选」后可一次向五源检索中英混排关键词。点击「英文检索词」回填微调。24 个胶囊按当前输入直达搜索，空输入打开精选首页，悬停显示当前行为。未按回车也能带词直达。
+  - `crates/folio-core/src/discover/{cg.tsv,translation.rs}` 内置 221 条最长优先术语。在线补译默认开启，可在探索页关闭并由 WebView 本地保存偏好。仅将未识别的中文片段发往 MyMemory，查询共用 2.5 秒预算，失败保留原片段。128 项内存 LRU 共享并发请求，失败结果短暂缓存。例「UE5 赛博朋克雨夜」得到「UE5 cyberpunk rain night」。
+  - `crates/folio-core/src/discover.rs` 增加 translatedQuery、CuratedSite.searchUrlTemplate 与 build_site_url，模板使用 UTF-8 百分号编码。Poly Haven 和 Civitai 的本地关键词过滤允许词序变化。适配文件为 `src-tauri/src/{commands/network,lib}.rs` 与 `src/components/DiscoverView.tsx`。GPUI 可直接复用核心接口。
+  - 补充后加载 env.sh，顺序通过 npm typecheck、test:pinyin（23）、build、core test（26）、Tauri check/test（40）、GPUI check，无错误或警告。新增覆盖混排、最长匹配、并发与 LRU 淘汰、超时回退、结果字段及 24 个模板编码。Cloud 代理访问 MyMemory、Midlibrary、Savee 和 Midjourney 返回 403，仍需联网确认各站查询参数、登录后跳转和真实翻译效果。
+- **用户可见变化**
+  - 左栏未分类下新增 CG 探索。五个公开源独立返回，支持六组预设、关键词、来源、长边阈值（默认 1280 px）、目标文件夹、瀑布流、详情与 Prompt 复制。已收录卡片显示入库状态。三组共 24 个精选外站通过系统浏览器打开。
+  - 设置 → 网络采集与剪藏显示本机端口与复制 Token。Chrome / Edge 开发者模式加载仓库的 `extensions/folio-clipper` 目录，弹窗填入端口、Token 后保存，可指定文件夹及悬停按钮。右键图片选择「收入 Folio」。扩展从可见页面及图片属性读取原图线索、作者、标签、Prompt 和参数，不转发登录 Cookie，不处理反爬挑战。
+  - 云盘优先默认关闭，沿用本地写入和后台上传。开启后必须已连接且启用 Drive。网络收录在内存下载并先上传，取得文件 ID 才创建本地素材，同时写入来源、备注、标签及 synced 状态，跳过上传队列。Drive 失败不会降级本地保存。范围限 Folio 收录链路，不控制系统换页、浏览器或 WebView 的预览缓存。
+- **实现与关键文件**
+  - `crates/folio-core/src/discover.rs` 负责 Poly Haven、ambientCG、Sketchfab Staff Picks、Civitai 安全高赞及 Lexica 的搜索与外站目录。Civitai 在公开高赞响应内筛关键词。Poly Haven 按清单选可用单文件（HDR、模型或漫反射贴图），卡片显示资源最高分辨率。ambientCG 优先 8K / 4K JPG 材质 ZIP，缺少合适文件时标明预览。Sketchfab 收录渲染预览。
+  - `crates/folio-core/src/{clip,upload,db,scanner,lib}.rs` 无 Tauri 依赖。下载上限 200 MiB，每跳校验公网地址并固定 DNS 解析。SQLite 迁移增加 source_url 和非空唯一索引，按素材 URL 精确防重。上传采用 5 MiB 以内 multipart、超出后 4 MiB Resumable 分片。Transport 和 Uploader 供 GPUI 接入授权与镜像目录。
+  - `src-tauri/src/{storage,drive_sync,commands,commands/network,lib}.rs` 持久化 cloudFirstIngest 和 clipperToken，复用 401 单次刷新、队列和增量索引。独立 Axum 服务优先绑定 127.0.0.1:41595，冲突回退随机端口。GET /api/clip/status 与 POST /api/clip 校验 X-Folio-Token，CORS 仅接受扩展来源，成功发出 folio://clipped。
+  - `src/App.tsx`、`src/components/{Sidebar,SettingsModal,DiscoverView}.tsx`、`extensions/folio-clipper/` 和 `tests/clipper.mjs` 负责交互与提取器。同步前后端清单及锁文件。GPUI 的 `crates/folio-gpui/vendor/stacksafe-macro` 基于 Apache-2.0 版 0.1.4，仅将诊断改用 syn，消除 proc-macro-error2 的 E0365 未来兼容警告。上游修复后移除本地补丁。
+- **验证** 加载 /workspace/.folio-dev/env.sh 后按顺序通过 npm typecheck、test:pinyin（23）、build，core test（19），Tauri check、test（40），GPUI check，零错误零警告。另通过 Rust 格式检查、git diff --check、扩展 JS 语法和 11 个站点脚本样本。覆盖旧库与配置、五源样本、SSRF、去重、备注、HTTP 模拟直传顺序与失败、401 请求体重放、真实回环路由及临时 SQLite 文件写入。
+- **限制与下一步**
+  1. Cloud 代理对五个 API 实时请求返回 403。优先在 Windows 联调真实 API、Chrome / Edge、Drive OAuth 和目录映射。站点 DOM、签名 URL 与下载权限会影响提取，URL 变化可能导致重复。没有通过真实账号上传。
+  2. 直传成功但本地写入失败时云端可能保留文件，后续补偿与重试需避免重复创建。继续完善 Poly Haven 多文件依赖与更多格式预览。
+  3. 第二阶段 GPUI 接入共享搜索、入库、网络设置和授权适配器，验证多客户端库切换、并发与 Windows 打包。
+
+---
+
 ## [2026-12-28] v0.3.0 第二阶段 — GPUI 原生工作台 MVP 与 Windows 云端构建
 - **正式发布（已完成）**：Tag `v0.3.0` · https://github.com/daily233/folio/releases/tag/v0.3.0 · Windows CI（Run `52223003650`）、`Folio GPUI Windows`（Run `52223003642`）与 `Build Windows Release`（Run `52225177388`）均已通过，已双端发布 `Folio_0.3.0_x64-setup.exe`（7.7 MB）与 `Folio-GPUI_0.3.0_x64.exe`（24.4 MB）并同步更新中文 Release Notes。
 

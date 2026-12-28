@@ -164,6 +164,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </span>
             <span className="font-mono text-zinc-500">{assets.filter(a => !a.folderId).length}</span>
           </button>
+          <button className="w-full flex items-center gap-2 px-2 h-7 rounded-md text-zinc-200 hover:bg-white/10 aria-pressed:bg-sky-400/15" aria-pressed={activeNav==="discover"} onClick={()=>onSelectNav("discover")}><svg width="16" height="16" viewBox="0 0 24 24" stroke="#7dd3fc" fill="none" strokeWidth="1.65"><circle cx="12" cy="12" r="9"/><path d="m16 8-2.5 5.5L8 16l2.5-5.5Z"/></svg>CG 探索</button>
         </div>
 
         {/* File Type Classification */}

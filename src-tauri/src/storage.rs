@@ -7,6 +7,10 @@ use std::{
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    #[serde(rename = "cloudFirstIngest")]
+    pub cloud_first_ingest: bool,
+    #[serde(rename = "clipperToken")]
+    pub clipper_token: String,
     #[serde(rename = "importMode")]
     pub import_mode: folio_core::import::ImportMode,
     #[serde(rename = "localDeleteMode")]
@@ -156,6 +160,7 @@ mod tests {
 fn legacy_defaults() {
     let config: AppConfig = serde_json::from_str(r#"{"recent_vaults":["old"]}"#).unwrap();
     let json = serde_json::json!(config);
+    assert_eq!(json["cloudFirstIngest"], false);
     assert_eq!(json["importMode"], "copy");
     assert_eq!(json["localDeleteMode"], "trash");
 }

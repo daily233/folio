@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh">
+  <meta charset="utf-8" /><title>Folio</title>
+  <style>
+    body {
+      width: 260px;
+      background: #17171d;
+      color: #eee;
+      font: 13px system-ui;
+      padding: 12px;
+    }
+    div {
+      display: flex;
+      gap: 8px;
+    }
+    input,
+    select,
+    button {
+      min-width: 0;
+      border: 0;
+      border-radius: 6px;
+      background: #303038;
+      color: white;
+      padding: 8px;
+    }
+    #port {
+      width: 55px;
+    }
+    select,
+    button {
+      display: block;
+      margin: 12px 0;
+      width: 100%;
+    }
+    button {
+      cursor: pointer;
+      background: #86d8ff;
+      color: #11202b;
+    }
+    p {
+      color: #bbb;
+    }
+  </style>
+  <strong>Folio · 剪藏</strong>
+  <p id="state">连接中…</p>
+  <div>
+    <input type="number" id="port" placeholder="端口" /><input
+      type="password"
+      id="token"
+      placeholder="Token"
+    />
+  </div>
+  <select id="folder">
+    <option value="">未分类</option>
+  </select>
+  <label><input id="hover" type="checkbox" />悬停快捷收录</label>
+  <button id="save">保存并连接</button>
+  <script src="popup.js"></script>
+</html>

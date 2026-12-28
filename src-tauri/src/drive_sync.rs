@@ -195,6 +195,22 @@ pub struct DriveClient<'a> {
     authorizing: bool,
     state: &'a AppState,
 }
+pub struct MemoryDrive<'a, 'b>(pub &'a DriveClient<'b>, pub &'a mut DriveConfig);
+impl folio_core::upload::Transport for MemoryDrive<'_, '_> {
+    async fn send(
+        &mut self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, String> {
+        self.0
+            .request(self.1, || request.try_clone().expect("in-memory request"))
+            .await
+    }
+}
+impl folio_core::upload::Uploader for MemoryDrive<'_, '_> {
+    async fn upload(&mut self, bytes: &[u8], name: &str, folder: &str) -> Result<String, String> {
+        self.0.upload_bytes(self.1, bytes, name, folder).await
+    }
+}
 impl<'a> DriveClient<'a> {
     pub fn new(state: &'a AppState) -> Result<Self, String> {
         Ok(Self {
@@ -399,6 +415,24 @@ impl<'a> DriveClient<'a> {
         Ok(created.id)
     }
 
+    pub async fn upload_bytes(
+        &self,
+        cfg: &mut DriveConfig,
+        bytes: &[u8],
+        file_name: &str,
+        relative_folder_path: &str,
+    ) -> Result<String, String> {
+        let parent = self.ensure_nested_folder(cfg, relative_folder_path).await?;
+        folio_core::upload::upload_bytes(
+            &self.http,
+            &format!("{DRIVE_UPLOAD_BASE}/files"),
+            bytes,
+            file_name,
+            &parent,
+            &mut MemoryDrive(self, cfg),
+        )
+        .await
+    }
     pub async fn upload_file(
         &self,
         cfg: &mut DriveConfig,
@@ -890,6 +924,67 @@ mod tests {
             .unwrap();
         server.await.unwrap();
         assert_eq!(id, "done");
+    }
+
+    #[tokio::test]
+    async fn memory_upload_replays_body_after_401() {
+        use axum::{
+            body::Bytes,
+            http::{HeaderMap, StatusCode},
+            routing::post,
+            Router,
+        };
+        use std::sync::{Arc, Mutex};
+        let state = AppState::new();
+        let mut client = DriveClient::new(&state).unwrap();
+        client.authorizing = true;
+        client.http = Client::builder().no_proxy().build().unwrap();
+        let mut cfg = DriveConfig {
+            client_id: "desktop".into(),
+            access_token: Some("old".into()),
+            refresh_token: Some("refresh".into()),
+            token_expires_at: Some(i64::MAX),
+            ..Default::default()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        client.token_url = format!("{base}/token");
+        let bodies = Arc::new(Mutex::new(vec![]));
+        let recorded = bodies.clone();
+        let routes = Router::new()
+            .route(
+                "/files",
+                post(move |headers: HeaderMap, bytes: Bytes| {
+                    recorded.lock().unwrap().push(bytes);
+                    async move {
+                        if headers["authorization"] == "Bearer old" {
+                            return (StatusCode::UNAUTHORIZED, "");
+                        }
+                        assert_eq!(headers["authorization"], "Bearer new");
+                        (StatusCode::OK, r#"{"id":"clean"}"#)
+                    }
+                }),
+            )
+            .route(
+                "/token",
+                post(|| async { r#"{"access_token":"new","expires_in":3600}"# }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let id = folio_core::upload::upload_bytes(
+            &client.http,
+            &format!("{base}/files"),
+            b"clean",
+            "f.png",
+            "parent",
+            &mut MemoryDrive(&client, &mut cfg),
+        )
+        .await
+        .unwrap();
+        assert_eq!(id, "clean");
+        let requests = bodies.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], requests[1]);
+        server.abort();
     }
 
     #[tokio::test]
