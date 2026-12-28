@@ -7,6 +7,17 @@ const SIDE: u32 = 0x1d1d22;
 const CARD: u32 = 0x202026;
 const BLUE: u32 = 0x38bdf8;
 const DIM: u32 = 0x9ca3b4;
+fn pin_badge(label: bool) -> Div {
+    bar()
+        .rounded_md()
+        .bg(rgb(0xf59e0b))
+        .text_color(rgb(0x241601))
+        .px_1()
+        .py_0p5()
+        .text_xs()
+        .child(icon("pin"))
+        .when(label, |b| b.child("置顶"))
+}
 fn line() -> Rgba {
     rgba(0xffffff14)
 }
@@ -79,6 +90,36 @@ pub fn toggle(
                 .hover(|s| s.bg(rgb(if on { 0x7dd3fc } else { 0x474855 })))
                 .child(div().rounded_full().size(px(16.)).bg(rgb(0xffffff))),
         )
+}
+// GPUI 0.2 uses the previous mouse hit test for WM_NCHITTEST. Handle client
+// clicks too, and defer the native move loop until GPUI returns from dispatch.
+#[cfg(windows)]
+fn move_caption(w: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, WPARAM},
+        UI::{Input::KeyboardAndMouse::ReleaseCapture, WindowsAndMessaging::*},
+    };
+    let Ok(handle) = HasWindowHandle::window_handle(w) else {
+        return;
+    };
+    let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+        return;
+    };
+    // This is the live window on the UI thread. No borrowed data crosses the message queue.
+    unsafe {
+        let _ = ReleaseCapture();
+        let _ = PostMessageW(
+            Some(HWND(raw.hwnd.get() as *mut _)),
+            WM_SYSCOMMAND,
+            WPARAM((SC_MOVE | HTCAPTION) as usize),
+            LPARAM(0),
+        );
+    }
+}
+#[cfg(not(windows))]
+fn move_caption(w: &Window) {
+    w.start_window_move()
 }
 // On Windows GPUI's native HTMAXBUTTON handles both SW_NORMAL and SW_MAXIMIZE.
 // Register no click listener there, so the NC mouse-up reaches the native handler.
@@ -271,57 +312,54 @@ impl Studio {
         let mut header = bar()
             .h(px(46.))
             .relative()
-            .pl_3()
             .gap_0()
             .flex_shrink_0()
             .bg(rgb(SIDE))
-            // Occluding controls sit above the caption. Leave the top frame to WM_NCHITTEST.
             .child(
                 div()
+                    .id("caption-drag")
                     .absolute()
                     .inset_0()
-                    .top(px(if cfg!(windows) && !w.is_maximized() {
-                        6.
-                    } else {
-                        0.
-                    }))
-                    .window_control_area(WindowControlArea::Drag),
-            )
-            .child(icons::logo())
-            .child(
-                div()
-                    .ml_2()
-                    .mr_2()
-                    .min_w_0()
-                    .max_w(px(225.))
-                    .truncate()
-                    .child(if let Some(b) = &self.board.active {
-                        b.name.clone()
-                    } else if self.cg.open {
-                        "CG 探索".into()
-                    } else {
-                        self.title.clone()
+                    .occlude()
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, |e, w, cx| {
+                        if e.click_count == 2 {
+                            w.zoom_window();
+                        } else {
+                            move_caption(w);
+                        }
+                        // WM_NCLBUTTONDOWN is also delivered to GPUI. Do not dispatch it twice.
+                        cx.stop_propagation();
+                        w.prevent_default();
                     }),
             );
-        if self.board.active.is_none() && !self.cg.open {
-            header = header.child(
-                div()
-                    .text_xs()
-                    .mr_3()
-                    .text_color(rgb(DIM))
-                    .child(format!("({})", self.visible.len())),
-            );
-        }
-        if self.preview || self.player.compare || self.cg.detail.is_some() {
-            header = header.child(
-                button("back", "返回", cx, |s, _, _| {
-                    s.preview = false;
-                    s.player.compare = false;
-                    s.cg.detail = None;
-                })
-                .occlude()
-                .child(icon("left")),
-            );
+        let title = bar()
+            .pl_3()
+            .flex_shrink_0()
+            .when(self.left, |d| d.w(px(228.)))
+            .child(icons::logo());
+        header = header.child(title);
+        for (id, label, forward, enabled) in [
+            ("back", "←", false, !self.nav_back.is_empty()),
+            ("forward", "→", true, !self.nav_forward.is_empty()),
+        ] {
+            header = if enabled {
+                header.child(
+                    button(id, label, cx, move |s, w, cx| s.navigate(forward, w, cx))
+                        .occlude()
+                        .w(px(32.))
+                        .justify_center(),
+                )
+            } else {
+                header.child(
+                    bar()
+                        .occlude()
+                        .w(px(32.))
+                        .justify_center()
+                        .text_color(rgb(0x595962))
+                        .child(label),
+                )
+            };
         }
         header = header.child(div().flex_1());
         if self.board.active.is_none() && !self.cg.open && !self.preview && !self.player.compare {
@@ -341,7 +379,7 @@ impl Studio {
                     .occlude(),
                 );
             }
-            header = header.child(
+            let mut group = bar().gap_1().mr_2().min_w_0().child(
                 bar()
                     .bg(rgb(0x16161a))
                     .border_1()
@@ -367,7 +405,7 @@ impl Studio {
                         )
                     }),
             );
-            header = header.child(
+            group = group.child(
                 button("filters", "", cx, |s, _, _| s.filters.open ^= true)
                     .relative()
                     .occlude()
@@ -375,18 +413,20 @@ impl Studio {
                     .when(self.filters.active(), |b| b.child(dot())),
             );
 
-            let (key, label) = match self.view {
-                ViewMode::LargeGrid => ("grid", "大图"),
-                ViewMode::CompactGrid => ("compact", "小图"),
-                ViewMode::List => ("list", "列表"),
+            let key = match self.view {
+                ViewMode::LargeGrid => "grid",
+                ViewMode::CompactGrid => "compact",
+                ViewMode::List => "list",
             };
             header = header.child(
-                button("view", label, cx, |s, _, _| {
-                    s.view = s.view.next_mode();
-                    s.reveal = true;
-                })
-                .occlude()
-                .child(icon(key)),
+                group.child(
+                    button("view", "", cx, |s, _, _| {
+                        s.view = s.view.next_mode();
+                        s.reveal = true;
+                    })
+                    .occlude()
+                    .child(icon(key)),
+                ),
             );
         }
         header
@@ -394,7 +434,9 @@ impl Studio {
                 bar()
                     .gap_0()
                     .flex_shrink_0()
-                    .when(self.right, |v| v.w(px(268.)).child(div().flex_1()))
+                    .when(self.right && self.cg.detail.is_none(), |v| {
+                        v.w(px(268.)).child(div().flex_1())
+                    })
                     .child(
                         button("gear", "", cx, |s, w, cx| s.settings_tab(0, w, cx))
                             .occlude()
@@ -461,6 +503,16 @@ impl Studio {
             }))
     }
     fn nav(&self, key: &str, title: &str, f: Filter, cx: &Context<Self>) -> Stateful<Div> {
+        self.folder_nav(key, title, f, cx, false)
+    }
+    fn folder_nav(
+        &self,
+        key: &str,
+        title: &str,
+        f: Filter,
+        cx: &Context<Self>,
+        card: bool,
+    ) -> Stateful<Div> {
         let selected = self.filter == f && self.board.active.is_none() && !self.cg.open;
         let target = match &f {
             Filter::Loose => Some(String::new()),
@@ -470,7 +522,7 @@ impl Studio {
         let label = title.to_string();
         let count = self.counts.get(key).copied().unwrap_or_default();
         button(
-            SharedString::from(format!("nav:{key}")),
+            SharedString::from(format!("nav:{card}:{key}")),
             "",
             cx,
             move |s, _, _| {
@@ -694,6 +746,7 @@ impl Studio {
         } else {
             vec![a.clone()]
         });
+        let pinned = a.pinned;
         let mut tile = div()
             .id(("tile", i))
             .on_drag(drag, |items, _, _, cx| cx.new(|_| Badge(items.0.len())))
@@ -704,12 +757,32 @@ impl Studio {
             .size_full()
             .overflow_hidden()
             .cursor_pointer()
-            .bg(rgb(CARD))
+            .bg(if a.pinned {
+                rgba(0xfbbf2412)
+            } else {
+                rgb(CARD)
+            })
             .border_1()
-            .border_color(if selected { rgb(BLUE) } else { line() })
-            .hover(|d| {
-                d.bg(rgb(0x292931))
-                    .border_color(rgb(if selected { BLUE } else { 0x525461 }))
+            .when(a.pinned && self.view == ViewMode::List, |d| d.border_l_2())
+            .border_color(if selected {
+                rgb(BLUE)
+            } else if a.pinned {
+                if self.view == ViewMode::List {
+                    rgb(0xfbbf24)
+                } else {
+                    rgba(0xfbbf2488)
+                }
+            } else {
+                line()
+            })
+            .hover(move |d| {
+                d.bg(rgb(0x292931)).border_color(rgb(if selected {
+                    BLUE
+                } else if pinned {
+                    0xfbbf24
+                } else {
+                    0x525461
+                }))
             })
             .on_mouse_down(
                 MouseButton::Right,
@@ -765,9 +838,7 @@ impl Studio {
                         .bg(rgb(0x16161a))
                         .child(thumb),
                 )
-                .when(a.pinned, |d| {
-                    d.child(icon("star").text_color(rgb(0xfbbf24)))
-                })
+                .when(a.pinned, |d| d.child(pin_badge(true)))
                 .child(div().flex_1().min_w_0().truncate().child(a.name.clone()))
                 .child(
                     div()
@@ -803,12 +874,16 @@ impl Studio {
                         .overflow_hidden()
                         .rounded_md()
                         .bg(rgb(0x18181d))
-                        .child(thumb),
+                        .relative()
+                        .child(thumb)
+                        .when(a.pinned, |v| {
+                            v.child(pin_badge(big).absolute().right_1().top_1())
+                        }),
                 )
                 .child(
                     bar()
                         .px_1()
-                        .when(a.pinned, |d| d.child(icon("pin")))
+                        .when(a.pinned, |d| d.child(icon("pin").text_color(rgb(0xfbbf24))))
                         .child(div().flex_1().min_w_0().truncate().child(a.name.clone()))
                         .when(big, |b| b.child(format_badge(&a))),
                 )
@@ -861,7 +936,12 @@ impl Studio {
                 .bg(rgb(CARD)),
             )
     }
-    fn center(&mut self, current: Option<&Arc<Asset>>, w: &Window, cx: &mut Context<Self>) -> Div {
+    fn center(
+        &mut self,
+        current: Option<&Arc<Asset>>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         if self.player.compare {
             let mut items: Vec<_> = self
                 .library
@@ -878,8 +958,8 @@ impl Studio {
             }
             self.player.compare = false;
         }
-        if let Some(a) =
-            current.filter(|a| self.preview && matches!(a.file_type.as_str(), "video" | "image"))
+        if let Some(a) = current
+            .filter(|a| self.preview && matches!(a.file_type.as_str(), "video" | "image" | "audio"))
         {
             return self.cinema(vec![a.clone()], cx);
         }
@@ -888,7 +968,7 @@ impl Studio {
             return self.board_view(w.scale_factor(), cx);
         }
         if self.cg.open {
-            return self.discover_view(self.center_width(w), cx);
+            return self.discover_view(self.center_width(w), w.scale_factor(), cx);
         }
         let center = stack().flex_1().min_w_0().h_full().p_2();
         if let Some(a) = current.filter(|_| self.preview) {
@@ -936,7 +1016,19 @@ impl Studio {
                     }
                 }),
             );
-        if self.visible.is_empty() {
+        let folders: Vec<_> = self
+            .browse_folders()
+            .iter()
+            .map(|f| {
+                (
+                    f.relative_path.clone(),
+                    f.name.clone(),
+                    f.icon.clone(),
+                    f.color.clone(),
+                )
+            })
+            .collect();
+        if self.visible.is_empty() && folders.is_empty() {
             return center
                 .items_center()
                 .justify_center()
@@ -954,7 +1046,7 @@ impl Studio {
             }
             self.reveal = false;
         }
-        let rows = self.visible.len().div_ceil(cols);
+        let rows = (self.visible.len() + folders.len()).div_ceil(cols);
         center.child(
             uniform_list(
                 "assets",
@@ -963,13 +1055,70 @@ impl Studio {
                     range
                         .map(|r| {
                             let mut d = div().flex().w_full().h(px(s.view.height(s.zoom_step)));
-                            for i in row(r, cols, s.visible.len()) {
+                            for i in row(r, cols, s.visible.len() + folders.len()) {
+                                let card = if i < s.visible.len() {
+                                    s.tile(i, cx).into_any_element()
+                                } else {
+                                    let (path, name, glyph, color) = &folders[i - s.visible.len()];
+                                    let tint =
+                                        u32::from_str_radix(color.trim_start_matches('#'), 16)
+                                            .unwrap_or(BLUE);
+                                    let target = path.clone();
+                                    bar()
+                                        .size_full()
+                                        .rounded_md()
+                                        .bg(rgb(CARD))
+                                        .p_2()
+                                        .when(s.view != ViewMode::List, |v| {
+                                            v.flex_col().justify_center()
+                                        })
+                                        .child(
+                                            icons::folder(glyph)
+                                                .size(px(if s.view == ViewMode::List {
+                                                    24.
+                                                } else {
+                                                    54.
+                                                }))
+                                                .text_color(rgb(tint)),
+                                        )
+                                        .child(
+                                            s.folder_nav(
+                                                &format!("/{path}"),
+                                                name,
+                                                Filter::Folder(path.clone()),
+                                                cx,
+                                                true,
+                                            )
+                                            .absolute()
+                                            .inset_0()
+                                            .size_full()
+                                            .when(s.view != ViewMode::List, |v| v.pt(px(74.)))
+                                            .when(s.view == ViewMode::List, |v| v.pl(px(44.))),
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                                                cx.stop_propagation();
+                                                s.menu(
+                                                    "文件夹",
+                                                    None,
+                                                    target.clone(),
+                                                    e.position,
+                                                    w,
+                                                    cx,
+                                                )
+                                            }),
+                                        )
+                                        .relative()
+                                        .into_any_element()
+                                };
+
                                 d = d.child(
                                     div()
                                         .w(relative(1. / cols as f32))
                                         .h_full()
                                         .p_1()
-                                        .child(s.tile(i, cx)),
+                                        .child(card),
                                 );
                             }
                             d
@@ -984,6 +1133,7 @@ impl Studio {
 }
 impl Render for Studio {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.track_navigation();
         let current = self.selected_asset();
         let mut body = div().flex().flex_1().min_h_0();
         if self.left {
@@ -999,10 +1149,12 @@ impl Render for Studio {
         if !cx.has_active_drag() {
             middle = middle
                 .child(self.handle(true, cx))
-                .child(self.handle(false, cx));
+                .when(self.cg.detail.is_none(), |d| {
+                    d.child(self.handle(false, cx))
+                });
         }
         body = body.child(middle);
-        if self.right {
+        if self.right && self.cg.detail.is_none() {
             body = body.child(self.inspector(current.as_ref(), w, cx));
         }
         if !cx.has_active_drag() {
@@ -1053,15 +1205,34 @@ impl Render for Studio {
                     cx.notify();
                     return;
                 }
-                let mods = e.keystroke.modifiers;
-                if mods.control
-                    && mods.shift
-                    && e.keystroke.key.eq_ignore_ascii_case("u")
+                if s.settings == Some(1) && s.keys.record(e) {
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    cx.notify();
+                    return;
+                }
+                let action = s.keys.action(&e.keystroke);
+                if matches!(action, Some("back" | "forward"))
+                    && s.settings.is_none()
+                    && s.popup.is_none()
                     && s.folder_edit.is_none()
+                    && (s.focus.is_focused(w)
+                        || e.keystroke.modifiers.control
+                        || e.keystroke.modifiers.alt)
+                {
+                    s.navigate(action == Some("forward"), w, cx);
+                    cx.stop_propagation();
+                } else if action == Some("update")
+                    && !e.is_held
+                    && s.folder_edit.is_none()
+                    && (s.focus.is_focused(w)
+                        || e.keystroke.modifiers.control
+                        || e.keystroke.modifiers.alt)
                 {
                     s.popup = None;
                     w.focus(&s.focus);
-                    s.settings_tab(3, w, cx);
+                    s.settings_tab(4, w, cx);
+                    s.check_update();
                     cx.stop_propagation();
                     cx.notify();
                 } else if e.keystroke.key == "escape" {
@@ -1070,13 +1241,14 @@ impl Render for Studio {
                 }
             }))
             .capture_key_up(cx.listener(|s, e: &KeyUpEvent, _, _| {
-                if e.keystroke.key == "space" {
+                if s.board.space && s.keys.is_preview_key(&e.keystroke) {
                     s.board.space = false
                 }
             }))
             .on_key_down(cx.listener(Self::key))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
                 if e.pressed_button == Some(MouseButton::Left) {
+                    s.grade_motion(e.position, false, cx);
                     s.player.motion(e.position, false, cx)
                 }
             }))

@@ -1,4 +1,6 @@
 const $ = (id) => document.getElementById(id);
+$("version").textContent = "v" + chrome.runtime.getManifest().version;
+$("reload").onclick = () => chrome.runtime.reload();
 async function load() {
   const p = await chrome.storage.local.get({
     port: 41595,
@@ -10,6 +12,7 @@ async function load() {
   $("token").value = p.token;
   $("hover").checked = p.hover;
   const s = await chrome.runtime.sendMessage({});
+  $("update").hidden = !s.newer;
   $("state").style.color = s.error ? "#ffa591" : "#7af0bf";
   $("state").textContent =
     s.error ||

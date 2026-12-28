@@ -4,6 +4,7 @@ use folio_core::documents::{DocumentPreview, preview};
 #[derive(Default)]
 pub struct Reader {
     key: String,
+    plain: Option<Entity<InputState>>,
     data: Option<Arc<DocumentPreview>>,
     sheet: usize,
     page: usize,
@@ -64,20 +65,81 @@ fn raster(path: String, index: usize) -> anyhow::Result<(usize, Arc<RenderImage>
 fn raster(_: String, _: usize) -> anyhow::Result<(usize, Arc<RenderImage>)> {
     anyhow::bail!("当前平台仅支持正文")
 }
-fn cells<'a>(values: impl Iterator<Item = &'a str>) -> Div {
-    values.fold(bar().flex_shrink_0(), |d, v| {
-        d.child(
-            div()
-                .w(px(155.))
-                .flex_shrink_0()
-                .bg(rgb(0x292932))
-                .p_2()
-                .child(v.to_owned()),
-        )
-    })
+// Only generated structural markup reaches TextView. Never render document links or embeds.
+fn escaped(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\n', "<br>")
+}
+fn column(mut n: usize) -> String {
+    let mut label = String::new();
+    n += 1;
+    while n > 0 {
+        n -= 1;
+        label.insert(0, (b'A' + (n % 26) as u8) as char);
+        n /= 26
+    }
+    label
+}
+fn table_row(html: &mut String, values: &[String], cols: usize) {
+    html.push_str("<tr>");
+    for i in 0..cols {
+        html.push_str("<td>");
+        if let Some(v) = values.get(i) {
+            html.push_str(&escaped(v))
+        }
+        html.push_str("</td>");
+    }
+    html.push_str("</tr>")
+}
+fn word_html(d: &DocumentPreview, filter: &str) -> (String, usize) {
+    let mut html = String::new();
+    let mut paragraphs = d.paragraphs.iter().peekable();
+    let mut widest = 0;
+    while let Some(p) = paragraphs.next() {
+        if p.row.is_some() {
+            let mut rows = vec![];
+            let mut current = Some(p);
+            while let Some(first) = current {
+                let mut values = vec![first.text.clone()];
+                let mut cell = first.cell;
+                while let Some(next) = paragraphs.next_if(|v| v.row == first.row) {
+                    if cell == next.cell {
+                        let last = values.last_mut().unwrap();
+                        last.push('\n');
+                        last.push_str(&next.text)
+                    } else {
+                        values.push(next.text.clone());
+                        cell = next.cell
+                    }
+                }
+                if values.iter().any(|v| v.to_lowercase().contains(filter)) {
+                    rows.push(values)
+                }
+                current = paragraphs.next_if(|v| v.row.is_some());
+            }
+            if let Some(cols) = rows.iter().map(Vec::len).max() {
+                widest = widest.max(cols);
+                html.push_str("<table>");
+                for values in rows {
+                    table_row(&mut html, &values, cols)
+                }
+                html.push_str("</table>");
+            }
+        } else if p.text.to_lowercase().contains(filter) {
+            let tag = if p.level == 0 {
+                "p".into()
+            } else {
+                format!("h{}", p.level.min(6))
+            };
+            html.push_str(&format!("<{tag}>{}</{tag}>", escaped(&p.text)));
+        }
+    }
+    (html, widest)
 }
 impl Studio {
-    pub fn document(&mut self, a: &Arc<Asset>, w: &Window, cx: &mut Context<Self>) -> Div {
+    pub fn document(&mut self, a: &Arc<Asset>, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let path = a.abs_path.clone();
         let key = format!("{path}:{}", a.modified_at);
         if self.reader.key != key {
@@ -111,7 +173,7 @@ impl Studio {
             );
         }
         let context = a.clone();
-        let mut panel = stack().flex_1().min_w_0().gap_2().on_mouse_down(
+        let mut panel = stack().flex_1().w_full().min_w_0().gap_2().on_mouse_down(
             MouseButton::Right,
             cx.listener(move |s, e: &MouseDownEvent, w, cx| {
                 cx.stop_propagation();
@@ -152,7 +214,30 @@ impl Studio {
                 ));
             }
         }
-        let mut body = stack().id("paper").flex_1().gap_1().overflow_scroll().p_2();
+        let page_key = SharedString::from(format!(
+            "paper-{}-{}-{}",
+            self.reader.key, self.reader.sheet, self.reader.text
+        ));
+        let mut body = stack()
+            .id(page_key)
+            .w_full()
+            .min_w_0()
+            .flex_1()
+            .gap_3()
+            .overflow_scroll()
+            .p_2();
+        let doc_id = format!("doc-{}-{}", self.reader.key, self.reader.sheet);
+        let rich = |id: usize, html: String, w: &mut Window, cx: &mut Context<Self>| {
+            gpui_component::text::TextView::html(
+                SharedString::from(format!("{doc_id}-{id}")),
+                html,
+                w,
+                cx,
+            )
+            .selectable(true)
+            .w_full()
+            .h_auto()
+        };
         if pdf && !self.reader.text {
             let i = self.reader.page;
             for (name, delta) in [("上一页", -1), ("下一页", 1)] {
@@ -194,9 +279,15 @@ impl Studio {
                 .max(100.)
                     * self.reader.zoom as f32
                     / 100.;
-                body = body.child(img(pic.clone()).flex_shrink_0().w(px(width)).h(px(width
-                    * i32::from(size.height) as f32
-                    / i32::from(size.width) as f32)));
+                body = body.child(
+                    img(pic.clone())
+                        .mx_auto()
+                        .flex_shrink_0()
+                        .w(px(width))
+                        .h(px(
+                            width * i32::from(size.height) as f32 / i32::from(size.width) as f32
+                        )),
+                );
             } else if self.reader.pending.is_none() {
                 self.reader.pending = Some(i);
                 let key = self.reader.key.clone();
@@ -240,11 +331,30 @@ impl Studio {
                 sheet.total_cols,
                 if sheet.truncated { "已截断" } else { "" }
             ));
-            body = body.children(
-                sheet
+            let cols = sheet.rows.iter().map(Vec::len).max().unwrap_or(0);
+            let mut html = String::from("<table>");
+            table_row(&mut html, &(0..cols).map(column).collect::<Vec<_>>(), cols);
+            for row in &sheet.rows {
+                table_row(&mut html, row, cols)
+            }
+            html.push_str("</table>");
+            let data = d.clone();
+            let n = self.reader.sheet;
+            tools = tools.child(button("copy-sheet", "复制正文", cx, move |_, _, cx| {
+                let text = data.sheets[n]
                     .rows
                     .iter()
-                    .map(|r| cells(r.iter().map(String::as_str))),
+                    .map(|r| r.join("\t"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }));
+            body = body.child(
+                div()
+                    .flex_shrink_0()
+                    .w_full()
+                    .min_w(px(cols as f32 * 120.))
+                    .child(rich(0, html, w, cx)),
             );
         } else {
             let copy = d.clone();
@@ -254,61 +364,60 @@ impl Studio {
             if d.kind == "docx" {
                 tools = tools.child(div().w(px(150.)).child(Input::new(&self.doc_filter)));
                 let filter = self.doc_filter.read(cx).value().to_lowercase();
-                let mut paragraphs = d.paragraphs.iter().peekable();
-                while let Some(p) = paragraphs.next() {
-                    if let Some(row) = p.row {
-                        let mut values = vec![p.text.clone()];
-                        let mut cell = p.cell;
-                        while let Some(next) = paragraphs.next_if(|v| v.row == Some(row)) {
-                            if cell == next.cell {
-                                values
-                                    .last_mut()
-                                    .unwrap()
-                                    .push_str(&format!("\n{}", next.text));
-                            } else {
-                                values.push(next.text.clone());
-                                cell = next.cell;
-                            }
-                        }
-                        if values.iter().any(|v| v.to_lowercase().contains(&filter)) {
-                            body = body.child(cells(values.iter().map(String::as_str)));
-                        }
-                    } else if p.text.to_lowercase().contains(&filter) {
-                        body = body.child(
-                            div()
-                                .flex_shrink_0()
-                                .p_1()
-                                .when(p.level > 0, |v| {
-                                    v.text_size(px(27. - p.level as f32 * 2.))
-                                        .font_weight(FontWeight::BOLD)
-                                })
-                                .child(p.text.clone()),
-                        );
-                    }
-                }
+                let (html, cols) = word_html(&d, &filter);
+                body = body.child(
+                    div()
+                        .w_full()
+                        .mx_auto()
+                        .flex_shrink_0()
+                        .max_w(px(960.))
+                        .min_w(px(cols as f32 * 120.))
+                        .child(rich(0, html, w, cx)),
+                );
             } else if !d.slides.is_empty() {
+                let width = (f32::from(w.viewport_size().width)
+                    - 64.
+                    - if self.left { 228. } else { 0. }
+                    - if self.right { 268. } else { 0. })
+                .clamp(220., 960.);
                 for slide in &d.slides {
+                    let mut html = format!("<h2>{}　{}</h2>", slide.index, escaped(&slide.title));
+                    for text in &slide.texts {
+                        html.push_str(&format!("<p>• {}</p>", escaped(text)))
+                    }
                     body = body.child(
                         stack()
+                            .id(("slide", slide.index))
+                            .mx_auto()
+                            .w(px(width))
+                            .h(px(width * 9. / 16.))
                             .flex_shrink_0()
+                            .overflow_y_scroll()
                             .p_4()
-                            .gap_2()
                             .rounded_lg()
                             .bg(rgb(0x282831))
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .child(format!("{}   {}", slide.index, slide.title)),
-                            )
-                            .children(slide.texts.iter().map(|v| format!("• {v}"))),
+                            .child(rich(slide.index, html, w, cx)),
                     );
                 }
+            } else if d.text_content.is_empty() {
+                body = body.child(ui::fallback(a, 0, cx))
             } else {
-                body = if d.text_content.is_empty() {
-                    body.child(ui::fallback(a, 0, cx))
-                } else {
-                    body.child(d.text_content.clone())
-                };
+                // Disabled Input keeps selection & copy handlers, but removes editing actions.
+                let input = self.reader.plain.get_or_insert_with(|| {
+                    cx.new(|cx| {
+                        InputState::new(w, cx)
+                            .multi_line(true)
+                            .default_value(d.text_content.clone())
+                    })
+                });
+                body = body.child(
+                    div().w_full().max_w(px(960.)).mx_auto().h_full().child(
+                        Input::new(input)
+                            .disabled(true)
+                            .appearance(false)
+                            .size_full(),
+                    ),
+                );
             }
         }
         panel = panel.child(tools).child(body);
@@ -320,4 +429,13 @@ fn pagination() {
     assert_eq!(step(0, -1, 4), 0);
     assert_eq!(step(3, 1, 4), 3);
     assert_eq!(step(0, 1, 0), 0);
+}
+
+#[core::prelude::v1::test]
+fn document_markup() {
+    assert_eq!(column(0), "A");
+    assert_eq!(column(26), "AA");
+    let mut html = String::new();
+    table_row(&mut html, &["<img> &\nA".into()], 2);
+    assert_eq!(html, "<tr><td>&lt;img&gt; &amp;<br>A</td><td></td></tr>");
 }

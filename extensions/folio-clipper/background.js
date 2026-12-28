@@ -6,6 +6,35 @@ chrome.runtime.onInstalled.addListener(() =>
     contexts: ["image"],
   }),
 );
+const alarm = "folio-update";
+function startChecks() {
+  chrome.alarms.create(alarm, { periodInMinutes: 30 });
+  call().catch(() => {}); // Folio may be offline.
+}
+chrome.runtime.onStartup.addListener(startChecks);
+chrome.runtime.onInstalled.addListener(startChecks);
+chrome.alarms.onAlarm.addListener(({ name }) => {
+  if (name === alarm) call().catch(() => {});
+});
+
+let reloading = false;
+async function checkUpdate(status) {
+  const installed = chrome.runtime.getManifest().version;
+  const newer = Boolean(status.version && status.version.localeCompare(installed, "en", { numeric: true }) > 0);
+  if (newer) {
+    const { reloadedVersion } = await chrome.storage.local.get("reloadedVersion");
+    if (!reloading && reloadedVersion !== status.version) {
+      reloading = true;
+      try {
+        await chrome.storage.local.set({ reloadedVersion: status.version });
+        chrome.runtime.reload();
+      } finally {
+        reloading = false;
+      }
+    }
+  }
+  return { ...status, newer };
+}
 async function call(clip) {
   const { port, token, folderId } = await chrome.storage.local.get({
     port: 41595,
@@ -27,7 +56,7 @@ async function call(clip) {
     throw Error(
       (await res.json().catch(() => null))?.error || "连接失败 · " + res.status,
     );
-  return res.json();
+  return clip ? res.json() : checkUpdate(await res.json());
 }
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (msg.hover) {

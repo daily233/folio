@@ -6,12 +6,12 @@ const js = readFileSync(
   new URL("../extensions/folio-clipper/content.js", import.meta.url),
   "utf8",
 );
-function clip(host, src, alt = "", srcset = "", retry) {
+function clip(host, src, alt = "", srcset = "", retry, fixture) {
   let context, receive, saved;
   class Image {
     dataset = {};
-    closest() {
-      return null;
+    closest(selector) {
+      return selector.includes(".cp-card") ? fixture?.root : null;
     }
   }
   const img = Object.assign(new Image(), { alt, srcset, naturalWidth: 40, naturalHeight: 40 });
@@ -38,6 +38,7 @@ function clip(host, src, alt = "", srcset = "", retry) {
     async sendMessage(msg) {
       if (msg.clip) {
         saved = msg.clip;
+        if (fixture) fixture.saved = saved;
         if (retry) {
           retry.calls.push(saved);
           if (!saved.imageBase64) return { error: "下载失败 403 Forbidden", retryImage: true };
@@ -47,8 +48,13 @@ function clip(host, src, alt = "", srcset = "", retry) {
     },
   };
   runInNewContext(js, {
-    URL,
+    URL, AbortSignal,
+    DOMParser: class { parseFromString() { return fixture.detail; } },
     fetch: async (url, options) => {
+      if (fixture) {
+        fixture.request = [url, options.credentials];
+        return { ok: true, text: async () => "detail" };
+      }
       retry.credentials = options.credentials;
       if (retry.canvas) throw Error("CORS");
       return { ok: true, headers: { get: () => "image/png" }, blob: async () => ({ size: 5, data: "fetch" }) };
@@ -125,7 +131,8 @@ const background = readFileSync(new URL("../extensions/folio-clipper/background.
 runInNewContext(background, {
   chrome: {
     storage: { local: { setAccessLevel() {}, async get() { return { port: 41595, token: "test" }; } } },
-    runtime: { onInstalled: { addListener() {} }, onMessage: { addListener(fn) { handle = fn; } } },
+    alarms: { onAlarm: { addListener() {} } },
+    runtime: { onStartup: { addListener() {} }, onInstalled: { addListener() {} }, onMessage: { addListener(fn) { handle = fn; } } },
     contextMenus: { onClicked: { addListener() {} } },
   },
   fetch: async () => ({ ok: false, json: async () => ({ error: "下载失败 403 Forbidden" }) }),
@@ -134,3 +141,53 @@ for (const imageBase64 of [undefined, "data:image/png;base64,AA=="]) {
   const response = await new Promise((reply) => handle({ clip: { imageBase64 } }, {}, reply));
   assert.equal(response.retryImage, !imageBase64);
 }
+
+function card(fields) {
+  return {
+    querySelectorAll: () => [],
+    querySelector(selector) {
+      if (selector.startsWith("a.ml-style-link")) return fields.link && { href: fields.link };
+      const textContent = fields[selector];
+      return textContent && { textContent, cloneNode() { return { textContent, querySelectorAll: () => [] }; } };
+    },
+  };
+}
+const detail = card({
+  ".cp-prompt-text": "abstract 3D render --sref [click to copy]",
+  ".answer-done": "Prompt copied!",
+  ".ml-style-name": "Luminook",
+});
+for (const list of [true, false]) {
+  const fixture = { root: list ? card({
+    ".ml-style-name": "Luminook", ".ml-style-category": "SREF", link: "/library/luminook",
+  }) : detail, detail };
+  clip("midlibrary.io/library" + (list ? "?page=10" : "/luminook"),
+    "https://cdn.example.org/art.png", "Luminook style (SREF codes), Midjourney V8.2", "", null, fixture);
+  await new Promise(resolve => setImmediate(resolve));
+  const item = fixture.saved;
+  assert.equal(item.pageUrl, "https://midlibrary.io/library/luminook");
+  assert.equal(item.sref, "");
+  assert.equal(item.prompt, "abstract 3D render · Luminook (Midjourney V8.2)");
+  if (list) {
+    assert.deepEqual(fixture.request, [item.pageUrl, "include"]);
+    assert.ok(item.tags.includes("SREF"));
+  }
+}
+let reloads = 0;
+const saved = { port: 41595, token: "test" };
+const event = { addListener() {} };
+runInNewContext(background, {
+  chrome: {
+    alarms: { onAlarm: event },
+    storage: { local: { setAccessLevel() {}, get: async () => saved, set: async data => Object.assign(saved, data) } },
+    runtime: { onInstalled: event, onStartup: event, getManifest: () => ({ version: "0.4.3" }),
+      reload() { assert.equal(saved.reloadedVersion, "0.4.10"); reloads++; },
+      onMessage: { addListener(fn) { handle = fn; } } },
+    contextMenus: { onClicked: event },
+  },
+  fetch: async () => ({ ok: true, json: async () => ({ version: "0.4.10" }) }),
+});
+for (let n = 0; n < 2; n++)
+  assert.ok((await new Promise(reply => handle({}, {}, reply))).newer);
+assert.equal(reloads, 1);
+console.log("MidLibrary detail/list and extension reload passed");

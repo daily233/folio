@@ -255,7 +255,7 @@ fn word(zip: &mut Archive, p: &mut DocumentPreview) -> Result<()> {
     let doc = Document::parse(&raw).map_err(err)?;
     for node in doc.descendants().filter(|n| n.tag_name().name() == "p") {
         let s = paragraph(node);
-        if s.trim().is_empty() {
+        if s.trim().is_empty() && !node.ancestors().any(|n| n.tag_name().name() == "tc") {
             continue;
         }
         let style = node
@@ -528,7 +528,9 @@ pub fn preview(path: &Path) -> Result<DocumentPreview> {
             }
         }
         "csv" => csv_table(file, &mut p)?,
-        "txt" | "md" | "json" | "yaml" | "yml" | "xml" | "log" | "ini" | "toml" | "rtf" => {
+        "txt" | "md" | "json" | "yaml" | "yml" | "xml" | "log" | "ini" | "toml" | "rtf" | "rs"
+        | "py" | "js" | "jsx" | "tsx" | "mjs" | "html" | "css" | "c" | "cpp" | "h" | "cs"
+        | "go" | "java" | "sh" | "sql" | "lua" | "glsl" | "hlsl" => {
             file.take(MAX_TEXT as u64)
                 .read_to_end(&mut data)
                 .map_err(err)?;
@@ -697,6 +699,10 @@ mod tests {
         let text = "中文测试\n第二行";
         let data = encoding_rs::GB18030.encode(text).0;
         assert_eq!(read("txt", &data).text_content, text);
+        assert_eq!(
+            read("rs", b"fn main() {\n    run();\n}").text_content,
+            "fn main() {\n    run();\n}"
+        );
         assert_eq!(read("txt", text.as_bytes()).line_count, Some(2));
         assert!(read("txt", &vec![b'a'; MAX_TEXT + 1]).truncated);
         assert!(read("json", br#"{"a":1}"#).text_content.contains('\n'));

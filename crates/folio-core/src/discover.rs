@@ -4,7 +4,9 @@ use serde_json::Value;
 use std::time::Duration;
 
 mod translation;
+mod web;
 pub use translation::{offline_query, translate_query};
+use web::{first, plain};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -159,6 +161,11 @@ pub fn curated_sites() -> Vec<(&'static str, Vec<CuratedSite>)> {
                     "https://www.are.na/search/{query}",
                 ),
                 site(
+                    "Bilibili",
+                    "https://search.bilibili.com/",
+                    "https://search.bilibili.com/all?keyword={query}",
+                ),
+                site(
                     "Pinterest",
                     "https://www.pinterest.com/",
                     "https://www.pinterest.com/search/pins/?q={query}",
@@ -182,8 +189,10 @@ pub fn curated_sites() -> Vec<(&'static str, Vec<CuratedSite>)> {
         ),
     ]
 }
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Item {
+    pub description: String,
+    pub colors: Vec<String>,
     #[serde(flatten)]
     pub clip: Clip,
     pub preview: String,
@@ -294,12 +303,18 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
         v.sort_by_key(|(_, v)| std::cmp::Reverse(v["download_count"].as_u64().unwrap_or_default()));
         v
     } else {
-        data[match source {
-            "ambientcg" => "foundAssets",
-            "sketchfab" => "results",
-            "civitai" => "items",
-            _ => "data",
-        }]
+        (match source {
+            "bilibili" => &data["data"]["result"],
+            "pinterest" => &data["resource_response"]["data"]["results"],
+            _ => {
+                &data[match source {
+                    "ambientcg" => "foundAssets",
+                    "sketchfab" => "results",
+                    "civitai" => "items",
+                    _ => "data",
+                }]
+            }
+        })
         .as_array()
         .ok_or("数据格式异常")?
         .iter()
@@ -319,8 +334,82 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
         let mut detail = String::new();
         size(&mut c, v);
         let mut rank = 0;
+        let mut description = String::new();
+        let mut colors = vec![];
         match source {
+            "bilibili" => {
+                c.title = plain(&v["title"]);
+                c.image_url = string(&v["pic"]);
+                if c.image_url.starts_with("//") {
+                    c.image_url.insert_str(0, "https:")
+                }
+                let b = string(&v["bvid"]);
+                if !b.is_empty() && b.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    c.page_url = format!("https://www.bilibili.com/video/{b}")
+                } else {
+                    let arc = string(&v["arcurl"]).replacen("http://", "https://", 1);
+                    if !arc.starts_with("https://www.bilibili.com/video/") {
+                        continue;
+                    }
+                    c.page_url = arc;
+                }
+                c.author = string(&v["author"]);
+                c.tags.clear();
+                for t in string(&v["tag"])
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !c.tags.iter().any(|s| s == t) {
+                        c.tags.push(t.into())
+                    }
+                    if c.tags.len() == 8 {
+                        break;
+                    }
+                }
+                description = format!(
+                    "{}\n播放 {} · 时长 {}",
+                    plain(&v["description"]),
+                    string(&v["play"]),
+                    string(&v["duration"])
+                );
+            }
+            "pinterest" => {
+                let id = string(&v["id"]);
+                if v["is_promoted"] == true || id.is_empty() {
+                    continue;
+                }
+                let im = &v["images"];
+                let best = if string(&im["orig"]["url"]).starts_with("https://") {
+                    &im["orig"]
+                } else {
+                    &im["736x"]
+                };
+                size(&mut c, best);
+                c.image_url = string(&best["url"]);
+                thumb = first(&[&im["474x"]["url"], &im["736x"]["url"]]);
+                c.title = first(&[&v["title"], &v["grid_title"], &v["seo_alt_text"]])
+                    .chars()
+                    .take(100)
+                    .collect();
+                c.author = first(&[&v["pinner"]["full_name"], &v["pinner"]["username"]]);
+                c.page_url = format!("https://www.pinterest.com/pin/{id}/");
+                description = first(&[&v["description"], &v["seo_alt_text"]]);
+                if let Some(board) = v["board"]["name"].as_str() {
+                    description.push_str(&format!("\n画板 · {board}"))
+                }
+            }
             "wallhaven" => {
+                colors = list(&v["colors"]);
+                description = format!(
+                    "{} · {}×{} · {:.2} MB\n浏览 {} · 收藏 {}",
+                    string(&v["category"]),
+                    string(&v["dimension_x"]),
+                    string(&v["dimension_y"]),
+                    dimension(&v["file_size"]) as f64 / 1048576.,
+                    string(&v["views"]),
+                    string(&v["favorites"])
+                );
                 if v["purity"] != "sfw" {
                     continue;
                 }
@@ -332,6 +421,17 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
                 c.title = format!("Wallhaven · {}", string(&v["id"]));
             }
             "artic" => {
+                description = [
+                    "date_display",
+                    "medium_display",
+                    "place_of_origin",
+                    "description",
+                ]
+                .map(|k| plain(&v[k]))
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
                 let image = string(&v["image_id"]);
                 if image.is_empty() {
                     continue;
@@ -446,6 +546,12 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
                 c.tags.push("渲染预览".into());
                 c.author = string(&v["user"]["displayName"]);
                 c.page_url = string(&v["viewerUrl"]);
+                description = format!(
+                    "{}\n点赞 {} · 浏览 {}",
+                    plain(&v["description"]),
+                    string(&v["likeCount"]),
+                    string(&v["viewCount"])
+                );
             }
             "civitai" => {
                 let level = &v["nsfwLevel"];
@@ -464,6 +570,10 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
                 }
                 c.sampler = string(&meta["sampler"]);
                 c.seed = string(&meta["seed"]);
+                description = format!(
+                    "{}\nModel {} · Sampler {} · Seed {}",
+                    c.prompt, c.model, c.sampler, c.seed
+                );
                 c.author = string(&v["username"]);
                 c.image_url = string(&v["url"]);
                 c.page_url = format!("https://civitai.com/images/{}", string(&v["id"]));
@@ -478,7 +588,9 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
             _ => continue,
         }
         if (c.width.max(c.height) < min
-            && !(source == "polyhaven" && c.width.max(c.height) == 0 && min <= 1280))
+            && !(matches!(source, "polyhaven" | "bilibili")
+                && c.width.max(c.height) == 0
+                && min <= 1280))
             || !c.image_url.starts_with("https://")
         {
             continue;
@@ -506,6 +618,8 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
         out.push((
             std::cmp::Reverse(rank),
             Item {
+                description,
+                colors,
                 detail_preview: detail,
                 clip: c,
                 preview: thumb,
@@ -518,10 +632,10 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
 }
 const SOURCES:[(&str,&str);6]=[
  ("wallhaven","https://wallhaven.cc/api/v1/search?purity=100&categories=111&sorting=relevance"),
- ("artic","https://api.artic.edu/api/v1/artworks/search?fields=id,title,artist_display,image_id,thumbnail,date_display&limit=40"),
- ("polyhaven","https://api.polyhaven.com/assets"),
- ("ambientcg","https://ambientcg.com/api/v2/full_json?include=previewData,downloadData&sort=Popular&limit=60"),
+ ("pinterest","https://www.pinterest.com/resource/BaseSearchResource/get/"),
+ ("bilibili","https://api.bilibili.com/x/web-interface/search/type?search_type=video&page_size=24"),
  ("sketchfab","https://api.sketchfab.com/v3/search?type=models&count=48"),
+ ("artic","https://api.artic.edu/api/v1/artworks/search?fields=id,title,artist_display,image_id,thumbnail,date_display,description,medium_display,place_of_origin&limit=40"),
  ("civitai","https://civitai.com/api/v1/images?nsfw=None&sort=Most%20Reactions&limit=100")];
 
 async fn source_data(
@@ -577,7 +691,11 @@ pub async fn search_page(
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(18))
-        .user_agent("Folio/0.4.2 (https://github.com/daily233/folio)")
+        .user_agent(concat!(
+            "Folio/",
+            env!("CARGO_PKG_VERSION"),
+            " (https://github.com/daily233/folio)"
+        ))
         .build()
         .map_err(|e| e.to_string())?;
     let mut tasks = tokio::task::JoinSet::new();
@@ -585,7 +703,12 @@ pub async fn search_page(
         if !sources.iter().any(|s| s == source) {
             continue;
         }
-        let q = translated.clone();
+        let q = match source {
+            "bilibili" if query.trim().is_empty() => "CG 概念设计".into(),
+            "bilibili" => query.trim().to_owned(),
+            "pinterest" if query.trim().is_empty() => "concept art".into(),
+            _ => translated.clone(),
+        };
         let http = http.clone();
         let cursor = if page > 1 {
             cursors.get(source).cloned()
@@ -593,8 +716,8 @@ pub async fn search_page(
             None
         };
         if page > 1
-            && (matches!(source, "polyhaven" | "civitai")
-                || (source == "sketchfab" && cursor.is_none()))
+            && (source == "civitai"
+                || (matches!(source, "sketchfab" | "pinterest") && cursor.is_none()))
         {
             continue;
         }
@@ -608,10 +731,6 @@ pub async fn search_page(
                         "wallhaven" | "artic" => {
                             req = req.query(&[("page", page)]);
                         }
-                        "ambientcg" => {
-                            req =
-                                req.query(&[("offset", page.saturating_sub(1).saturating_mul(60))]);
-                        }
                         "sketchfab" => {
                             if term.is_empty() {
                                 req = req.query(&[("staffpicked", "true")]);
@@ -622,31 +741,37 @@ pub async fn search_page(
                         }
                         _ => return req,
                     }
-                    if !term.is_empty() && !(source == "ambientcg" && term == "PBR HDRI") {
+                    if !term.is_empty() {
                         req = req.query(&[("q", term)]);
                     }
                     req
                 };
-                let mut v = source_data(source, request(&q)).await?;
-                if source == "ambientcg"
-                    && q.split_whitespace().count() > 1
-                    && v["foundAssets"].as_array().is_some_and(Vec::is_empty)
-                {
-                    if let Some(term) = q
-                        .split_whitespace()
-                        .find(|t| t.chars().any(char::is_alphanumeric))
-                    {
-                        v = source_data(source, request(term)).await?;
-                    }
-                }
-                let next = v["next"]
-                    .as_str()
-                    .and_then(|u| reqwest::Url::parse(u).ok())
-                    .and_then(|u| {
-                        u.query_pairs()
-                            .find(|(k, _)| k == "cursor")
-                            .map(|(_, v)| v.into_owned())
-                    });
+                let req = if matches!(source, "bilibili" | "pinterest") {
+                    web::request(
+                        &http,
+                        url,
+                        source == "bilibili",
+                        &q,
+                        page,
+                        cursor.as_deref(),
+                    )
+                    .await?
+                } else {
+                    request(&q)
+                };
+                let v = source_data(source, req).await?;
+                let next = if source == "pinterest" {
+                    web::bookmark(&v)
+                } else {
+                    v["next"]
+                        .as_str()
+                        .and_then(|u| reqwest::Url::parse(u).ok())
+                        .and_then(|u| {
+                            u.query_pairs()
+                                .find(|(k, _)| k == "cursor")
+                                .map(|(_, v)| v.into_owned())
+                        })
+                };
                 parse(source, &v, &q, min).map(|rows| (rows, next))
             }
             .await;
@@ -721,6 +846,27 @@ mod tests {
                 .len(),
                 1
             );
+        }
+    }
+    #[test]
+    fn visual_sources() {
+        assert_eq!(
+            SOURCES.map(|(s, _)| s),
+            [
+                "wallhaven",
+                "pinterest",
+                "bilibili",
+                "sketchfab",
+                "artic",
+                "civitai"
+            ]
+        );
+        let names: Vec<_> = curated_sites()
+            .into_iter()
+            .flat_map(|(_, sites)| sites.into_iter().map(|s| s.name))
+            .collect();
+        for site in ["Bilibili", "Pinterest", "Poly Haven", "ambientCG"] {
+            assert!(names.contains(&site), "{site}");
         }
     }
     #[test]
@@ -827,6 +973,6 @@ mod tests {
                 assert_eq!(v[0].clip.model, "test")
             }
         }
-        assert_eq!(curated_sites().iter().map(|s| s.1.len()).sum::<usize>(), 24)
+        assert_eq!(curated_sites().iter().map(|s| s.1.len()).sum::<usize>(), 25)
     }
 }

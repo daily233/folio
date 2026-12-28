@@ -42,7 +42,7 @@ impl<C: Cleanup> Database<C> {
             [&id],
             summary,
         )?;
-        let mut s=self.conn.prepare("SELECT id,kind,asset_id,x,y,width,height,z_index,flip_x,grayscale,crop_json,note_text FROM board_items WHERE board_id=? ORDER BY z_index,rowid")?;
+        let mut s=self.conn.prepare("SELECT id,kind,asset_id,x,y,width,height,z_index,flip_x,grayscale,crop_json,note_text,grade_json FROM board_items WHERE board_id=? ORDER BY z_index,rowid")?;
         board.items = s
             .query_map([id], |r| {
                 Ok(BoardItem {
@@ -58,6 +58,7 @@ impl<C: Cleanup> Database<C> {
                     grayscale: r.get(9)?,
                     crop_json: r.get(10)?,
                     note_text: r.get(11)?,
+                    grade_json: r.get(12)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -65,7 +66,7 @@ impl<C: Cleanup> Database<C> {
     }
     fn insert_items(&self, id: &str, items: Vec<BoardItem>) -> rusqlite::Result<()> {
         // A scan may have removed an asset while the editor was open.
-        let mut s=self.conn.prepare("INSERT INTO board_items(board_id,id,kind,asset_id,x,y,width,height,z_index,flip_x,grayscale,crop_json,note_text) SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13 WHERE ?4 IS NULL OR EXISTS(SELECT 1 FROM assets WHERE id=?4)")?;
+        let mut s=self.conn.prepare("INSERT INTO board_items(board_id,id,kind,asset_id,x,y,width,height,z_index,flip_x,grayscale,crop_json,note_text,grade_json) SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14 WHERE ?4 IS NULL OR EXISTS(SELECT 1 FROM assets WHERE id=?4)")?;
         for i in items {
             s.execute(params![
                 id,
@@ -80,7 +81,8 @@ impl<C: Cleanup> Database<C> {
                 i.flip_x,
                 i.grayscale,
                 i.crop_json,
-                i.note_text
+                i.note_text,
+                i.grade_json
             ])?;
         }
         Ok(())

@@ -85,7 +85,7 @@ impl<C: Cleanup> Database<C> {
                 PRAGMA foreign_keys = ON;
                 CREATE TABLE IF NOT EXISTS tag_colors(tag TEXT PRIMARY KEY,color_key INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS boards (id TEXT PRIMARY KEY,name TEXT NOT NULL,viewport_json TEXT NOT NULL,global_grayscale INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS board_items (id TEXT PRIMARY KEY,board_id TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,kind TEXT NOT NULL,asset_id TEXT REFERENCES assets(id) ON DELETE CASCADE,x REAL NOT NULL,y REAL NOT NULL,width REAL NOT NULL,height REAL NOT NULL,z_index INTEGER NOT NULL,flip_x INTEGER NOT NULL DEFAULT 0,grayscale INTEGER NOT NULL DEFAULT 0,crop_json TEXT,note_text TEXT NOT NULL DEFAULT '');
+                CREATE TABLE IF NOT EXISTS board_items (id TEXT PRIMARY KEY,board_id TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,kind TEXT NOT NULL,asset_id TEXT REFERENCES assets(id) ON DELETE CASCADE,x REAL NOT NULL,y REAL NOT NULL,width REAL NOT NULL,height REAL NOT NULL,z_index INTEGER NOT NULL,flip_x INTEGER NOT NULL DEFAULT 0,grayscale INTEGER NOT NULL DEFAULT 0,crop_json TEXT,grade_json TEXT,note_text TEXT NOT NULL DEFAULT '');
                 CREATE INDEX IF NOT EXISTS by_board ON board_items(board_id);
                 CREATE INDEX IF NOT EXISTS by_asset ON board_items(asset_id);
 
@@ -148,6 +148,11 @@ impl<C: Cleanup> Database<C> {
                 ",
             )
             .map_err(|e| format!("init schema: {e}"))?;
+        if !self.conn.query_row(
+ "SELECT EXISTS(SELECT 1 FROM pragma_table_info('board_items') WHERE name='grade_json')",[],|r|r.get::<_,bool>(0)
+ ).map_err(|e|e.to_string())? {
+ self.conn.execute("ALTER TABLE board_items ADD COLUMN grade_json TEXT",[]).map_err(|e|e.to_string())?;
+ }
         let has_created: bool = self
             .conn
             .query_row(
@@ -784,14 +789,20 @@ impl<C: Cleanup> Database<C> {
 fn map_asset_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
     let tags_json: String = r.get(15)?;
     let palette_json: String = r.get(17)?;
+    // Older libraries cached these extensions as documents and skip unchanged files on scan.
+    let format: String = r.get(6)?;
+    let mut file_type: String = r.get(5)?;
+    if file_type == "doc" && matches!(format.as_str(), "WMA" | "OPUS") {
+        file_type = "audio".into()
+    }
     Ok(Asset {
         id: r.get(0)?,
         name: r.get(1)?,
         relative_path: r.get(2)?,
         abs_path: r.get(3)?,
         folder_id: r.get(4)?,
-        file_type: r.get(5)?,
-        format: r.get(6)?,
+        file_type,
+        format,
         size_bytes: r.get::<_, i64>(7)?.max(0) as u64,
         width: r.get(8)?,
         height: r.get(9)?,
@@ -923,6 +934,7 @@ mod tests {
             z_index: 2,
             flip_x: true,
             grayscale: true,
+            grade_json: Some(r#"{"exposure":0.5}"#.into()),
             crop_json: Some(r#"{"x":0,"y":0,"w":0.5,"h":1}"#.into()),
             note_text: String::new(),
         };
@@ -931,6 +943,7 @@ mod tests {
             kind: "note".into(),
             asset_id: None,
             note_text: "镜头".into(),
+            grade_json: None,
             ..reference.clone()
         };
         board.items = vec![reference.clone(), note.clone()];
@@ -1139,5 +1152,28 @@ fn tag_color_persists() {
     assert_eq!(
         VaultDb::open(&path).unwrap().tag_colors().unwrap()["雨夜"],
         3
+    );
+}
+
+#[test]
+fn migrate_legacy_board_grading() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("legacy.db");
+    let db = Database::<()>::open(&path).unwrap();
+    let id = db.create_board("Legacy".into()).unwrap();
+    db.conn
+        .execute("ALTER TABLE board_items DROP COLUMN grade_json", [])
+        .unwrap();
+    db.conn.execute("INSERT INTO board_items(id,board_id,kind,x,y,width,height,z_index,note_text) VALUES ('note',?1,'note',1,2,3,4,5,'原文')",[&id]).unwrap();
+    drop(db);
+    let db = Database::<()>::open(&path).unwrap();
+    let item = db.get_board_detail(id).unwrap().items.remove(0);
+    assert_eq!(item.note_text, "原文");
+    assert!(item.grade_json.is_none());
+    let mut json = serde_json::to_value(&item).unwrap();
+    json.as_object_mut().unwrap().remove("grade_json");
+    assert_eq!(
+        serde_json::from_value::<crate::models::BoardItem>(json).unwrap(),
+        item
     );
 }

@@ -1,5 +1,4 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-#[cfg(windows)]
 mod audio;
 mod cloud;
 mod controls;
@@ -10,8 +9,12 @@ mod icons;
 mod mf;
 mod updater;
 use icons::icon;
+mod navigation;
+mod shortcuts;
+use navigation::NavSnapshot;
 mod board;
 mod discover_ui;
+mod grade;
 mod media;
 mod pdf;
 mod video;
@@ -36,12 +39,16 @@ use std::{
 };
 
 struct Studio {
+    nav_back: Vec<NavSnapshot>,
+    nav_forward: Vec<NavSnapshot>,
+    nav_current: Option<NavSnapshot>,
     #[cfg(windows)]
     pinned: bool,
     external: Option<String>,
     cache: Option<folio_core::thumbnails::Info>,
     update: updater::Update,
     services: cloud::Panel,
+    keys: shortcuts::Keys,
     settings: Option<usize>,
     zoom_step: i32,
     grips: [(bool, f32); 2],
@@ -65,6 +72,7 @@ struct Studio {
     done: Sender<Completion>,
     db: Option<VaultDb>,
     tag_colors: HashMap<String, usize>,
+    note_input: Entity<InputState>,
     board_name: Entity<InputState>,
     board: board::CanvasState,
     reader: pdf::Reader,
@@ -94,8 +102,15 @@ struct Studio {
 }
 impl Studio {
     fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
-        cx.on_release(|s, _| s.flush_view()).detach();
+        cx.on_release(|s, _| {
+            s.finish_note();
+            s.end_drag();
+            s.flush_view()
+        })
+        .detach();
         cx.on_app_quit(|s, _| {
+            s.finish_note();
+            s.end_drag();
             s.flush_view();
             async {}
         })
@@ -115,6 +130,16 @@ impl Studio {
         cx.subscribe(&field, |s, _, e: &InputEvent, cx| {
             if s.cg.open && matches!(e, InputEvent::PressEnter { .. }) {
                 s.explore(cx)
+            }
+            cx.notify()
+        })
+        .detach();
+        let note_input = cx.new(|cx| InputState::new(w, cx).multi_line(true).rows(4));
+        cx.subscribe(&note_input, |s, input, event: &InputEvent, cx| {
+            match event {
+                InputEvent::Change => s.note_changed(input.read(cx).value().to_string()),
+                InputEvent::Blur => s.finish_note(),
+                _ => return,
             }
             cx.notify()
         })
@@ -260,6 +285,9 @@ impl Studio {
                                         s.title = "全部".into();
                                         s.folder_edit = None;
                                         s.cg = Default::default();
+                                        s.nav_back.clear();
+                                        s.nav_forward.clear();
+                                        s.nav_current = None;
                                         s.selection = Default::default();
                                         s.scroll = Default::default();
                                         s.services.login_error = None;
@@ -339,10 +367,14 @@ impl Studio {
         let mut studio = Self {
             #[cfg(windows)]
             pinned: false,
+            nav_back: vec![],
+            nav_forward: vec![],
+            nav_current: None,
             external: None,
             cache: None,
             update: Default::default(),
             services: cloud::Panel::new(done.clone(), w, cx),
+            keys: shortcuts::Keys::load(),
             settings: None,
             zoom_step: 0,
             grips: [(false, 0.); 2],
@@ -365,6 +397,7 @@ impl Studio {
             done,
             db: None,
             tag_colors: Default::default(),
+            note_input,
             board_name: cx.new(|cx| InputState::new(w, cx).placeholder("画布名称")),
             board: Default::default(),
             reader: Default::default(),
@@ -419,6 +452,15 @@ impl Studio {
     }
     fn edit(&self, value: String, w: &mut Window, cx: &mut Context<Self>) {
         self.field.update(cx, |i, cx| {
+            i.set_placeholder(
+                if self.board.panel == "搜索" {
+                    "搜索图片/视频（输入 @ 检索全部类型）"
+                } else {
+                    "输入关键词"
+                },
+                w,
+                cx,
+            );
             i.set_value(value, w, cx);
             i.focus(w, cx);
         });
@@ -426,7 +468,20 @@ impl Studio {
     fn value(&self, cx: &Context<Self>) -> String {
         self.field.read(cx).value().to_string()
     }
+    fn browse_folders(&self) -> &[folio_core::models::FolderNode] {
+        if !self.query.trim().is_empty() || self.filters.active() {
+            return &[];
+        }
+        match &self.filter {
+            Filter::All => &self.library.folders,
+            Filter::Folder(path) => {
+                controls::node(&self.library.folders, path).map_or(&[], |f| f.children.as_slice())
+            }
+            _ => &[],
+        }
+    }
     fn refresh(&mut self) {
+        let recursive = !self.query.trim().is_empty() || self.filters.active();
         self.visible.clear();
         self.counts.clear();
         let mut selected = HashSet::new();
@@ -434,9 +489,10 @@ impl Studio {
             if !self.filters.accepts(a) || !self.library.index[i].matches(&self.query) {
                 continue;
             }
-            for k in ["*", a.file_type.as_str()] {
-                *self.counts.entry(k.into()).or_default() += 1;
+            if recursive || a.folder_id.is_empty() {
+                *self.counts.entry("*".into()).or_default() += 1
             }
+            *self.counts.entry(a.file_type.clone()).or_default() += 1;
             if a.folder_id.is_empty() {
                 *self.counts.entry("".into()).or_default() += 1;
             }
@@ -446,7 +502,12 @@ impl Studio {
                     .entry(format!("/{}", &a.relative_path[..n]))
                     .or_default() += 1;
             }
-            if self.filter.accepts(a) {
+            let visible = if recursive {
+                self.filter.accepts_recursive(a)
+            } else {
+                self.filter.accepts(a)
+            };
+            if visible {
                 self.visible.push(i);
                 if self.selection.ids.contains(&a.id) {
                     selected.insert(a.id.clone());
@@ -510,9 +571,21 @@ impl Studio {
                 && self.settings.take().is_none()
                 && !std::mem::take(&mut self.confirm)
             {
-                if !self.board.panel.is_empty() {
+                if self.board.editing.is_some() {
+                    self.finish_note()
+                } else if !self.board.panel.is_empty() {
                     self.board.panel = ""
                 } else if self.board.active.is_some() {
+                    if self.board.grading.take().is_some() {
+                        self.end_drag();
+                        cx.notify();
+                        return;
+                    }
+                    if self.board.drawing_active() {
+                        self.drawing(board::Tool::Off);
+                        cx.notify();
+                        return;
+                    }
                     self.board.cancel_drag();
                     if self.board.draft.take().is_none() {
                         self.board.selected = Default::default()
@@ -538,92 +611,75 @@ impl Studio {
         if !self.focus.is_focused(w) {
             return;
         }
-        let mods = e.keystroke.modifiers;
-        if self.board.active.is_some() {
-            if !self.board.panel.is_empty() || e.is_held {
-                return;
-            }
-            let key = e.keystroke.key.to_lowercase();
-            if self.board.draft.is_some() && key != "c" {
-                return;
-            }
-            match (mods.control, key.as_str()) {
-                (true, "z") => self.history(mods.shift),
-                (true, "y") => self.history(true),
-                (true, "p") => self.action("自动排布", w, cx),
-                (false, "g") => self.action("灰度", w, cx),
-                (false, "h") => self.action("翻转", w, cx),
-                (false, "c") => self.action("裁切", w, cx),
-                _ => {
-                    self.other_keys(e, w, cx);
-                    return;
-                }
-            }
-            cx.notify();
+        let board = self.board.active.is_some();
+        if board && !self.board.panel.is_empty() {
             return;
         }
-        self.other_keys(e, w, cx)
-    }
-    fn other_keys(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
-        let mods = e.keystroke.modifiers;
-        if mods.control {
-            match e.keystroke.key.as_str() {
-                "f" => {
-                    if self.board.active.is_some() {
+        let key = self
+            .keys
+            .action(&e.keystroke)
+            .or_else(|| (board && e.keystroke.unparse() == "ctrl-c").then_some("copy"));
+        if board && self.board.draft.is_some() && key != Some("crop") {
+            return;
+        }
+        if let Some(action) = key {
+            if e.is_held {
+                return;
+            }
+            match action {
+                "focus" => {
+                    if board {
                         self.pick(w, cx)
                     } else if self.cg.open {
                         self.field.update(cx, |i, cx| i.focus(w, cx))
                     } else {
                         self.input.update(cx, |i, cx| i.focus(w, cx))
                     }
-                    cx.notify();
-                    return;
                 }
-                "r" if self.board.active.is_none() && !self.cg.open => {
+                "rename" if !board && !self.cg.open => {
                     if let Some(a) = self.selected_asset() {
                         self.menu("重命名", Some(a), String::new(), w.mouse_position(), w, cx)
                     }
-                    return;
                 }
-                "c" | "C" if !self.cg.open => {
+                "copy" | "path" if !self.cg.open => {
                     if let Some(a) = self.selected_asset() {
-                        if mods.alt {
+                        if action == "path" {
                             cx.write_to_clipboard(ClipboardItem::new_string(a.abs_path.clone()));
-                            self.toast = Some(("已复制文件路径", std::time::Instant::now()));
-                            cx.notify()
+                            self.toast = Some(("已复制文件路径", std::time::Instant::now()))
                         } else {
                             self.copy_asset(&a, true)
                         }
                     }
-                    return;
                 }
-                _ => {}
-            }
-        }
-        if self.board.active.is_some() {
-            match e.keystroke.key.as_str() {
-                "space" => self.board.space = true,
-                "delete" | "backspace"
-                    if !e.is_held
-                        && self.board.panel.is_empty()
-                        && !self.board.selected.ids.is_empty() =>
-                {
-                    self.action("移除", w, cx)
+                "preview" if board => self.board.space = true,
+                "preview" if self.player.has_video() => self.player.toggle(),
+                "preview" if !self.cg.open => {
+                    self.preview = !self.preview && self.current().is_some()
                 }
+                "refresh" => self.send(Command::Scan),
+                "delete" if board => {
+                    if !self.board.selected.ids.is_empty() {
+                        self.action("移除", w, cx)
+                    }
+                }
+                "delete" if !self.cg.open && !self.confirm => self.delete(),
+                "pen" if board => self.drawing(board::Tool::Pen),
+                "erase" if board => self.drawing(board::Tool::Erase),
+                "undo" | "redo" if board => self.history(action == "redo"),
+                "pack" if board => self.action("自动排布", w, cx),
+                "gray" if board => self.action("灰度", w, cx),
+                "flip" if board => self.action("翻转", w, cx),
+                "crop" if board => self.action("裁切", w, cx),
                 _ => return,
             }
+            cx.stop_propagation();
             cx.notify();
             return;
         }
-        if self.cg.open {
+        if board || self.cg.open || e.keystroke.modifiers.modified() {
             return;
         }
         match e.keystroke.key.as_str() {
-            "space" if self.player.has_video() && !e.is_held => self.player.toggle(),
-
-            "space" if !e.is_held => self.preview = !self.preview && self.current().is_some(),
-            "f5" => self.send(Command::Scan),
-            "delete" if !e.is_held && !self.confirm => self.delete(),
             "left" | "right"
                 if self.preview
                     && !self.player.compare

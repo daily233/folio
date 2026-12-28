@@ -9,8 +9,49 @@ use std::{
     },
 };
 
-#[derive(Default, Debug)]
-pub struct Effects(pub bool, pub bool, pub Option<String>);
+#[derive(Default, Debug, Clone)]
+pub struct Effects(pub bool, pub bool, pub Option<String>, pub Option<String>);
+impl Effects {
+    pub fn from_item(item: &folio_core::models::BoardItem, global: bool) -> Self {
+        Self(
+            item.flip_x,
+            item.grayscale || global,
+            item.crop_json.clone(),
+            item.grade_json.clone(),
+        )
+    }
+    fn geometry(&self, mut decoded: image::DynamicImage) -> image::DynamicImage {
+        if let Some(json) = &self.2 {
+            let [x, y, w, h] = super::board::crop(json);
+            let (a, b) = (decoded.width(), decoded.height());
+            let left = ((a as f64 * x) as u32).min(a.saturating_sub(1));
+            let top = ((b as f64 * y) as u32).min(b.saturating_sub(1));
+            decoded = decoded.crop_imm(
+                left,
+                top,
+                ((a as f64 * w) as u32).max(1).min(a - left),
+                ((b as f64 * h) as u32).max(1).min(b - top),
+            );
+        }
+        if self.0 { decoded.fliph() } else { decoded }
+    }
+    fn finish(&self, mut pixels: image::RgbaImage) -> image::RgbaImage {
+        super::grade::Grade::parse(self.3.as_deref()).apply(&mut pixels, self.1);
+        pixels
+    }
+    pub fn original(&self, path: &str) -> anyhow::Result<image::RgbaImage> {
+        let image = image::ImageReader::open(path)?
+            .with_guessed_format()?
+            .decode()?;
+        Ok(self.finish(self.geometry(image).into_rgba8()))
+    }
+}
+fn picture(mut pixels: image::RgbaImage) -> Media {
+    for pixel in pixels.pixels_mut() {
+        pixel.0.swap(0, 2)
+    }
+    Media::Picture(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tier {
     Thumb,
@@ -60,44 +101,28 @@ fn load(a: &Arc<Asset>, large: Tier, fx: Effects) -> Option<Media> {
             reader.limits(limits);
             reader.decode().ok()
         };
-        let mut decoded = if large == Tier::Thumb || a.file_type == "video" {
+        let decoded = if large == Tier::Thumb || a.file_type == "video" {
             folio_core::thumbnails::thumbnail(a, decode)
         } else {
             decode()
         }?;
-        if let Some(json) = fx.2 {
-            let [x, y, w, h] = super::board::crop(&json);
-            let (a, b) = (decoded.width() as f64, decoded.height() as f64);
-            decoded = decoded.crop_imm(
-                (a * x) as u32,
-                (b * y) as u32,
-                ((a * w) as u32).max(1),
-                ((b * h) as u32).max(1),
-            );
-        }
-        if fx.0 {
-            decoded = decoded.fliph();
-        }
-        if fx.1 {
-            decoded = decoded.grayscale();
-        }
-        let mut pixels = if decoded.width().max(decoded.height()) > side {
+        let decoded = fx.geometry(decoded);
+        let pixels = if decoded.width().max(decoded.height()) > side {
             decoded.thumbnail(side, side)
         } else {
             decoded
         }
         .into_rgba8();
-        for pixel in pixels.pixels_mut() {
-            pixel.0.swap(0, 2);
-        }
-        Some(Media::Picture(Arc::new(RenderImage::new(vec![
-            image::Frame::new(pixels),
-        ]))))
+        Some(picture(fx.finish(pixels)))
     } else {
         None
     }
 }
 pub struct Decoder {
+    // Keep only cache keys, never retain evicted GPU textures. Coalesce wheel motion
+    // while one thumbnail is in flight and present the last ready frame.
+    previews: std::collections::HashMap<String, (Tier, String)>,
+    live: Option<(String, String)>,
     small: Cache<Media>,
     medium: Cache<Media>,
     large: Cache<Media>,
@@ -124,6 +149,8 @@ impl Decoder {
             })
             .collect();
         Self {
+            previews: Default::default(),
+            live: None,
             queues,
             results,
             pending: HashSet::new(),
@@ -141,6 +168,14 @@ impl Decoder {
     }
     pub fn invalidate(&mut self, id: &str, cx: &mut App) {
         let prefix = format!("{id}:");
+        self.previews.retain(|_, (_, k)| !k.starts_with(&prefix));
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|(_, k)| k.starts_with(&prefix))
+        {
+            self.live = None
+        }
         self.pending.retain(|key| !key.starts_with(&prefix));
         for cache in [&mut self.small, &mut self.medium, &mut self.large] {
             for item in cache.remove_prefix(&prefix) {
@@ -157,6 +192,12 @@ impl Decoder {
             if !self.pending.remove(&key) {
                 continue;
             }
+            if self.live.as_ref().is_some_and(|(_, k)| k == &key) {
+                let (id, _) = self.live.take().unwrap();
+                if matches!(item, Media::Picture(_)) {
+                    self.previews.insert(id, (large, key.clone()));
+                }
+            }
             if let Some(Media::Picture(image)) = self.cache(large).put(key, item) {
                 cx.drop_image(image, None);
             }
@@ -170,6 +211,40 @@ impl Decoder {
             Effects::default(),
         )
     }
+    pub fn board_effects(
+        &mut self,
+        id: &str,
+        drag: bool,
+        a: &Arc<Asset>,
+        tier: Tier,
+        fx: Effects,
+    ) -> Option<Media> {
+        let target = if drag { Tier::Thumb } else { tier };
+        if !drag || self.live.is_none() {
+            let key = Self::key(a, target, &fx);
+            let result = self.effects(a, target, fx);
+            if self.previews.len() > 512 {
+                self.previews.clear()
+            }
+            if matches!(result, Some(Media::Picture(_))) {
+                if self.cache(target).get(&key).is_some() {
+                    self.previews.insert(id.into(), (target, key));
+                }
+                return result;
+            }
+            if drag && self.pending.contains(&key) {
+                self.live = Some((id.into(), key))
+            }
+        }
+        let (t, k) = self.previews.get(id)?.clone();
+        self.cache(t).get(&k).cloned()
+    }
+    fn key(a: &Asset, large: Tier, fx: &Effects) -> String {
+        format!(
+            "{}:{}:{}:{large:?}:{fx:?}:{:?}",
+            a.id, a.modified_at, a.size_bytes, a.cover_path
+        )
+    }
     pub fn effects(&mut self, a: &Arc<Asset>, large: Tier, fx: Effects) -> Option<Media> {
         if large == Tier::Thumb
             && a.file_type != "image"
@@ -178,12 +253,7 @@ impl Decoder {
         {
             return Some(Media::Fallback);
         }
-        let key_for = |large: Tier| {
-            format!(
-                "{}:{}:{}:{large:?}:{fx:?}:{:?}",
-                a.id, a.modified_at, a.size_bytes, a.cover_path
-            )
-        };
+        let key_for = |large| Self::key(a, large, &fx);
         let key = key_for(large);
         let exact = self.cache(large).get(&key).cloned();
         if matches!(exact, Some(Media::Picture(_))) {
@@ -196,13 +266,8 @@ impl Decoder {
                 &self.queues[..2]
             };
             for q in workers {
-                if q.try_send((
-                    key.clone(),
-                    a.clone(),
-                    large,
-                    Effects(fx.0, fx.1, fx.2.clone()),
-                ))
-                .is_ok()
+                if q.try_send((key.clone(), a.clone(), large, fx.clone()))
+                    .is_ok()
                 {
                     self.pending.insert(key);
                     break;
@@ -224,4 +289,28 @@ fn physical_tiers() {
     assert_eq!(Tier::screen(320.), Tier::Thumb);
     assert_eq!(Tier::screen(1100.), Tier::Medium);
     assert_eq!(Tier::screen(1101.), Tier::High);
+}
+
+#[core::prelude::v1::test]
+fn full_resolution_copy() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("original.png");
+    let input =
+        image::RgbaImage::from_fn(6400, 3, |x, _| image::Rgba([(x % 100) as u8, 20, 40, 142]));
+    input.save(&path).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let mut fx = Effects(
+        true,
+        false,
+        Some(r#"{"x":0.5,"y":0,"w":0.5,"h":1}"#.into()),
+        Some(r#"{"exposure":1}"#.into()),
+    );
+    let out = fx.original(path.to_str().unwrap()).unwrap();
+    assert_eq!(out.dimensions(), (3200, 3));
+    assert_eq!(out.get_pixel(0, 0).0, [198, 40, 80, 142]);
+    assert_eq!(out.get_pixel(3199, 2).0, [0, 40, 80, 142]);
+    fx.1 = true;
+    let gray = fx.original(path.to_str().unwrap()).unwrap();
+    assert_eq!(gray.get_pixel(0, 0).0, [76, 76, 76, 142]);
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
 }

@@ -49,7 +49,7 @@ impl ViewMode {
         }
     }
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Selection {
     pub anchor: Option<String>,
     pub ids: HashSet<String>,
@@ -101,11 +101,24 @@ pub enum Filter {
 }
 impl Filter {
     pub fn accepts(&self, a: &Asset) -> bool {
+        self.matches_path(&a.folder_id, &a.relative_path, &a.file_type, false)
+    }
+    pub fn accepts_recursive(&self, a: &Asset) -> bool {
+        self.matches_path(&a.folder_id, &a.relative_path, &a.file_type, true)
+    }
+    fn matches_path(&self, folder: &str, path: &str, kind: &str, recursive: bool) -> bool {
         match self {
-            Self::All => true,
-            Self::Loose => a.folder_id.is_empty(),
-            Self::Kind(k) => a.file_type == *k,
-            Self::Folder(p) => std::path::Path::new(&a.relative_path).starts_with(p),
+            Self::All => recursive || folder.is_empty(),
+            Self::Loose => folder.is_empty(),
+            Self::Kind(k) => kind == k,
+            Self::Folder(p) => {
+                let path = std::path::Path::new(path);
+                if recursive {
+                    path.starts_with(p)
+                } else {
+                    path.parent() == Some(std::path::Path::new(p))
+                }
+            }
         }
     }
     pub fn target(&self) -> String {
@@ -199,4 +212,15 @@ fn consecutive() {
     assert_eq!(s.ids.len(), 3);
     s.range((0..6).map(|n| n.to_string()), 4, false);
     assert_eq!(s.ids.len(), 2);
+}
+
+#[test]
+fn direct_and_recursive() {
+    let matches =
+        |filter: Filter, recursive| filter.matches_path("id", "A/B/file.jpg", "image", recursive);
+    assert!(!matches(Filter::All, false));
+    assert!(matches(Filter::All, true));
+    assert!(!matches(Filter::Folder("A".into()), false));
+    assert!(matches(Filter::Folder("A".into()), true));
+    assert!(matches(Filter::Folder("A/B".into()), false));
 }

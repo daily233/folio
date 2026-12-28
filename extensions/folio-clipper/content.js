@@ -25,17 +25,62 @@
     "film-grab.com": "FilmGrab",
     "shotdeck.com": "ShotDeck",
   };
+  function cleanPrompt(text) {
+    return text.replace(/(?:Prompt\s+)?Copied!/gi, "")
+      .replace(/(?:--sref\s*)?\[click to copy\]/gi, "").trim();
+  }
+  function sample(root) {
+    for (const sel of [".cp-prompt-text", ".sp-prompt .answer-idle", ".sp-prompt"]) {
+      const node = root.querySelector(sel);
+      if (!node) continue;
+      const copy = node.cloneNode(true);
+      copy.querySelectorAll(".answer-done").forEach((n) => n.remove());
+      const prompt = cleanPrompt(copy.textContent);
+      if (prompt) return prompt;
+    }
+    return "";
+  }
+  async function fetchStyle(clip) {
+    if (!clip.prompt && /^\/library\/?$/.test(location.pathname) &&
+        new URL(clip.pageUrl).origin === location.origin &&
+        /^\/library\/[^/]+\/?$/.test(new URL(clip.pageUrl).pathname)) {
+      try {
+        const response = await fetch(clip.pageUrl, {
+          credentials: "include", mode: "same-origin", signal: AbortSignal.timeout(2500),
+        });
+        if (response.ok) {
+          const doc = new DOMParser().parseFromString(await response.text(), "text/html");
+          clip.prompt = sample(doc);
+        }
+      } catch { /* Keep card metadata if the detail page is unavailable. */ }
+    }
+  }
+  function completeStyle(clip, img) {
+    clip.prompt = cleanPrompt(clip.prompt);
+    clip.sref = clip.prompt.match(/--sref\s+(\d+|https?:\S+)(?=\s|$)/i)?.[1] || "";
+    if (!clip.sref) {
+      const version = img?.alt?.match(/Midjourney V[\d.]+/i)?.[0];
+      const name = cleanPrompt(clip.title).replace(/\s*\(SREF codes\).*$/i, "");
+      const style = name + (version && !name.includes(version) ? " (" + version + ")" : "");
+      if (name && !clip.prompt.includes(name))
+        clip.prompt = [clip.prompt, style].filter(Boolean).join(" · ");
+    }
+  }
   function extract(img, src) {
     const site = Object.keys(sites).find(
       (k) => location.hostname === k || location.hostname.endsWith("." + k),
     );
     const sourceSite = sites[site] || location.hostname;
+    const mid = site === "midlibrary.io";
     const root =
+      (mid && img?.closest(".cp-card, .sp-sample, .ml-style, .thin-cell, [data-style], [data-tile], figure, article, main")) ||
       img?.closest(
         'article,figure,[role="dialog"],[data-testid*="pin"],[class*="project"],[class*="card"]',
       ) || document;
-    const read = (selector) =>
-      root.querySelector(selector)?.innerText?.trim() || "";
+    const read = (selector) => {
+      const node = root.querySelector(selector);
+      return (node?.innerText || node?.textContent)?.trim() || "";
+    };
     const meta = (name) =>
       document.querySelector(
         'meta[property="' + name + '"],meta[name="' + name + '"]',
@@ -63,6 +108,7 @@
           document.querySelector(special[i])?.innerText?.trim()
         : "";
     const title =
+      (mid && (read(".ml-style-name") || read(".thin-caption-link") || document.querySelector("h1")?.textContent?.trim())) ||
       field(0) ||
       read("h1,h2,figcaption") ||
       meta("og:title") ||
@@ -111,11 +157,29 @@
     let prompt = read(
       '[data-testid="prompt"],[class*="promptText"],[data-prompt]',
     );
-    if (site === "midlibrary.io") {
-      const style = read('[data-style-name],.style-name,[class*="style-title"]') || img?.alt || title;
-      if (style) tags.push(style);
-      prompt = root.querySelector("[data-prompt]")?.dataset.prompt ||
-        prompt || read('[class*="prompt"],pre,code') || (img?.alt?.includes("--") ? img.alt : "");
+    let pageUrl = location.href;
+    if (mid) {
+      const category = read(".ml-style-category") || read(".thin-caption-kind");
+      if (category) tags.push(category);
+      const href = root.querySelector("a.ml-style-link, a.thin-caption-link")?.href ||
+        (root.dataset?.tile && "/library/" + encodeURIComponent(root.dataset.tile));
+      if (href) {
+        const target = new URL(href, location.href);
+        if (target.origin === location.origin && /^\/library\/[^/]+\/?$/.test(target.pathname))
+          pageUrl = target.href;
+      }
+      const style = read(".ml-style-name") || read(".thin-caption-link") ||
+        read('[data-style-name],.style-name,[class*="style-title"]') || img?.alt || title;
+      if (style) tags.push(cleanPrompt(style));
+      let parent = img?.parentElement;
+      prompt = "";
+      while (parent && parent !== root && parent !== document.body) {
+        prompt = sample(parent);
+        if (prompt) break;
+        parent = parent.parentElement;
+      }
+      prompt = prompt || sample(root) || cleanPrompt(root.querySelector("[data-prompt]")?.dataset.prompt ||
+        prompt || (img?.alt?.includes("--") ? img.alt : ""));
     }
     if (site === "midjourney.com") {
       prompt =
@@ -156,7 +220,7 @@
       url.pathname = url.pathname.replace(/\/width=\d+\//, "/original=true/");
     return {
       imageUrl: url.href,
-      pageUrl: location.href,
+      pageUrl,
       title,
       author,
       sourceSite,
@@ -197,6 +261,10 @@
     button.remove();
     try {
       const clip = extract(img, src);
+      if (clip.sourceSite === "MidLibrary") {
+        if (/^\/library\/?$/.test(location.pathname)) await fetchStyle(clip);
+        completeStyle(clip, img);
+      }
       let result = await chrome.runtime.sendMessage({ clip });
       if (result.retryImage) {
         try {

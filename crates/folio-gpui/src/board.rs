@@ -1,5 +1,9 @@
+mod grading;
+mod notes;
+mod paint;
 use super::*;
 use folio_core::models::{Board, BoardItem};
+pub(crate) use paint::Tool;
 use serde_json::{Value, json};
 use std::{cell::Cell, rc::Rc};
 pub type Region = Rc<Cell<Bounds<Pixels>>>;
@@ -79,7 +83,7 @@ fn resize(i: &mut BoardItem, dx: f64, dy: f64, left: bool, top: bool) {
 fn pack(items: &mut [BoardItem], ids: &HashSet<String>) {
     let mut items: Vec<_> = items
         .iter_mut()
-        .filter(|i| ids.len() < 2 || ids.contains(&i.id))
+        .filter(|i| i.kind != "stroke" && (ids.len() < 2 || ids.contains(&i.id)))
         .collect();
     items.sort_by(|a, b| b.height.total_cmp(&a.height));
     let width = items
@@ -131,6 +135,7 @@ fn pin(w: &Window, on: bool) -> anyhow::Result<()> {
 #[derive(Clone, Copy, PartialEq)]
 enum Gesture {
     Pan,
+    Draw,
     Marquee,
     Move,
     Resize(bool, bool),
@@ -138,6 +143,9 @@ enum Gesture {
 }
 #[derive(Default)]
 pub struct CanvasState {
+    ink: paint::Ink,
+    pub grading: Option<String>,
+    grade_drag: Option<grading::Drag>,
     undo: Vec<Board>,
     redo: Vec<Board>,
     checkpoint: Option<Board>,
@@ -156,8 +164,21 @@ pub struct CanvasState {
     point: (f64, f64),
     drag: Option<(Gesture, Point<Pixels>)>,
     pub panel: &'static str,
+    category: String,
+    pub editing: Option<String>,
 }
 impl CanvasState {
+    fn current(&self) -> Option<&BoardItem> {
+        let id = self.selected.current.as_ref()?;
+        self.active.as_ref()?.items.iter().find(|i| &i.id == id)
+    }
+    fn current_mut(&mut self) -> Option<&mut BoardItem> {
+        let id = self.selected.current.as_ref()?;
+        self.active.as_mut()?.items.iter_mut().find(|i| &i.id == id)
+    }
+    pub fn drawing_active(&self) -> bool {
+        self.ink.tool != Tool::Off
+    }
     pub fn cancel_drag(&mut self) {
         self.drag = None;
         self.right = None;
@@ -168,7 +189,8 @@ impl CanvasState {
         self.selected.ids.clone_from(&self.base);
         if let Some(b) = &self.active {
             for i in &b.items {
-                if i.x <= x.max(u)
+                if i.kind != "stroke"
+                    && i.x <= x.max(u)
                     && i.y <= y.max(v)
                     && i.x + i.width >= x.min(u)
                     && i.y + i.height >= y.min(v)
@@ -185,6 +207,9 @@ impl CanvasState {
         }
     }
     fn focus_item(&mut self, id: &str) {
+        if self.grading.as_deref() != Some(id) {
+            self.grading = None
+        }
         if !self.selected.ids.contains(id) {
             self.selected.select(id.to_owned(), false)
         } else {
@@ -220,6 +245,10 @@ impl Studio {
         }
     }
     pub fn leave(&mut self) {
+        self.finish_note();
+        self.end_drag();
+        self.board.ink = Default::default();
+        self.board.grading = None;
         self.flush_view();
         self.board.movie = None;
         self.board.right = None;
@@ -270,6 +299,7 @@ impl Studio {
         }
     }
     pub fn history(&mut self, redo: bool) {
+        self.end_drag();
         let st = &mut self.board;
         let (src, dst) = if redo {
             (&mut st.redo, &mut st.undo)
@@ -282,6 +312,7 @@ impl Studio {
             b.global_grayscale = old.global_grayscale;
             st.checkpoint = Some(b.clone());
             st.selected = Default::default();
+            st.grading = None;
             st.movie = None;
             st.draft = None;
             self.save_board()
@@ -416,13 +447,16 @@ impl Studio {
             flip_x: false,
             grayscale: false,
             crop_json: None,
-            note_text: "便签".into(),
+            grade_json: None,
+            note_text: String::new(),
         });
         self.board.selected.select(id, false);
         self.board.panel = "";
     }
     pub fn pick(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.board.ink.tool = Tool::Off;
         self.board.panel = "搜索";
+        self.board.category = "推荐".into();
         self.edit(String::new(), w, cx);
     }
     pub fn action(&mut self, op: &'static str, w: &mut Window, cx: &mut Context<Self>) {
@@ -443,10 +477,41 @@ impl Studio {
                 self.pick(w, cx);
                 return;
             }
+            "调色盘…" => {
+                // Reframe only when docking would cut off the selected image.
+                if state.grading != state.selected.current
+                    && let Some(i) = b
+                        .items
+                        .iter()
+                        .find(|i| Some(&i.id) == state.selected.current.as_ref())
+                {
+                    let size = state.region.get().size;
+                    let width = (f32::from(size.width) - grading::WIDTH) as f64;
+                    let height = f32::from(size.height) as f64;
+                    let v = &mut state.view;
+                    if i.x * v.k + v.x < 0.
+                        || (i.x + i.width) * v.k + v.x > width
+                        || i.y * v.k + v.y < 0.
+                        || (i.y + i.height) * v.k + v.y > height
+                    {
+                        v.k =
+                            v.k.min((width - 24.) / i.width)
+                                .min((height - 24.) / i.height)
+                                .clamp(0.15, 4.);
+                        v.x = width / 2. - (i.x + i.width / 2.) * v.k;
+                        v.y = height / 2. - (i.y + i.height / 2.) * v.k;
+                        state.dirty = Some(std::time::Instant::now());
+                    }
+                }
+                state.grading = state.selected.current.clone();
+                state.ink.tool = Tool::Off;
+                return;
+            }
             "便签" => {
+                state.ink.tool = Tool::Off;
+                state.grading = None;
                 self.add_item(None);
-                self.board.panel = "编辑";
-                self.edit(String::new(), w, cx);
+                self.start_note(w, cx);
             }
             "重置" => state.view = View::default(),
             "适应" => {
@@ -492,11 +557,7 @@ impl Studio {
                 state.panel = "";
             }
             "编辑便签" => {
-                if let Some(i) = b.items.iter().find(|i| state.selected.ids.contains(&i.id)) {
-                    state.panel = "编辑";
-                    let note = i.note_text.clone();
-                    self.edit(note, w, cx);
-                }
+                self.start_note(w, cx);
                 return;
             }
             _ => {
@@ -524,10 +585,7 @@ impl Studio {
         self.save_board();
     }
     pub fn board_modal_open(&self) -> bool {
-        matches!(
-            self.board.panel,
-            "新建画布" | "重命名" | "删除画布" | "编辑"
-        )
+        matches!(self.board.panel, "新建画布" | "重命名" | "删除画布")
     }
     pub fn board_modal(&self, cx: &Context<Self>) -> Div {
         let remove = self.board.panel == "删除画布";
@@ -628,16 +686,6 @@ impl Studio {
                 self.leave();
                 self.boards();
             }
-            "编辑" => {
-                if let Some(i) = b
-                    .items
-                    .iter_mut()
-                    .find(|i| Some(&i.id) == self.board.selected.current.as_ref())
-                {
-                    i.note_text = value;
-                    self.save_board();
-                }
-            }
             _ => {}
         }
         self.board.panel = "";
@@ -664,6 +712,17 @@ impl Studio {
                 })
                 .rounded_full()
                 .bg(rgb(0x292932)),
+            )
+            .child(
+                button("brush", "", cx, |s, _, _| {
+                    s.drawing(if s.board.ink.tool == Tool::Off {
+                        Tool::Pen
+                    } else {
+                        Tool::Off
+                    })
+                })
+                .child(icon("brush"))
+                .when(state.ink.tool != Tool::Off, |d| d.bg(rgb(0x285579))),
             )
             .child(button("pick", "", cx, |s, w, cx| s.pick(w, cx)).child(icon("add")));
         #[cfg(windows)]
@@ -720,6 +779,7 @@ impl Studio {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseDownEvent, w, cx| {
+                    s.finish_note();
                     w.focus(&s.focus);
                     if s.board.draft.is_some() {
                         return;
@@ -729,11 +789,16 @@ impl Studio {
                     st.point = st.local(e.position);
                     if st.space {
                         st.drag = Some((Gesture::Pan, e.position));
+                    } else if st.ink.tool != Tool::Off {
+                        st.drag = Some((Gesture::Draw, e.position));
+                        st.draw(true);
+                        cx.notify()
                     } else if e.click_count == 2 {
                         s.pick(w, cx)
                     } else {
                         if !e.modifiers.shift {
                             st.selected = Default::default();
+                            st.grading = None;
                         }
                         st.base = st.selected.ids.clone();
                         st.anchor = st.point;
@@ -775,7 +840,9 @@ impl Studio {
                     let delta = e.position - last;
                     st.drag = Some((mode, e.position));
                     let (x, y) = (f32::from(delta.x) as f64, f32::from(delta.y) as f64);
-                    if mode == Gesture::Marquee {
+                    if mode == Gesture::Draw {
+                        st.draw(false)
+                    } else if mode == Gesture::Marquee {
                         st.marquee();
                     } else if mode == Gesture::Pan {
                         st.view.x += x;
@@ -813,7 +880,7 @@ impl Studio {
             }));
         for i in &b.items {
             let id = i.id.clone();
-            let note = i.note_text.clone();
+            let editing = state.editing.as_deref() == Some(&i.id);
             let chosen = state.selected.ids.contains(&id);
             let (x, y, w, h) = (
                 i.x * v.k + v.x,
@@ -831,6 +898,10 @@ impl Studio {
             }
             let is_note = i.kind == "note";
             let right = id.clone();
+            if i.kind == "stroke" {
+                area = area.child(paint::render(i, v));
+                continue;
+            }
             let mut card = div()
                 .absolute()
                 .left(coord(x))
@@ -851,7 +922,14 @@ impl Studio {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                        if s.board.ink.tool != Tool::Off {
+                            return;
+                        }
                         cx.stop_propagation();
+                        if editing {
+                            return;
+                        }
+                        s.finish_note();
                         w.focus(&s.focus);
                         s.board.panel = "";
                         if s.board.space {
@@ -874,14 +952,13 @@ impl Studio {
                         s.board.drag = Some((Gesture::Move, e.position));
                         if is_note && !multi && e.click_count == 2 {
                             s.board.drag = None;
-                            s.board.panel = "编辑";
-                            s.edit(note.clone(), w, cx);
+                            s.start_note(w, cx);
                         }
                         cx.notify();
                     }),
                 );
             if is_note {
-                card = card.bg(rgb(0x473e2e)).p_2().child(i.note_text.clone());
+                card = notes::card(card, i, editing.then_some(&self.note_input), v.k);
             } else if let Some(a) = self
                 .library
                 .assets
@@ -891,20 +968,18 @@ impl Studio {
                 let movie = state.movie.as_ref().filter(|m| m.item == i.id);
                 if let Some(pic) = movie.and_then(|m| m.pic()) {
                     card = card.child(img(pic).size_full().object_fit(ObjectFit::Contain))
-                } else if let Some(media::Media::Picture(pic)) = self.decoder.effects(
+                } else if let Some(media::Media::Picture(pic)) = self.decoder.board_effects(
+                    &i.id,
+                    chosen && state.grade_drag.is_some(),
                     a,
                     media::Tier::screen(w.max(h) * scale as f64),
-                    media::Effects(
-                        i.flip_x,
-                        i.grayscale || b.global_grayscale,
-                        i.crop_json.clone(),
-                    ),
+                    media::Effects::from_item(i, b.global_grayscale),
                 ) {
                     card = card.child(img(pic).size_full().object_fit(ObjectFit::Fill));
                 } else {
                     card = card.child(a.name.clone());
                 }
-                if a.file_type == "video" {
+                if a.file_type == "video" && state.ink.tool == Tool::Off {
                     let asset = a.clone();
                     let key = i.id.clone();
                     let running = movie.is_some();
@@ -934,7 +1009,7 @@ impl Studio {
                     );
                 }
             }
-            if chosen {
+            if chosen && !editing {
                 let cropping = state.draft.is_some();
                 let [l, t, r, b] = state.draft.unwrap_or([0., 0., 1., 1.]);
                 if cropping {
@@ -1005,6 +1080,12 @@ impl Studio {
             }
             area = area.child(card);
         }
+        area = paint::overlay(area, state, cx);
+        if let Some(item) = state.current().filter(|i| i.kind == "note")
+            && state.panel.is_empty()
+        {
+            area = area.child(notes::toolbar(item, state, cx))
+        }
         if matches!(state.drag, Some((Gesture::Marquee, _))) {
             let (x, y) = state.anchor;
             let (u, v) = state.point;
@@ -1022,9 +1103,66 @@ impl Studio {
         }
         let mut panel = stack().flex_1().min_w_0().child(tools);
         if state.panel == "搜索" {
+            let size = state.region.get().size;
+            let width = f32::from(size.width).clamp(240., 370.);
+            let height = f32::from(size.height).clamp(160., 470.);
+            let mut tabs = bar()
+                .id("pick-types")
+                .w_full()
+                .flex_shrink_0()
+                .overflow_x_scroll();
+            let categories = ["推荐", "图片", "视频", "文档/3D", "全部"]
+                .into_iter()
+                .map(|s| (s.to_string(), s.to_string()))
+                .chain(
+                    self.paths()
+                        .into_iter()
+                        .skip(1)
+                        .map(|(p, _)| (format!("folder:{p}"), p)),
+                );
+            for (n, (key, label)) in categories.enumerate() {
+                let active = state.category == key;
+                tabs = tabs.child(
+                    button(("pick-tab", n), label, cx, move |s, _, _| {
+                        s.board.category = key.clone()
+                    })
+                    .text_xs()
+                    .rounded_full()
+                    .when(active, |v| v.bg(rgb(0x285070))),
+                );
+            }
+            let q = self.value(cx).to_lowercase();
+            let (forced, term) = picker_query(&q);
+            let mut hits: Vec<_> = self
+                .library
+                .assets
+                .iter()
+                .enumerate()
+                .filter_map(|(i, a)| {
+                    let rank =
+                        picker_rank(&state.category, forced, &a.file_type, &a.relative_path)?;
+                    self.library.index[i].matches(term).then_some((rank, i))
+                })
+                .collect();
+            hits.sort_unstable();
             let mut edit = stack()
                 .absolute()
-                .w(px(270.))
+                .w(px(width))
+                .h(px(height))
+                .left(coord(
+                    state
+                        .point
+                        .0
+                        .min(f32::from(size.width - px(width)) as f64)
+                        .max(0.),
+                ))
+                .top(coord(
+                    state
+                        .point
+                        .1
+                        .min(f32::from(size.height - px(height)) as f64)
+                        .max(0.),
+                ))
                 .bg(rgb(0x202028))
                 .gap_2()
                 .border_1()
@@ -1034,82 +1172,85 @@ impl Studio {
                 .p_3()
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    bar()
-                        .justify_between()
-                        .child(ui::heading(state.panel))
-                        .child(
-                            button("close-panel", "", cx, |s, _, _| s.board.panel = "")
-                                .child(icon("close")),
-                        ),
-                );
-            edit = edit.child(Input::new(&self.field));
-            {
-                let size = state.region.get().size;
-                edit = edit
-                    .left(coord(
-                        state
-                            .point
-                            .0
-                            .min(f32::from(size.width) as f64 - 275.)
-                            .max(0.),
-                    ))
-                    .top(coord(
-                        state
-                            .point
-                            .1
-                            .min(f32::from(size.height) as f64 - 370.)
-                            .max(0.),
-                    ));
-                let q = self.value(cx).to_lowercase();
-                for (n, _) in self
-                    .library
-                    .index
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, i)| i.matches(&q))
-                    .take(7)
-                {
-                    let a = self.library.assets[n].clone();
-                    edit = edit.child(
-                        button(("hit", n), "", cx, move |s, _, _| {
-                            s.add_item(Some(&a));
-                            s.save_board();
-                        })
-                        .child(
-                            div()
-                                .w(px(36.))
-                                .h(px(28.))
-                                .rounded_sm()
-                                .overflow_hidden()
-                                .when_some(
-                                    self.decoder.get(&self.library.assets[n], false),
-                                    |d, m| match m {
-                                        media::Media::Picture(pic) => d.child(
+                .child(Input::new(&self.field))
+                .child(tabs);
+            if hits.is_empty() {
+                edit = edit.child(ui::heading("没有匹配的素材"))
+            } else {
+                edit = edit.child(
+                    uniform_list(
+                        SharedString::from(format!("picker:{}:{q}", state.category)),
+                        hits.len(),
+                        cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                            range
+                                .map(|r| {
+                                    let n = hits[r].1;
+                                    let asset = s.library.assets[n].clone();
+                                    let add = asset.clone();
+                                    let thumb =
+                                        div().w(px(48.)).h(px(36.)).rounded_md().overflow_hidden();
+                                    let thumb = if let Some(media::Media::Picture(pic)) =
+                                        s.decoder.get(&asset, false)
+                                    {
+                                        thumb.child(
                                             img(pic).size_full().object_fit(ObjectFit::Contain),
-                                        ),
-                                        _ => d.child(icon("doc")),
-                                    },
-                                ),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .child(self.library.assets[n].name.clone()),
-                        ),
-                    );
-                }
+                                        )
+                                    } else {
+                                        thumb.child(icon(match asset.file_type.as_str() {
+                                            "video" => "video",
+                                            "image" => "image",
+                                            "audio" => "audio",
+                                            "model3d" => "model3d",
+                                            _ => "doc",
+                                        }))
+                                    };
+                                    button(("hit", n), "", cx, move |s, _, _| {
+                                        s.add_item(Some(&add));
+                                        s.save_board()
+                                    })
+                                    .h(px(44.))
+                                    .w_full()
+                                    .child(thumb)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(asset.name.clone()),
+                                    )
+                                    .child(div().text_xs().child(asset.format.clone()))
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .flex_1()
+                    .min_h_0()
+                    .w_full(),
+                );
             }
             area = area.child(edit);
         }
-        panel = panel.child(area);
+        let mut row = div().flex().flex_1().min_h_0().min_w_0().child(area);
+        if let Some(i) = state.current().filter(|i| {
+            state.selected.ids.len() == 1
+                && Some(&i.id) == state.grading.as_ref()
+                && i.kind == "image"
+        }) {
+            row = row.child(grading::panel(i, cx))
+        }
+        panel = panel.child(row);
         panel
     }
     pub fn end_drag(&mut self) {
+        if self.board.grade_drag.take().is_some() {
+            self.save_board()
+        }
         if let Some((mode, _)) = self.board.drag.take()
             && !matches!(mode, Gesture::Marquee | Gesture::Crop(..))
         {
+            if mode == Gesture::Draw {
+                self.board.commit_ink()
+            }
             if mode == Gesture::Pan {
                 self.board.dirty = Some(std::time::Instant::now());
             } else {
@@ -1146,6 +1287,7 @@ fn crop_roundtrip() {
         flip_x: true,
         grayscale: false,
         crop_json: None,
+        grade_json: None,
         note_text: String::new(),
     };
     let before = item.clone();
@@ -1178,6 +1320,7 @@ fn marquee_in_world_space_preserves_additive_selection() {
         flip_x: false,
         grayscale: false,
         crop_json: None,
+        grade_json: None,
         note_text: String::new(),
     };
     let mut state = CanvasState {
@@ -1213,4 +1356,53 @@ fn marquee_in_world_space_preserves_additive_selection() {
     state.base.clear();
     state.marquee();
     assert_eq!(state.selected.current.as_deref(), Some("other"));
+}
+
+fn picker_query(q: &str) -> (bool, &str) {
+    let q = q.trim();
+    match q.strip_prefix('@') {
+        Some(term) => (true, term.trim_start()),
+        None => (false, q),
+    }
+}
+fn picker_rank(category: &str, forced: bool, kind: &str, path: &str) -> Option<u8> {
+    if forced || category == "全部" {
+        return Some(0);
+    }
+    match category {
+        "推荐" => match kind {
+            "image" => Some(0),
+            "video" => Some(1),
+            _ => None,
+        },
+        "图片" => (kind == "image").then_some(0),
+        "视频" => (kind == "video").then_some(0),
+        "文档/3D" => matches!(kind, "doc" | "model3d").then_some(0),
+        _ => std::path::Path::new(path)
+            .starts_with(category.strip_prefix("folder:")?)
+            .then_some(0),
+    }
+}
+#[core::prelude::v1::test]
+fn picker_priority() {
+    let kinds = [
+        "video", "audio", "image", "doc", "model3d", "project", "image",
+    ];
+    let hits = |q: &str| {
+        let (force, term) = picker_query(q);
+        let mut rows: Vec<_> = kinds
+            .iter()
+            .enumerate()
+            .filter_map(|(i, k)| {
+                let rank = picker_rank("推荐", force, k, "")?;
+                k.contains(term).then_some((rank, i))
+            })
+            .collect();
+        rows.sort_unstable();
+        rows.into_iter().map(|(_, n)| n).collect::<Vec<_>>()
+    };
+    assert_eq!(hits(""), [2, 6, 0]);
+    assert_eq!(hits("@"), [0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(hits("@audio"), [1]);
+    assert_eq!(picker_rank("folder:A", false, "doc", "A/b.txt"), Some(0));
 }
