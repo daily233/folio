@@ -9,7 +9,7 @@ fn summary(r: &rusqlite::Row) -> rusqlite::Result<Board> {
         items: vec![],
     })
 }
-impl VaultDb {
+impl<C: Cleanup> Database<C> {
     pub fn list_boards(&self) -> rusqlite::Result<Vec<Board>> {
         let mut s = self.conn.prepare(
             "SELECT id,name,viewport_json,global_grayscale FROM boards ORDER BY created_at,rowid",

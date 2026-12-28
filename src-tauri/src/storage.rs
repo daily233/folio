@@ -7,6 +7,10 @@ use std::{
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    #[serde(rename = "importMode")]
+    pub import_mode: folio_core::import::ImportMode,
+    #[serde(rename = "localDeleteMode")]
+    pub local_delete_mode: folio_core::delete::LocalDeleteMode,
     pub vault_root: Option<String>,
     pub recent_vaults: Vec<String>,
     #[serde(flatten)]
@@ -146,4 +150,27 @@ mod tests {
         );
         assert!(new.join(cover).exists());
     }
+}
+
+#[test]
+fn legacy_defaults() {
+    let config: AppConfig = serde_json::from_str(r#"{"recent_vaults":["old"]}"#).unwrap();
+    let json = serde_json::json!(config);
+    assert_eq!(json["importMode"], "copy");
+    assert_eq!(json["localDeleteMode"], "trash");
+}
+
+#[test]
+fn modes_roundtrip_preserves_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("app_config.json");
+    fs::write(&path, r#"{"thumbnailCacheDir":"existing"}"#).unwrap();
+    let mut cfg = AppConfig::load(&path);
+    cfg.import_mode = folio_core::import::ImportMode::Move;
+    cfg.local_delete_mode = folio_core::delete::LocalDeleteMode::Permanent;
+    cfg.select(&path, tmp.path()).unwrap();
+    let reloaded = AppConfig::load(&path);
+    assert_eq!(reloaded.import_mode, cfg.import_mode);
+    assert_eq!(reloaded.local_delete_mode, cfg.local_delete_mode);
+    assert_eq!(reloaded.extra["thumbnailCacheDir"], "existing");
 }

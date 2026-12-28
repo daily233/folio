@@ -311,7 +311,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
           )}
           <div className="flex items-center justify-between">
             <span className="text-zinc-500">修改时间</span>
-            <span className="font-mono text-zinc-300">{single.modifiedAt}</span>
+            <span className="font-mono text-zinc-300">{single.modifiedAt.slice(0, 16)}</span>
           </div>
         </div>
 

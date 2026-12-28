@@ -1,6 +1,6 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import type { DocumentPreview, DriveConfig, LibrarySnapshot, UpdateCheckResult } from "../types/vault";
+import type { StorageModes, DocumentPreview, DriveConfig, LibrarySnapshot, UpdateCheckResult } from "../types/vault";
 
 export function isTauriEnv(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -293,7 +293,8 @@ const DEMO_SNAPSHOT: LibrarySnapshot = {
 const demoVaults = new Map([[DEMO_SNAPSHOT.rootPath, DEMO_SNAPSHOT]]);
 let recentVaults = [DEMO_SNAPSHOT.rootPath];
 
-type StorageSettings = { vaultRoot: string; defaultVaultRoot: string; recentVaults: string[] };
+let demoModes: StorageModes = { importMode: "copy", localDeleteMode: "trash" };
+type StorageSettings = StorageModes & { vaultRoot: string; defaultVaultRoot: string; recentVaults: string[] };
 
 export type CacheStats = {
   thumbnailCacheDir: string;
@@ -313,9 +314,13 @@ export const vaultApi = {
     return open({ directory: true, multiple: false, title: "选择缩略图缓存目录" });
   },
 
+  async setStorageModes({ importMode, localDeleteMode }: StorageModes) {
+    if (isTauriEnv()) return invoke<void>("set_storage_modes", { importMode, localDeleteMode });
+    demoModes = { importMode, localDeleteMode };
+  },
   async getStorageSettings(): Promise<StorageSettings> {
     if (isTauriEnv()) return invoke("get_storage_settings");
-    return { vaultRoot: recentVaults[0], defaultVaultRoot: DEMO_SNAPSHOT.rootPath, recentVaults };
+    return { ...demoModes, vaultRoot: recentVaults[0], defaultVaultRoot: DEMO_SNAPSHOT.rootPath, recentVaults };
   },
 
   async switchVaultDirectory(targetPath: string, migrateExisting: boolean, current: LibrarySnapshot) {
@@ -476,15 +481,15 @@ export const vaultApi = {
   },
 
   async getAppVersion(): Promise<string> {
-    if (!isTauriEnv()) return "0.2.8";
+    if (!isTauriEnv()) return "0.3.0";
     return invoke<string>("get_app_version");
   },
 
   async checkForUpdates(): Promise<UpdateCheckResult> {
     if (!isTauriEnv()) {
       return {
-        currentVersion: "0.2.8",
-        latestVersion: "0.2.8",
+        currentVersion: "0.3.0",
+        latestVersion: "0.3.0",
         hasUpdate: false,
         releaseNotes: "",
         releaseUrl: "https://github.com/daily233/folio/releases",

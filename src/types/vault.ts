@@ -111,3 +111,8 @@ export interface DocumentPreview {
 }
 
 export type DocumentSummary = { path: string; title?: string | null; author?: string | null; stats: string };
+
+export type StorageModes = {
+  importMode: "copy" | "move";
+  localDeleteMode: "trash" | "permanent";
+};

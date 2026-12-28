@@ -556,7 +556,11 @@ mod tests {
             fs::write(&other, b"keep").unwrap();
             match mode {
                 "delete" => {
-                    crate::commands::delete_local_assets(&rt, std::slice::from_ref(&a.id)).unwrap();
+                    use folio_core::delete::{delete_all, LocalDeleteMode};
+                    delete_all(&[PathBuf::from(&a.abs_path)], LocalDeleteMode::Permanent).unwrap();
+                    rt.db
+                        .batch(|| rt.db.delete_rows(std::slice::from_ref(&a)))
+                        .unwrap();
                 }
                 "prune" => {
                     fs::remove_file(&a.abs_path).unwrap();
@@ -718,5 +722,21 @@ mod tests {
         assert!(img.color().has_alpha());
         assert!(!file.exists());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+}
+
+impl folio_core::db::Cleanup for Cache {
+    fn remove(cache: Option<&Self>, covers: Option<&Path>, ids: &[&str]) -> io::Result<()> {
+        remove_assets(cache, covers, ids)
+    }
+}
+impl Clone for Cache {
+    fn clone(&self) -> Self {
+        Self {
+            index: Default::default(),
+            config: self.config.clone(),
+            file: self.file.clone(),
+            generation: self.generation,
+        }
     }
 }

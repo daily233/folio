@@ -4,21 +4,73 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 use std::path::Path;
 
-pub struct VaultDb {
-    conn: Connection,
-    pub cache: Option<crate::thumbnails::Cache>,
+pub trait Cleanup {
+    fn remove(cache: Option<&Self>, covers: Option<&Path>, ids: &[&str]) -> std::io::Result<()>;
+}
+impl Cleanup for () {
+    fn remove(_: Option<&Self>, _: Option<&Path>, _: &[&str]) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+pub type VaultDb = Database<()>;
+pub type Fingerprint = (String, u64, String, bool, bool, bool);
+pub struct Database<C: Cleanup> {
+    pub(crate) conn: Connection,
+    pub cache: Option<C>,
     covers: Option<std::path::PathBuf>,
 }
 
-impl VaultDb {
+impl<C: Cleanup> Database<C> {
+    pub fn batch<T>(&self, action: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(|e| e.to_string())?;
+        let value = action()?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(value)
+    }
+    pub fn list_asset_fingerprints(&self) -> Result<HashMap<String, Fingerprint>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT relative_path, id, size_bytes, modified_at, palette_json!='[]',
+                    width IS NOT NULL AND height IS NOT NULL,
+                    duration_sec IS NOT NULL OR fps IS NOT NULL OR codec IS NOT NULL
+             FROM assets",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    (
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ),
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|e| e.to_string())
+    }
     pub fn open(db_path: &Path) -> Result<Self, String> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("create db dir: {e}"))?;
         }
         let conn = Connection::open(db_path).map_err(|e| format!("open sqlite: {e}"))?;
         let db = Self {
-            conn, cache: None,
-            covers: db_path.parent().filter(|dir| dir.ends_with(".folio")).map(|dir| dir.join("covers")),
+            conn,
+            cache: None,
+            covers: db_path
+                .parent()
+                .filter(|dir| dir.ends_with(".folio"))
+                .map(|dir| dir.join("covers")),
         };
         db.init_schema()?;
         Ok(db)
@@ -28,6 +80,7 @@ impl VaultDb {
         self.conn
             .execute_batch(
                 "
+                PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32000;
                 PRAGMA journal_mode = WAL;
                 PRAGMA foreign_keys = ON;
                 CREATE TABLE IF NOT EXISTS boards (id TEXT PRIMARY KEY,name TEXT NOT NULL,viewport_json TEXT NOT NULL,global_grayscale INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
@@ -72,6 +125,9 @@ impl VaultDb {
                     created_at TEXT NOT NULL DEFAULT ''
                 );
 
+                CREATE TABLE IF NOT EXISTS pending_metadata (
+                    asset_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE
+                );
                 CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -87,12 +143,20 @@ impl VaultDb {
                 ",
             )
             .map_err(|e| format!("init schema: {e}"))?;
-        let has_created: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('assets') WHERE name='created_at')",
-            [], |row| row.get(0),
-        ).map_err(|e| e.to_string())?;
+        let has_created: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('assets') WHERE name='created_at')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
         if !has_created {
-            self.conn.execute("ALTER TABLE assets ADD COLUMN created_at TEXT NOT NULL DEFAULT ''", [])
+            self.conn
+                .execute(
+                    "ALTER TABLE assets ADD COLUMN created_at TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
                 .map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -136,7 +200,12 @@ impl VaultDb {
         Ok(id.to_string())
     }
 
-    pub fn update_folder_style(&self, folder_id: &str, icon: &str, color: &str) -> Result<(), String> {
+    pub fn update_folder_style(
+        &self,
+        folder_id: &str,
+        icon: &str,
+        color: &str,
+    ) -> Result<(), String> {
         self.conn
             .execute(
                 "UPDATE folders SET icon = ?1, color = ?2 WHERE id = ?3",
@@ -237,9 +306,16 @@ impl VaultDb {
             .flatten()
             .collect();
 
-        let assets = self.list_assets()?;
-        let ids: Vec<_> = assets.iter().filter(|a| a.relative_path.starts_with(&prefix)).map(|a| a.id.as_str()).collect();
-        self.remove_thumbnails(&ids)?;
+        let mut query = self
+            .conn
+            .prepare("SELECT id FROM assets WHERE instr(relative_path, ?1) = 1")
+            .map_err(|e| e.to_string())?;
+        let ids = query
+            .query_map([&prefix], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
+        self.remove_thumbnails(&ids.iter().map(String::as_str).collect::<Vec<_>>())?;
         self.conn
             .execute(
                 "DELETE FROM assets WHERE instr(relative_path, ?1) = 1",
@@ -266,121 +342,76 @@ impl VaultDb {
             .filter_map(Result::ok)
             .collect();
 
+        let keep: std::collections::HashSet<_> = existing_rel_paths.iter().collect();
         for (id, rel) in all {
-            if !existing_rel_paths.iter().any(|p| p == &rel) {
-                let _ = self
-                    .conn
-                    .execute("DELETE FROM folders WHERE id = ?1", params![id]);
+            if !keep.contains(&rel) {
+                self.conn
+                    .execute("DELETE FROM folders WHERE id = ?1", params![id])
+                    .map_err(|e| e.to_string())?;
             }
         }
         Ok(())
     }
 
-    pub fn upsert_scanned_asset(&self, asset: &Asset) -> Result<(), String> {
-        let existing: Option<(String, u8, bool, String, String, Option<String>, Option<String>)> =
-            self.conn
-                .query_row(
-                    "SELECT id, rating, pinned, tags_json, note, cover_path, drive_file_id
-                     FROM assets WHERE relative_path = ?1",
-                    params![asset.relative_path],
-                    |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get::<_, u8>(1)?,
-                            r.get::<_, i64>(2)? != 0,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                        ))
-                    },
-                )
-                .optional()
-                .map_err(|e| e.to_string())?;
-
-        let palette_json = serde_json::to_string(&asset.palette).unwrap_or_else(|_| "[]".into());
-        if let Some((id, _rating, _pinned, _tags, _note, _cover, drive_id)) = existing {
-            self.conn
-                .execute(
-                    "UPDATE assets
-                     SET name = ?1, abs_path = ?2, folder_id = ?3, file_type = ?4, format = ?5,
-                         size_bytes = ?6, width = COALESCE(?7, width), height = COALESCE(?8, height),
-                         palette_json = CASE WHEN palette_json = '[]' THEN ?9 ELSE palette_json END,
-                         modified_at = ?10,
-                         duration_sec = COALESCE(?13, duration_sec), fps = COALESCE(?14, fps),
-                         codec = COALESCE(?15, codec), created_at = COALESCE(NULLIF(?16, ''), created_at),
-                         sync_status = CASE WHEN ?11 IS NOT NULL THEN 'synced' ELSE sync_status END
-                     WHERE id = ?12",
-                    params![
-                        asset.name,
-                        asset.abs_path,
-                        asset.folder_id,
-                        asset.file_type,
-                        asset.format,
-                        asset.size_bytes as i64,
-                        asset.width,
-                        asset.height,
-                        palette_json,
-                        asset.modified_at,
-                        drive_id,
-                        id,
-                        asset.duration_sec,
-                        asset.fps,
-                        asset.codec,
-                        asset.created_at
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
-        } else {
-            let tags_json = serde_json::to_string(&asset.tags).unwrap_or_else(|_| "[]".into());
-            self.conn
-                .execute(
-                    "INSERT INTO assets (
-                        id, name, relative_path, abs_path, folder_id, file_type, format,
-                        size_bytes, width, height, duration_sec, fps, codec,
-                        rating, pinned, tags_json, note, palette_json, cover_path,
-                        drive_file_id, sync_status, modified_at, created_at
-                     ) VALUES (
-                        ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                        ?8, ?9, ?10, ?11, ?12, ?13,
-                        ?14, ?15, ?16, ?17, ?18, ?19,
-                        ?20, ?21, ?22, ?23
-                     )",
-                    params![
-                        asset.id,
-                        asset.name,
-                        asset.relative_path,
-                        asset.abs_path,
-                        asset.folder_id,
-                        asset.file_type,
-                        asset.format,
-                        asset.size_bytes as i64,
-                        asset.width,
-                        asset.height,
-                        asset.duration_sec,
-                        asset.fps,
-                        asset.codec,
-                        asset.rating,
-                        if asset.pinned { 1 } else { 0 },
-                        tags_json,
-                        asset.note,
-                        palette_json,
-                        asset.cover_path,
-                        asset.drive_file_id,
-                        asset.sync_status,
-                        asset.modified_at,
-                        asset.created_at
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
+    pub fn upsert_scanned_asset(&self, asset: &Asset) -> Result<String, String> {
+        let mut stmt=self.conn.prepare_cached(
+            "INSERT INTO assets (
+                id, name, relative_path, abs_path, folder_id, file_type, format,
+                size_bytes, width, height, duration_sec, fps, codec,
+                rating, pinned, tags_json, note, palette_json, cover_path,
+                drive_file_id, sync_status, modified_at, created_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23
+             ) ON CONFLICT(relative_path) DO UPDATE SET
+                name=excluded.name, abs_path=excluded.abs_path, folder_id=excluded.folder_id,
+                file_type=excluded.file_type, format=excluded.format, size_bytes=excluded.size_bytes,
+                width=excluded.width, height=excluded.height, duration_sec=excluded.duration_sec,
+                fps=excluded.fps, codec=excluded.codec, palette_json=excluded.palette_json,
+                modified_at=excluded.modified_at,
+                created_at=coalesce(nullif(excluded.created_at,''),assets.created_at) RETURNING id"
+        ).map_err(|e|e.to_string())?;
+        stmt.query_row(
+            params![
+                asset.id,
+                asset.name,
+                asset.relative_path,
+                asset.abs_path,
+                asset.folder_id,
+                asset.file_type,
+                asset.format,
+                asset.size_bytes,
+                asset.width,
+                asset.height,
+                asset.duration_sec,
+                asset.fps,
+                asset.codec,
+                asset.rating,
+                asset.pinned,
+                serde_json::json!(asset.tags).to_string(),
+                asset.note,
+                serde_json::json!(asset.palette).to_string(),
+                asset.cover_path,
+                asset.drive_file_id,
+                asset.sync_status,
+                asset.modified_at,
+                asset.created_at
+            ],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())
     }
 
-    pub fn prune_missing_assets(&self, existing_rel_paths: &[String]) -> Result<Vec<Asset>, String> {
+    pub fn prune_missing_assets(
+        &self,
+        existing_rel_paths: &[String],
+    ) -> Result<Vec<Asset>, String> {
         let existing: std::collections::HashSet<_> = existing_rel_paths.iter().collect();
-        let removed: Vec<_> = self.list_assets()?.into_iter()
-            .filter(|a| !existing.contains(&a.relative_path)).collect();
+        let removed: Vec<_> = self
+            .list_assets()?
+            .into_iter()
+            .filter(|a| !existing.contains(&a.relative_path))
+            .collect();
         self.delete_rows(&removed)?;
         Ok(removed)
     }
@@ -406,17 +437,44 @@ impl VaultDb {
         Ok(list)
     }
 
+    pub fn assets_at(
+        &self,
+        paths: &std::collections::HashSet<String>,
+    ) -> Result<Vec<Asset>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, name, relative_path, abs_path, folder_id, file_type, format,
+                        size_bytes, width, height, duration_sec, fps, codec,
+                        rating, pinned, tags_json, note, palette_json, cover_path,
+                        drive_file_id, sync_status, modified_at, created_at
+                 FROM assets WHERE relative_path = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut result = vec![];
+        for path in paths {
+            if let Some(a) = stmt
+                .query_row([path], map_asset_row)
+                .optional()
+                .map_err(|e| e.to_string())?
+            {
+                result.push(a);
+            }
+        }
+        Ok(result)
+    }
+
     pub fn get_asset(&self, asset_id: &str) -> Result<Option<Asset>, String> {
         self.conn
-            .query_row(
+            .prepare_cached(
                 "SELECT id, name, relative_path, abs_path, folder_id, file_type, format,
                         size_bytes, width, height, duration_sec, fps, codec,
                         rating, pinned, tags_json, note, palette_json, cover_path,
                         drive_file_id, sync_status, modified_at, created_at
                  FROM assets WHERE id = ?1",
-                params![asset_id],
-                map_asset_row,
             )
+            .map_err(|e| e.to_string())?
+            .query_row(params![asset_id], map_asset_row)
             .optional()
             .map_err(|e| e.to_string())
     }
@@ -434,7 +492,10 @@ impl VaultDb {
     ) -> Result<(), String> {
         if let Some(n) = name {
             self.conn
-                .execute("UPDATE assets SET name = ?1 WHERE id = ?2", params![n, asset_id])
+                .execute(
+                    "UPDATE assets SET name = ?1 WHERE id = ?2",
+                    params![n, asset_id],
+                )
                 .map_err(|e| e.to_string())?;
         }
         if let Some(rp) = relative_path {
@@ -464,7 +525,10 @@ impl VaultDb {
         }
         if let Some(nt) = note {
             self.conn
-                .execute("UPDATE assets SET note = ?1 WHERE id = ?2", params![nt, asset_id])
+                .execute(
+                    "UPDATE assets SET note = ?1 WHERE id = ?2",
+                    params![nt, asset_id],
+                )
                 .map_err(|e| e.to_string())?;
         }
         if let Some(rt) = rating {
@@ -495,8 +559,8 @@ impl VaultDb {
     ) -> Result<(), String> {
         self.conn
             .execute(
-                "UPDATE assets SET folder_id = ?1, relative_path = ?2, abs_path = ?3 WHERE id = ?4",
-                params![folder_id, relative_path, abs_path, asset_id],
+                "UPDATE assets SET folder_id = ?1, relative_path = ?2, abs_path = ?3, name=?5 WHERE id = ?4",
+                params![folder_id, relative_path, abs_path, asset_id,relative_path.rsplit('/').next()],
             )
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -528,15 +592,18 @@ impl VaultDb {
     }
 
     fn remove_thumbnails(&self, ids: &[&str]) -> Result<(), String> {
-        crate::thumbnails::remove_assets(self.cache.as_ref(), self.covers.as_deref(), ids)
+        C::remove(self.cache.as_ref(), self.covers.as_deref(), ids)
             .map_err(|e| format!("清理缩略图失败：{e}"))
     }
 
     pub fn delete_rows(&self, removed: &[Asset]) -> Result<(), String> {
         self.remove_thumbnails(&removed.iter().map(|a| a.id.as_str()).collect::<Vec<_>>())?;
+        let mut stmt = self
+            .conn
+            .prepare("DELETE FROM assets WHERE id = ?1")
+            .map_err(|e| e.to_string())?;
         for a in removed {
-            self.conn.execute("DELETE FROM assets WHERE id = ?1", params![a.id])
-                .map_err(|e| e.to_string())?;
+            stmt.execute(params![a.id]).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -569,7 +636,12 @@ impl VaultDb {
         Ok(())
     }
 
-    pub fn append_sync_log(&self, action: &str, detail: &str, status: &str) -> Result<SyncLogEntry, String> {
+    pub fn append_sync_log(
+        &self,
+        action: &str,
+        detail: &str,
+        status: &str,
+    ) -> Result<SyncLogEntry, String> {
         let entry = SyncLogEntry {
             id: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
@@ -674,7 +746,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = VaultDb::open(&dir.path().join("test.db")).unwrap();
         for path in ["a_%", "a_%/child", "abc/child"] {
-            db.upsert_folder(path, None, path, path, "lamp", "#ffffff").unwrap();
+            db.upsert_folder(path, None, path, path, "lamp", "#ffffff")
+                .unwrap();
             db.set_folder_drive_id(path, path).unwrap();
         }
         let mut deleted = db.delete_folder_by_prefix("a_%").unwrap();
@@ -707,13 +780,24 @@ mod tests {
         board.global_grayscale = true;
         board.viewport_json = r#"{"k":2}"#.into();
         let reference = BoardItem {
-            id: "ref".into(), kind: "video".into(), asset_id: Some(asset.id.clone()),
-            x: -3., y: 5., width: 10., height: 20., z_index: 2, flip_x: true,
-            grayscale: true, crop_json: Some(r#"{"x":0,"y":0,"w":0.5,"h":1}"#.into()),
+            id: "ref".into(),
+            kind: "video".into(),
+            asset_id: Some(asset.id.clone()),
+            x: -3.,
+            y: 5.,
+            width: 10.,
+            height: 20.,
+            z_index: 2,
+            flip_x: true,
+            grayscale: true,
+            crop_json: Some(r#"{"x":0,"y":0,"w":0.5,"h":1}"#.into()),
             note_text: String::new(),
         };
         let note = BoardItem {
-            id: "note".into(), kind: "note".into(), asset_id: None, note_text: "镜头".into(),
+            id: "note".into(),
+            kind: "note".into(),
+            asset_id: None,
+            note_text: "镜头".into(),
             ..reference.clone()
         };
         board.items = vec![reference.clone(), note.clone()];
@@ -722,15 +806,23 @@ mod tests {
         assert!(saved.global_grayscale);
         assert_eq!(saved.viewport_json, board.viewport_json);
         assert_eq!(saved.items, board.items);
-        db.remove_board_items(id.clone(), vec![note.id.clone()]).unwrap();
-        assert_eq!(db.get_board_detail(id.clone()).unwrap().items, [reference.clone()]);
+        db.remove_board_items(id.clone(), vec![note.id.clone()])
+            .unwrap();
+        assert_eq!(
+            db.get_board_detail(id.clone()).unwrap().items,
+            [reference.clone()]
+        );
         db.delete_board(id.clone()).unwrap();
         assert!(db.get_board_detail(id).is_err());
         assert!(db.get_asset("old").unwrap().is_some());
         let id = db.create_board("C".into()).unwrap();
-        db.add_assets_to_board(id.clone(), vec![reference.clone(), note.clone()]).unwrap();
+        db.add_assets_to_board(id.clone(), vec![reference.clone(), note.clone()])
+            .unwrap();
         db.delete_rows(std::slice::from_ref(&asset)).unwrap();
-        assert_eq!(db.get_board_detail(id.clone()).unwrap().items, [note.clone()]);
+        assert_eq!(
+            db.get_board_detail(id.clone()).unwrap().items,
+            [note.clone()]
+        );
         db.upsert_scanned_asset(&asset).unwrap();
         db.add_assets_to_board(id.clone(), vec![reference]).unwrap();
         db.prune_missing_assets(&[]).unwrap();
@@ -786,7 +878,14 @@ mod tests {
             .upsert_folder("f1", None, "后期", "后期", "lamp", "#f87171")
             .unwrap();
         let child_id = db
-            .upsert_folder("f2", Some(&root_id), "遮罩", "后期/遮罩", "playBox", "#a78bfa")
+            .upsert_folder(
+                "f2",
+                Some(&root_id),
+                "遮罩",
+                "后期/遮罩",
+                "playBox",
+                "#a78bfa",
+            )
             .unwrap();
         let tree = db.list_folder_tree().unwrap();
         assert_eq!(tree.len(), 1);
@@ -824,7 +923,7 @@ mod tests {
     }
 }
 
-impl VaultDb {
+impl<C: Cleanup> Database<C> {
     pub fn remap_paths(&self, old: &Path, new: &Path) -> Result<(), String> {
         let tx = self
             .conn

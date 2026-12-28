@@ -36,6 +36,34 @@ function blankCanvas(e: React.MouseEvent) {
   return e.target instanceof Element && !e.target.closest("[data-asset],button,input,a,select,textarea,[role=button]");
 }
 
+const phases = { import: "导入中", delete: "删除中", move: "移动中", enrichment: "提取元数据" };
+type Job = { phase: keyof typeof phases; done: number; total: number };
+
+// Keep progress ticks isolated from the asset grid.
+function JobProgress() {
+  const [last, setLast] = useState<Job>();
+  const [jobs, setJobs] = useState<Partial<Record<Job["phase"], Job>>>({});
+  useEffect(() => {
+    if (!desktop) return;
+    const off = listen<Job>("folio://job-progress", ({ payload }) => {
+      if (payload.total) setLast(payload);
+      setJobs(prev => ({ ...prev, [payload.phase]: payload.done < payload.total ? payload : undefined }));
+    });
+    return () => { void off.then(stop => stop()); };
+  }, []);
+  const active = jobs.import ?? jobs.delete ?? jobs.move ?? jobs.enrichment;
+  const job = active ?? last;
+  return (
+    <div className={`absolute z-30 bottom-4 right-4 pointer-events-none rounded-full bg-[#202026]/95 border border-white/10 shadow-lg px-4 py-2 text-xs text-zinc-200 tabular-nums transition-opacity duration-300 ${active ? "opacity-100" : "opacity-0"}`}>
+      {job && <>{phases[job.phase]} {job.done} / {job.total}
+        <div className="mt-1 h-0.5 rounded bg-white/10">
+          <div className="bg-sky-400 h-full" style={{ width: (job.done / job.total * 100) + "%" }} />
+        </div>
+      </>}
+    </div>
+  );
+}
+
 export default function App() {
   const [maximized, setMaximized] = useState(false);
   useEffect(() => {
@@ -78,7 +106,7 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
 
   // App Updates
-  const [appVersion, setAppVersion] = useState("0.2.8");
+  const [appVersion, setAppVersion] = useState("0.3.0");
 
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [downloadingUpdate, setDownloadingUpdate] = useState(false);
@@ -149,7 +177,24 @@ export default function App() {
     }
 
     let unlistenFs: (() => void) | undefined;
-    let unlistenSync: (() => void) | undefined;
+    let disposed = false;
+    let refreshTimer: number | undefined;
+    let refreshing = false;
+    let dirty = false;
+    const refresh = () => {
+      dirty = true;
+      if (refreshing || disposed) return;
+      refreshing = true;
+      refreshTimer = window.setTimeout(async () => {
+        dirty = false;
+        try {
+          const next = await vaultApi.getLibrary();
+          if (!disposed) setSnapshot(prev => prev?.rootPath === next.rootPath ? next : prev);
+        } catch { /* A vault switch can temporarily close the index. */ }
+        finally { refreshing = false; if (dirty) refresh(); }
+      }, 180);
+    };
+    const silent = ["folio://sync-updated", "folio://enrichment-updated"].map(name => listen(name, refresh));
     let unlistenProgress: (() => void) | undefined;
     listen("folio://fs-changed", () => {
       vaultApi
@@ -159,14 +204,6 @@ export default function App() {
     }).then((fn) => {
       unlistenFs = fn;
     });
-    listen("folio://sync-updated", () => {
-      vaultApi
-        .rescanLibrary()
-        .then(setSnapshot)
-        .catch(() => {});
-    }).then((fn) => {
-      unlistenSync = fn;
-    });
     listen<UpdateProgress>("folio://update-progress", (event) => {
       setUpdateProgress(event.payload);
     }).then((fn) => {
@@ -175,7 +212,9 @@ export default function App() {
     return () => {
       window.clearTimeout(startupTimer);
       unlistenFs?.();
-      unlistenSync?.();
+      disposed = true;
+      window.clearTimeout(refreshTimer);
+      silent.forEach(off => void off.then(stop => stop()));
       unlistenProgress?.();
     };
   }, [showToast, runUpdateCheck]);
@@ -415,7 +454,8 @@ export default function App() {
     try {
       const next = await vaultApi.deleteAssets(assetIds);
       setSnapshot(next);
-      setSelectedIds(next.assets[0] ? [next.assets[0].id] : []);
+      const removed = new Set(assetIds);
+      setSelectedIds(ids => ids.filter(id => !removed.has(id)));
       showToast(`已删除 ${assetIds.length} 项`);
     } catch (err) {
       showToast(`删除失败：${String(err)}`);
@@ -466,11 +506,12 @@ export default function App() {
       item("在资源管理器打开", openDirectory),
       item("删除文件夹", async () => {
         if (!desktop || !await confirm(
-          "确定删除「" + node.name + "」及全部内容？本地文件将永久删除，云端按同步设置处理。",
+          "确定删除「" + node.name + "」及全部内容？本地和云端将按各自的删除设置处理。",
           { title: "删除文件夹", kind: "warning" })) return;
         const next = await vaultApi.deleteFolder(node.id);
         setSnapshot(next);
-        if (currentFolder && collectSubtreeIds(node).includes(currentFolder)) setActiveNav("all");
+        const deletedFolders = new Set(collectSubtreeIds(node).map(id => "folder:" + id));
+        setActiveNav(nav => deletedFolders.has(nav) ? "all" : nav);
         setSelectedIds(ids => ids.filter(id => next.assets.some(a => a.id === id)));
         setExpandedId(id => next.assets.some(a => a.id === id) ? id : null);
       }, true),
@@ -930,6 +971,7 @@ export default function App() {
             </span>
           </div>
         )}
+        <JobProgress />
         {studio.overlay}
         {studio.center ?? (expandedAsset ? (
           <InCanvasViewer

@@ -63,6 +63,31 @@ export function VaultSettingsModal({ root, onClose, onSwitch }: Props) {
           </div>
           <div className="break-all">{root}</div>
         </div>
+        {settings && ([
+          ["importMode", "文件导入方式", "同盘瞬移零拷贝，跨盘自动复制后移除源文件", [["copy", "复制入库"], ["move", "同盘移动入库"]]],
+          ["localDeleteMode", "本地删除方式", "回收站可撤回，物理删除不可恢复", [["trash", "移至回收站"], ["permanent", "直接物理删除"]]],
+        ] as const).map(([key, label, hint, options]) => (
+          <div key={key} className="space-y-1">
+            <div className="flex items-center justify-between">
+              {label}
+              <div className="inline-flex p-0.5 rounded-md bg-[#16161a] border border-white/10">
+                {options.map(([value, text]) => (
+                  <button key={value} aria-pressed={settings[key] === value}
+                    className="px-3 h-6 rounded text-zinc-400 hover:text-white aria-pressed:bg-white/12 aria-pressed:text-white"
+                    onClick={async () => {
+                      const next = { ...settings, [key]: value };
+                      setBusy(true);
+                      setError("");
+                      try { await vaultApi.setStorageModes(next); setSettings(next); }
+                      catch (e) { setError(String(e)); }
+                      finally { setBusy(false); }
+                    }}>{text}</button>
+                ))}
+              </div>
+            </div>
+            <p className="text-zinc-500 text-[11px]">{hint}</p>
+          </div>
+        ))}
         <div className="flex gap-2">
           <input className="min-w-0 flex-1 h-8 px-2 rounded-lg bg-[#16161a] border border-white/10"
             placeholder="输入或粘贴完整路径" value={target} onChange={e => setTarget(e.target.value)} />

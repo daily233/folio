@@ -1,14 +1,15 @@
+mod commands;
 mod documents;
 mod storage;
-mod commands;
-mod db;
+mod db {
+    pub type VaultDb = folio_core::db::Database<crate::thumbnails::Cache>;
+}
 mod drag;
 mod drive_sync;
-mod models;
-mod scanner;
+use folio_core::models;
+use folio_core::scanner;
 mod media_server;
 mod thumbnails;
-mod video_meta;
 mod updater;
 mod watcher;
 
@@ -32,6 +33,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::init_library,
             commands::get_storage_settings,
+            commands::set_storage_modes,
             commands::switch_vault_directory,
             commands::disconnect_google_drive,
             commands::get_library,
