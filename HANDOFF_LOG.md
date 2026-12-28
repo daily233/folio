@@ -1,5 +1,6 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 ## [2026-12-28] v0.4.1 Pass 2 — 安装升级、磁盘缓存、媒体预览与画布
+- **正式发布（已完成）**：Tag `v0.4.1` · https://github.com/daily233/folio/releases/tag/v0.4.1 · Windows `Folio GPUI Windows`（构建校验 Run `52291575244` + 发布 Run `52293425638`）与 `CI`（Run `52291575239`）均已全绿通过，已发布 `Folio_0.4.1_x64-setup.exe`（14.5 MB，sha256:8adca2bf228034fe406ebf3665c9805e977a75354f9803b2aee2cab518ece4b7）、`Folio-GPUI_0.4.1_x64.exe`（39.2 MB，sha256:96238431f1d7edac9e24d7b43cd608bcd8c667beade5b9f6a69a9fcde9c44ae4） 与 `Folio-Clipper-Extension_0.4.1.zip`（0.0 MB） 并同步更新中文 Release Notes。
 
 [交付分支提交](https://github.com/daily233/folio/commits/codex/v0.4.1-gpui-polish) · 基于 [Pass 1 50a4cc7](https://github.com/daily233/folio/commit/50a4cc78130cd70fbe2da30aa142680ddafeb4d7)。五份版本清单均为 0.4.1。本次仅提交功能分支，未推 main、打标签或发布 Release。
 
