@@ -1,4 +1,18 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
+## [2026-12-28] v0.3.0 第二阶段 — GPUI 原生工作台 MVP 与 Windows 云端构建
+
+- **交付** 基于 [origin/main cc9c00f](https://github.com/daily233/folio/commit/cc9c00fada656b1ab4de7b5a8f027eef1f9f8423)，[功能提交 4266b00](https://github.com/daily233/folio/commit/4266b00949fd88c6813eb73f22da3c8d9b0a916b)，[分支记录](https://github.com/daily233/folio/commits/codex/v0.3.0-gpui-mvp)。未合并、打 Tag、发布 Release 或构建 NSIS。
+- **用户可见变化** 独立深色三栏窗口支持多级目录、按类型浏览、网格和轻量列表、拼音及精准标签检索。拖入文件和目录可复制或移动到当前文件夹。Ctrl 或 Shift 单击多选，Delete 默认回收，永久删除需确认。中栏预览图像与文本，其他格式可交给系统应用。右栏显示色板、标签、备注和规格，可置顶、定位及删除。F5 重扫。
+- **架构** `crates/folio-gpui/Cargo.toml` 和独立 Cargo.lock 固定 gpui 0.2.2 与 gpui-component 0.5.1，直接依赖 folio-core。包内 `src/backend.rs` 兼容 Tauri 的 vault_root、recent_vaults 及驼峰字段，保留其他设置，复用 .folio/folio.db。单写入线程调度增量扫描、并发导入、批量删除和元数据池，每 48 项让出队列。`src/main.rs`、`src/ui.rs`、`src/lib.rs` 负责窗口、uniform_list、过滤与选区，`src/search.rs` 预建拼音索引，`src/media.rs` 分离缩略图和高清解码，分别缓存 128 张和 2 张。文本上限 128 KiB，图片预览最长边 2048 px。`build.rs` 嵌入既有 Windows 图标，运行方法见包内 README.md。
+- **流水线** `.github/workflows/gpui-windows.yml` 在匹配路径的 main 推送、PR、v* 标签及手动触发时测试并编译，上传 Folio-GPUI-windows-x64。标签构建等待已有 Release 最多约 30 分钟，手动指定 tag 时直接检查。独立写权限任务仅补传 Folio-GPUI_0.3.0_x64.exe。未改 Tauri 及其两条工作流。
+- **验证** Cloud stable Rust 1.101.0 加载 env.sh 后通过 npm typecheck、test:pinyin（23）、build，core test（14），Tauri check/test（38），GPUI check/test（8）、无默认特性测试（8）、Linux debug build、rustfmt 与 actionlint。Xvfb + Mesa 软件 Vulkan 临时库 10,002 项实测网格、Markdown 与图片中栏切换、Esc、输入 yb09999 命中样本09999.txt、轻量列表。尚未执行 Windows Actions。
+- **限制及后续**
+  1. Linux sysroot 补装 libxkbcommon-x11-dev。保留锁文件中的 libc 0.2.189，避免 xattr 0.2.3 引用已移除的 ENOATTR。Folio 源码无警告，Cargo 报 gpui → stacksafe → proc-macro-error2 2.0.1 的未来兼容性警告 E0365。跟踪上游升级。
+  2. 优先在 PR 验证 windows-latest 的 DirectX、图标及 Release 编译，再实测中文输入、外部拖放、回收站恢复和高 DPI。功能分支 push 不触发此工作流。
+  3. 当前客户端仅管理本地资产，未接入 Drive、文件监听、原生拖出或元数据编辑，不建议两个客户端同时修改同一库。下一步接入同步队列、缩略图和封面清理、目录管理及更多媒体预览。
+
+---
+
 ## [2026-12-28] v0.3.0 第一阶段 — folio-core、并发导入与批量回收站删除
 
 - **交付** 基于 [origin/main b7a534f](https://github.com/daily233/folio/commit/b7a534fd4091fb2379e31628c9543555c9b3039f)，[代码提交 90e16dc1492afc0df3e75bb43ac064d79fa58ee7](https://github.com/daily233/folio/commit/90e16dc1492afc0df3e75bb43ac064d79fa58ee7)，[分支提交记录](https://github.com/daily233/folio/commits/codex/v0.3.0-core-engine)。仅交付功能分支，不合并 main，不打 Tag，不发布 Release。
