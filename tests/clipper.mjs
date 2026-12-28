@@ -6,7 +6,7 @@ const js = readFileSync(
   new URL("../extensions/folio-clipper/content.js", import.meta.url),
   "utf8",
 );
-function clip(host, src, alt = "", srcset = "") {
+function clip(host, src, alt = "", srcset = "", retry) {
   let context, receive, saved;
   class Image {
     dataset = {};
@@ -14,11 +14,14 @@ function clip(host, src, alt = "", srcset = "") {
       return null;
     }
   }
-  const img = Object.assign(new Image(), { alt, srcset });
+  const img = Object.assign(new Image(), { alt, srcset, naturalWidth: 40, naturalHeight: 40 });
   const document = {
     title: "Study",
     body: { innerText: "Blender Unreal Engine 5" },
-    createElement: () => ({ style: {}, remove() {} }),
+    createElement: () => ({ style: {}, remove() {},
+      getContext: () => ({ drawImage() {} }),
+      toBlob: (cb) => cb({ size: 6, data: "canvas" }),
+    }),
     querySelector: () => null,
     querySelectorAll: () => [],
     addEventListener(k, fn) {
@@ -33,12 +36,26 @@ function clip(host, src, alt = "", srcset = "") {
       },
     },
     async sendMessage(msg) {
-      if (msg.clip) saved = msg.clip;
+      if (msg.clip) {
+        saved = msg.clip;
+        if (retry) {
+          retry.calls.push(saved);
+          if (!saved.imageBase64) return { error: "下载失败 403 Forbidden", retryImage: true };
+        }
+      }
       return { hover: false };
     },
   };
   runInNewContext(js, {
     URL,
+    fetch: async (url, options) => {
+      retry.credentials = options.credentials;
+      if (retry.canvas) throw Error("CORS");
+      return { ok: true, headers: { get: () => "image/png" }, blob: async () => ({ size: 5, data: "fetch" }) };
+    },
+    FileReader: class {
+      readAsDataURL(blob) { this.result = blob.data; this.onload(); }
+    },
     location: new URL("https://" + host),
     chrome: { runtime },
     document,
@@ -86,4 +103,34 @@ for (const host of [
   assert.equal(item.imageUrl, "https://example.org/full.jpg");
   assert.notEqual(item.sourceSite, host);
 }
-console.log("11 site fixtures passed");
+
+
+const mid = clip("midlibrary.io", "https://cdn.example.org/a.png", prompt);
+assert.equal(mid.sourceSite, "MidLibrary");
+assert.equal(mid.prompt, prompt);
+assert.ok(mid.tags.includes(prompt));
+
+for (const canvas of [false, true]) {
+  const retry = { canvas, calls: [] };
+  clip("midlibrary.io", "https://cdn.example.org/a.png", prompt, "", retry);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(retry.credentials, "include");
+  assert.equal(retry.calls.length, 2);
+  assert.equal(retry.calls[1].imageBase64, canvas ? "canvas" : "fetch");
+}
+console.log("12 site fixtures and both 403 retry paths passed");
+
+let handle;
+const background = readFileSync(new URL("../extensions/folio-clipper/background.js", import.meta.url), "utf8");
+runInNewContext(background, {
+  chrome: {
+    storage: { local: { setAccessLevel() {}, async get() { return { port: 41595, token: "test" }; } } },
+    runtime: { onInstalled: { addListener() {} }, onMessage: { addListener(fn) { handle = fn; } } },
+    contextMenus: { onClicked: { addListener() {} } },
+  },
+  fetch: async () => ({ ok: false, json: async () => ({ error: "下载失败 403 Forbidden" }) }),
+});
+for (const imageBase64 of [undefined, "data:image/png;base64,AA=="]) {
+  const response = await new Promise((reply) => handle({ clip: { imageBase64 } }, {}, reply));
+  assert.equal(response.retryImage, !imageBase64);
+}

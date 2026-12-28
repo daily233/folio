@@ -1,5 +1,17 @@
 use super::*;
+const COLORS: [u32; 9] = [
+    0x7dd3fc, 0xc4b5fd, 0x6ee7b7, 0xfcd34d, 0xfda4af, 0x67e8f9, 0xfdba74, 0xa5b4fc, 0xf0abfc,
+];
 impl Studio {
+    pub fn tag_color(&self, tag: &str) -> (usize, u32) {
+        let index = self.tag_colors.get(tag).copied().unwrap_or_else(|| {
+            tag.bytes()
+                .fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619))
+                as usize
+        }) % COLORS.len();
+        (index, COLORS[index])
+    }
+
     pub fn selected_asset(&self) -> Option<Arc<Asset>> {
         let id = if self.board.active.is_some() {
             self.board.asset()?
@@ -158,11 +170,12 @@ impl Studio {
             }
             panel = panel.child(nav);
         }
+        let meta = folio_core::models::parse_asset_note_meta(&a.note, a.source_url.as_deref());
         if self.editing != a.id {
             self.editing = a.id.clone();
             for (input, value) in [
                 (&self.name, a.name.clone()),
-                (&self.notes, a.note.clone()),
+                (&self.notes, meta.body.clone()),
                 (&self.tag, String::new()),
             ] {
                 input.update(cx, |i, cx| i.set_value(value, w, cx));
@@ -259,13 +272,33 @@ impl Studio {
             let id = a.id.clone();
             let mut next = a.tags.clone();
             next.remove(n);
+            let (index, color) = self.tag_color(t);
+            let tag = t.clone();
             tags = tags.child(
                 bar()
                     .gap_0()
                     .rounded_full()
                     .max_w_full()
                     .overflow_hidden()
-                    .bg(rgb(0x303039))
+                    .bg(rgba(color << 8 | 0x18))
+                    .border_1()
+                    .border_color(rgba(color << 8 | 0x55))
+                    .text_color(rgb(color))
+                    .child(
+                        button(("color", n), "", cx, move |s, _, _| {
+                            let next = (index + 1) % COLORS.len();
+                            if let Some(db) = &s.db {
+                                match db.set_tag_color(&tag, next) {
+                                    Ok(()) => {
+                                        s.tag_colors.insert(tag.clone(), next);
+                                    }
+                                    Err(e) => s.error(e),
+                                }
+                            }
+                        })
+                        .px_1()
+                        .child(div().size(px(9.)).rounded_full().bg(rgb(color))),
+                    )
                     .child(
                         button(("tag", n), "", cx, move |s, w, cx| {
                             s.leave();
@@ -284,6 +317,33 @@ impl Studio {
                     ),
             );
         }
+        let mut info = stack().gap_1().flex_shrink_0();
+        let show = !meta.title.is_empty() || !meta.author.is_empty() || !meta.source.is_empty();
+        for (key, value) in [
+            ("标题", meta.title),
+            ("作者", meta.author),
+            ("来源", meta.source),
+        ] {
+            if value.is_empty() {
+                continue;
+            }
+            let row = bar().child(ui::heading(key));
+            info = info.child(
+                if key == "来源" && (value.starts_with("https://") || value.starts_with("http://"))
+                {
+                    let label = value.clone();
+                    row.child(
+                        button("source", "", cx, move |_, _, cx| cx.open_url(&value))
+                            .min_w_0()
+                            .flex_shrink()
+                            .text_color(rgb(0x7dd3fc))
+                            .child(div().truncate().child(label)),
+                    )
+                } else {
+                    row.child(div().min_w_0().flex_1().child(value))
+                },
+            );
+        }
         panel = panel
             .child(
                 tags.child(
@@ -292,6 +352,7 @@ impl Studio {
                         .child(Input::new(&self.tag).appearance(false)),
                 ),
             )
+            .when(show, |d| d.child(info))
             .child(
                 stack()
                     .gap_1()
@@ -373,24 +434,35 @@ impl Studio {
                 ),
             );
         }
+        if !meta.original.is_empty() {
+            let url = meta.original;
+            let copy = url.clone();
+            let label = url.clone();
+            table = table.child(
+                bar()
+                    .child(ui::heading("原图链接"))
+                    .child(
+                        button("original-link", "", cx, move |_, _, cx| {
+                            if url.starts_with("https://") || url.starts_with("http://") {
+                                cx.open_url(&url)
+                            }
+                        })
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(rgb(0x7dd3fc))
+                        .child(div().truncate().child(label)),
+                    )
+                    .child(
+                        button("copy-url", "", cx, move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                        })
+                        .child(icon("copy")),
+                    ),
+            );
+        }
         panel = panel
             .child(table)
             .child(mirror.child(self.actions(a, "info", cx)));
-        if let Some(url) = a
-            .note
-            .lines()
-            .filter_map(|l| l.strip_prefix("来源 ").or_else(|| l.strip_prefix("原图 ")))
-            .find(|l| l.starts_with("https://") || l.starts_with("http://"))
-        {
-            let url = url.to_owned();
-            panel = panel.child(
-                button("source", "查看来源", cx, move |_, _, cx| {
-                    cx.open_url(&url)
-                })
-                .truncate()
-                .text_color(rgb(0x38bdf8)),
-            );
-        }
         let id = a.id.clone();
         shell
             .child(panel)

@@ -20,6 +20,8 @@ pub struct Asset {
     pub pinned: bool,
     pub tags: Vec<String>,
     pub note: String,
+    #[serde(default)]
+    pub source_url: Option<String>,
     pub palette: Vec<String>,
     pub cover_path: Option<String>,
     pub drive_file_id: Option<String>,
@@ -140,4 +142,73 @@ pub struct BoardItem {
     pub grayscale: bool,
     pub crop_json: Option<String>,
     pub note_text: String,
+}
+
+#[derive(Default)]
+pub struct NoteMeta {
+    pub title: String,
+    pub author: String,
+    pub source: String,
+    pub original: String,
+    pub body: String,
+    lines: Vec<String>,
+}
+pub fn parse_asset_note_meta(note: &str, source_url: Option<&str>) -> NoteMeta {
+    let mut meta = NoteMeta::default();
+    let mut body = vec![];
+    for line in note.split('\n') {
+        let Some((key, value)) = line.split_once(' ') else {
+            body.push(line);
+            continue;
+        };
+        let field = match key {
+            "标题" => &mut meta.title,
+            "作者" => &mut meta.author,
+            "来源" => &mut meta.source,
+            "原图" => &mut meta.original,
+            _ => {
+                body.push(line);
+                continue;
+            }
+        };
+        *field = value.trim().into();
+        meta.lines.push(line.into());
+    }
+    meta.body = body.join("\n");
+    if meta.original.is_empty() {
+        meta.original = source_url.unwrap_or_default().into();
+    }
+    meta
+}
+impl NoteMeta {
+    pub fn merge(&self, body: &str) -> String {
+        let mut parts = self.lines.clone();
+        if !body.is_empty() {
+            parts.push(body.into());
+        }
+        parts.join("\n")
+    }
+}
+#[test]
+fn note_roundtrip() {
+    let m = parse_asset_note_meta(
+        "标题 A B\nPrompt cat\n作者 C\n来源 web\n原图 https://x.org\n\n手写",
+        None,
+    );
+    assert_eq!(m.body, "Prompt cat\n\n手写");
+    let n = parse_asset_note_meta(&m.merge("Seed 1"), None);
+    assert_eq!(
+        (
+            n.title.as_str(),
+            n.author.as_str(),
+            n.source.as_str(),
+            n.original.as_str(),
+            n.body.as_str()
+        ),
+        ("A B", "C", "web", "https://x.org", "Seed 1")
+    );
+    assert_eq!(
+        parse_asset_note_meta("", Some("fallback")).original,
+        "fallback"
+    );
 }

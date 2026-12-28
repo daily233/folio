@@ -202,6 +202,7 @@ pub(crate) fn index<C: Cleanup>(
                 pinned: false,
                 tags: Vec::new(),
                 note: String::new(),
+                source_url: None,
                 palette,
                 cover_path: None,
                 drive_file_id: None,

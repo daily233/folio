@@ -83,6 +83,7 @@ impl<C: Cleanup> Database<C> {
                 PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32000;
                 PRAGMA journal_mode = WAL;
                 PRAGMA foreign_keys = ON;
+                CREATE TABLE IF NOT EXISTS tag_colors(tag TEXT PRIMARY KEY,color_key INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS boards (id TEXT PRIMARY KEY,name TEXT NOT NULL,viewport_json TEXT NOT NULL,global_grayscale INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS board_items (id TEXT PRIMARY KEY,board_id TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,kind TEXT NOT NULL,asset_id TEXT REFERENCES assets(id) ON DELETE CASCADE,x REAL NOT NULL,y REAL NOT NULL,width REAL NOT NULL,height REAL NOT NULL,z_index INTEGER NOT NULL,flip_x INTEGER NOT NULL DEFAULT 0,grayscale INTEGER NOT NULL DEFAULT 0,crop_json TEXT,note_text TEXT NOT NULL DEFAULT '');
                 CREATE INDEX IF NOT EXISTS by_board ON board_items(board_id);
@@ -495,7 +496,7 @@ impl<C: Cleanup> Database<C> {
                 "SELECT id, name, relative_path, abs_path, folder_id, file_type, format,
                         size_bytes, width, height, duration_sec, fps, codec,
                         rating, pinned, tags_json, note, palette_json, cover_path,
-                        drive_file_id, sync_status, modified_at, created_at
+                        drive_file_id, sync_status, modified_at, created_at,source_url
                  FROM assets
                  ORDER BY pinned DESC, modified_at DESC",
             )
@@ -519,7 +520,7 @@ impl<C: Cleanup> Database<C> {
                 "SELECT id, name, relative_path, abs_path, folder_id, file_type, format,
                         size_bytes, width, height, duration_sec, fps, codec,
                         rating, pinned, tags_json, note, palette_json, cover_path,
-                        drive_file_id, sync_status, modified_at, created_at
+                        drive_file_id, sync_status, modified_at, created_at,source_url
                  FROM assets WHERE relative_path = ?1",
             )
             .map_err(|e| e.to_string())?;
@@ -542,7 +543,7 @@ impl<C: Cleanup> Database<C> {
                 "SELECT id, name, relative_path, abs_path, folder_id, file_type, format,
                         size_bytes, width, height, duration_sec, fps, codec,
                         rating, pinned, tags_json, note, palette_json, cover_path,
-                        drive_file_id, sync_status, modified_at, created_at
+                        drive_file_id, sync_status, modified_at, created_at,source_url
                  FROM assets WHERE id = ?1",
             )
             .map_err(|e| e.to_string())?
@@ -801,6 +802,7 @@ fn map_asset_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
         pinned: r.get::<_, i64>(14)? != 0,
         tags: serde_json::from_str(&tags_json).unwrap_or_default(),
         note: r.get(16)?,
+        source_url: r.get(23)?,
         palette: serde_json::from_str(&palette_json).unwrap_or_default(),
         cover_path: r.get(18)?,
         drive_file_id: r.get(19)?,
@@ -1043,6 +1045,7 @@ mod tests {
             pinned: false,
             tags: vec!["遮罩".into()],
             note: "test note".into(),
+            source_url: None,
             palette: vec!["#a78bfa".into()],
             cover_path: None,
             drive_file_id: None,
@@ -1101,4 +1104,40 @@ impl<C: Cleanup> Database<C> {
         tx.commit().map_err(|e| e.to_string())?;
         Ok(result)
     }
+}
+
+impl<C: Cleanup> Database<C> {
+    pub fn tag_colors(&self) -> Result<std::collections::HashMap<String, usize>, String> {
+        let mut st = self
+            .conn
+            .prepare("SELECT tag,color_key FROM tag_colors")
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|e| e.to_string())
+    }
+    pub fn set_tag_color(&self, tag: &str, color: usize) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO tag_colors VALUES(?,?)",
+                (tag, color),
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+#[test]
+fn tag_color_persists() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    VaultDb::open(&path)
+        .unwrap()
+        .set_tag_color("雨夜", 3)
+        .unwrap();
+    assert_eq!(
+        VaultDb::open(&path).unwrap().tag_colors().unwrap()["雨夜"],
+        3
+    );
 }

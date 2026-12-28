@@ -1,7 +1,7 @@
 use super::*;
 use folio_core::clipper_server::router;
 use folio_core::{
-    clip::{download, Clip, Pending},
+    clip::{Clip, Pending},
     discover,
 };
 use serde_json::{json, Value};
@@ -88,7 +88,8 @@ pub async fn ingest(app: AppHandle, clip: Clip) -> Result<Value, String> {
     }
     let site = clip.source_site.clone();
     let image_url = clip.image_url.clone();
-    let bytes = download(&clip.image_url).await?;
+    let mut clip = clip;
+    let bytes = clip.bytes().await?;
     let client = DriveClient::new(&*state)?;
     let pending = Pending::prepare(
         clip,

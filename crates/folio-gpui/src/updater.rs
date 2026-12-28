@@ -469,7 +469,7 @@ impl Studio {
 }
 #[core::prelude::v1::test]
 fn release_selection() {
-    let mut data = serde_json::json!({"tag_name":"v0.4.1","assets":[{"name":"Folio_0.4.1_x64-setup.exe"},{"name":"Folio-GPUI_0.4.1_x64.exe","size":100,"digest":format!("sha256:{}","b".repeat(64)),"browser_download_url":"https://github.com/daily233/folio/releases/download/v0.4.1/Folio-GPUI_0.4.1_x64.exe"}]});
+    let mut data = serde_json::json!({"tag_name":"v0.4.2","assets":[{"name":"Folio_0.4.2_x64-setup.exe"},{"name":"Folio-GPUI_0.4.2_x64.exe","size":100,"digest":format!("sha256:{}","b".repeat(64)),"browser_download_url":"https://github.com/daily233/folio/releases/download/v0.4.2/Folio-GPUI_0.4.2_x64.exe"}]});
     assert!(select(&data, false).unwrap().asset.is_some());
     data["assets"][1]["browser_download_url"] = "https://example.org/bad.exe".into();
     assert!(select(&data, false).unwrap().asset.is_none());

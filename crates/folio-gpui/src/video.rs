@@ -9,8 +9,6 @@ use std::{
 
 #[derive(Clone)]
 pub struct Frame {
-    #[cfg(windows)]
-    ffmpeg: bool,
     time: f64,
     duration: Option<f64>,
     pic: Arc<RenderImage>,
@@ -50,14 +48,12 @@ fn fps(a: &Asset) -> f64 {
 fn stream(a: Arc<Asset>, start: f64, once: bool) -> Receiver<Frame> {
     let (tx, rx) = mpsc::sync_channel(2);
     std::thread::spawn(move || {
-        let send = |w, h, raw, time, duration, _ffmpeg: bool| {
+        let send = |w, h, raw, time, duration| {
             let Some(buffer) = image::RgbaImage::from_raw(w, h, raw) else {
                 return false;
             };
             let pic = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
             tx.send(Frame {
-                #[cfg(windows)]
-                ffmpeg: _ffmpeg,
                 time,
                 pic,
                 w,
@@ -72,7 +68,7 @@ fn stream(a: Arc<Asset>, start: f64, once: bool) -> Receiver<Frame> {
             let mut sent = false;
             let result = crate::mf::stream(&a.abs_path, start, |w, h, b, t, duration| {
                 sent = true;
-                send(w, h, b, t, duration, false)
+                send(w, h, b, t, duration)
             });
             if sent && result.is_ok() {
                 return;
@@ -124,9 +120,7 @@ fn stream(a: Arc<Asset>, start: f64, once: bool) -> Receiver<Frame> {
             let mut t = start;
             loop {
                 let mut bytes = vec![0; (w * h * 4) as usize];
-                if pipe.read_exact(&mut bytes).is_err()
-                    || !send(w, h, bytes, t, a.duration_sec, true)
-                {
+                if pipe.read_exact(&mut bytes).is_err() || !send(w, h, bytes, t, a.duration_sec) {
                     break;
                 }
                 t += 1. / rate;
@@ -293,7 +287,6 @@ impl Player {
                     self.position,
                     self.speed,
                     self.volume,
-                    t.current.as_ref().is_some_and(|f| f.ffmpeg),
                 ));
             }
             if let Some(a) = &t.audio {
@@ -305,7 +298,6 @@ impl Player {
         }
         if self.playing
             && let Some(pos) = master
-            && (pos - self.position).abs() > 0.09
         {
             self.position = pos
         }
@@ -632,10 +624,6 @@ impl Studio {
             .min_h(px(40.))
             .px_2()
             .bg(rgb(0x1d1d22))
-            .child(button("exit", "返回", cx, |s, _, _| {
-                s.player.compare = false;
-                s.preview = false
-            }))
             .child(div().flex_1().min_w_0().truncate().child(if p.compare {
                 "双屏对比".into()
             } else {
@@ -1035,8 +1023,6 @@ fn synchronized_seek() {
 fn captured_bgra_frame_preserves_alpha_and_channels() {
     let pixels = image::RgbaImage::from_pixel(2, 1, image::Rgba([13, 24, 178, 207]));
     let frame = Frame {
-        #[cfg(windows)]
-        ffmpeg: false,
         w: 2,
         h: 1,
         time: 0.,

@@ -12,6 +12,7 @@
   toast.style.right = "18px";
   toast.style.bottom = "18px";
   const sites = {
+    "midlibrary.io": "MidLibrary",
     "midjourney.com": "Midjourney",
     "artstation.com": "ArtStation",
     "fab.com": "Fab",
@@ -40,6 +41,7 @@
         'meta[property="' + name + '"],meta[name="' + name + '"]',
       )?.content || "";
     const special = {
+      "midlibrary.io": ['[data-style-name],.style-name,[class*="title"],h3', '[rel=author],.artist-name'],
       "fab.com": ['[class*="listingTitle"]', 'a[href*="/sellers/"]'],
       "80.lv": ["h1", 'a[href*="/author/"]'],
       "behance.net": ['[class*="ProjectTitle"]', '[class*="Owner"] a'],
@@ -109,6 +111,12 @@
     let prompt = read(
       '[data-testid="prompt"],[class*="promptText"],[data-prompt]',
     );
+    if (site === "midlibrary.io") {
+      const style = read('[data-style-name],.style-name,[class*="style-title"]') || img?.alt || title;
+      if (style) tags.push(style);
+      prompt = root.querySelector("[data-prompt]")?.dataset.prompt ||
+        prompt || read('[class*="prompt"],pre,code') || (img?.alt?.includes("--") ? img.alt : "");
+    }
     if (site === "midjourney.com") {
       prompt =
         prompt ||
@@ -158,13 +166,46 @@
       sref: prompt.match(/--sref\s+(.+?)(?=\s+--|$)/s)?.[1] || "",
     };
   }
+  async function browserImage(url, img) {
+    const limit = 32 * 1024 * 1024;
+    let blob;
+    try {
+      const response = await fetch(url, { credentials: "include" });
+      if (!response.ok || !response.headers.get("content-type")?.startsWith("image/"))
+        throw Error("图片不可用");
+      if (Number(response.headers.get("content-length")) > limit) throw Error("图片过大");
+      blob = await response.blob();
+    } catch {
+      if (!img?.naturalWidth || img.naturalWidth * img.naturalHeight > 40000000)
+        throw Error("无法读取原图");
+      const canvas = document.createElement("canvas");
+      canvas.width = img.naturalWidth;
+      canvas.height = img.naturalHeight;
+      canvas.getContext("2d").drawImage(img, 0, 0);
+      blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    }
+    if (!blob?.size || blob.size > limit) throw Error("图片大小无效");
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+  }
   let timer;
   async function collect(img, src) {
     button.remove();
     try {
-      const result = await chrome.runtime.sendMessage({
-        clip: extract(img, src),
-      });
+      const clip = extract(img, src);
+      let result = await chrome.runtime.sendMessage({ clip });
+      if (result.retryImage) {
+        try {
+          const imageBase64 = await browserImage(clip.imageUrl, img);
+          result = await chrome.runtime.sendMessage({ clip: { ...clip, imageBase64 } });
+        } catch {
+          // Preserve the original diagnostic if the browser also denies access.
+        }
+      }
       toast.textContent =
         result.error || (result.duplicate ? "✓ 已入库" : "✓ 已收入 Folio");
     } catch {

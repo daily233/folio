@@ -3,6 +3,21 @@ use folio_core::{
     clip::Clip,
     discover::{self, Item},
 };
+const SOURCES: [(&str, &str); 6] = [
+    ("wallhaven", "Wallhaven"),
+    ("artic", "Artic"),
+    ("sketchfab", "Sketchfab"),
+    ("polyhaven", "Poly Haven"),
+    ("ambientcg", "ambientCG"),
+    ("civitai", "Civitai"),
+];
+fn columns(width: f32) -> usize {
+    ((width / 240.).floor() as usize).clamp(3, 6)
+}
+#[core::prelude::v1::test]
+fn responsive_columns() {
+    assert_eq!([520., 960., 1200., 1820.].map(columns), [3, 4, 5, 6]);
+}
 #[derive(Default)]
 pub struct Explore {
     pub open: bool,
@@ -19,6 +34,11 @@ pub struct Explore {
     pub folder: String,
     pending: HashSet<String>,
     offline: bool,
+    disabled: HashSet<String>,
+    page: u32,
+    pub query: String,
+    recent: std::collections::VecDeque<String>,
+    cursors: HashMap<String, String>,
     show_sites: bool,
 }
 impl Explore {
@@ -45,12 +65,25 @@ fn run<T>(f: impl std::future::Future<Output = Result<T, String>>) -> Result<T, 
 }
 impl Studio {
     pub fn explore(&mut self, cx: &Context<Self>) {
+        self.load_page(1, cx)
+    }
+    fn load_page(&mut self, page: u32, cx: &Context<Self>) {
         let q = self.value(cx);
-        let min = self.cg.min.unwrap_or(1280);
+        let page = if q != self.cg.query { 1 } else { page };
+        self.cg.query = q.clone();
+        let sources = SOURCES
+            .iter()
+            .filter(|(id, _)| !self.cg.disabled.contains(*id))
+            .map(|(id, _)| id.to_string())
+            .collect();
+        let cursors = self.cg.cursors.clone();
+        let min = self.cg.min.unwrap_or_default();
         let online = !self.cg.offline;
         self.cg.detail = None;
         self.cg.searching = true;
-        self.cg.statuses.clear();
+        if page == 1 {
+            self.cg.statuses.clear();
+        }
         self.cg.epoch += 1;
         let epoch = self.cg.epoch;
         self.cg.translated = "检索中…".into();
@@ -58,13 +91,13 @@ impl Studio {
             move || {
                 Ok((
                     q.clone(),
-                    run(discover::search_with_options(
+                    run(discover::search_page(
                         q.clone(),
-                        ["polyhaven", "ambientcg", "civitai", "sketchfab", "lexica"]
-                            .map(String::from)
-                            .to_vec(),
+                        sources,
                         min,
                         online,
+                        page,
+                        cursors,
                     )),
                 ))
             },
@@ -74,19 +107,43 @@ impl Studio {
                 }
                 s.cg.searching = false;
                 s.cg.detail = None;
-                s.cg.scroll = Default::default();
+                if page == 1 {
+                    s.cg.scroll = Default::default();
+                }
                 let mut result = result.unwrap_or_else(|_| discover::Results {
                     items: vec![],
                     status: vec![("探索".into(), "连接失败".into())],
                     translated_query: None,
+                    translation_status: q,
+                    cursors: Default::default(),
                 });
                 if let Some(db) = &s.db {
                     for item in &mut result.items {
                         item.saved = item.clip.existing(db).ok().flatten().is_some()
                     }
                 }
-                s.cg.translated = result.translated_query.unwrap_or(q);
-                s.cg.statuses = result.status;
+                s.cg.translated = result.translation_status;
+                s.cg.page = page;
+                s.cg.cursors = result.cursors;
+                for (id, msg) in result.status {
+                    s.cg.statuses.retain(|(k, _)| *k != id);
+                    s.cg.statuses.push((id, msg));
+                }
+                if page > 1 {
+                    let mut seen: HashSet<_> =
+                        s.cg.items
+                            .iter()
+                            .map(|i| i.clip.image_url.clone())
+                            .collect();
+                    s.cg.items.extend(
+                        result
+                            .items
+                            .into_iter()
+                            .filter(|i| seen.insert(i.clip.image_url.clone())),
+                    );
+                    return;
+                }
+                s.cg.recent.clear();
                 for (_, pic) in s.cg.thumbnails.drain() {
                     if let Some(pic) = pic {
                         cx.drop_image(pic, None);
@@ -129,17 +186,23 @@ impl Studio {
         let panel = bar()
             .justify_center()
             .w_full()
-            .h(px(if large { 360. } else { 150. }))
+            .h(px(if large { 360. } else { 210. }))
             .flex_shrink_0()
             .rounded_md()
             .overflow_hidden()
             .bg(rgb(0x15151a));
         let key = format!("{large}:{url}");
         if let Some(pic) = self.cg.thumbnails.get(&key) {
+            if !large {
+                self.cg.recent.retain(|k| k != &key);
+                self.cg.recent.push_back(key.clone());
+            }
             return match pic {
-                Some(pic) => {
-                    panel.child(img(pic.clone()).size_full().object_fit(ObjectFit::Contain))
-                }
+                Some(pic) => panel.child(img(pic.clone()).size_full().object_fit(if large {
+                    ObjectFit::Contain
+                } else {
+                    ObjectFit::Cover
+                })),
                 None => panel.child(
                     button(
                         SharedString::from(key.clone()),
@@ -196,6 +259,16 @@ impl Studio {
                                 if let Some(Some(old)) = s.cg.thumbnails.remove(&old) {
                                     cx.drop_image(old, None);
                                 }
+                            }
+                        }
+                        if !large {
+                            s.cg.recent.retain(|k| k != &key);
+                            s.cg.recent.push_back(key.clone());
+                            if s.cg.recent.len() > 128
+                                && let Some(old) = s.cg.recent.pop_front()
+                                && let Some(Some(old)) = s.cg.thumbnails.remove(&old)
+                            {
+                                cx.drop_image(old, None);
                             }
                         }
                         s.cg.thumbnails.insert(key, pic);
@@ -280,11 +353,6 @@ impl Studio {
             .child(
                 bar()
                     .flex_wrap()
-                    .child(
-                        button("back-cg", "", cx, |s, _, _| s.cg.detail = None)
-                            .child(icon("left"))
-                            .child("返回"),
-                    )
                     .child(div().flex_1())
                     .child(
                         button("original", "", cx, move |_, _, cx| {
@@ -324,7 +392,7 @@ impl Studio {
                     .child(info),
             )
     }
-    pub fn discover_view(&mut self, cx: &Context<Self>) -> Div {
+    pub fn discover_view(&mut self, width: f32, cx: &Context<Self>) -> Div {
         if let Some(i) = self.cg.detail {
             return self.detail_view(i, cx);
         }
@@ -345,32 +413,46 @@ impl Studio {
                     .child(button(
                         "translate",
                         if self.cg.offline {
-                            "仅离线"
+                            "☐ 自动英译"
                         } else {
-                            "在线补译"
+                            "☑ 自动英译"
                         },
                         cx,
-                        |s, _, _| s.cg.offline ^= true,
+                        |s, _, cx| {
+                            s.cg.offline ^= true;
+                            s.explore(cx)
+                        },
                     ))
                     .child(button("sites", "精选外站", cx, |s, _, _| {
                         s.cg.show_sites ^= true
                     })),
             );
-        let mut chips = bar().flex_wrap();
+        let mut chips = bar().id("themes").flex_1().min_w_0().overflow_x_scroll();
         for (label, q) in [
+            ("推荐精选", ""),
+            ("赛博朋克", "cyberpunk"),
+            ("建筑光影", "architecture lighting"),
             ("UE5 写实", "UE5 photorealistic"),
-            ("PBR & 8K HDRI", "PBR HDRI"),
+            ("PBR & HDRI", "PBR HDRI"),
             ("风格化 3D", "stylized 3D"),
             ("MJ & Prompt", "Midjourney prompt"),
             ("概念原画", "concept art"),
-            ("角色雕刻", "character sculpt"),
+            ("角色设计", "character design"),
         ] {
-            chips = chips.child(button(label, label, cx, move |s, w, cx| {
-                s.edit(q.into(), w, cx);
-                s.explore(cx)
-            }));
+            chips = chips.child(
+                button(label, label, cx, move |s, w, cx| {
+                    s.edit(q.into(), w, cx);
+                    s.explore(cx)
+                })
+                .rounded_full()
+                .bg(rgb(if self.cg.query == q {
+                    0x285070
+                } else {
+                    0x282830
+                }))
+                .text_xs(),
+            );
         }
-        panel = panel.child(chips);
         if self.cg.show_sites {
             let mut sites = bar()
                 .id("sites-grid")
@@ -407,14 +489,16 @@ impl Studio {
             }
             panel = panel.child(sites);
         }
-        let mut options = bar().flex_wrap();
-        for (n, label) in [(1280, "≥ 1280px"), (1920, "≥ 1920px"), (0, "不限")] {
+        let mut options = bar().w_full().child(chips);
+        for (n, label) in [(0, "不限"), (1280, "1280+"), (1920, "1920+")] {
             options = options.child(
                 button(label, label, cx, move |s, _, cx| {
                     s.cg.min = Some(n);
                     s.explore(cx)
                 })
-                .when(self.cg.min.unwrap_or(1280) == n, |d| d.bg(rgb(0x314453))),
+                .when(self.cg.min.unwrap_or_default() == n, |d| {
+                    d.bg(rgb(0x314453))
+                }),
             );
         }
         let target = self
@@ -424,49 +508,85 @@ impl Studio {
             .map(|(p, _)| p)
             .unwrap_or_default();
         let mut status = bar().flex_wrap();
-        for (source, message) in &self.cg.statuses {
-            let good = message.is_empty();
-            let source = match source.as_str() {
-                "polyhaven" => "Poly Haven",
-                "ambientcg" => "ambientCG",
-                "sketchfab" => "Sketchfab",
-                "civitai" => "Civitai",
-                "lexica" => "Lexica",
-                v => v,
+        for (id, name) in SOURCES {
+            let off = self.cg.disabled.contains(id);
+            let count = self
+                .cg
+                .items
+                .iter()
+                .filter(|v| v.clip.source_site == id)
+                .count();
+            let error = self
+                .cg
+                .statuses
+                .iter()
+                .any(|(k, m)| k == id && !m.is_empty() && m != "无匹配");
+            let color = if off {
+                0x848493
+            } else if error {
+                0xfda4af
+            } else if count > 0 {
+                0x6ee7b7
+            } else {
+                0xb1b6c3
             };
             status = status.child(
-                div()
-                    .rounded_full()
-                    .bg(rgb(0x282830))
-                    .px_2()
-                    .text_xs()
-                    .text_color(rgb(if good {
-                        0x6ee7b7
-                    } else if message == "无匹配" {
-                        0x9ca3b4
-                    } else {
-                        0xfda4af
-                    }))
-                    .child(format!(
-                        "{source}  {}",
-                        if good { "已连接" } else { message }
-                    )),
+                button(
+                    id,
+                    format!(
+                        "● {name} {}",
+                        if off {
+                            "关闭".into()
+                        } else {
+                            count.to_string()
+                        }
+                    ),
+                    cx,
+                    move |s, _, cx| {
+                        if !s.cg.disabled.remove(id) {
+                            s.cg.disabled.insert(id.into());
+                        }
+                        s.explore(cx)
+                    },
+                )
+                .rounded_full()
+                .text_xs()
+                .bg(rgb(0x282830))
+                .text_color(rgb(color)),
             );
+            if error {
+                status = status.child(button(
+                    SharedString::from(format!("retry-{id}")),
+                    "↻",
+                    cx,
+                    |s, _, cx| s.explore(cx),
+                ));
+            }
         }
-        if !self.cg.searching
-            && (self.cg.items.is_empty()
-                || self
-                    .cg
-                    .statuses
-                    .iter()
-                    .any(|(_, m)| !m.is_empty() && m != "无匹配"))
-        {
-            status = status.child(button("retry", "重试", cx, |s, _, cx| s.explore(cx)));
+        if !self.cg.items.is_empty() {
+            status = status.child(
+                button(
+                    "more",
+                    if self.cg.searching {
+                        "加载中…"
+                    } else {
+                        "加载更多"
+                    },
+                    cx,
+                    |s, _, cx| {
+                        if !s.cg.searching {
+                            s.load_page(s.cg.page + 1, cx)
+                        }
+                    },
+                )
+                .rounded_full()
+                .bg(rgb(0x25465a)),
+            );
         }
         panel = panel
             .child(
-                options
-                    .child(button(
+                options.child(
+                    button(
                         "destination",
                         format!(
                             "收录到 {}",
@@ -480,20 +600,24 @@ impl Studio {
                         |s, w, cx| {
                             s.menu("收录位置", None, String::new(), w.mouse_position(), w, cx)
                         },
-                    ))
-                    .child(if self.cloud {
-                        "云盘优先"
-                    } else {
-                        "本地优先"
-                    }),
+                    )
+                    .max_w(px(156.))
+                    .truncate(),
+                ),
             )
             .child(
                 div()
-                    .text_color(rgb(0x999eaa))
+                    .rounded_md()
+                    .px_2()
+                    .py_1()
+                    .bg(rgba(0x38bdf811))
+                    .text_xs()
+                    .truncate()
+                    .text_color(rgb(0xa5d8f6))
                     .child(self.cg.translated.clone()),
             )
             .child(status);
-        if self.cg.searching || self.cg.items.is_empty() {
+        if self.cg.items.is_empty() {
             return panel.child(ui::inset().items_center().child(icon("search")).child(
                 if self.cg.searching {
                     "正在检索精选站点…"
@@ -502,15 +626,16 @@ impl Studio {
                 },
             ));
         }
+        let cols = columns(width);
         panel.child(
             uniform_list(
                 "results",
-                self.cg.items.len().div_ceil(3),
-                cx.processor(|s, range: std::ops::Range<usize>, _, cx| {
+                self.cg.items.len().div_ceil(cols),
+                cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
                     range
                         .map(|r| {
-                            let mut line = bar().gap_2().h(px(220.));
-                            for i in row(r, 3, s.cg.items.len()) {
+                            let mut line = bar().w_full().gap_2().h(px(260.));
+                            for i in row(r, cols, s.cg.items.len()) {
                                 let item = &s.cg.items[i];
                                 let clip = item.clip.clone();
                                 let busy = s.cg.pending.contains(&clip.image_url);
@@ -535,23 +660,65 @@ impl Studio {
                                             s.cg.detail = Some(i);
                                             cx.notify()
                                         }))
-                                        .w(relative(1. / 3.))
+                                        .w(relative(1. / cols as f32))
+                                        .h(px(252.))
                                         .min_w_0()
                                         .overflow_hidden()
                                         .p_1()
                                         .bg(rgb(0x222229))
-                                        .child(s.thumbnail(item.preview.clone(), false, cx))
-                                        .child(div().px_1().truncate().child(clip.title.clone()))
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .w_full()
+                                                .child(s.thumbnail(item.preview.clone(), false, cx))
+                                                .child(
+                                                    bar()
+                                                        .absolute()
+                                                        .top_1()
+                                                        .left_1()
+                                                        .right_1()
+                                                        .justify_between()
+                                                        .child(
+                                                            div()
+                                                                .rounded_md()
+                                                                .px_1()
+                                                                .text_xs()
+                                                                .bg(rgba(0x101018bb))
+                                                                .child(
+                                                                    SOURCES
+                                                                        .iter()
+                                                                        .find(|(id, _)| {
+                                                                            *id == clip.source_site
+                                                                        })
+                                                                        .map_or("", |(_, name)| {
+                                                                            *name
+                                                                        }),
+                                                                ),
+                                                        )
+                                                        .when(clip.width > 0, |b| {
+                                                            b.child(
+                                                                div()
+                                                                    .rounded_md()
+                                                                    .px_1()
+                                                                    .bg(rgba(0x101018bb))
+                                                                    .text_xs()
+                                                                    .child(format!(
+                                                                        "{} × {}",
+                                                                        clip.width, clip.height
+                                                                    )),
+                                                            )
+                                                        }),
+                                                ),
+                                        )
                                         .child(
                                             bar()
                                                 .child(
                                                     div()
+                                                        .min_w_0()
                                                         .flex_1()
                                                         .truncate()
                                                         .px_1()
-                                                        .text_xs()
-                                                        .text_color(rgb(0x9ca3b4))
-                                                        .child(clip.source_site.clone()),
+                                                        .child(clip.title.clone()),
                                                 )
                                                 .child(button(
                                                     ("save", i),
@@ -571,6 +738,7 @@ impl Studio {
                         .collect::<Vec<_>>()
                 }),
             )
+            .size_full()
             .track_scroll(self.cg.scroll.clone())
             .flex_1(),
         )
