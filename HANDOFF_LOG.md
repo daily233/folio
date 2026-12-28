@@ -1,5 +1,6 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 ## [2026-12-28] v0.3.0 第二阶段 — GPUI 原生工作台 MVP 与 Windows 云端构建
+- **正式发布（已完成）**：Tag `v0.3.0` · https://github.com/daily233/folio/releases/tag/v0.3.0 · Windows CI（Run `52223003650`）、`Folio GPUI Windows`（Run `52223003642`）与 `Build Windows Release`（Run `52225177388`）均已通过，已双端发布 `Folio_0.3.0_x64-setup.exe`（7.7 MB）与 `Folio-GPUI_0.3.0_x64.exe`（24.4 MB）并同步更新中文 Release Notes。
 
 - **交付** 基于 [origin/main cc9c00f](https://github.com/daily233/folio/commit/cc9c00fada656b1ab4de7b5a8f027eef1f9f8423)，[功能提交 4266b00](https://github.com/daily233/folio/commit/4266b00949fd88c6813eb73f22da3c8d9b0a916b)，[分支记录](https://github.com/daily233/folio/commits/codex/v0.3.0-gpui-mvp)。未合并、打 Tag、发布 Release 或构建 NSIS。
 - **用户可见变化** 独立深色三栏窗口支持多级目录、按类型浏览、网格和轻量列表、拼音及精准标签检索。拖入文件和目录可复制或移动到当前文件夹。Ctrl 或 Shift 单击多选，Delete 默认回收，永久删除需确认。中栏预览图像与文本，其他格式可交给系统应用。右栏显示色板、标签、备注和规格，可置顶、定位及删除。F5 重扫。
