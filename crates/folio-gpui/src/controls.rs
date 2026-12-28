@@ -76,7 +76,7 @@ pub struct Menu {
     ids: Arc<HashSet<String>>,
     frame: Option<video::Frame>,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Filters {
     pub open: bool,
     pub format: String,
@@ -611,8 +611,9 @@ impl Studio {
         }
         let q = self.find.read(cx).value().to_lowercase();
         let matches = |label: &str| Index::new(label, "", &[]).matches(&q);
-        let mut height = 60.;
-        let mut rows = stack().id("rows").max_h(px(390.)).overflow_y_scroll();
+        let mut height: f32 = 60.;
+        let max_rows = (f32::from(size.height) - 80.).max(32.);
+        let mut rows = stack().id("rows").max_h(px(max_rows)).overflow_y_scroll();
         if matches!(m.kind, "对比图片…" | "对比视频…")
             && let Some(a) = &m.asset
         {
@@ -629,7 +630,7 @@ impl Studio {
             let count = peers.len();
             let first_id = a.id.clone();
             if count > 0 {
-                let h = (40. * count as f32).min(380.);
+                let h = (40. * count as f32).min(max_rows);
                 return menu
                     .top(m.pos.y.min(size.height - px(h + 65.)).max(px(0.)))
                     .child(
@@ -902,21 +903,22 @@ impl Studio {
                         _ => "doc",
                     }
                 };
-                let shortcut = match label {
-                    "预览" => "Space",
-                    "重命名" if m.asset.is_some() => "Ctrl+R",
-                    "复制文件路径" => "Ctrl+Alt+C",
-                    "复制原图" if m.kind == "画布项" => "Ctrl+C",
-                    "复制原图" => "Ctrl+Shift+C",
-                    "从画布移除" | "删除到回收站" => "Delete",
-                    "添加素材" => "Ctrl+F",
-                    "水平翻转" => "H",
-                    "黑白灰度" => "G",
-                    "裁切" => "C",
-                    "自动排布" => "Ctrl+P",
-                    "刷新素材库" => "F5",
+                let shortcut = self.keys.hint(match label {
+                    "预览" => "preview",
+                    "重命名" if m.asset.is_some() => "rename",
+                    "复制文件路径" => "path",
+                    "复制原图" => "copy",
+                    "从画布移除" | "删除到回收站" | "彻底删除" => "delete",
+                    "添加素材" => "focus",
+                    "水平翻转" => "flip",
+                    "黑白灰度" => "gray",
+                    "裁切" => "crop",
+                    "自动排布" => "pack",
+                    "刷新素材库" => "refresh",
+                    "撤销" => "undo",
+                    "重做" => "redo",
                     _ => "",
-                };
+                });
                 let menu = m.clone();
                 rows = rows.child(
                     button(("entry", n), "", cx, move |s, w, cx| {
@@ -926,7 +928,7 @@ impl Studio {
                     .gap_2()
                     .child(icon(glyph).when(danger, |i| i.text_color(rgb(0xfb7185))))
                     .child(div().flex_1().min_w_0().truncate().child(label))
-                    .child(ui::heading(shortcut))
+                    .child(div().text_xs().text_color(rgb(0x9ca3b4)).child(shortcut))
                     .when(danger, |b| {
                         b.text_color(rgb(0xfb7185))
                             .hover(|h| h.bg(rgba(0xfb71851a)).text_color(rgb(0xfda4af)))
@@ -941,7 +943,7 @@ impl Studio {
         menu.top(
             m.pos
                 .y
-                .min(size.height - px(f32::min(height, 450.)))
+                .min(size.height - px(height.min(max_rows + 60.) + 6.))
                 .max(px(0.)),
         )
         .child(rows)
@@ -1018,7 +1020,7 @@ impl Studio {
     }
     pub fn settings_panel(&self, tab: usize, cx: &Context<Self>) -> Div {
         let mut tabs = bar().bg(rgb(0x15151a)).p_1().rounded_lg().flex_shrink_0();
-        for (i, title) in ["常规", "谷歌硬盘", "浏览器剪藏", "更新"]
+        for (i, title) in ["常规", "快捷键", "谷歌硬盘", "浏览器剪藏", "更新"]
             .into_iter()
             .enumerate()
         {
@@ -1032,9 +1034,10 @@ impl Studio {
             );
         }
         let page = match tab {
-            1 => self.google(cx),
-            2 => self.clipper(cx),
-            3 => self.update_view(cx),
+            1 => self.shortcuts_panel(cx),
+            2 => self.google(cx),
+            3 => self.clipper(cx),
+            4 => self.update_view(cx),
             _ => {
                 let mut recent = ui::inset().child(ui::heading("最近使用的资产库"));
                 if let Ok(cfg) = backend::config()

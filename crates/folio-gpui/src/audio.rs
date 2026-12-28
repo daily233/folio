@@ -3,7 +3,6 @@
 use rodio::{OutputStream, Sink, Source, buffer::SamplesBuffer};
 use std::{
     io::Read,
-    os::windows::process::CommandExt,
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -47,7 +46,54 @@ impl Source for Counted {
         self.inner.total_duration()
     }
 }
+fn command(bin: &str) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new(bin);
+        cmd.creation_flags(0x08000000);
+        cmd
+    }
+    #[cfg(not(windows))]
+    Command::new(bin)
+}
+
+pub fn duration(path: &str) -> Option<f64> {
+    #[cfg(windows)]
+    if let Ok(seconds) = crate::mf::duration(path)
+        && seconds > 0.
+    {
+        return Some(seconds);
+    }
+    for bin in [
+        "ffprobe",
+        "C:/ffmpeg/bin/ffprobe.exe",
+        "C:/Program Files/ffmpeg/bin/ffprobe.exe",
+    ] {
+        if let Ok(out) = command(bin)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=nw=1:nk=1",
+                path,
+            ])
+            .output()
+            && out.status.success()
+            && let Ok(seconds) = String::from_utf8_lossy(&out.stdout).trim().parse::<f64>()
+            && seconds.is_finite()
+            && seconds > 0.
+        {
+            return Some(seconds);
+        }
+    }
+    None
+}
 struct Control {
+    finished: bool,
+    failed: bool,
     sink: Option<Arc<Sink>>,
     stopped: bool,
     volume: f32,
@@ -67,6 +113,8 @@ impl Drop for Audio {
 impl Audio {
     pub fn new(path: String, start: f64, speed: f64, volume: f32) -> Self {
         let state = Arc::new(Mutex::new(Control {
+            finished: false,
+            failed: false,
             sink: None,
             stopped: false,
             volume,
@@ -75,6 +123,15 @@ impl Audio {
         }));
         let shared = state.clone();
         std::thread::spawn(move || {
+            struct Playback(Arc<Mutex<Control>>);
+            impl Drop for Playback {
+                fn drop(&mut self) {
+                    let mut state = self.0.lock().unwrap();
+                    state.finished = true;
+                    state.failed = !f64::from_bits(state.clock.load(Ordering::Relaxed)).is_finite();
+                }
+            }
+            let _playback = Playback(shared.clone());
             let Ok((_stream, handle)) = OutputStream::try_default() else {
                 return;
             };
@@ -118,8 +175,11 @@ impl Audio {
                     std::thread::sleep(Duration::from_millis(6));
                 }
             };
-            let mut sent = false;
-            {
+            #[cfg(not(windows))]
+            let sent = false;
+            #[cfg(windows)]
+            let sent = {
+                let mut sent = false;
                 let (tx, rx) = std::sync::mpsc::sync_channel(4);
                 let input = path.clone();
                 std::thread::spawn(move || {
@@ -135,15 +195,15 @@ impl Audio {
                         return;
                     }
                 }
-            }
+                sent
+            };
             if !sent && !shared.lock().unwrap().stopped {
                 for bin in [
                     "ffmpeg",
                     "C:/ffmpeg/bin/ffmpeg.exe",
                     "C:/Program Files/ffmpeg/bin/ffmpeg.exe",
                 ] {
-                    let Ok(mut child) = Command::new(bin)
-                        .creation_flags(0x08000000)
+                    let Ok(mut child) = command(bin)
                         .args([
                             "-nostdin",
                             "-v",
@@ -197,16 +257,18 @@ impl Audio {
                 }
             }
             sink.sleep_until_end();
-            shared
-                .lock()
-                .unwrap()
-                .clock
-                .store(f64::NAN.to_bits(), Ordering::Relaxed);
         });
         Self(state)
     }
+    pub fn completion(&self) -> Option<bool> {
+        let state = self.0.lock().unwrap();
+        state.finished.then_some(!state.failed)
+    }
     pub fn update(&self, playing: bool, volume: f32) -> Option<f64> {
         let mut c = self.0.lock().unwrap();
+        if c.finished {
+            return None;
+        }
         c.volume = volume;
         c.playing = playing;
         if let Some(s) = &c.sink {

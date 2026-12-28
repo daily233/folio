@@ -1,5 +1,30 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-28] v0.4.3 — 探索、素材浏览、播放与剪藏
+
+[分支提交](https://github.com/daily233/folio/commits/codex/v0.4.3-release) · 基于 origin/main 9a908a8（v0.4.2）。仅交付评审分支，未打标签或发布。
+
+### 更新说明
+
+- 探索默认使用 Wallhaven、Pinterest、Bilibili、Sketchfab、Artic 和 Civitai。移除默认材质源，保留外站链接和旧剪藏处理。B 站保留中文原词，Pinterest 支持游标翻页，两者缓存会话 15 分钟。详情支持全高画布、50%–400% 缩放、拖动、双击与原像素查看，信息栏提供作品介绍、配色、参数、复制和标签检索。
+- 顶栏保留 Logo 与 228px 对齐区，前进后退支持视图历史。视图切换只显示图标，搜索和筛选紧靠右侧。Windows 空白区通过 GPUI 命中测试和原生系统移动命令处理拖动，双击切换最大化，保留顶部缩放边缘。右键菜单按可用高度展开，置顶素材使用金色角标与描边。
+- 「全部」与文件夹只显示直属文件，再显示直属文件夹。搜索或启用筛选条件时穿透子目录。文件夹卡片支持进入、菜单、内部移动与外部导入。画布添加浮层可浏览分类和文件夹，推荐按图片、视频排序，@ 前缀搜索全类型。
+- 文档支持居中阅读、表格和幻灯片排版、选区复制与复制正文。音频接入现有播放器，支持进度拖动、音量、静音、倍速与循环，补齐 WMA、Opus 分类。Windows 优先使用 Media Foundation，非 Windows 播放及解码兜底依赖 FFmpeg，时长兜底依赖 ffprobe。
+- 设置新增 16 个可录制快捷键，检查冲突并支持恢复默认。快捷键保存在 app_config.json 同目录的 config.json。Drive 账号显示脱敏。
+- 固定目录剪藏插件随版本、端口或令牌变化自动同步，扩展启动、安装、每 30 分钟及状态请求时检查更新，同一版本只自动重载一次。MidLibrary 精确读取样图提示词，列表可同源补抓，剔除复制提示与 SREF 占位。
+
+### 关键文件与验证
+
+- 核心改动在 crates/folio-core/src/{discover.rs,discover/web.rs,documents.rs,scanner.rs,db.rs}。桌面改动在 crates/folio-gpui/src/{main,ui,lib,navigation,discover_ui,controls,backend,shortcuts,cloud,board,pdf,audio,mf,video}.rs。扩展及测试在 extensions/folio-clipper/ 和 tests/clipper.mjs。六处清单和锁文件同步至 0.4.3。
+- Linux 使用 /workspace/.folio-dev/env.sh，core check/test（62）、GPUI check/test（14 + 26）、Tauri check、node tests/clipper.mjs 全通过，零错误零警告。补齐开发环境 xkbcommon-x11 链接与 ALSA 开发文件。扩展 JS 语法、版本、工作流 YAML 和 git diff --check 通过。冻结 src/，未运行 TS/Vite。
+- Windows GNU 目标独立检查 audio.rs、mf.rs 和提取的原生拖窗函数（以 HasWindowHandle 泛型代替 GPUI 窗口）通过。Linux 使用虚拟 ALSA 输出验证 WAV、MP3 的时长、跳转起播和倍速解码至播放结束。没有运行 Windows workflow、整机交互、实体声卡试听、NSIS 或发布打包。
+
+### 限制与下一步
+
+1. 在 Windows 实机复核标题栏拖动、缩放与控件点击、高 DPI 看图、文档划选和多格式音频。代理对两个新图源的会话请求返回 403，本轮通过本地 HTTP 和固定响应验证请求、解析与分页，待实站复核。
+2. Chrome / Edge 实测固定目录升级。旧版首次升级需手动重载一次，旧连接因端口或令牌变化无法访问服务时也需手动重载。固定目录含本机令牌，勿分享。
+3. 后续单独处理画布便签、绘制与调色盘。
+
 ## [2026-12-28] v0.4.2 — Windows 音频、剪藏与 CG 探索
 
 [分支提交](https://github.com/daily233/folio/commits/codex/v0.4.2-release) · 基于 origin/main cab4087。未打标签，未发布。

@@ -1,6 +1,6 @@
 [package]
 name = "folio-gpui"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2024"
 
 [[bin]]
@@ -9,9 +9,10 @@ required-features = ["desktop"]
 
 [features]
 default = ["desktop"]
-desktop = ["dep:gpui", "dep:gpui-component", "dep:rfd", "dep:open", "dep:arboard", "dep:semver", "dep:roxmltree"]
+desktop = ["dep:rodio", "dep:gpui", "dep:gpui-component", "dep:rfd", "dep:open", "dep:arboard", "dep:semver", "dep:roxmltree"]
 
 [dependencies]
+rodio={version="0.20",default-features=false,optional=true}
 semver={version="1",optional=true}
 ring="0.17"
 roxmltree = { version = "0.21", optional = true }
@@ -44,6 +45,5 @@ stacksafe-macro = { path = "vendor/stacksafe-macro" }
 
 [target.'cfg(windows)'.dependencies]
 drag="2.2"
-rodio={version="0.20",default-features=false}
 raw-window-handle="0.6"
-windows = { version="0.62.2", features=["Data_Pdf","Storage","Storage_Streams","Foundation","Win32_System_WinRT","Win32_Media_MediaFoundation","Win32_System_Com","Win32_System_Com_StructuredStorage","Win32_System_Variant","Win32_UI_WindowsAndMessaging"] }
+windows = { version="0.62.2", features=["Data_Pdf","Storage","Storage_Streams","Foundation","Win32_System_WinRT","Win32_Media_MediaFoundation","Win32_System_Com","Win32_System_Com_StructuredStorage","Win32_System_Variant","Win32_UI_Input_KeyboardAndMouse","Win32_UI_WindowsAndMessaging"] }

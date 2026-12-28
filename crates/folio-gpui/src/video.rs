@@ -168,21 +168,24 @@ struct Track {
     rx: Receiver<Frame>,
     current: Option<Frame>,
     next: Option<Frame>,
-    #[cfg(windows)]
     audio: Option<audio::Audio>,
     fresh: bool,
     ended: bool,
 }
 impl Track {
     fn new(a: Arc<Asset>, t: f64) -> Self {
+        let audio_only = a.file_type == "audio";
         Self {
-            rx: stream(a.clone(), t, false),
+            rx: if audio_only {
+                mpsc::channel().1
+            } else {
+                stream(a.clone(), t, false)
+            },
             a,
             current: None,
             next: None,
-            #[cfg(windows)]
             audio: None,
-            fresh: false,
+            fresh: audio_only,
             ended: false,
         }
     }
@@ -246,6 +249,8 @@ pub struct Player {
     hover_time: Option<Instant>,
     dragging: bool,
     known_duration: bool,
+    audio_failed: bool,
+    resume_seek: bool,
     last_seek: Option<Instant>,
 }
 fn shared_duration(times: impl Iterator<Item = f64>) -> Option<f64> {
@@ -268,29 +273,37 @@ impl Player {
         self.pan = (0., 0.)
     }
     fn stop_sound(&mut self) {
-        #[cfg(windows)]
         for t in &mut self.tracks {
             t.audio = None
         }
     }
-    #[cfg(windows)]
     fn sound(&mut self) {
         let mut master = None;
         for (i, t) in self.tracks.iter_mut().enumerate() {
-            if t.ended || !t.fresh || self.muted[i] {
+            let audio_only = t.a.file_type == "audio";
+            if t.ended || !t.fresh || (self.muted[i] && !audio_only) {
                 t.audio = None;
                 continue;
             }
+            let volume = if self.muted[i] { 0. } else { self.volume };
             if t.audio.is_none() && self.playing {
                 t.audio = Some(audio::Audio::new(
                     t.a.abs_path.clone(),
                     self.position,
                     self.speed,
-                    self.volume,
+                    volume,
                 ));
             }
             if let Some(a) = &t.audio {
-                let pos = a.update(self.playing, self.volume);
+                if audio_only && let Some(ok) = a.completion() {
+                    self.audio_failed = !ok;
+                    t.ended = true;
+                    if ok && self.known_duration {
+                        self.position = self.duration
+                    }
+                    continue;
+                }
+                let pos = a.update(self.playing, volume);
                 if master.is_none() {
                     master = pos
                 }
@@ -359,12 +372,13 @@ impl Player {
         !self.tracks.is_empty()
     }
     pub fn toggle(&mut self) {
-        if !self.playing && (self.position >= self.duration || self.tracks.iter().all(|t| t.ended))
+        if !self.playing
+            && ((self.known_duration && self.position >= self.duration)
+                || self.tracks.iter().all(|t| t.ended))
         {
             self.seek(0.);
         }
         self.playing ^= true;
-        #[cfg(windows)]
         self.sound();
         self.last = None;
     }
@@ -384,11 +398,14 @@ impl Player {
     }
     fn seek(&mut self, t: f64) {
         self.stop_sound();
+        self.audio_failed = false;
         self.position = t;
         self.last = None;
         for tr in &mut self.tracks {
-            tr.rx = stream(tr.a.clone(), t, false);
-            tr.fresh = false;
+            tr.fresh = tr.a.file_type == "audio";
+            if !tr.fresh {
+                tr.rx = stream(tr.a.clone(), t, false);
+            }
             tr.ended = false;
             tr.next = None;
         }
@@ -410,7 +427,9 @@ impl Player {
             self.scrub(x)
         }
         if finish {
-            self.dragging = false
+            self.dragging = false;
+            self.playing = self.resume_seek;
+            self.last = None;
         }
     }
     pub fn poll(&mut self, cx: &mut App) -> bool {
@@ -424,6 +443,21 @@ impl Player {
         if self.tracks.is_empty() {
             return changed;
         }
+        if self.tracks[0].a.file_type == "audio" {
+            if !self.playing {
+                return changed;
+            }
+            self.sound();
+            if self.tracks[0].ended {
+                if self.repeat && !self.audio_failed {
+                    self.seek(0.)
+                } else {
+                    self.playing = false;
+                    self.stop_sound()
+                }
+            }
+            return true;
+        }
         let now = Instant::now();
         if self.playing && self.tracks.iter().all(|t| t.fresh || t.ended) {
             self.position += self
@@ -432,7 +466,6 @@ impl Player {
                 * self.speed;
         }
         self.last = Some(now);
-        #[cfg(windows)]
         self.sound();
         for tr in &mut self.tracks {
             changed |= tr.advance(self.position, cx);
@@ -597,10 +630,24 @@ impl Studio {
             }
             let tracks: Vec<_> = items
                 .iter()
-                .filter(|a| a.file_type == "video")
+                .filter(|a| matches!(a.file_type.as_str(), "video" | "audio"))
                 .map(|a| Track::new(a.clone(), 0.))
                 .collect();
             let duration = shared_duration(tracks.iter().filter_map(|t| t.a.duration_sec));
+            if items[0].file_type == "audio" {
+                let file = items[0].clone();
+                self.background(
+                    move || Ok((file.id.clone(), audio::duration(&file.abs_path))),
+                    |s, (id, d), _| {
+                        if s.player.ids.first() == Some(&id)
+                            && let Some(seconds) = d
+                        {
+                            s.player.duration = seconds;
+                            s.player.known_duration = true;
+                        }
+                    },
+                );
+            }
             self.player = Player {
                 compare,
                 ids,
@@ -618,6 +665,7 @@ impl Studio {
             };
         }
         let p = &self.player;
+        let audio_only = items[0].file_type == "audio";
         let mut head = bar()
             .flex_wrap()
             .flex_shrink_0()
@@ -696,6 +744,48 @@ impl Studio {
         for n in 0..items.len() {
             let index = if swapped { 1 - n } else { n };
             let a = &items[index];
+            if audio_only {
+                let p = &self.player;
+                let mut waveform = bar().justify_center().h(px(112.)).gap_1();
+                for i in 0..39 {
+                    let height = 16. + (i * 37 % 73) as f32;
+                    waveform = waveform.child(div().w(px(4.)).rounded_full().h(px(height)).bg(
+                        rgb(if (i as f64 / 39.) < p.position / p.duration {
+                            0x38bdf8
+                        } else {
+                            0x536380
+                        }),
+                    ));
+                }
+                let card = ui::inset()
+                    .w_full()
+                    .max_w(px(460.))
+                    .items_center()
+                    .child(waveform)
+                    .child(
+                        div()
+                            .max_w_full()
+                            .truncate()
+                            .text_lg()
+                            .child(a.name.clone()),
+                    )
+                    .child(format!(
+                        "{}  ·  {}  ·  {}",
+                        a.format,
+                        if p.known_duration {
+                            clock(p.duration)
+                        } else {
+                            "--:--".into()
+                        },
+                        ui::size_label(a)
+                    ))
+                    .when(p.audio_failed, |d| {
+                        d.child("音频设备或解码不可用")
+                            .child(self.actions(a, "audio", cx))
+                    });
+                views = views.items_center().justify_center().p_4().child(card);
+                continue;
+            }
             let context = a.clone();
             let video = a.file_type == "video";
             let mut surface = div()
@@ -851,7 +941,7 @@ impl Studio {
         let mut panel = stack()
             .flex_1()
             .min_w_0()
-            .child(head)
+            .when(!audio_only, |d| d.child(head))
             .child(
                 views.on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
                     s.player.zoom_to(
@@ -907,7 +997,11 @@ impl Studio {
                     .child(div().font_family("Consolas").text_xs().child(format!(
                         "{} / {}",
                         clock(p.position),
-                        clock(p.duration)
+                        if p.known_duration {
+                            clock(p.duration)
+                        } else {
+                            "--:--".into()
+                        }
                     )))
                     .child(
                         slider(p.region.clone(), progress)
@@ -941,6 +1035,10 @@ impl Studio {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                                    if !s.player.known_duration {
+                                        return;
+                                    }
+                                    s.player.resume_seek = s.player.playing;
                                     s.player.stop_sound();
                                     s.player.playing = false;
                                     s.player.dragging = true;

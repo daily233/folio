@@ -784,14 +784,20 @@ impl<C: Cleanup> Database<C> {
 fn map_asset_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
     let tags_json: String = r.get(15)?;
     let palette_json: String = r.get(17)?;
+    // Older libraries cached these extensions as documents and skip unchanged files on scan.
+    let format: String = r.get(6)?;
+    let mut file_type: String = r.get(5)?;
+    if file_type == "doc" && matches!(format.as_str(), "WMA" | "OPUS") {
+        file_type = "audio".into()
+    }
     Ok(Asset {
         id: r.get(0)?,
         name: r.get(1)?,
         relative_path: r.get(2)?,
         abs_path: r.get(3)?,
         folder_id: r.get(4)?,
-        file_type: r.get(5)?,
-        format: r.get(6)?,
+        file_type,
+        format,
         size_bytes: r.get::<_, i64>(7)?.max(0) as u64,
         width: r.get(8)?,
         height: r.get(9)?,

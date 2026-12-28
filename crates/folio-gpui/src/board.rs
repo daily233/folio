@@ -156,6 +156,7 @@ pub struct CanvasState {
     point: (f64, f64),
     drag: Option<(Gesture, Point<Pixels>)>,
     pub panel: &'static str,
+    category: String,
 }
 impl CanvasState {
     pub fn cancel_drag(&mut self) {
@@ -423,6 +424,7 @@ impl Studio {
     }
     pub fn pick(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.board.panel = "搜索";
+        self.board.category = "推荐".into();
         self.edit(String::new(), w, cx);
     }
     pub fn action(&mut self, op: &'static str, w: &mut Window, cx: &mut Context<Self>) {
@@ -1022,9 +1024,66 @@ impl Studio {
         }
         let mut panel = stack().flex_1().min_w_0().child(tools);
         if state.panel == "搜索" {
+            let size = state.region.get().size;
+            let width = f32::from(size.width).clamp(240., 370.);
+            let height = f32::from(size.height).clamp(160., 470.);
+            let mut tabs = bar()
+                .id("pick-types")
+                .w_full()
+                .flex_shrink_0()
+                .overflow_x_scroll();
+            let categories = ["推荐", "图片", "视频", "文档/3D", "全部"]
+                .into_iter()
+                .map(|s| (s.to_string(), s.to_string()))
+                .chain(
+                    self.paths()
+                        .into_iter()
+                        .skip(1)
+                        .map(|(p, _)| (format!("folder:{p}"), p)),
+                );
+            for (n, (key, label)) in categories.enumerate() {
+                let active = state.category == key;
+                tabs = tabs.child(
+                    button(("pick-tab", n), label, cx, move |s, _, _| {
+                        s.board.category = key.clone()
+                    })
+                    .text_xs()
+                    .rounded_full()
+                    .when(active, |v| v.bg(rgb(0x285070))),
+                );
+            }
+            let q = self.value(cx).to_lowercase();
+            let (forced, term) = picker_query(&q);
+            let mut hits: Vec<_> = self
+                .library
+                .assets
+                .iter()
+                .enumerate()
+                .filter_map(|(i, a)| {
+                    let rank =
+                        picker_rank(&state.category, forced, &a.file_type, &a.relative_path)?;
+                    self.library.index[i].matches(term).then_some((rank, i))
+                })
+                .collect();
+            hits.sort_unstable();
             let mut edit = stack()
                 .absolute()
-                .w(px(270.))
+                .w(px(width))
+                .h(px(height))
+                .left(coord(
+                    state
+                        .point
+                        .0
+                        .min(f32::from(size.width - px(width)) as f64)
+                        .max(0.),
+                ))
+                .top(coord(
+                    state
+                        .point
+                        .1
+                        .min(f32::from(size.height - px(height)) as f64)
+                        .max(0.),
+                ))
                 .bg(rgb(0x202028))
                 .gap_2()
                 .border_1()
@@ -1034,72 +1093,61 @@ impl Studio {
                 .p_3()
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    bar()
-                        .justify_between()
-                        .child(ui::heading(state.panel))
-                        .child(
-                            button("close-panel", "", cx, |s, _, _| s.board.panel = "")
-                                .child(icon("close")),
-                        ),
-                );
-            edit = edit.child(Input::new(&self.field));
-            {
-                let size = state.region.get().size;
-                edit = edit
-                    .left(coord(
-                        state
-                            .point
-                            .0
-                            .min(f32::from(size.width) as f64 - 275.)
-                            .max(0.),
-                    ))
-                    .top(coord(
-                        state
-                            .point
-                            .1
-                            .min(f32::from(size.height) as f64 - 370.)
-                            .max(0.),
-                    ));
-                let q = self.value(cx).to_lowercase();
-                for (n, _) in self
-                    .library
-                    .index
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, i)| i.matches(&q))
-                    .take(7)
-                {
-                    let a = self.library.assets[n].clone();
-                    edit = edit.child(
-                        button(("hit", n), "", cx, move |s, _, _| {
-                            s.add_item(Some(&a));
-                            s.save_board();
-                        })
-                        .child(
-                            div()
-                                .w(px(36.))
-                                .h(px(28.))
-                                .rounded_sm()
-                                .overflow_hidden()
-                                .when_some(
-                                    self.decoder.get(&self.library.assets[n], false),
-                                    |d, m| match m {
-                                        media::Media::Picture(pic) => d.child(
+                .child(Input::new(&self.field))
+                .child(tabs);
+            if hits.is_empty() {
+                edit = edit.child(ui::heading("没有匹配的素材"))
+            } else {
+                edit = edit.child(
+                    uniform_list(
+                        SharedString::from(format!("picker:{}:{q}", state.category)),
+                        hits.len(),
+                        cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                            range
+                                .map(|r| {
+                                    let n = hits[r].1;
+                                    let asset = s.library.assets[n].clone();
+                                    let add = asset.clone();
+                                    let thumb =
+                                        div().w(px(48.)).h(px(36.)).rounded_md().overflow_hidden();
+                                    let thumb = if let Some(media::Media::Picture(pic)) =
+                                        s.decoder.get(&asset, false)
+                                    {
+                                        thumb.child(
                                             img(pic).size_full().object_fit(ObjectFit::Contain),
-                                        ),
-                                        _ => d.child(icon("doc")),
-                                    },
-                                ),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .child(self.library.assets[n].name.clone()),
-                        ),
-                    );
-                }
+                                        )
+                                    } else {
+                                        thumb.child(icon(match asset.file_type.as_str() {
+                                            "video" => "video",
+                                            "image" => "image",
+                                            "audio" => "audio",
+                                            "model3d" => "model3d",
+                                            _ => "doc",
+                                        }))
+                                    };
+                                    button(("hit", n), "", cx, move |s, _, _| {
+                                        s.add_item(Some(&add));
+                                        s.save_board()
+                                    })
+                                    .h(px(44.))
+                                    .w_full()
+                                    .child(thumb)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(asset.name.clone()),
+                                    )
+                                    .child(div().text_xs().child(asset.format.clone()))
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .flex_1()
+                    .min_h_0()
+                    .w_full(),
+                );
             }
             area = area.child(edit);
         }
@@ -1213,4 +1261,53 @@ fn marquee_in_world_space_preserves_additive_selection() {
     state.base.clear();
     state.marquee();
     assert_eq!(state.selected.current.as_deref(), Some("other"));
+}
+
+fn picker_query(q: &str) -> (bool, &str) {
+    let q = q.trim();
+    match q.strip_prefix('@') {
+        Some(term) => (true, term.trim_start()),
+        None => (false, q),
+    }
+}
+fn picker_rank(category: &str, forced: bool, kind: &str, path: &str) -> Option<u8> {
+    if forced || category == "全部" {
+        return Some(0);
+    }
+    match category {
+        "推荐" => match kind {
+            "image" => Some(0),
+            "video" => Some(1),
+            _ => None,
+        },
+        "图片" => (kind == "image").then_some(0),
+        "视频" => (kind == "video").then_some(0),
+        "文档/3D" => matches!(kind, "doc" | "model3d").then_some(0),
+        _ => std::path::Path::new(path)
+            .starts_with(category.strip_prefix("folder:")?)
+            .then_some(0),
+    }
+}
+#[core::prelude::v1::test]
+fn picker_priority() {
+    let kinds = [
+        "video", "audio", "image", "doc", "model3d", "project", "image",
+    ];
+    let hits = |q: &str| {
+        let (force, term) = picker_query(q);
+        let mut rows: Vec<_> = kinds
+            .iter()
+            .enumerate()
+            .filter_map(|(i, k)| {
+                let rank = picker_rank("推荐", force, k, "")?;
+                k.contains(term).then_some((rank, i))
+            })
+            .collect();
+        rows.sort_unstable();
+        rows.into_iter().map(|(_, n)| n).collect::<Vec<_>>()
+    };
+    assert_eq!(hits(""), [2, 6, 0]);
+    assert_eq!(hits("@"), [0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(hits("@audio"), [1]);
+    assert_eq!(picker_rank("folder:A", false, "doc", "A/b.txt"), Some(0));
 }

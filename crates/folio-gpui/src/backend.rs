@@ -600,7 +600,7 @@ mod tests {
         let a = &lib.assets[0];
         assert_eq!(a.width, Some(5));
         assert!(!a.palette.is_empty());
-        assert!(crate::Filter::Folder(dir).accepts(a));
+        assert!(crate::Filter::Folder(dir).accepts_recursive(a));
         let folder = &lib.folders[0];
         assert_eq!(folder.icon, "film");
         tx.send(Command::FolderCover(folder.id.clone(), a.id.clone()))
@@ -691,7 +691,13 @@ mod tests {
         assert_eq!(checked_paths(root, &items).unwrap().len(), 2);
         for a in items {
             assert_eq!(Filter::Loose.accepts(&a), a.name == "x.txt");
-            assert_eq!(Filter::Folder("a".into()).accepts(&a), a.name == "y.txt");
+            assert!(!Filter::Folder("a".into()).accepts(&a));
+            assert_eq!(Filter::All.accepts(&a), a.name == "x.txt");
+            assert_eq!(Filter::Folder("a/b".into()).accepts(&a), a.name == "y.txt");
+            assert_eq!(
+                Filter::Folder("a".into()).accepts_recursive(&a),
+                a.name == "y.txt"
+            );
             assert!(Filter::Kind("doc".into()).accepts(&a));
         }
     }
@@ -706,4 +712,38 @@ pub fn config() -> Result<Value, String> {
     let path = config_path()?;
     let data = fs::read(path).map_err(|e| e.to_string())?;
     serde_json::from_slice(&data).map_err(|e| e.to_string())
+}
+
+// Keep keyboard preferences separate from the vault/Drive connection file.
+pub fn shortcut_path() -> Result<PathBuf> {
+    Ok(config_path()
+        .map_err(anyhow::Error::msg)?
+        .with_file_name("config.json"))
+}
+pub fn load_keys(path: &Path) -> Result<Value> {
+    Ok(read(path)?["shortcuts"].clone())
+}
+pub fn save_keys(path: &Path, keys: Value) -> Result<()> {
+    let _lock = folio_core::thumbnails::CONFIG_WRITE.lock().unwrap();
+    let mut data = read(path)?;
+    data["shortcuts"] = keys;
+    let dir = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("无效配置路径"))?;
+    fs::create_dir_all(dir)?;
+    let tmp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer_pretty(&tmp, &data)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
+}
+#[test]
+fn persistent_keys() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("config.json");
+    fs::write(&p, r#"{"other":42}"#).unwrap();
+    let keys = json!({"focus":"ctrl-k"});
+    save_keys(&p, keys.clone()).unwrap();
+    assert_eq!(load_keys(&p).unwrap(), keys);
+    assert_eq!(read(&p).unwrap()["other"], 42);
 }

@@ -126,6 +126,18 @@ pub fn stream(
 
 /// A separate synchronous source reader on the audio worker. Trim decoder
 /// preroll in complete interleaved sample frames before starting the sink.
+pub fn duration(path: &str) -> anyhow::Result<f64> {
+    // The worker owns the reader and releases it before shutting down MF and COM.
+    unsafe {
+        let _com = Com::enter()?;
+        MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+        let _mf = Media;
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path), None)?;
+        let v = reader
+            .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)?;
+        Ok(u64::try_from(&v)? as f64 / 1e7)
+    }
+}
 pub fn audio(
     path: &str,
     start: f64,

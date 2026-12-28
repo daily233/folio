@@ -17,7 +17,7 @@ pub fn classify_extension(ext: &str) -> (&'static str, String) {
         "PSD" | "PSB" | "AI" | "AEP" | "PRPROJ" | "FIG" | "SKETCH" | "XD" | "CDR" | "CLIP" => {
             "project"
         }
-        "WAV" | "MP3" | "FLAC" | "AAC" | "OGG" | "M4A" | "AIFF" => "audio",
+        "WAV" | "MP3" | "FLAC" | "AAC" | "OGG" | "M4A" | "AIFF" | "WMA" | "OPUS" => "audio",
         _ => "doc",
     };
     let fmt = if upper.is_empty() {
@@ -248,4 +248,11 @@ pub fn normalize_rel_path(p: &Path) -> String {
         .map(|c| c.as_os_str().to_string_lossy().to_string())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+#[test]
+fn common_audio_extensions() {
+    for ext in ["mp3", "wav", "flac", "ogg", "aac", "m4a", "wma", "opus"] {
+        assert_eq!(classify_extension(ext).0, "audio")
+    }
 }

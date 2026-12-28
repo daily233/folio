@@ -41,7 +41,11 @@
       color: #bbb;
     }
   </style>
-  <strong>Folio · 剪藏</strong>
+  <strong>Folio · 剪藏 <span id="version"></span></strong>
+  <div id="update" hidden style="color:#ffb486">
+    插件版本落后，请确认已加载 Folio 设置中的固定目录。
+    <button id="reload">重载插件</button>
+  </div>
   <p id="state">连接中…</p>
   <div>
     <input type="number" id="port" placeholder="端口" /><input

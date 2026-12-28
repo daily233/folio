@@ -28,6 +28,7 @@ pub struct Queue {
 }
 pub struct Panel {
     pub queue: Queue,
+    pub synced: bool,
     pub port: Option<u16>,
     pub started: bool,
     pub advanced: bool,
@@ -292,6 +293,7 @@ impl Panel {
             login_error: None,
             busy: false,
             transfer: None,
+            synced: false,
             port: None,
             name: cx.new(|cx| InputState::new(w, cx).placeholder("云端根目录名")),
             id: cx.new(|cx| InputState::new(w, cx).placeholder("Client ID（留空使用内置凭据）")),
@@ -330,18 +332,17 @@ impl Studio {
         let done = self.done.clone();
         self.services.started = true;
         std::thread::spawn(move || {
-            let run =
-                || -> Result<(), String> {
-                    let token = backend::config()?["clipperToken"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .ok_or("缺少剪藏令牌")?
-                        .to_owned();
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|e| e.to_string())?;
-                    rt.block_on(async {
+            let run = || -> Result<(), String> {
+                let token = backend::config()?["clipperToken"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("缺少剪藏令牌")?
+                    .to_owned();
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                rt.block_on(async {
                     use tokio::net::TcpListener;
                     let socket = match TcpListener::bind(("127.0.0.1",41595)).await {
                         Ok(socket) => socket,
@@ -351,12 +352,15 @@ impl Studio {
                         Err(e) => return Err(e.to_string()),
                     };
                     let port=socket.local_addr().map_err(|e|e.to_string())?.port();
+                    let sync=clipper_dir().and_then(|dir|sync_extension(&dir,port,&token));
+                    let synced=matches!(sync,Ok(true));
                     let routes=folio_core::clipper_server::router(
                         token,
-                        || {
+                        move || {
                             let root=active()?;
                             let db=VaultDb::open(&path(&root))?;
                             Ok(json!({
+                                "autoUpdateDir":clipper_dir().is_ok_and(|dir|dir.join("manifest.json").is_file()),
                                 "version":env!("CARGO_PKG_VERSION"),
                                 "library":root.file_name().unwrap_or_default().to_string_lossy(),
                                 "folders":db.list_folder_tree()?,
@@ -368,12 +372,19 @@ impl Studio {
                             async move { q.ingest(active()?,clip).await }
                         }
                     );
-                    let _=done.send(Box::new(move|s,_|s.services.port=Some(port)));
+                    let _ = done.send(Box::new(move |s, _| {
+                        s.services.port = Some(port);
+                        s.services.synced = synced;
+                        if let Err(e) = sync {
+                            s.error(e)
+                        }
+                    }));
                     axum::serve(socket,routes).await.map_err(|e|e.to_string())
                 })
-                };
+            };
             if let Err(e) = run() {
                 let _ = done.send(Box::new(move |s, _| {
+                    s.services.synced = false;
                     s.services.port = None;
                     s.services.started = false;
                     s.error(e)
@@ -382,11 +393,12 @@ impl Studio {
         });
     }
     pub fn settings_tab(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+        self.keys.recording = None;
         self.settings = Some(i);
         if i == 0 {
             self.cache_action(folio_core::thumbnails::Action::Inspect)
         }
-        if i == 1 {
+        if i == 2 {
             if let Some(c) = self.db.as_ref().and_then(|db| db.get_drive_config().ok()) {
                 for (field, v) in [
                     (&self.services.name, c.root_folder_name),
@@ -410,7 +422,10 @@ impl Studio {
             .child(ui::heading("Google Drive"))
             .child(badge(
                 connected,
-                cfg.account_email.unwrap_or_else(|| "尚未连接".into()),
+                cfg.account_email
+                    .as_deref()
+                    .map(mask_email)
+                    .unwrap_or_else(|| "尚未连接".into()),
             ))
             .child(
                 bar()
@@ -580,6 +595,16 @@ impl Studio {
         let mut guide = ui::inset()
             .child(ui::heading("Chrome  /  Edge"))
             .child(
+                div()
+                    .text_color(rgb(0x7dd3fc))
+                    .child(if self.services.synced {
+                        format!("已开启自动同步 · v{}", env!("CARGO_PKG_VERSION"))
+                    } else {
+                        "释放到固定目录后开启自动同步".into()
+                    }),
+            )
+            .child("从固定目录加载一次，今后升级自动同步并重载（最长约 30 分钟）。")
+            .child(
                 bar()
                     .child(ui::primary(button(
                         "extract",
@@ -599,6 +624,7 @@ impl Studio {
                             })();
                             match result {
                                 Ok(path) => {
+                                    s.services.synced = true;
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         path.display().to_string(),
                                     ));
@@ -616,7 +642,7 @@ impl Studio {
                     })),
             )
             .child(ui::heading(
-                "目录含本机访问令牌，请勿分享。重新释放后请在浏览器中重新加载插件。",
+                "目录含本机访问令牌，请勿分享。旧版首次升级或连接配置变更后，请手动重载一次。",
             ));
         for (n, text) in [
             "在地址栏输入 edge://extensions 或 chrome://extensions",
@@ -670,6 +696,52 @@ fn clipper_dir() -> anyhow::Result<PathBuf> {
     Ok(dirs::data_local_dir()
         .ok_or_else(|| anyhow::anyhow!("未找到应用数据目录"))?
         .join("Folio/Folio-Clipper"))
+}
+fn sync_extension(dir: &Path, port: u16, token: &str) -> anyhow::Result<bool> {
+    let manifest = dir.join("manifest.json");
+    if !manifest.try_exists()? {
+        return Ok(false);
+    }
+    let current = std::fs::read(manifest)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let configured = |name: &str| {
+        std::fs::read_to_string(dir.join(name))
+            .ok()
+            .and_then(|js| {
+                let line = js
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("const config = "))?;
+                serde_json::from_str::<Value>(line.strip_suffix(';')?).ok()
+            })
+            .is_some_and(|c| c["port"] == port && c["token"] == token)
+    };
+    if !current.is_some_and(|m| m["version"] == env!("CARGO_PKG_VERSION"))
+        || !configured("background.js")
+        || !configured("popup.js")
+    {
+        extract(dir, port, token)?;
+    }
+    Ok(true)
+}
+
+#[core::prelude::v1::test]
+fn automatic_extension_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    assert!(!sync_extension(dir, 41595, "one").unwrap());
+    extract(dir, 41595, "one").unwrap();
+    let script = || std::fs::read_to_string(dir.join("background.js")).unwrap();
+    let old = script();
+    assert!(sync_extension(dir, 41595, "one").unwrap());
+    assert_eq!(script(), old);
+    std::fs::write(dir.join("manifest.json"), r#"{"version":"0.4.2"}"#).unwrap();
+    sync_extension(dir, 41595, "one").unwrap();
+    assert_ne!(script(), old);
+    sync_extension(dir, 41596, "one").unwrap();
+    assert!(script().contains("port: 41596"));
+    sync_extension(dir, 41596, "two").unwrap();
+    assert!(script().contains("token: \"two\""));
 }
 fn extract(dir: &Path, port: u16, token: &str) -> anyhow::Result<()> {
     use std::io::Write;
@@ -755,4 +827,31 @@ fn embedded_extension() {
             .unwrap()
             .contains("secret-test")
     );
+}
+
+fn mask_email(email: &str) -> String {
+    let (user, domain) = email.trim().split_once('@').unwrap_or((email.trim(), ""));
+    let mut out = format!(
+        "{}****",
+        user.chars()
+            .take(if user.chars().count() <= 2 { 1 } else { 2 })
+            .collect::<String>()
+    );
+    if let Some((host, tld)) = domain.rsplit_once('.')
+        && !host.contains('@')
+        && !tld.is_empty()
+        && tld.len() <= 12
+        && tld.chars().all(|c| c.is_ascii_alphabetic())
+        && let Some(first) = host.chars().next()
+    {
+        out.push_str(&format!("@{first}***.{tld}"))
+    }
+    out
+}
+#[core::prelude::v1::test]
+fn masked_accounts() {
+    assert_eq!(mask_email("daily233@gmail.com"), "da****@g***.com");
+    assert_eq!(mask_email("我@a.cn"), "我****@a***.cn");
+    assert_eq!(mask_email("broken"), "br****");
+    assert_eq!(mask_email(""), "****");
 }

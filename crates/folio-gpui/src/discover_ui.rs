@@ -5,10 +5,10 @@ use folio_core::{
 };
 const SOURCES: [(&str, &str); 6] = [
     ("wallhaven", "Wallhaven"),
-    ("artic", "Artic"),
+    ("pinterest", "Pinterest"),
+    ("bilibili", "Bilibili"),
     ("sketchfab", "Sketchfab"),
-    ("polyhaven", "Poly Haven"),
-    ("ambientcg", "ambientCG"),
+    ("artic", "Artic"),
     ("civitai", "Civitai"),
 ];
 fn columns(width: f32) -> usize {
@@ -25,7 +25,8 @@ pub struct Explore {
     scroll: UniformListScrollHandle,
     statuses: Vec<(String, String)>,
     searching: bool,
-    items: Vec<Item>,
+    items: Arc<Vec<Item>>,
+    zoom: Zoom,
     thumbnails: HashMap<String, Option<Arc<RenderImage>>>,
     loading: HashSet<String>,
     min: Option<u32>,
@@ -41,7 +42,79 @@ pub struct Explore {
     cursors: HashMap<String, String>,
     show_sites: bool,
 }
+#[derive(Clone, Default)]
+pub(super) struct ResultsView {
+    pub query: String,
+    items: Arc<Vec<Item>>,
+    cursors: HashMap<String, String>,
+    page: u32,
+    translated: String,
+    statuses: Vec<(String, String)>,
+    scroll: UniformListScrollHandle,
+    folder: String,
+    disabled: HashSet<String>,
+    min: Option<u32>,
+}
+struct Zoom {
+    percent: i32,
+    native: bool,
+    pan: Point<Pixels>,
+    drag: Option<Point<Pixels>>,
+}
+impl Default for Zoom {
+    fn default() -> Self {
+        Self {
+            percent: 100,
+            native: false,
+            pan: Default::default(),
+            drag: None,
+        }
+    }
+}
 impl Explore {
+    pub(super) fn results_view(&self) -> ResultsView {
+        ResultsView {
+            query: self.query.clone(),
+            items: self.items.clone(),
+            cursors: self.cursors.clone(),
+            page: self.page,
+            translated: self.translated.clone(),
+            statuses: self.statuses.clone(),
+            scroll: self.scroll.clone(),
+            folder: self.folder.clone(),
+            disabled: self.disabled.clone(),
+            min: self.min,
+        }
+    }
+    pub(super) fn restore(&mut self, v: ResultsView, detail: Option<usize>) {
+        self.open = true;
+        self.folder = v.folder;
+        if self.query != v.query || self.disabled != v.disabled || self.min != v.min {
+            self.epoch += 1;
+            self.searching = false;
+            self.query = v.query;
+            self.items = v.items;
+            self.cursors = v.cursors;
+            self.page = v.page;
+            self.translated = v.translated;
+            self.statuses = v.statuses;
+            self.scroll = v.scroll;
+            self.disabled = v.disabled;
+            self.min = v.min;
+        }
+        self.detail = detail.filter(|i| *i < self.items.len());
+    }
+    pub(super) fn reset_zoom(&mut self) {
+        self.zoom = Zoom::default()
+    }
+    fn scale(&mut self, delta: i32) {
+        self.zoom.native = false;
+        self.zoom.percent = (self.zoom.percent + delta).clamp(50, 400);
+        if self.zoom.percent <= 100 {
+            self.zoom.pan = Default::default()
+        }
+    }
+
     pub fn empty(&self) -> bool {
         self.items.is_empty() && !self.searching
     }
@@ -70,6 +143,11 @@ impl Studio {
     fn load_page(&mut self, page: u32, cx: &Context<Self>) {
         let q = self.value(cx);
         let page = if q != self.cg.query { 1 } else { page };
+        if page == 1 {
+            self.cg.items = Default::default();
+            self.cg.cursors.clear();
+            self.cg.page = 0;
+        }
         self.cg.query = q.clone();
         let sources = SOURCES
             .iter()
@@ -135,7 +213,7 @@ impl Studio {
                             .iter()
                             .map(|i| i.clip.image_url.clone())
                             .collect();
-                    s.cg.items.extend(
+                    Arc::make_mut(&mut s.cg.items).extend(
                         result
                             .items
                             .into_iter()
@@ -149,7 +227,7 @@ impl Studio {
                         cx.drop_image(pic, None);
                     }
                 }
-                s.cg.items = result.items;
+                s.cg.items = Arc::new(result.items);
             },
         );
     }
@@ -171,7 +249,7 @@ impl Studio {
                 s.cg.pending.remove(&url);
                 match res {
                     Ok(()) => {
-                        for item in &mut s.cg.items {
+                        for item in Arc::make_mut(&mut s.cg.items) {
                             if item.clip.image_url == url {
                                 item.saved = true
                             }
@@ -182,11 +260,13 @@ impl Studio {
             },
         );
     }
-    fn thumbnail(&mut self, url: String, large: bool, cx: &Context<Self>) -> Div {
+    fn thumbnail(&mut self, url: String, native_scale: Option<f32>, cx: &Context<Self>) -> Div {
+        let large = native_scale.is_some();
         let panel = bar()
             .justify_center()
             .w_full()
-            .h(px(if large { 360. } else { 210. }))
+            .when(large, |d| d.h_full().gap_0())
+            .when(!large, |d| d.h(px(210.)))
             .flex_shrink_0()
             .rounded_md()
             .overflow_hidden()
@@ -198,11 +278,25 @@ impl Studio {
                 self.cg.recent.push_back(key.clone());
             }
             return match pic {
-                Some(pic) => panel.child(img(pic.clone()).size_full().object_fit(if large {
-                    ObjectFit::Contain
-                } else {
-                    ObjectFit::Cover
-                })),
+                Some(pic) if large => {
+                    let z = &self.cg.zoom;
+                    let factor = relative(z.percent as f32 / 100.);
+                    let size = pic.size(0);
+                    let scale = native_scale.unwrap_or(1.);
+                    let picture = img(pic.clone())
+                        .flex_shrink_0()
+                        .object_fit(ObjectFit::Contain)
+                        .when(z.native, |im| {
+                            im.w(px(i32::from(size.width) as f32 / scale))
+                                .h(px(i32::from(size.height) as f32 / scale))
+                        })
+                        .when(!z.native, |im| im.w(factor).h(factor))
+                        .relative()
+                        .left(z.pan.x)
+                        .top(z.pan.y);
+                    panel.child(picture)
+                }
+                Some(pic) => panel.child(img(pic.clone()).size_full().object_fit(ObjectFit::Cover)),
                 None => panel.child(
                     button(
                         SharedString::from(key.clone()),
@@ -232,8 +326,13 @@ impl Studio {
                     let mut limits = image::Limits::default();
                     limits.max_alloc = Some(128 << 20);
                     reader.limits(limits);
-                    let side = if large { 2048 } else { 512 };
-                    let mut pixels = reader.decode().ok()?.thumbnail(side, side).into_rgba8();
+                    let decoded = reader.decode().ok()?;
+                    let mut pixels = if large {
+                        decoded
+                    } else {
+                        decoded.thumbnail(512, 512)
+                    }
+                    .into_rgba8();
                     for p in pixels.pixels_mut() {
                         p.0.swap(0, 2)
                     }
@@ -280,7 +379,7 @@ impl Studio {
             .child(icon("image").size(px(22.)))
             .child(ui::heading("加载中…"))
     }
-    fn detail_view(&mut self, i: usize, cx: &Context<Self>) -> Div {
+    fn detail_view(&mut self, i: usize, scale: f32, cx: &Context<Self>) -> Div {
         let item = &self.cg.items[i];
         let c = item.clip.clone();
         let busy = self.cg.pending.contains(&c.image_url);
@@ -297,6 +396,8 @@ impl Studio {
         let page = c.page_url.clone();
         let ingest = c.clone();
         let mut info = ui::inset()
+            .w_full()
+            .whitespace_normal()
             .child(
                 bar()
                     .child(
@@ -315,6 +416,23 @@ impl Studio {
                     }),
             )
             .child(div().text_lg().child(c.title));
+        if !item.description.trim().is_empty() && item.clip.source_site != "civitai" {
+            info = info.child(ui::heading("作品介绍")).child(
+                div()
+                    .w_full()
+                    .whitespace_normal()
+                    .child(item.description.clone()),
+            );
+        }
+        let mut palette = bar();
+        for color in &item.colors {
+            if let Ok(hex) = u32::from_str_radix(color.trim_start_matches('#'), 16) {
+                palette = palette.child(div().size(px(24.)).rounded_md().bg(rgb(hex)));
+            }
+        }
+        if !item.colors.is_empty() {
+            info = info.child(palette)
+        }
         if !c.prompt.is_empty() {
             let prompt = c.prompt.clone();
             info = info
@@ -339,62 +457,146 @@ impl Studio {
             ("Model", c.model),
             ("Sampler", c.sampler),
             ("Seed", c.seed),
-            ("标签", c.tags.join("  ·  ")),
         ] {
             if !text.is_empty() {
                 info = info.child(stack().gap_1().child(ui::heading(label)).child(text));
             }
         }
-        stack()
+        let mut tags = bar().flex_wrap();
+        for (n, tag) in c.tags.into_iter().enumerate() {
+            tags = tags.child(
+                button(("cg-tag", n), tag.clone(), cx, move |s, w, cx| {
+                    s.edit(tag.clone(), w, cx);
+                    s.explore(cx);
+                })
+                .rounded_full()
+                .bg(rgb(0x24394a))
+                .text_xs()
+                .max_w_full()
+                .truncate(),
+            );
+        }
+        let stage = self
+            .thumbnail(url, Some(scale), cx)
+            .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
+                let delta = f32::from(e.delta.pixel_delta(px(20.)).y);
+                if delta != 0. {
+                    s.cg.scale(if delta > 0. { 10 } else { -10 });
+                    cx.notify()
+                }
+                cx.stop_propagation();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                    if e.click_count == 2 {
+                        let zoomed = s.cg.zoom.percent > 100 || s.cg.zoom.native;
+                        s.cg.reset_zoom();
+                        if !zoomed {
+                            s.cg.scale(100)
+                        }
+                    } else if s.cg.zoom.percent > 100 || s.cg.zoom.native {
+                        s.cg.zoom.drag = Some(e.position)
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                let z = &mut s.cg.zoom;
+                if e.pressed_button != Some(MouseButton::Left) {
+                    z.drag = None
+                }
+                if let Some(last) = z.drag {
+                    z.pan += e.position - last;
+                    z.drag = Some(e.position);
+                    cx.notify()
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|s, _, _, _| s.cg.zoom.drag = None),
+            );
+        let controls = bar()
+            .justify_center()
+            .flex_shrink_0()
+            .py_1()
+            .child(button("cg-fit", "适应", cx, |s, _, _| s.cg.reset_zoom()))
+            .child(button("cg-minus", "−", cx, |s, _, _| s.cg.scale(-25)))
+            .child(
+                div()
+                    .w(px(52.))
+                    .text_center()
+                    .child(if self.cg.zoom.native {
+                        "1:1".into()
+                    } else {
+                        format!("{}%", self.cg.zoom.percent)
+                    }),
+            )
+            .child(button("cg-plus", "+", cx, |s, _, _| s.cg.scale(25)))
+            .child(button("cg-native", "1:1", cx, |s, _, _| {
+                s.cg.reset_zoom();
+                s.cg.zoom.native = true
+            }));
+        let actions = bar()
+            .flex_wrap()
+            .child(
+                button("original", "", cx, move |_, _, cx| {
+                    if page.starts_with("https://") {
+                        cx.open_url(&page)
+                    }
+                })
+                .child(icon("open"))
+                .child("在浏览器打开原页"),
+            )
+            .child(ui::primary(button(
+                "collect",
+                if saved {
+                    "已入库"
+                } else if busy {
+                    "收录中…"
+                } else if self.cloud {
+                    "一键入库 · 云盘优先"
+                } else {
+                    "一键入库"
+                },
+                cx,
+                move |s, _, _| {
+                    if !saved && !busy {
+                        s.collect_clip(ingest.clone())
+                    }
+                },
+            )));
+        div()
+            .flex()
             .flex_1()
             .min_w_0()
-            .p_3()
+            .h_full()
             .gap_2()
             .child(
-                bar()
-                    .flex_wrap()
-                    .child(div().flex_1())
-                    .child(
-                        button("original", "", cx, move |_, _, cx| {
-                            if page.starts_with("https://") {
-                                cx.open_url(&page)
-                            }
-                        })
-                        .child(icon("open"))
-                        .child("在浏览器打开原页"),
-                    )
-                    .child(ui::primary(button(
-                        "collect",
-                        if saved {
-                            "已入库"
-                        } else if busy {
-                            "收录中…"
-                        } else if self.cloud {
-                            "一键入库 · 云盘优先"
-                        } else {
-                            "一键入库"
-                        },
-                        cx,
-                        move |s, _, _| {
-                            if !saved && !busy {
-                                s.collect_clip(ingest.clone())
-                            }
-                        },
-                    ))),
+                stack()
+                    .h_full()
+                    .flex_1()
+                    .min_w_0()
+                    .bg(rgb(0x15151a))
+                    .child(div().flex_1().min_h_0().overflow_hidden().child(stage))
+                    .child(controls),
             )
             .child(
                 stack()
                     .id(("detail", i))
-                    .flex_1()
+                    .w(px(320.))
+                    .h_full()
+                    .flex_shrink_0()
                     .overflow_y_scroll()
-                    .gap_3()
-                    .child(self.thumbnail(url, true, cx))
-                    .child(info),
+                    .p_2()
+                    .gap_2()
+                    .child(actions.flex_shrink_0())
+                    .child(info.child(tags)),
             )
     }
-    pub fn discover_view(&mut self, width: f32, cx: &Context<Self>) -> Div {
+    pub fn discover_view(&mut self, width: f32, scale: f32, cx: &Context<Self>) -> Div {
         if let Some(i) = self.cg.detail {
-            return self.detail_view(i, cx);
+            return self.detail_view(i, scale, cx);
         }
         let mut panel = stack()
             .flex_1()
@@ -433,7 +635,7 @@ impl Studio {
             ("赛博朋克", "cyberpunk"),
             ("建筑光影", "architecture lighting"),
             ("UE5 写实", "UE5 photorealistic"),
-            ("PBR & HDRI", "PBR HDRI"),
+            ("概念插画", "illustration concept"),
             ("风格化 3D", "stylized 3D"),
             ("MJ & Prompt", "Midjourney prompt"),
             ("概念原画", "concept art"),
@@ -670,7 +872,7 @@ impl Studio {
                                             div()
                                                 .relative()
                                                 .w_full()
-                                                .child(s.thumbnail(item.preview.clone(), false, cx))
+                                                .child(s.thumbnail(item.preview.clone(), None, cx))
                                                 .child(
                                                     bar()
                                                         .absolute()
@@ -753,6 +955,19 @@ fn cloud_guard() {
             .iter()
             .map(|g| g.1.len())
             .sum::<usize>(),
-        24
+        25
     );
+}
+
+#[core::prelude::v1::test]
+fn detail_scale_limits() {
+    let mut cg = Explore::default();
+    cg.scale(400);
+    assert_eq!(cg.zoom.percent, 400);
+    cg.zoom.pan = point(px(20.), px(15.));
+    cg.scale(-500);
+    assert_eq!(cg.zoom.percent, 50);
+    assert_eq!(cg.zoom.pan, Point::default());
+    cg.reset_zoom();
+    assert_eq!(cg.zoom.percent, 100);
 }
