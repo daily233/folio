@@ -50,14 +50,12 @@ jobs:
         env:
           FOLIO_GOOGLE_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.FOLIO_GOOGLE_CLIENT_ID || '' }}
           FOLIO_GOOGLE_CLIENT_SECRET: ${{ github.event_name != 'pull_request' && secrets.FOLIO_GOOGLE_CLIENT_SECRET || '' }}
-      - name: Package installer, portable and clipper
+      - name: Package installer and clipper
         shell: pwsh
         run: |
           $manifest = cargo metadata --no-deps --format-version 1 --manifest-path crates/folio-gpui/Cargo.toml | ConvertFrom-Json
           $version = ($manifest.packages | Where-Object name -eq 'folio-gpui').version
           if (!$version) { throw 'Missing package version' }
-          $exe = "Folio-GPUI_${version}_x64.exe"
-          Copy-Item crates/folio-gpui/target/release/folio-gpui.exe $exe
           $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
           if (Get-Command makensis -ErrorAction SilentlyContinue) { $nsis = 'makensis' }
           elseif (!(Test-Path $nsis)) { choco install nsis -y }
@@ -69,7 +67,6 @@ jobs:
           name: Folio-GPUI-windows-x64
           path: |
             Folio_*_x64-setup.exe
-            Folio-GPUI_*_x64.exe
             Folio-Clipper-Extension_*.zip
           if-no-files-found: error
 
@@ -93,15 +90,14 @@ jobs:
           $tag = $env:RELEASE_TAG.Trim()
           if ($tag -cnotmatch '^v[0-9]+[.][0-9]+[.][0-9]+$') { throw 'Invalid release tag' }
           $version = $tag.Substring(1)
-          $exe = (Get-Item "Folio-GPUI_${version}_x64.exe").FullName
           $setup = (Get-Item "Folio_${version}_x64-setup.exe").FullName
           $zip = (Get-Item "Folio-Clipper-Extension_${version}.zip").FullName
           $existing = gh api "repos/$env:GH_REPO/commits/$tag" --jq '.sha' 2>$null
           if ($LASTEXITCODE -eq 0 -and $existing -ne $env:GITHUB_SHA) { throw 'Select the matching tag or commit' }
           gh release view $tag --json tagName 2>$null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag $setup $exe $zip --clobber
+            gh release upload $tag $setup $zip --clobber
           } else {
-            gh release create $tag $setup $exe $zip --target $env:GITHUB_SHA --title "Folio $tag" --notes "Windows x64 推荐下载 setup.exe 安装包，也可选择 GPUI 便携版。Chrome 或 Edge 请解压剪藏扩展并加载 folio-clipper 目录。" --generate-notes
+            gh release create $tag $setup $zip --target $env:GITHUB_SHA --title "Folio $tag" --notes "Windows x64 请下载 setup.exe 安装包。Chrome 或 Edge 请解压剪藏扩展并加载 folio-clipper 目录。" --generate-notes
           }
           exit $LASTEXITCODE
