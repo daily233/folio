@@ -8,7 +8,8 @@ use std::{io::Write, net::IpAddr, path::Path, time::Duration};
 #[serde(default, rename_all = "camelCase")]
 pub struct Clip {
     pub image_url: String,
-    #[serde(skip_serializing)]
+    pub video: bool,
+    #[serde(skip_serializing, alias = "dataUrl")]
     pub image_base64: Option<String>,
     pub page_url: String,
     pub title: String,
@@ -215,6 +216,24 @@ fn image_headers(page: &str, url: &Url) -> reqwest::header::HeaderMap {
 impl Clip {
     pub async fn bytes(&mut self) -> Result<Vec<u8>, String> {
         use base64::{engine::general_purpose::STANDARD, Engine};
+        if self.video {
+            let url = if self
+                .image_url
+                .starts_with("https://www.bilibili.com/video/BV")
+            {
+                crate::discover::bili_video(&self.image_url, |_| {}).await?
+            } else {
+                self.image_url.clone()
+            };
+            return fetch_media(
+                &url,
+                200 << 20,
+                &self.page_url,
+                reqwest::Client::builder,
+                true,
+            )
+            .await;
+        }
         if let Some(encoded) = self.image_base64.take() {
             const MAX: usize = 32 * 1024 * 1024;
             let url = Url::parse(&self.image_url).map_err(|_| "无效图片网址")?;
@@ -300,8 +319,8 @@ impl Clip {
         let mut tags = self.tags.clone();
         tags.push(self.source_site.clone());
         tags.retain(|s| !s.is_empty());
-        tags.sort();
-        tags.dedup();
+        let mut seen = std::collections::HashSet::new();
+        tags.retain(|tag| seen.insert(tag.clone()));
         db.conn
             .execute(
                 "UPDATE assets SET source_url=? WHERE id=?",
@@ -339,6 +358,27 @@ pub struct Pending {
     name: String,
     drive: Option<String>,
 }
+fn video_format(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x1a\x45\xdf\xa3")
+        && bytes.len() >= 8
+        && bytes[..bytes.len().min(256)]
+            .windows(4)
+            .any(|w| w == b"webm")
+    {
+        return Some("webm");
+    }
+    if bytes.get(4..8)? != b"ftyp" {
+        return None;
+    }
+    match bytes.get(8..12)? {
+        b"qt  " => Some("mov"),
+        b"isom" | b"mp41" | b"mp42" | b"avc1" | b"M4V " | b"MSNV" | b"dash" | b"3gp4" => {
+            Some("mp4")
+        }
+        brand if brand.starts_with(b"iso") && brand[3].is_ascii_digit() => Some("mp4"),
+        _ => None,
+    }
+}
 impl Pending {
     pub async fn prepare(
         clip: Clip,
@@ -350,7 +390,11 @@ impl Pending {
         let poly = clip
             .image_url
             .starts_with("https://api.polyhaven.com/files/");
-        let ext = if poly && bytes.starts_with(b"glTF") {
+        let ext = if let Some(ext) = video_format(&bytes) {
+            ext
+        } else if clip.video {
+            return Err("该视频为加密/分片流无法直接下载，请使用「抓取视频当前帧」".into());
+        } else if poly && bytes.starts_with(b"glTF") {
             "glb"
         } else if poly && bytes.starts_with(b"Kaydara FBX Binary") {
             "fbx"
@@ -594,6 +638,54 @@ mod tests {
             )
             .await
         }
+    }
+    #[tokio::test]
+    async fn video_before_disk() {
+        struct Drive(bool);
+        impl crate::upload::Uploader for Drive {
+            async fn upload(&mut self, data: &[u8], name: &str, _: &str) -> Result<String, String> {
+                assert!(name.ends_with(video_format(data).unwrap()));
+                if self.0 {
+                    Ok("remote".into())
+                } else {
+                    Err("offline".into())
+                }
+            }
+        }
+        for (data, ext) in [
+            (b"\x00\x00\x00\x14ftypisom0000mp41".as_slice(), "mp4"),
+            (b"\x00\x00\x00\x14ftypqt  0000qt  ", "mov"),
+            (b"\x1a\x45\xdf\xa3\x42\x82\x84webm", "webm"),
+        ] {
+            let clip = Clip {
+                video: true,
+                image_url: "https://cdn.example/shot".into(),
+                ..Default::default()
+            };
+            assert!(Pending::prepare(
+                clip.clone(),
+                data.into(),
+                String::new(),
+                true,
+                &mut Drive(false)
+            )
+            .await
+            .is_err());
+            let pending =
+                Pending::prepare(clip, data.into(), String::new(), true, &mut Drive(true))
+                    .await
+                    .unwrap();
+            assert!(pending.name.ends_with(ext));
+            assert_eq!(pending.drive.as_deref(), Some("remote"));
+            assert_eq!(pending.bytes, data);
+        }
+        assert_eq!(video_format(b"0000ftypavif"), None);
+        let mut local = Clip {
+            video: true,
+            image_url: "http://127.0.0.1/a.mp4".into(),
+            ..Default::default()
+        };
+        assert!(local.bytes().await.unwrap_err().contains("本地"));
     }
     #[tokio::test]
     async fn drive_before_disk() {

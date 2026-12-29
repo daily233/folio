@@ -18,6 +18,61 @@ pub struct Grade {
     pub saturation: f32,
     pub temperature: f32,
     pub tint: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<GradeMask>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Shape {
+    Ellipse,
+    Rect,
+    Linear,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GradeMask {
+    pub shape: Shape,
+    pub cx: f32,
+    pub cy: f32,
+    pub rx: f32,
+    pub ry: f32,
+    pub angle: f32,
+    pub feather: f32,
+    pub invert: bool,
+    pub show_outline: bool,
+}
+impl Default for GradeMask {
+    fn default() -> Self {
+        Self {
+            shape: Shape::Ellipse,
+            cx: 0.5,
+            cy: 0.5,
+            rx: 0.35,
+            ry: 0.35,
+            angle: 0.,
+            feather: 0.25,
+            invert: false,
+            show_outline: true,
+        }
+    }
+}
+impl GradeMask {
+    fn weight(self, x: f32, y: f32) -> f32 {
+        let d = match self.shape {
+            Shape::Ellipse => 1. - (x * x + y * y).sqrt(),
+            Shape::Rect => 1. - x.abs().max(y.abs()),
+            Shape::Linear => x,
+        };
+        let t = if self.feather <= 0. {
+            if d >= 0. { 1. } else { 0. }
+        } else if self.shape == Shape::Linear {
+            0.5 + d / (2. * self.feather)
+        } else {
+            d / self.feather
+        }
+        .clamp(0., 1.);
+        let w = t * t * (3. - 2. * t);
+        if self.invert { 1. - w } else { w }
+    }
 }
 pub fn hsv(x: f32, y: f32) -> [f32; 3] {
     let h = (y.atan2(x) / std::f32::consts::TAU).rem_euclid(1.) * 6.;
@@ -39,8 +94,18 @@ pub fn luma([r, g, b]: [f32; 3]) -> f32 {
 }
 impl Grade {
     pub fn parse(raw: Option<&str>) -> Self {
-        raw.and_then(|v| serde_json::from_str(v).ok())
-            .unwrap_or_default()
+        let mut g: Self = raw
+            .and_then(|v| serde_json::from_str(v).ok())
+            .unwrap_or_default();
+        if let Some(m) = &mut g.mask {
+            m.cx = m.cx.clamp(0., 1.);
+            m.cy = m.cy.clamp(0., 1.);
+            m.rx = m.rx.clamp(0.02, 1.);
+            m.ry = m.ry.clamp(0.02, 1.);
+            m.angle = m.angle.clamp(-180., 180.);
+            m.feather = m.feather.clamp(0., 1.);
+        }
+        g
     }
     pub fn encode(&self) -> Option<String> {
         (*self != Self::default()).then(|| serde_json::to_string(self).unwrap())
@@ -59,7 +124,18 @@ impl Grade {
             4 => &mut self.contrast,
             5 => &mut self.saturation,
             6 => &mut self.temperature,
-            _ => &mut self.tint,
+            7 => &mut self.tint,
+            _ => {
+                let m = self.mask.get_or_insert_with(GradeMask::default);
+                match n {
+                    8 => &mut m.cx,
+                    9 => &mut m.cy,
+                    10 => &mut m.rx,
+                    11 => &mut m.ry,
+                    12 => &mut m.angle,
+                    _ => &mut m.feather,
+                }
+            }
         }
     }
     // Per-channel powers are evaluated just 3 × 256 times per adjustment.
@@ -83,20 +159,53 @@ impl Grade {
         })
     }
     pub fn apply(self, buf: &mut image::RgbaImage, gray: bool) {
-        if self == Self::default() && !gray {
+        if (Self { mask: None, ..self }) == Self::default() && !gray {
             return;
         }
         let lut = self.curves();
+        if !gray && self.mask.is_none() && self.saturation == 0. {
+            let channels = lut.map(|curve| curve.map(|v| (v * 255.).round() as u8));
+            for p in buf.chunks_exact_mut(4) {
+                p[0] = channels[0][p[0] as usize];
+                p[1] = channels[1][p[1] as usize];
+                p[2] = channels[2][p[2] as usize];
+            }
+            return;
+        }
         let sat = if gray {
             0.
         } else {
             1. + self.saturation.clamp(-1., 1.)
         };
-        for p in buf.pixels_mut() {
-            let rgb = std::array::from_fn(|i| lut[i][p[i] as usize]);
-            let y = luma(rgb);
-            for i in 0..3 {
-                p[i] = ((y + (rgb[i] - y) * sat) * 255.).round() as u8
+        let (width, height) = buf.dimensions();
+        if width == 0 || height == 0 {
+            return;
+        }
+        let mask = self.mask.map(|m| (m, m.angle.to_radians().sin_cos()));
+        let dx = 1. / width as f32;
+        for (row, bytes) in buf.chunks_exact_mut(width as usize * 4).enumerate() {
+            let y = (row as f32 + 0.5) / height as f32;
+            for (col, p) in bytes.chunks_exact_mut(4).enumerate() {
+                let weight = mask.map_or(1., |(m, (sin, cos))| {
+                    let u = (col as f32 + 0.5) * dx - m.cx;
+                    let v = y - m.cy;
+                    m.weight((u * cos + v * sin) / m.rx, (v * cos - u * sin) / m.ry)
+                });
+                if weight == 0. && !gray {
+                    continue;
+                }
+                let rgb = std::array::from_fn(|i| lut[i][p[i] as usize]);
+                let lum = luma(rgb);
+                let base_gray = if gray {
+                    luma([p[0] as f32, p[1] as f32, p[2] as f32])
+                } else {
+                    0.
+                };
+                for i in 0..3 {
+                    let base = if gray { base_gray } else { p[i] as f32 };
+                    let graded = ((lum + (rgb[i] - lum) * sat) * 255.).clamp(0., 255.);
+                    p[i] = (base + (graded - base) * weight).round() as u8;
+                }
             }
         }
     }
@@ -105,6 +214,67 @@ impl Grade {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn power_windows() {
+        let mut grade = Grade::parse(Some(r#"{"exposure":1}"#));
+        assert_eq!(grade.mask, None);
+        assert_eq!(grade.exposure, 1.);
+        for shape in [Shape::Ellipse, Shape::Rect, Shape::Linear] {
+            let mut m = GradeMask {
+                shape,
+                rx: 0.4,
+                ry: 0.4,
+                feather: 0.5,
+                ..Default::default()
+            };
+            for invert in [false, true] {
+                m.invert = invert;
+                grade.mask = Some(m);
+                assert_eq!(Grade::parse(grade.encode().as_deref()), grade);
+                let mut img = image::RgbaImage::from_pixel(10, 1, image::Rgba([40, 60, 90, 137]));
+                grade.apply(&mut img, false);
+                let (outside, inside) = if invert { (80, 40) } else { (40, 80) };
+                assert_eq!(img[(0, 0)][0], outside);
+                assert_eq!(
+                    img[(if shape == Shape::Linear { 9 } else { 5 }, 0)][0],
+                    inside
+                );
+                assert_eq!(img[(0, 0)][3], 137);
+            }
+            m.invert = false;
+            let mid = if shape == Shape::Linear { 0. } else { 0.75 };
+            assert_eq!(m.weight(mid, 0.), 0.5);
+            grade.mask = Some(GradeMask {
+                cx: 0.5 - mid * 0.5,
+                rx: 0.5,
+                ..m
+            });
+            assert_eq!(pixel(grade, [40, 60, 90, 137]), [60, 90, 135, 137]);
+        }
+    }
+    #[test]
+    fn mask_rotation_and_hard_edge() {
+        let mut grade = Grade {
+            exposure: 1.,
+            ..Default::default()
+        };
+        let mut mask = GradeMask {
+            shape: Shape::Rect,
+            angle: 90.,
+            rx: 0.4,
+            ry: 0.1,
+            feather: 0.,
+            ..Default::default()
+        };
+        grade.mask = Some(mask);
+        let mut img = image::RgbaImage::from_pixel(5, 5, image::Rgba([20, 30, 40, 50]));
+        grade.apply(&mut img, false);
+        assert_eq!(img[(2, 1)].0, [40, 60, 80, 50]);
+        assert_eq!(img[(1, 2)].0, [20, 30, 40, 50]);
+        assert_eq!(mask.weight(0.8, 0.8), 1.);
+        mask.shape = Shape::Ellipse;
+        assert_eq!(mask.weight(0.8, 0.8), 0.);
+    }
     fn pixel(g: Grade, p: [u8; 4]) -> [u8; 4] {
         let mut buf = image::RgbaImage::from_pixel(1, 1, image::Rgba(p));
         g.apply(&mut buf, false);

@@ -30,6 +30,7 @@ function clip(host, src, alt = "", srcset = "", retry, fixture) {
     documentElement: { append() {} },
   };
   const runtime = {
+    id: "fixture",
     onMessage: {
       addListener(fn) {
         receive = fn;
@@ -191,3 +192,133 @@ for (let n = 0; n < 2; n++)
   assert.ok((await new Promise(reply => handle({}, {}, reply))).newer);
 assert.equal(reloads, 1);
 console.log("MidLibrary detail/list and extension reload passed");
+
+// Exercise video selection behind player overlays and context invalidation in the real script.
+function videoPage({ stale, cors, seconds = 135, host = "www.bilibili.com/video/BV123?p=2", src = "blob:test" } = {}) {
+  let message, menu, focus, removed = 0, sent = 0;
+  const video = {
+    tagName: "VIDEO", currentTime: seconds, videoWidth: 2560, videoHeight: 1440,
+    readyState: 4, currentSrc: src, paused: true, querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ left: 20, top: 30, width: 640, height: 360, right: 660, bottom: 390 }),
+  };
+  const other = { ...video, paused: false, currentTime: 0,
+    getBoundingClientRect: () => ({ left: 700, top: 0, width: 200, height: 100, right: 900, bottom: 100 }) };
+  const window = { innerWidth: 1000, innerHeight: 800, devicePixelRatio: 2,
+    addEventListener(name, fn) { if (name === "focus") focus = fn; } };
+  window.top = window;
+  const runtime = {
+    id: stale === "missing" ? undefined : "fixture",
+    onMessage: { addListener(fn) { message = fn; } },
+    sendMessage() {
+      sent++;
+      if (stale === "throw") throw Error("Extension context invalidated.");
+      return Promise.resolve({ hover: true });
+    },
+  };
+  const document = {
+    title: "Fallback - YouTube",
+    querySelector: selector => selector === ".video-title" ? { textContent: "黑神话_哔哩哔哩_bilibili" } : null,
+    querySelectorAll: selector => selector === "video" ? [other, video] : [],
+    elementsFromPoint: () => [{ tagName: "DIV" }],
+    addEventListener(name, fn) { if (name === "contextmenu") menu = fn; },
+    createElement: () => ({
+      style: {}, remove() { removed++; },
+      getContext: () => ({ drawImage(el, x, y) { assert.equal(el, video); assert.equal(x + y, 0); } }),
+      toDataURL(type) {
+        if (cors) throw Object.assign(Error("tainted"), { name: "SecurityError" });
+        assert.equal(type, "image/png");
+        assert.deepEqual([this.width, this.height], [2560, 1440]);
+        return "data:image/png;base64,clean";
+      },
+    }),
+  };
+  runInNewContext(js, { document, window, URL, chrome: { runtime }, location: new URL("https://" + host),
+    HTMLImageElement: class {}, innerWidth: 1000, innerHeight: 800, getComputedStyle: () => ({}) });
+  focus();
+  if (stale) {
+    assert.equal(removed, 2);
+    assert.equal(sent, stale === "missing" ? 0 : 2);
+    return;
+  }
+  menu({ target: {}, clientX: 101, clientY: 80 });
+  return videoAction => {
+    let result;
+    message({ videoAction }, {}, value => { result = value; });
+    return result;
+  };
+}
+videoPage({ stale: "throw" });
+videoPage({ stale: "missing" });
+const player = videoPage();
+const frame = player("frame").clip;
+assert.deepEqual([...frame.tags], ["02:15", "黑神话 P2"]);
+assert.equal(frame.imageBase64, "data:image/png;base64,clean");
+assert.equal(new URL(frame.pageUrl).searchParams.get("t"), "135");
+assert.equal(player("video").clip.imageUrl, "https://www.bilibili.com/video/BV123?p=2");
+const stream = videoPage({ host: "example.org", seconds: 3872 });
+assert.equal(stream("frame").clip.tags[0], "1:04:32");
+assert.match(stream("video").error, /分片流/);
+assert.equal(videoPage({ host: "example.org", src: "https://cdn.example/a.mp4" })("video").clip.imageUrl, "https://cdn.example/a.mp4");
+const fallback = videoPage({ cors: true })("frame");
+assert.equal(fallback.rect.dpr, 2);
+assert.equal(fallback.clip.imageBase64, undefined);
+let crop;
+const active = { id: 1, windowId: 3, url: "https://example.org" };
+const worker = {
+  chrome: {
+    storage: { local: { setAccessLevel() {} } }, runtime: { onInstalled: event, onStartup: event, onMessage: event },
+    alarms: { onAlarm: event }, contextMenus: { onClicked: event },
+    tabs: { query: async () => [active], captureVisibleTab: async () => "screenshot" },
+  },
+  fetch: async () => ({ blob: async () => ({}) }), btoa,
+  createImageBitmap: async () => ({ width: 2000, height: 1600, close() {} }),
+  OffscreenCanvas: class {
+    getContext() { return { drawImage(_, ...args) { crop = args; } }; }
+    async convertToBlob() { return new Blob(["png"]); }
+  },
+};
+runInNewContext(background, worker);
+assert.equal(await worker.visibleFrame(active, fallback.rect), "data:image/png;base64,cG5n");
+assert.deepEqual(crop, [40, 60, 1280, 720, 0, 0, 1280, 720]);
+await assert.rejects(worker.visibleFrame({ ...active, id: 2 }, fallback.rect), /页面已切换/);
+await assert.rejects(worker.visibleFrame(active, { ...fallback.rect, left: -20 }), /完整显示/);
+console.log("Stale context, native video frames, metadata, direct video and screenshot crop passed");
+
+const menus = [], installed = [], posted = [];
+let clickMenu;
+runInNewContext(background, {
+  chrome: {
+    storage: { local: { setAccessLevel() {}, get: async () => ({ port: 41595, token: "local-test", folderId: "target" }) } },
+    alarms: { onAlarm: event },
+    runtime: { onInstalled: { addListener(fn) { installed.push(fn); } }, onStartup: event, onMessage: event },
+    contextMenus: {
+      create(item) { menus.push(item); },
+      onClicked: { addListener(fn) { clickMenu = fn; } },
+    },
+    tabs: { async sendMessage(id, msg, options) {
+      assert.equal(id, active.id);
+      assert.equal(options.frameId, 7);
+      return msg.videoAction ? player(msg.videoAction) : { accepted: true };
+    } },
+    action: { async setBadgeText({ text }) { assert.equal(text, "✓"); } },
+  },
+  fetch: async (url, options) => {
+    assert.equal(url, "http://127.0.0.1:41595/api/clip");
+    assert.equal(options.method, "POST");
+    assert.equal(options.headers["X-Folio-Token"], "local-test");
+    posted.push(JSON.parse(options.body));
+    return { ok: true, json: async () => ({ duplicate: false }) };
+  },
+});
+installed[0]();
+for (const menuItemId of ["folio-frame", "folio-video"]) {
+  const menu = menus.find(item => item.id === menuItemId);
+  assert.ok(menu.contexts.includes("page") && menu.contexts.includes("video"));
+  await clickMenu({ menuItemId, frameId: 7 }, active);
+}
+assert.equal(posted[0].imageBase64, frame.imageBase64);
+assert.deepEqual(posted[0].tags, ["02:15", "黑神话 P2"]);
+assert.equal(posted[1].video, true);
+assert.equal(posted[1].folderId, "target");
+assert.equal(posted[1].imageBase64, undefined);
+console.log("Both video context menus submitted to the authenticated local clip endpoint fixture");

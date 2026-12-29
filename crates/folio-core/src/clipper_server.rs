@@ -170,7 +170,7 @@ async fn loopback_routes() {
         let result=http.post(&base)
             .header("Origin",origin)
             .header("X-Folio-Token","secret")
-            .json(&json!({"imageBase64":format!("data:image/png;base64,{encoded}"),"imageUrl":"https://example.org/a.jpg","folderId":"target","prompt":"ocean","sourceSite":"MJ"}))
+            .json(&json!({"imageBase64":format!("data:image/png;base64,{encoded}"),"imageUrl":"https://example.org/a.jpg","folderId":"target","prompt":"ocean","sourceSite":"MJ","tags":["02:15","黑神话 P2"]}))
             .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
         assert_eq!(result["duplicate"], duplicate);
         if duplicate {
@@ -187,6 +187,7 @@ async fn loopback_routes() {
         Some("https://example.org/a.jpg")
     );
     assert!(asset.note.contains("Prompt ocean"));
+    assert_eq!(asset.tags, ["02:15", "黑神话 P2", "MJ"]);
     assert_eq!(std::fs::read_dir(root.join("CG")).unwrap().count(), 1);
     task.abort();
 }

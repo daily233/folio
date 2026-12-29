@@ -236,6 +236,7 @@ impl Studio {
                             changed = true;
                         }
                         changed |= s.player.poll(cx);
+                        changed |= s.board.animate_view();
                         if s.board
                             .dirty
                             .is_some_and(|i| i.elapsed() > Duration::from_millis(300))
@@ -571,6 +572,11 @@ impl Studio {
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         if e.keystroke.key == "escape" {
+            if self.board.cancel_numeric() {
+                w.focus(&self.focus);
+                cx.notify();
+                return;
+            }
             if self.popup.take().is_none()
                 && self.folder_edit.take().is_none()
                 && self.settings.take().is_none()

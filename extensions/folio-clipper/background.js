@@ -1,11 +1,13 @@
 chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
-chrome.runtime.onInstalled.addListener(() =>
+chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.create({
     id: "folio",
     title: "收入 Folio",
     contexts: ["image"],
-  }),
-);
+  });
+  for (const [id, title] of [["folio-frame", "抓取视频当前帧到 Folio"], ["folio-video", "收录视频到 Folio"]])
+    chrome.contextMenus.create({ id, title, contexts: ["video", "page", "frame", "image", "link"] });
+});
 const alarm = "folio-update";
 function startChecks() {
   chrome.alarms.create(alarm, { periodInMinutes: 30 });
@@ -74,6 +76,24 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   return true;
 });
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (info.menuItemId === "folio-frame" || info.menuItemId === "folio-video") {
+    const send = data => chrome.tabs.sendMessage(tab.id, data, { frameId: info.frameId });
+    let status, ok = false;
+    try {
+      const response = await send({ videoAction: info.menuItemId === "folio-frame" ? "frame" : "video" });
+      if (!response?.clip) throw Error(response?.error || "请刷新网页再重试");
+      const { clip, rect } = response;
+      if (rect) clip.imageBase64 = await visibleFrame(tab, rect);
+      const result = await call(clip);
+      ok = true;
+      status = result.duplicate ? "✓ 已入库" : "✓ 已收入 Folio";
+    } catch (error) {
+      status = error.message || "视频剪藏失败";
+    }
+    await send({ videoStatus: status }).catch(() => {});
+    await chrome.action.setBadgeText({ tabId: tab.id, text: ok ? "✓" : "!" });
+    return;
+  }
   if (info.menuItemId !== "folio") return;
   try {
     await chrome.tabs.sendMessage(
@@ -91,3 +111,35 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     chrome.action.setBadgeText({ tabId: tab.id, text: result ? "✓" : "!" });
   }
 });
+
+// Never send the tab screenshot to Folio. Only the video rectangle leaves this worker.
+async function visibleFrame(tab, rect) {
+  const verify = async () => {
+    const [active] = await chrome.tabs.query({ active: true, windowId: tab.windowId });
+    if (active?.id !== tab.id || active.url !== tab.url) throw Error("页面已切换，请重新抓取");
+  };
+  await verify();
+  const url = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+  await verify();
+  const bitmap = await createImageBitmap(await (await fetch(url)).blob());
+  try {
+    const sx = rect.viewportWidth ? bitmap.width / rect.viewportWidth : rect.dpr;
+    const sy = rect.viewportHeight ? bitmap.height / rect.viewportHeight : rect.dpr;
+    const x = Math.ceil(rect.left * sx), y = Math.ceil(rect.top * sy);
+    const width = Math.floor((rect.left + rect.width) * sx) - x;
+    const height = Math.floor((rect.top + rect.height) * sy) - y;
+    if (!(x >= 0 && y >= 0 && width > 0 && height > 0 &&
+      x + width <= bitmap.width && y + height <= bitmap.height))
+      throw Error("请将视频完整显示在窗口内再抓取");
+    const canvas = new OffscreenCanvas(width, height);
+    canvas.getContext("2d").drawImage(bitmap, x, y, width, height, 0, 0, width, height);
+    const blob = await canvas.convertToBlob({ type: "image/png" });
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += 32768)
+      binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
+    return "data:image/png;base64," + btoa(binary);
+  } finally {
+    bitmap.close();
+  }
+}

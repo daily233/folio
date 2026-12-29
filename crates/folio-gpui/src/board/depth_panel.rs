@@ -2,7 +2,7 @@ use super::*;
 use crate::depth::{Action, DepthModel::*, DepthParams, DepthQuality::*, DepthViewMode::*};
 use studio_panel::{badge, card, cta, segment, segments};
 
-fn range(n: usize) -> (f32, f32) {
+pub(super) fn range(n: usize) -> (f32, f32) {
     if n == 2 { (0.2, 3.8) } else { (0., 1.) }
 }
 impl Studio {
@@ -40,26 +40,19 @@ impl Studio {
         }
     }
 }
+const SUFFIXES: [&str; 3] = ["_depth", "_zdepth", "_深度"];
 fn task(id: &'static str, label: &'static str, op: Action, cx: &Context<Studio>) -> Stateful<Div> {
     button(id, label, cx, move |s, _, _| {
         if let (Some(a), Some(i)) = (s.selected_asset(), s.board.current()) {
-            depth::action(op, s.board.conflict, a, i.clone())
+            depth::action(op, s.board.conflict, SUFFIXES[s.board.suffix], a, i.clone())
         }
     })
-}
-fn toggle(enabled: bool) -> Div {
-    bar()
-        .w(px(34.))
-        .h(px(18.))
-        .px(px(2.))
-        .rounded_full()
-        .bg(rgb(if enabled { 0x38bdf8 } else { 0x353744 }))
-        .when(enabled, |d| d.justify_end())
-        .child(div().size(px(14.)).bg(rgb(0xffffff)).rounded_full())
 }
 pub(super) fn panel(
     i: &BoardItem,
     policy: depth::ConflictPolicy,
+    suffix: usize,
+    numeric: Option<&studio_panel::Numeric>,
     movie: Option<&video::Reference>,
     cx: &Context<Studio>,
 ) -> impl IntoElement + use<> {
@@ -162,7 +155,7 @@ pub(super) fn panel(
             s.save_board()
         })
         .justify_between()
-        .child(toggle(p.enabled)),
+        .child(studio_panel::toggle(p.enabled)),
     );
     let mut modes = segments();
     for (name, mode) in [
@@ -240,7 +233,13 @@ pub(super) fn panel(
                     bar()
                         .justify_between()
                         .child(name)
-                        .child(badge(format!("{val:.2}"))),
+                        .child(studio_panel::number(
+                            numeric,
+                            true,
+                            n,
+                            format!("{val:.2}"),
+                            cx,
+                        )),
                 )
                 .child(slider),
         );
@@ -257,7 +256,7 @@ pub(super) fn panel(
                 },
             )
             .justify_between()
-            .child(toggle(p.invert)),
+            .child(studio_panel::toggle(p.invert)),
         )
         .child(button("reset-depth", "重置参数", cx, |s, _, _| {
             s.edit_depth(|p| {
@@ -299,7 +298,15 @@ pub(super) fn panel(
             ))
     };
     let footer = stack()
-        .child(ui::heading("导出与复制"))
+        .child(ui::heading("导出与复制 · 文件名后缀"))
+        .child(
+            segments().children(SUFFIXES.into_iter().enumerate().map(|(n, label)| {
+                segment(
+                    button(label, label, cx, move |s, _, _| s.board.suffix = n),
+                    suffix == n,
+                )
+            })),
+        )
         .child(studio_panel::conflict(policy, cx))
         .child(buttons);
     studio_panel::shell(header, body.child(root), footer, "depth-panel")

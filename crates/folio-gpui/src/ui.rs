@@ -882,6 +882,47 @@ impl Studio {
                         .bg(rgb(0x18181d))
                         .relative()
                         .child(thumb)
+                        .when(!a.tags.is_empty(), |d| {
+                            let limit = if big { 3 } else { 2 };
+                            let pill = || {
+                                bar()
+                                    .min_w_0()
+                                    .px_1()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(rgba(0x121218cc))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff1c))
+                                    .text_size(px(if big { 11. } else { 10. }))
+                                    .text_color(rgb(0xf1f5f9))
+                            };
+                            let tags = bar()
+                                .absolute()
+                                .left_1()
+                                .right_1()
+                                .bottom_1()
+                                .gap_1()
+                                .overflow_hidden()
+                                .children(a.tags.iter().take(limit).map(|tag| {
+                                    pill()
+                                        .child(
+                                            div()
+                                                .size(px(5.))
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .bg(rgb(self.tag_color(tag).1)),
+                                        )
+                                        .child(div().min_w_0().truncate().child(tag.clone()))
+                                }))
+                                .when(a.tags.len() > limit, |b| {
+                                    b.child(
+                                        pill()
+                                            .flex_shrink_0()
+                                            .child(format!("+{}", a.tags.len() - limit)),
+                                    )
+                                });
+                            d.child(tags)
+                        })
                         .when(a.pinned, |v| {
                             v.child(pin_badge(big).absolute().right_1().top_1())
                         }),

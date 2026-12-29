@@ -69,19 +69,51 @@ impl Tier {
         }
     }
 }
-type Job = (String, Arc<Asset>, Tier, Effects);
+struct GradeBase {
+    high: image::RgbaImage,
+    medium: Option<image::RgbaImage>,
+}
+type SharedBase = Arc<std::sync::OnceLock<GradeBase>>;
+impl GradeBase {
+    fn pixels<'a>(
+        slot: &'a SharedBase,
+        a: &Arc<Asset>,
+        fx: &Effects,
+        tier: Tier,
+    ) -> Option<&'a image::RgbaImage> {
+        if slot.get().is_none() {
+            let high = decode_base(a, Tier::High, fx)?;
+            let side = high.width().max(high.height());
+            let medium = (side > 1600).then(|| {
+                let dimension = |n: u32| ((n as f64 * 1600. / side as f64).round() as u32).max(1);
+                image::imageops::thumbnail(&high, dimension(high.width()), dimension(high.height()))
+            });
+            let _ = slot.set(Self { high, medium });
+        }
+        let base = slot.get()?;
+        Some(if tier == Tier::High {
+            &base.high
+        } else {
+            base.medium.as_ref().unwrap_or(&base.high)
+        })
+    }
+}
+enum Job {
+    Warm(Arc<Asset>, Effects, SharedBase),
+    Render(String, Arc<Asset>, Tier, Effects, Option<SharedBase>),
+}
 #[derive(Clone)]
 pub enum Media {
     Picture(Arc<RenderImage>),
 
     Fallback,
 }
-fn load(a: &Arc<Asset>, large: Tier, fx: Effects) -> Option<Media> {
+fn decode_base(a: &Arc<Asset>, large: Tier, fx: &Effects) -> Option<image::RgbaImage> {
     if a.file_type == "video" || a.file_type == "image" || a.cover_path.is_some() {
         let side = match large {
             Tier::Thumb => 480,
-            Tier::Medium => 1280,
-            Tier::High => 3072,
+            Tier::Medium => 1600,
+            Tier::High => 4096,
         };
         let decode = || {
             if a.file_type == "video" && a.cover_path.is_none() {
@@ -101,7 +133,7 @@ fn load(a: &Arc<Asset>, large: Tier, fx: Effects) -> Option<Media> {
             reader.limits(limits);
             reader.decode().ok()
         };
-        let decoded = if large == Tier::Thumb || a.file_type == "video" {
+        let decoded = if large == Tier::Thumb {
             folio_core::thumbnails::thumbnail(a, decode)
         } else {
             decode()
@@ -113,14 +145,16 @@ fn load(a: &Arc<Asset>, large: Tier, fx: Effects) -> Option<Media> {
             decoded
         }
         .into_rgba8();
-        Some(picture(fx.finish(pixels)))
+        Some(pixels)
     } else {
         None
     }
 }
 pub struct Decoder {
+    // Only the active grading item retains ungraded pixels, initialized on the decode worker.
+    base: Option<(String, SharedBase)>,
     // Keep only cache keys, never retain evicted GPU textures. Coalesce wheel motion
-    // while one thumbnail is in flight and present the last ready frame.
+    // while one adjustment is in flight and present the last ready frame.
     previews: std::collections::HashMap<String, (Tier, String)>,
     live: Option<(String, String)>,
     small: Cache<Media>,
@@ -138,8 +172,22 @@ impl Decoder {
                 let (jobs, rx) = mpsc::sync_channel::<Job>(16);
                 let send = tx.clone();
                 std::thread::spawn(move || {
-                    for (key, a, large, fx) in rx {
-                        let result = load(&a, large, fx).unwrap_or(Media::Fallback);
+                    for job in rx {
+                        let (key, a, large, fx, base) = match job {
+                            Job::Warm(a, geometry, slot) => {
+                                GradeBase::pixels(&slot, &a, &geometry, Tier::High);
+                                continue;
+                            }
+                            Job::Render(key, a, large, fx, base) => (key, a, large, fx, base),
+                        };
+                        let pixels = if let Some(slot) = base {
+                            GradeBase::pixels(&slot, &a, &fx, large).cloned()
+                        } else {
+                            decode_base(&a, large, &fx)
+                        };
+                        let result = pixels
+                            .map(|pixels| picture(fx.finish(pixels)))
+                            .unwrap_or(Media::Fallback);
                         if send.send((key, large, result)).is_err() {
                             break;
                         }
@@ -151,6 +199,7 @@ impl Decoder {
         Self {
             previews: Default::default(),
             live: None,
+            base: None,
             queues,
             results,
             pending: HashSet::new(),
@@ -168,6 +217,13 @@ impl Decoder {
     }
     pub fn invalidate(&mut self, id: &str, cx: &mut App) {
         let prefix = format!("{id}:");
+        if self
+            .base
+            .as_ref()
+            .is_some_and(|(k, _)| k.starts_with(&prefix))
+        {
+            self.base = None;
+        }
         self.previews.retain(|_, (_, k)| !k.starts_with(&prefix));
         if self
             .live
@@ -211,18 +267,51 @@ impl Decoder {
             Effects::default(),
         )
     }
+    pub fn clear_grade_base(&mut self) {
+        self.base = None;
+    }
     pub fn board_effects(
         &mut self,
         id: &str,
+        active: bool,
         drag: bool,
         a: &Arc<Asset>,
         tier: Tier,
         fx: Effects,
     ) -> Option<Media> {
-        let target = if drag { Tier::Thumb } else { tier };
+        let target = if drag {
+            Tier::Medium
+        } else if active {
+            Tier::High
+        } else {
+            tier
+        };
+        let base = if active {
+            let geometry = Effects(fx.0, false, fx.2.clone(), None);
+            let key = Self::key(a, Tier::High, &geometry);
+            if self.base.as_ref().is_none_or(|(k, _)| k != &key) {
+                let slot = SharedBase::default();
+                // Warm the geometry cache even when a finished high-tier texture already exists.
+                if self.queues[2]
+                    .try_send(Job::Warm(a.clone(), geometry, slot.clone()))
+                    .is_ok()
+                {
+                    self.base = Some((key, slot));
+                } else {
+                    return self
+                        .previews
+                        .get(id)
+                        .cloned()
+                        .and_then(|(t, k)| self.cache(t).get(&k).cloned());
+                }
+            }
+            self.base.as_ref().map(|(_, slot)| slot.clone())
+        } else {
+            None
+        };
         if !drag || self.live.is_none() {
             let key = Self::key(a, target, &fx);
-            let result = self.effects(a, target, fx);
+            let result = self.request(a, target, fx, base);
             if self.previews.len() > 512 {
                 self.previews.clear()
             }
@@ -246,6 +335,15 @@ impl Decoder {
         )
     }
     pub fn effects(&mut self, a: &Arc<Asset>, large: Tier, fx: Effects) -> Option<Media> {
+        self.request(a, large, fx, None)
+    }
+    fn request(
+        &mut self,
+        a: &Arc<Asset>,
+        large: Tier,
+        fx: Effects,
+        base: Option<SharedBase>,
+    ) -> Option<Media> {
         if large == Tier::Thumb
             && a.file_type != "image"
             && a.file_type != "video"
@@ -266,8 +364,14 @@ impl Decoder {
                 &self.queues[..2]
             };
             for q in workers {
-                if q.try_send((key.clone(), a.clone(), large, fx.clone()))
-                    .is_ok()
+                if q.try_send(Job::Render(
+                    key.clone(),
+                    a.clone(),
+                    large,
+                    fx.clone(),
+                    base.clone(),
+                ))
+                .is_ok()
                 {
                     self.pending.insert(key);
                     break;
@@ -276,6 +380,7 @@ impl Decoder {
         }
         for tier in [Tier::High, Tier::Medium, Tier::Thumb] {
             if tier != large
+                && !(base.is_some() && tier == Tier::Thumb)
                 && let Some(pic @ Media::Picture(_)) = self.cache(tier).get(&key_for(tier))
             {
                 return Some(pic.clone());
@@ -283,6 +388,35 @@ impl Decoder {
         }
         exact
     }
+}
+#[core::prelude::v1::test]
+fn grading_cache_stays_sharp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("4k.png");
+    image::RgbaImage::from_pixel(5000, 100, image::Rgba([30, 40, 50, 255]))
+        .save(&path)
+        .unwrap();
+    let asset = Arc::new(local_asset(&path, "4k.png".into()).unwrap());
+    let mut decoder = Decoder::new();
+    let mut fx = Effects::default();
+    decoder.board_effects("photo", true, true, &asset, Tier::High, fx.clone());
+    let (_, tier, _) = decoder
+        .results
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(tier, Tier::Medium);
+    let slot = &decoder.base.as_ref().unwrap().1;
+    std::fs::remove_file(path).unwrap();
+    fx.3 = Some(r#"{"exposure":1}"#.into());
+    let pixels = GradeBase::pixels(slot, &asset, &fx, tier).unwrap();
+    assert_eq!(pixels.width(), 1600);
+    assert_eq!(fx.finish(pixels.clone())[(0, 0)][0], 60);
+    assert_eq!(
+        GradeBase::pixels(slot, &asset, &fx, Tier::High)
+            .unwrap()
+            .width(),
+        4096
+    );
 }
 #[core::prelude::v1::test]
 fn physical_tiers() {

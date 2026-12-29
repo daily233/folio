@@ -161,3 +161,144 @@ pub(super) fn track(d: Div, x: f32, center: bool) -> Div {
                 .bg(rgb(0xe0f2fe)),
         )
 }
+
+pub(super) fn toggle(enabled: bool) -> Div {
+    bar()
+        .w(px(34.))
+        .h(px(18.))
+        .px(px(2.))
+        .rounded_full()
+        .bg(rgb(if enabled { 0x38bdf8 } else { 0x353744 }))
+        .when(enabled, |d| d.justify_end())
+        .child(div().size(px(14.)).bg(rgb(0xffffff)).rounded_full())
+}
+
+pub(super) struct Numeric {
+    item: String,
+    depth: bool,
+    index: usize,
+    input: Entity<InputState>,
+    initial: String,
+}
+fn parse_number(text: &str, depth: bool, n: usize) -> Option<f32> {
+    let v = text.trim().parse::<f32>().ok().filter(|v| v.is_finite())?;
+    let (min, max) = if depth {
+        let (min, span) = depth_panel::range(n);
+        (min, min + span)
+    } else {
+        grading::range(n)
+    };
+    Some(v.clamp(min, max))
+}
+
+#[core::prelude::v1::test]
+fn numeric_bounds() {
+    assert_eq!(parse_number(" +9.1 ", false, 3), Some(4.));
+    assert_eq!(parse_number("-1", true, 2), Some(0.2));
+    assert_eq!(parse_number("500", false, 12), Some(180.));
+    assert_eq!(parse_number("-1", false, 10), Some(0.02));
+    for text in ["", "NaN", "inf", "1.2.3"] {
+        assert_eq!(parse_number(text, true, 0), None);
+    }
+}
+impl CanvasState {
+    pub(crate) fn cancel_numeric(&mut self) -> bool {
+        self.numeric.take().is_some()
+    }
+    fn apply_numeric(&mut self, edit: Numeric, value: &str) -> bool {
+        if value == edit.initial {
+            return false;
+        }
+        let Some(val) = parse_number(value, edit.depth, edit.index) else {
+            return false;
+        };
+        let Some(item) = self
+            .active
+            .as_mut()
+            .and_then(|b| b.items.iter_mut().find(|i| i.id == edit.item))
+        else {
+            return false;
+        };
+        let n = edit.index;
+        if edit.depth {
+            let mut p = depth::DepthParams::parse(item.depth_json.as_deref());
+            *p.slider(n) = val;
+            item.depth_json = p.encode();
+        } else {
+            let mut g = crate::grade::Grade::parse(item.grade_json.as_deref());
+            if n >= 8 && g.mask.is_none() {
+                return false;
+            }
+            *g.slider(n) = val;
+            item.grade_json = g.encode();
+        }
+        true
+    }
+}
+pub(super) fn number(
+    edit: Option<&Numeric>,
+    depth: bool,
+    index: usize,
+    text: String,
+    cx: &Context<Studio>,
+) -> Div {
+    if let Some(e) = edit.filter(|e| e.index == index && e.depth == depth) {
+        return div().w(px(72.)).h(px(24.)).child(
+            Input::new(&e.input)
+                .appearance(false)
+                .size_full()
+                .p_0()
+                .bg(rgb(0x14151a))
+                .border_1()
+                .border_color(rgb(0x38bdf8)),
+        );
+    }
+    badge(text.clone())
+        .cursor_pointer()
+        .hover(|d| d.bg(rgb(0x264b6b)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |s, _: &MouseDownEvent, w, cx| {
+                cx.stop_propagation();
+                let Some(item) = s.board.selected.current.clone() else {
+                    return;
+                };
+                let input = cx.new(|cx| InputState::new(w, cx));
+                cx.subscribe_in(&input, w, |s, input, event: &InputEvent, w, cx| {
+                    let enter = matches!(event, InputEvent::PressEnter { .. });
+                    if (enter || matches!(event, InputEvent::Blur))
+                        && s.board.numeric.as_ref().is_some_and(|n| n.input == *input)
+                    {
+                        let edit = s.board.numeric.take().unwrap();
+                        if s.board.apply_numeric(edit, &input.read(cx).value()) {
+                            s.save_board();
+                        }
+                        if enter {
+                            w.focus(&s.focus);
+                        }
+                        cx.notify();
+                    }
+                })
+                .detach();
+
+                if let Some(old) = s.board.numeric.take() {
+                    let value = old.input.read(cx).value();
+                    if s.board.apply_numeric(old, &value) {
+                        s.save_board();
+                    }
+                }
+                input.update(cx, |i, cx| {
+                    i.set_value(text.clone(), w, cx);
+                    i.focus(w, cx)
+                });
+                s.board.numeric = Some(Numeric {
+                    item,
+                    depth,
+                    index,
+                    input,
+                    initial: text.clone(),
+                });
+                cx.notify();
+            }),
+        )
+}

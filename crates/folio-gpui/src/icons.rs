@@ -24,6 +24,7 @@ impl AssetSource for Icons {
             "layer-bottom" => include_bytes!("../icons/layer-bottom.svg"),
             "import" => include_bytes!("../icons/import.svg"),
             "note" => include_bytes!("../icons/note.svg"),
+            "focus-item" => include_bytes!("../icons/focus-item.svg"),
             "fit" => include_bytes!("../icons/fit.svg"),
             "reset" => include_bytes!("../icons/reset.svg"),
             "export" => include_bytes!("../icons/export.svg"),

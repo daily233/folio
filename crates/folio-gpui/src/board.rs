@@ -17,7 +17,9 @@ pub fn measure(area: Region) -> impl IntoElement {
         .absolute()
         .size_full()
 }
-#[derive(Clone, Copy)]
+const MIN_ZOOM: f64 = 0.05;
+const MAX_ZOOM: f64 = 32.;
+#[derive(Debug, PartialEq, Clone, Copy)]
 struct View {
     x: f64,
     y: f64,
@@ -33,12 +35,55 @@ impl Default for View {
     }
 }
 impl View {
+    fn fit<'a>(
+        mut items: impl Iterator<Item = &'a BoardItem>,
+        width: f64,
+        height: f64,
+    ) -> Option<Self> {
+        let first = items.next()?;
+        let (mut l, mut t, mut r, mut b) = (
+            first.x,
+            first.y,
+            first.x + first.width,
+            first.y + first.height,
+        );
+        for i in items {
+            l = l.min(i.x);
+            t = t.min(i.y);
+            r = r.max(i.x + i.width);
+            b = b.max(i.y + i.height);
+        }
+        let k = (0.9 * (width / (r - l)).min(height / (b - t))).clamp(MIN_ZOOM, MAX_ZOOM);
+        Some(Self {
+            x: (width - (l + r) * k) / 2.,
+            y: (height - (t + b) * k) / 2.,
+            k,
+        })
+    }
+    fn interpolate(self, to: Self, t: f64) -> Self {
+        if t >= 1. {
+            return to;
+        }
+        let t = t * t * (3. - 2. * t);
+        let k = self.k * (to.k / self.k).powf(t);
+        let u = if (to.k - self.k).abs() < 1e-8 {
+            t
+        } else {
+            (k - self.k) / (to.k - self.k)
+        };
+        Self {
+            k,
+            x: self.x + (to.x - self.x) * u,
+            y: self.y + (to.y - self.y) * u,
+        }
+    }
+
     fn world(self, (x, y): (f64, f64)) -> (f64, f64) {
         ((x - self.x) / self.k, (y - self.y) / self.k)
     }
     fn zoom(&mut self, p: (f64, f64), k: f64) {
         let (x, y) = self.world(p);
-        self.k = k.clamp(0.15, 4.);
+        self.k = k.clamp(MIN_ZOOM, MAX_ZOOM);
         self.x = p.0 - x * self.k;
         self.y = p.1 - y * self.k;
     }
@@ -151,6 +196,8 @@ pub struct CanvasState {
     ink: paint::Ink,
     collage: collage::Options,
     conflict: depth::ConflictPolicy,
+    suffix: usize,
+    numeric: Option<studio_panel::Numeric>,
     pub grading: Option<String>,
     depth_mode: bool,
     depth_drag: Option<(usize, Bounds<Pixels>)>,
@@ -165,6 +212,8 @@ pub struct CanvasState {
     pub list: Vec<Board>,
     pub active: Option<Board>,
     view: View,
+    transition: Option<(View, View, std::time::Instant)>,
+    restore: Option<(String, View)>,
     pub selected: Selection,
     pub space: bool,
     anchor: (f64, f64),
@@ -177,6 +226,50 @@ pub struct CanvasState {
     pub editing: Option<String>,
 }
 impl CanvasState {
+    fn stop_focus(&mut self) {
+        self.transition = None;
+        self.restore = None;
+    }
+    pub(crate) fn animate_view(&mut self) -> bool {
+        let Some((from, to, start)) = self.transition else {
+            return false;
+        };
+        let t = start.elapsed().as_secs_f64() / 0.2;
+        self.view = from.interpolate(to, t);
+        if t >= 1. {
+            self.transition = None;
+        }
+        self.dirty = Some(std::time::Instant::now());
+        true
+    }
+    fn fit_view(&mut self, selected: bool, double: Option<&str>) {
+        let size = self.region.get().size;
+        let items = self
+            .active
+            .iter()
+            .flat_map(|b| &b.items)
+            .filter(|i| match double {
+                Some(id) => i.id == id,
+                None => !selected || self.selected.ids.contains(&i.id),
+            });
+        let Some(mut target) = View::fit(
+            items,
+            f32::from(size.width) as f64,
+            f32::from(size.height) as f64,
+        ) else {
+            return;
+        };
+        let old = self.restore.take();
+        if let Some(id) = double {
+            if let Some((_, previous)) = old.filter(|(key, _)| key == id) {
+                target = previous
+            } else {
+                self.restore = Some((id.to_owned(), self.view));
+            }
+        }
+        self.transition = Some((self.view, target, std::time::Instant::now()));
+    }
+
     pub(crate) fn current(&self) -> Option<&BoardItem> {
         let id = self.selected.current.as_ref()?;
         self.active.as_ref()?.items.iter().find(|i| &i.id == id)
@@ -248,12 +341,15 @@ impl Studio {
         self.board.ink = Default::default();
         self.board.grading = None;
         self.flush_view();
+        self.board.numeric = None;
         self.board.movie = None;
         self.board.right = None;
         self.board.draft = None;
         self.cg.detail = None;
         self.board.space = false;
         self.board.drag = None;
+        self.decoder.clear_grade_base();
+        self.board.stop_focus();
         self.board.active = None;
         self.board.panel = "";
         self.cg.open = false;
@@ -273,7 +369,7 @@ impl Studio {
                     view: View {
                         x: v["x"].as_f64().unwrap_or_default(),
                         y: v["y"].as_f64().unwrap_or_default(),
-                        k: v["k"].as_f64().unwrap_or(1.).clamp(0.15, 4.),
+                        k: v["k"].as_f64().unwrap_or(1.).clamp(MIN_ZOOM, MAX_ZOOM),
                     },
                     checkpoint: Some(b.clone()),
                     active: Some(b),
@@ -494,6 +590,8 @@ impl Studio {
                 return;
             }
             "调色盘…" | "深度贴图…" => {
+                state.restore = None;
+                state.transition = None;
                 // Reframe only when docking would cut off the selected image.
                 if state.grading != state.selected.current
                     && let Some(i) = b
@@ -513,7 +611,7 @@ impl Studio {
                         v.k =
                             v.k.min((width - 24.) / i.width)
                                 .min((height - 24.) / i.height)
-                                .clamp(0.15, 4.);
+                                .clamp(MIN_ZOOM, MAX_ZOOM);
                         v.x = width / 2. - (i.x + i.width / 2.) * v.k;
                         v.y = height / 2. - (i.y + i.height / 2.) * v.k;
                         state.dirty = Some(std::time::Instant::now());
@@ -549,27 +647,13 @@ impl Studio {
                 self.add_item(None);
                 self.start_note(w, cx);
             }
-            "重置" => state.view = View::default(),
-            "适应" => {
-                let size = state.region.get().size;
-                let (w, h) = (f32::from(size.width) as f64, f32::from(size.height) as f64);
-                if let Some(first) = b.items.first() {
-                    let (mut x, mut y, mut r, mut bot) = (first.x, first.y, first.x, first.y);
-                    for i in &b.items {
-                        x = x.min(i.x);
-                        y = y.min(i.y);
-                        r = r.max(i.x + i.width);
-                        bot = bot.max(i.y + i.height)
-                    }
-                    let k = ((w - 40.) / (r - x))
-                        .min((h - 40.) / (bot - y))
-                        .clamp(0.15, 4.);
-                    state.view = View {
-                        x: (w - (r + x) * k) / 2.,
-                        y: (h - (bot + y) * k) / 2.,
-                        k,
-                    };
-                }
+            "重置" => {
+                state.stop_focus();
+                state.view = View::default();
+            }
+            "适应" | "聚焦选中项" => {
+                state.fit_view(op == "聚焦选中项", None);
+                return;
             }
             "紧密排布" => pack(&mut b.items, &HashSet::new()),
             op if layout::ACTIONS.contains(&op) => {
@@ -752,6 +836,9 @@ impl Studio {
     }
     pub fn board_view(&mut self, scale: f32, cx: &Context<Self>) -> Div {
         let state = &self.board;
+        if state.grading.is_none() || state.depth_mode {
+            self.decoder.clear_grade_base();
+        }
         let b = state.active.as_ref().unwrap();
         let v = state.view;
         let tools = bar()
@@ -868,6 +955,7 @@ impl Studio {
             .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
                 let p = s.board.local(e.position);
                 let delta = f32::from(e.delta.pixel_delta(px(20.)).y);
+                s.board.stop_focus();
                 let v = &mut s.board.view;
                 v.zoom(p, v.k * (delta as f64 * 0.002).exp());
                 s.board.dirty = Some(std::time::Instant::now());
@@ -903,6 +991,7 @@ impl Studio {
                     } else if mode == Gesture::Marquee {
                         st.marquee();
                     } else if mode == Gesture::Pan {
+                        st.stop_focus();
                         st.view.x += x;
                         st.view.y += y;
                     } else if let Some(b) = &mut st.active {
@@ -960,6 +1049,7 @@ impl Studio {
             {
                 continue;
             }
+            let focusable = matches!(i.kind.as_str(), "image" | "video");
             let is_note = i.kind == "note";
             let right = id.clone();
             if i.kind == "stroke" {
@@ -1026,7 +1116,10 @@ impl Studio {
                             s.board.focus_item(&id)
                         }
                         s.board.drag = Some((Gesture::Move, e.position));
-                        if is_note && !multi && e.click_count == 2 {
+                        if focusable && !multi && e.click_count == 2 {
+                            s.board.drag = None;
+                            s.board.fit_view(true, Some(&id));
+                        } else if is_note && !multi && e.click_count == 2 {
                             s.board.drag = None;
                             s.start_note(w, cx);
                         }
@@ -1045,7 +1138,8 @@ impl Studio {
                     card = card.child(img(pic).size_full().object_fit(ObjectFit::Contain))
                 } else if let Some(media::Media::Picture(pic)) = self.decoder.board_effects(
                     &i.id,
-                    chosen && state.grade_drag.is_some(),
+                    state.grading.as_ref() == Some(&i.id) && !state.depth_mode,
+                    state.grading.as_ref() == Some(&i.id) && state.grade_drag.is_some(),
                     a,
                     media::Tier::screen(w.max(h) * scale as f64),
                     media::Effects::from_item(i, b.global_grayscale),
@@ -1095,6 +1189,13 @@ impl Studio {
                     );
                 }
             }
+            if chosen
+                && !state.depth_mode
+                && state.grading.as_ref() == Some(&i.id)
+                && state.draft.is_none()
+            {
+                card = grading::outline(card, i, cx);
+            }
             if chosen && !editing {
                 let cropping = state.draft.is_some();
                 let [l, t, r, b] = state.draft.unwrap_or([0., 0., 1., 1.]);
@@ -1121,7 +1222,8 @@ impl Studio {
                     (-1, 0),
                     (1, 0),
                 ] {
-                    if !cropping && (x == 0 || y == 0) {
+                    let handle = (w.min(h) * 0.22).clamp(3., 12.);
+                    if w.min(h) < 8. || (!cropping && (x == 0 || y == 0)) {
                         continue;
                     }
                     let pos = |a, b, k| {
@@ -1136,9 +1238,15 @@ impl Studio {
                     card = card.child(
                         div()
                             .absolute()
-                            .left(coord((pos(l, r, x) * w - 6.).clamp(0., (w - 14.).max(0.))))
-                            .top(coord((pos(t, b, y) * h - 6.).clamp(0., (h - 14.).max(0.))))
-                            .size(px(12.))
+                            .left(coord(
+                                (pos(l, r, x) * w - handle / 2.)
+                                    .clamp(0., (w - handle - 2.).max(0.)),
+                            ))
+                            .top(coord(
+                                (pos(t, b, y) * h - handle / 2.)
+                                    .clamp(0., (h - handle - 2.).max(0.)),
+                            ))
+                            .size(coord(handle))
                             .rounded_sm()
                             .border_1()
                             .border_color(rgb(0x111116))
@@ -1326,11 +1434,13 @@ impl Studio {
                 row = row.child(depth_panel::panel(
                     i,
                     state.conflict,
+                    state.suffix,
+                    state.numeric.as_ref(),
                     state.movie.as_ref().filter(|m| m.item == i.id),
                     cx,
                 ))
             } else {
-                row = row.child(grading::panel(i, cx))
+                row = row.child(grading::panel(i, state.numeric.as_ref(), cx))
             }
         }
         panel = panel.child(row);
@@ -1357,11 +1467,12 @@ impl Studio {
 #[core::prelude::v1::test]
 fn viewport() {
     let mut v = View::default();
-    v.zoom((80., 50.), 10.);
+    v.zoom((80., 50.), 100.);
     assert_eq!(v.world((80., 50.)), (80., 50.));
-    assert_eq!(v.k, 4.);
+    assert_eq!(v.k, 32.);
+    assert!(v.k * 220. > 4096.);
     v.zoom((80., 50.), 0.);
-    assert_eq!(v.k, 0.15);
+    assert_eq!(v.k, 0.05);
 }
 #[core::prelude::v1::test]
 fn invalid_crop() {
@@ -1502,4 +1613,38 @@ fn picker_priority() {
     assert_eq!(hits("@"), [0, 1, 2, 3, 4, 5, 6]);
     assert_eq!(hits("@audio"), [1]);
     assert_eq!(picker_rank("folder:A", false, "doc", "A/b.txt"), Some(0));
+}
+
+#[core::prelude::v1::test]
+fn focus_and_restore() {
+    let photo:BoardItem=serde_json::from_value(json!({"id":"p","kind":"image","x":40,"y":-13,"width":220,"height":123.75,"z_index":0,"flip_x":false,"grayscale":false,"note_text":""})).unwrap();
+    let mut other = photo.clone();
+    other.id = "other".into();
+    other.x = 10000.;
+    let mut st = CanvasState {
+        active: Some(Board {
+            id: "b".into(),
+            name: "".into(),
+            viewport_json: String::new(),
+            global_grayscale: false,
+            items: vec![photo, other],
+        }),
+        ..Default::default()
+    };
+    st.region.set(Bounds::new(
+        point(px(0.), px(0.)),
+        size(px(2560.), px(1440.)),
+    ));
+    st.selected.select("p".into(), false);
+    let original = st.view;
+    st.fit_view(true, None);
+    let fit = st.transition.unwrap().1;
+    assert!((fit.k * 220. - 2304.).abs() < 1e-6);
+    assert!((fit.x + 150. * fit.k - 1280.).abs() < 1e-6);
+    assert!((fit.y + 48.875 * fit.k - 720.).abs() < 1e-6);
+    st.fit_view(true, Some("p"));
+    st.view = st.transition.unwrap().1;
+    assert_eq!(st.view, fit);
+    st.fit_view(true, Some("p"));
+    assert_eq!(st.transition.unwrap().1, original);
 }
