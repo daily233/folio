@@ -2,7 +2,9 @@
 
 ## [2026-12-29] v0.4.6 — 无限画布聚焦、调色蒙版、拼图与视频剪藏
 
-[评审分支](https://github.com/daily233/folio/tree/codex/v0.4.6-board-ui-polish) · 基于 origin/main 4fc4357。未合并、打标签或打包。
+- **正式发布（已完成）**：合并提交 `e98ccee` · Tag `v0.4.6` · https://github.com/daily233/folio/releases/tag/v0.4.6 · Windows `Folio GPUI Windows`（PR 校验 Run `52461435717` + 正式发布 Run `52463260739`）与 `CI`（Run `52463252841`）均全绿通过，已发布 `Folio_0.4.6_x64-setup.exe`（15.89 MB，`sha256:8cce656c5a9d05c86ab6da4630f3b01d782b468f6ac5d80323f6daad30702549`）与 `Folio-Clipper-Extension_0.4.6.zip`（`sha256:f823a32fe7b4574ae9bc83e8cd3821a961594c56e69349984b046ba8bfffaeea`）并同步更新清爽中文 Release Notes。
+
+[评审分支](https://github.com/daily233/folio/tree/codex/v0.4.6-board-ui-polish) · 基于 origin/main 4fc4357，已通过 PR #3 合并进 main 并完成正式发布。
 
 - GPUI 的 board.rs、board/{layout,collage,paint}.rs、controls.rs 和 icons.rs 支持选区紧密排布、横竖排列、六种对齐与分组右键菜单。画笔移至右键。拼图默认紧贴、间隔 16px，可保留原位，支持复制 RGBA 或保存 PNG。
 - board/{studio_panel,grading,depth_panel}.rs 统一调色与深度面板。depth/jobs.rs 为拼图和深度 PNG、序列、MP4 共用默认递进命名及原子覆盖，按规范路径和文件身份保护源文件。updater.rs 原生排版更新说明。
