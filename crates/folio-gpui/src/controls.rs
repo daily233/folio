@@ -514,8 +514,8 @@ impl Studio {
             let op = match action {
                 "添加素材" => "搜索",
                 "新建便签" => "便签",
-                "适应视图" => "适应",
-                "重置缩放 (100%)" => "重置",
+                "适应全部" => "适应",
+                "重置 100%" => "重置",
                 "全局黑白灰度" | "全局黑白灰度  ✓" => "全灰",
                 "重命名画布" => "重命名",
                 "置于顶层" => "置顶",
@@ -819,28 +819,8 @@ impl Studio {
                     },
                 ]);
             }
-            if m.kind == "画布" {
-                entries = vec![
-                    "添加素材",
-                    "新建便签",
-                    "适应视图",
-                    "自动排布",
-                    "重置缩放 (100%)",
-                    if self
-                        .board
-                        .active
-                        .as_ref()
-                        .is_some_and(|b| b.global_grayscale)
-                    {
-                        "全局黑白灰度  ✓"
-                    } else {
-                        "全局黑白灰度"
-                    },
-                    "重命名画布",
-                    "删除画布",
-                ];
-            } else if m.kind == "画布项" {
-                let one = self.board.selected.ids.len() == 1;
+            let board_menu = matches!(m.kind, "画布" | "画布项" | "画布管理");
+            if board_menu {
                 let selected: Vec<_> = self
                     .board
                     .active
@@ -848,63 +828,58 @@ impl Studio {
                     .flat_map(|b| &b.items)
                     .filter(|i| self.board.selected.ids.contains(&i.id))
                     .collect();
-                let image = !selected.is_empty() && selected.iter().all(|i| i.kind == "image");
-                entries.clear();
-                if self.board.current().is_some_and(board::external::external) {
-                    entries.push("导入到素材库");
-                }
-                if selected.len() >= 2 {
-                    entries.push("导出拼图 PNG…");
-                }
-                if image {
-                    entries.push("复制原图")
-                }
-                if m.asset.is_some() {
-                    entries.push("复制文件")
-                } else if one && selected.first().is_some_and(|i| i.kind == "note") {
-                    entries.push("编辑便签")
-                }
-                entries.extend(["置于顶层", "置于底层"]);
-                if one
-                    && selected
-                        .first()
-                        .is_some_and(|i| matches!(i.kind.as_str(), "image" | "video"))
-                {
-                    entries.push("深度贴图…");
-                }
-                if image || (one && selected.first().is_some_and(|i| i.kind == "video")) {
-                    entries.extend(["水平翻转", "黑白灰度"]);
-                    if one {
-                        entries.push("调色盘…");
-                        entries.push(if selected[0].crop_json.is_some() {
-                            "还原裁切"
-                        } else {
-                            "裁切"
-                        })
-                    }
-                }
-                if one && m.asset.is_some() {
-                    entries.push("在资源管理器定位")
-                }
-                entries.push("从画布移除");
+                entries = board_entries(
+                    m.kind,
+                    &selected,
+                    m.asset.is_some(),
+                    self.board.current(),
+                    self.board.drawing_active(),
+                    self.board
+                        .active
+                        .as_ref()
+                        .is_some_and(|b| b.global_grayscale),
+                );
             }
+            let mut previous = "";
             let mut any = false;
             for (n, label) in entries.into_iter().enumerate().filter(|(_, l)| matches(l)) {
                 let danger =
                     label.starts_with("删除") || matches!(label, "确认移至回收站" | "从画布移除");
+                let (group, symbol) = if m.kind == "画布" && label.contains("画笔") {
+                    ("创建与标注", "brush")
+                } else if board_menu {
+                    board_symbol(label)
+                } else {
+                    ("", "")
+                };
+                if group != previous {
+                    height += 25.;
+                    rows = rows.child(
+                        div()
+                            .h(px(25.))
+                            .flex_shrink_0()
+                            .when(any, |d| d.border_t_1().border_color(rgba(0xffffff18)))
+                            .pt_1()
+                            .px_2()
+                            .text_xs()
+                            .text_color(rgb(0x8e93a6))
+                            .child(group),
+                    );
+                    previous = group;
+                }
                 if any
+                    && !board_menu
                     && (danger
                         || matches!(
                             label,
                             "在默认应用打开"
                                 | "置于顶层"
-                                | "适应视图"
+                                | "适应全部"
                                 | "重命名画布"
                                 | "添加至文件夹"
                                 | "复制原图"
                                 | "刷新素材库"
-                        )
-                        || (m.kind == "画布项" && label == "在资源管理器定位"))
+                        ))
                 {
                     height += 9.;
                     rows = rows.child(
@@ -917,7 +892,9 @@ impl Studio {
                 }
                 any = true;
                 height += 32.;
-                let glyph = if danger {
+                let glyph = if board_menu {
+                    symbol
+                } else if danger {
                     "delete"
                 } else {
                     match label {
@@ -930,7 +907,7 @@ impl Studio {
                         "对比视频…" => "video",
                         v if v.contains("画面") => "video",
                         "在默认应用打开" => "open",
-                        "适应视图" | "重置缩放 (100%)" => "board",
+                        "适应全部" | "重置 100%" => "board",
                         v if v.contains("文件夹") => "folder",
                         _ => "doc",
                     }
@@ -945,7 +922,7 @@ impl Studio {
                     "水平翻转" => "flip",
                     "黑白灰度" => "gray",
                     "裁切" => "crop",
-                    "自动排布" => "pack",
+                    "紧密排布" => "pack",
                     "刷新素材库" => "refresh",
                     "撤销" => "undo",
                     "重做" => "redo",
@@ -958,7 +935,18 @@ impl Studio {
                     })
                     .h(px(32.))
                     .gap_2()
-                    .child(icon(glyph).when(danger, |i| i.text_color(rgb(0xfb7185))))
+                    .child(
+                        icon(glyph)
+                            .when(board_menu, |i| {
+                                i.text_color(rgb(match symbol {
+                                    "import" => 0x6ee7b7,
+                                    "palette" | "depth" | "collage" | "copy" | "image" => 0x7dd3fc,
+                                    "brush" | "note" => 0xc4b5fd,
+                                    _ => 0xb3bfce,
+                                }))
+                            })
+                            .when(danger, |i| i.text_color(rgb(0xfb7185))),
+                    )
                     .child(div().flex_1().min_w_0().truncate().child(label))
                     .child(div().text_xs().text_color(rgb(0x9ca3b4)).child(shortcut))
                     .when(danger, |b| {
@@ -1254,4 +1242,168 @@ fn filter_threshold_and_toggle() {
     toggle_value(&mut filters.tag, &a.tags[0]);
     toggle_value(&mut filters.format, &a.format);
     assert!(!filters.active() && filters.accepts(&a));
+}
+
+fn board_entries(
+    kind: &str,
+    selected: &[&folio_core::models::BoardItem],
+    asset: bool,
+    current: Option<&folio_core::models::BoardItem>,
+    drawing: bool,
+    gray: bool,
+) -> Vec<&'static str> {
+    let brush = if drawing {
+        "退出画笔 (Esc)"
+    } else {
+        "画笔标注 (B)"
+    };
+    if kind == "画布管理" {
+        return vec!["重命名画布", "删除画布"];
+    }
+    if kind == "画布" {
+        return vec![
+            "添加素材",
+            "新建便签",
+            brush,
+            "适应全部",
+            "重置 100%",
+            "紧密排布",
+            if gray {
+                "全局黑白灰度  ✓"
+            } else {
+                "全局黑白灰度"
+            },
+            "重命名画布",
+            "删除画布",
+        ];
+    }
+    let mut entries = vec![];
+    let image = !selected.is_empty() && selected.iter().all(|i| i.kind == "image");
+    if current.is_some_and(board::external::external) {
+        entries.push("导入到素材库");
+    }
+    if selected.len() >= 2 {
+        entries.push("导出拼图 PNG…");
+    }
+    if image {
+        entries.push("复制原图")
+    }
+    if asset {
+        entries.push("复制文件")
+    }
+    if let [i] = selected {
+        match i.kind.as_str() {
+            "image" | "video" => entries.extend([
+                "调色盘…",
+                "深度贴图…",
+                if i.crop_json.is_some() {
+                    "还原裁切"
+                } else {
+                    "裁切"
+                },
+            ]),
+            "note" => entries.push("编辑便签"),
+            _ => (),
+        }
+    }
+    if image || matches!(selected,[i] if i.kind=="video") {
+        entries.extend(["水平翻转", "黑白灰度"]);
+    }
+    entries.push(brush);
+    if selected.len() >= 2 {
+        entries.extend(board::layout::ACTIONS)
+    }
+    entries.extend(["置于顶层", "置于底层"]);
+    if selected.len() == 1 && asset {
+        entries.push("在资源管理器定位")
+    }
+    entries.push("从画布移除");
+    entries
+}
+fn board_symbol(label: &str) -> (&'static str, &'static str) {
+    match label {
+        "导入到素材库" => ("导出与入库", "import"),
+        "导出拼图 PNG…" => ("导出与入库", "collage"),
+        "复制原图" => ("导出与入库", "image"),
+        "复制文件" => ("导出与入库", "copy"),
+        "调色盘…" => ("调色与编辑", "palette"),
+        "深度贴图…" => ("调色与编辑", "depth"),
+        "裁切" => ("调色与编辑", "crop"),
+        "还原裁切" => ("调色与编辑", "crop"),
+        "水平翻转" => ("调色与编辑", "flip"),
+        "黑白灰度" => ("调色与编辑", "grayscale"),
+        "编辑便签" => ("调色与编辑", "note"),
+        "画笔标注 (B)" => ("调色与编辑", "brush"),
+        "退出画笔 (Esc)" => ("调色与编辑", "brush"),
+        "选区紧密排布" => ("排列与对齐", "compact"),
+        "横向排成一行" => ("排列与对齐", "arrange-row"),
+        "竖向排成一列" => ("排列与对齐", "arrange-col"),
+        "左对齐" => ("排列与对齐", "align-left"),
+        "水平居中" => ("排列与对齐", "align-center-h"),
+        "右对齐" => ("排列与对齐", "align-right"),
+        "顶对齐" => ("排列与对齐", "align-top"),
+        "垂直居中" => ("排列与对齐", "align-center-v"),
+        "底对齐" => ("排列与对齐", "align-bottom"),
+        "置于顶层" => ("图层与定位", "layer-top"),
+        "置于底层" => ("图层与定位", "layer-bottom"),
+        "在资源管理器定位" => ("图层与定位", "locate"),
+        "从画布移除" => ("移除", "delete"),
+        "添加素材" => ("创建与标注", "add"),
+        "新建便签" => ("创建与标注", "note"),
+        "适应全部" => ("视图与排布", "fit"),
+        "重置 100%" => ("视图与排布", "reset"),
+        "紧密排布" => ("视图与排布", "compact"),
+        "全局黑白灰度" => ("视图与排布", "grayscale"),
+        "全局黑白灰度  ✓" => ("视图与排布", "grayscale"),
+        "重命名画布" => ("画布管理", "nib"),
+        "删除画布" => ("画布管理", "delete"),
+        _ => ("", "doc"),
+    }
+}
+#[core::prelude::v1::test]
+fn board_menu_groups() {
+    let mut photo:folio_core::models::BoardItem=serde_json::from_value(serde_json::json!({
+"id":"photo","kind":"image","x":0,"y":0,"width":40,"height":20,"z_index":1,"flip_x":false,"grayscale":false,"note_text":""
+})).unwrap();
+    let external = photo.clone();
+    photo.asset_id = Some("library".into());
+    for item in [&external, &photo] {
+        let labels = board_entries(
+            "画布项",
+            &[&photo, &external],
+            true,
+            Some(item),
+            false,
+            false,
+        );
+        assert_eq!(labels.contains(&"导入到素材库"), item.asset_id.is_none());
+        assert!(labels.contains(&"画笔标注 (B)"));
+        assert!(labels.contains(&"导出拼图 PNG…"));
+        assert!(board::layout::ACTIONS.iter().all(|a| labels.contains(a)));
+    }
+    let single = board_entries("画布项", &[&photo], true, Some(&photo), true, false);
+    assert!(!single.contains(&"选区紧密排布"));
+    assert!(single.contains(&"退出画笔 (Esc)"));
+    let blank = board_entries("画布", &[], false, None, false, false);
+    assert!(blank.contains(&"画笔标注 (B)"));
+    for label in blank
+        .into_iter()
+        .chain(single)
+        .chain(board::layout::ACTIONS)
+        .chain([
+            "导出拼图 PNG…",
+            "调色盘…",
+            "深度贴图…",
+            "导入到素材库",
+            "画笔标注 (B)",
+        ])
+    {
+        let (group, key) = board_symbol(label);
+        assert!(!group.is_empty());
+        assert!(
+            AssetSource::load(&crate::icons::Icons, key)
+                .unwrap()
+                .is_some()
+        );
+    }
 }

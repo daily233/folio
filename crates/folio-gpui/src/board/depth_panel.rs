@@ -1,5 +1,6 @@
 use super::*;
 use crate::depth::{Action, DepthModel::*, DepthParams, DepthQuality::*, DepthViewMode::*};
+use studio_panel::{badge, card, cta, segment, segments};
 
 fn range(n: usize) -> (f32, f32) {
     if n == 2 { (0.2, 3.8) } else { (0., 1.) }
@@ -42,72 +43,78 @@ impl Studio {
 fn task(id: &'static str, label: &'static str, op: Action, cx: &Context<Studio>) -> Stateful<Div> {
     button(id, label, cx, move |s, _, _| {
         if let (Some(a), Some(i)) = (s.selected_asset(), s.board.current()) {
-            depth::action(op, a, i.clone())
+            depth::action(op, s.board.conflict, a, i.clone())
         }
     })
 }
+fn toggle(enabled: bool) -> Div {
+    bar()
+        .w(px(34.))
+        .h(px(18.))
+        .px(px(2.))
+        .rounded_full()
+        .bg(rgb(if enabled { 0x38bdf8 } else { 0x353744 }))
+        .when(enabled, |d| d.justify_end())
+        .child(div().size(px(14.)).bg(rgb(0xffffff)).rounded_full())
+}
 pub(super) fn panel(
     i: &BoardItem,
+    policy: depth::ConflictPolicy,
     movie: Option<&video::Reference>,
     cx: &Context<Studio>,
 ) -> impl IntoElement + use<> {
     let mut p = DepthParams::parse(i.depth_json.as_deref());
     let status = depth::status();
-    let mut root = stack()
-        .id("depth-panel")
-        .w(px(grading::WIDTH))
-        .h_full()
-        .overflow_y_scroll()
-        .flex_shrink_0()
-        .bg(rgb(0x1d1d25))
-        .p_3()
-        .gap_3()
-        .text_xs()
+
+    let provider = depth::provider(p.model);
+    let dot = match provider {
+        "DirectML GPU" => 0x34d399,
+        "CPU" => 0xfbbf24,
+        _ => 0x8e93a6,
+    };
+    let header = bar()
+        .child(studio_panel::title("depth", "深度贴图"))
         .child(
             bar()
-                .justify_between()
-                .child(ui::heading("深度贴图"))
-                .child(
-                    div()
-                        .rounded_full()
-                        .bg(rgb(0x25415a))
-                        .px_2()
-                        .py_1()
-                        .child(depth::provider(p.model)),
-                )
-                .child(button("close-depth", "×", cx, |s, _, _| {
-                    s.board.grading = None
-                })),
+                .rounded_full()
+                .bg(rgb(0x14151a))
+                .px_2()
+                .py_1()
+                .child(div().size(px(6.)).rounded_full().bg(rgb(dot)))
+                .child(provider),
+        )
+        .child(
+            button("close-depth", "", cx, |s, _, _| s.board.grading = None).child(icon("close")),
         );
-    let mut models = bar().gap_1();
-    for (id, label, m) in [
-        ("base", "Base · 默认推荐", Base),
-        ("large", "Large · 影视级高精", Large),
-    ] {
-        models = models.child(
+    let mut root = card("模型与推理精度");
+    let mut models = segments();
+    for (id, label, m) in [("base", "Base 推荐", Base), ("large", "Large 高精", Large)] {
+        models = models.child(segment(
             button(id, label, cx, move |s, _, _| {
                 s.edit_depth(|p| p.model = m);
                 s.save_board();
                 depth::inspect_cache(m);
-            })
-            .when(m == p.model, |v| v.bg(rgb(0x285579))),
-        );
+            }),
+            m == p.model,
+        ));
     }
     root = root.child(models);
+    let mut qualities = segments();
     for (id, label, q) in [
-        ("fast", "极速 · 等比 518", Fast),
-        ("hd", "高清 1K · 等比上限 1036", Hd1k),
-        ("fine", "精细 1080p · 默认推荐", Fine1080),
+        ("fast", "极速 518", Fast),
+        ("hd", "高清 1K", Hd1k),
+        ("fine", "精细 1080p", Fine1080),
     ] {
-        root = root.child(
+        qualities = qualities.child(segment(
             button(id, label, cx, move |s, _, _| {
                 s.edit_depth(|p| p.quality = q);
                 s.save_board();
-            })
-            .when(q == p.quality, |v| v.bg(rgb(0x285579))),
-        );
+            }),
+            q == p.quality,
+        ));
     }
-    if depth::provider(p.model) == "未下载" {
+    root = root.child(qualities);
+    if provider == "未下载" {
         root = root.child(
             ui::inset()
                 .p_2()
@@ -133,58 +140,65 @@ pub(super) fn panel(
     if status.busy {
         root = root
             .child(
-                div().h(px(4.)).w_full().bg(rgb(0x444452)).child(
-                    div()
-                        .h_full()
-                        .w(relative(status.fraction))
-                        .bg(rgb(0x94ddff)),
-                ),
+                div()
+                    .rounded_full()
+                    .overflow_hidden()
+                    .h(px(4.))
+                    .w_full()
+                    .bg(rgb(0x444452))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(status.fraction))
+                            .bg(rgb(0x94ddff)),
+                    ),
             )
             .child(task("cancel-depth", "取消", Action::Cancel, cx));
     }
-    let mut modes = bar().justify_between().child(button(
-        "enable-depth",
-        if p.enabled { "✓ 启用" } else { "启用" },
-        cx,
-        |s, _, _| {
+    let body = stack().child(root);
+    let mut root = card("预览模式").child(
+        button("enable-depth", "启用深度贴图", cx, |s, _, _| {
             s.edit_depth(|p| p.enabled = !p.enabled);
             s.save_board()
-        },
-    ));
+        })
+        .justify_between()
+        .child(toggle(p.enabled)),
+    );
+    let mut modes = segments();
     for (name, mode) in [
         ("纯深度", PureDepth),
         ("叠加", Overlay),
         ("原画面", Original),
     ] {
-        modes = modes.child(
+        modes = modes.child(segment(
             button(name, name, cx, move |s, _, _| {
                 s.edit_depth(|p| {
                     p.view = mode;
                     p.enabled = true
                 });
                 s.save_board()
-            })
-            .when(p.view == mode, |b| b.bg(rgb(0x285579))),
-        );
+            }),
+            p.view == mode,
+        ));
     }
     root = root.child(modes);
     if i.kind == "video" {
         let t = movie.and_then(|m| m.frame()).map_or(0., |f| f.time);
         root = root.child(
-            bar()
+            segments()
                 .justify_between()
-                .child(format!("{t:.3} s"))
-                .child(button("prev-depth", "上一帧", cx, |s, _, _| {
-                    s.step_depth(-1)
-                }))
-                .child(button("pause-depth", "暂停", cx, |s, _, _| {
-                    s.step_depth(0)
-                }))
-                .child(button("next-depth", "下一帧", cx, |s, _, _| {
-                    s.step_depth(1)
-                })),
+                .child(badge(format!("{t:.3} s")))
+                .child(button("prev-depth", "", cx, |s, _, _| s.step_depth(-1)).child(icon("left")))
+                .child(
+                    button("pause-depth", "", cx, |s, _, _| s.step_depth(0)).child(icon("pause")),
+                )
+                .child(
+                    button("next-depth", "", cx, |s, _, _| s.step_depth(1)).child(icon("right")),
+                ),
         );
     }
+    let body = body.child(root);
+    let mut root = card("深度范围与边缘");
     for (n, name) in [
         "近平面 Near",
         "远平面 Far",
@@ -202,40 +216,23 @@ pub(super) fn panel(
         let val = *p.slider(n);
         let (min, span) = range(n);
         let region = Region::default();
-        let slider = div()
-            .relative()
-            .cursor_pointer()
-            .w_full()
-            .h(px(20.))
-            .child(measure(region.clone()))
-            .child(
-                div()
-                    .absolute()
-                    .top(px(9.))
-                    .w_full()
-                    .h(px(3.))
-                    .bg(rgb(0x535463))
-                    .rounded_full(),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(5.))
-                    .left(relative((val - min) / span))
-                    .ml(px(-5.))
-                    .size(px(11.))
-                    .rounded_full()
-                    .bg(rgb(0x94ddff)),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-                    cx.stop_propagation();
-                    w.focus(&s.focus);
-                    s.board.depth_drag = Some((n, region.get()));
-                    s.depth_motion(e.position, e.click_count == 2, cx)
-                }),
-            );
+        let slider = studio_panel::track(
+            div()
+                .relative()
+                .cursor_pointer()
+                .child(measure(region.clone())),
+            (val - min) / span,
+            false,
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                cx.stop_propagation();
+                w.focus(&s.focus);
+                s.board.depth_drag = Some((n, region.get()));
+                s.depth_motion(e.position, e.click_count == 2, cx)
+            }),
+        );
         root = root.child(
             stack()
                 .flex_shrink_0()
@@ -243,25 +240,25 @@ pub(super) fn panel(
                     bar()
                         .justify_between()
                         .child(name)
-                        .child(format!("{val:.2}")),
+                        .child(badge(format!("{val:.2}"))),
                 )
                 .child(slider),
         );
     }
     root = root
-        .child(button(
-            "invert-depth",
-            if p.invert {
-                "✓ 反相 · 远白近黑"
-            } else {
-                "反相 · 近白远黑"
-            },
-            cx,
-            |s, _, _| {
-                s.edit_depth(|p| p.invert = !p.invert);
-                s.save_board()
-            },
-        ))
+        .child(
+            button(
+                "invert-depth",
+                "反相（近白远黑 ⇄ 远白近黑）",
+                cx,
+                |s, _, _| {
+                    s.edit_depth(|p| p.invert = !p.invert);
+                    s.save_board()
+                },
+            )
+            .justify_between()
+            .child(toggle(p.invert)),
+        )
         .child(button("reset-depth", "重置参数", cx, |s, _, _| {
             s.edit_depth(|p| {
                 *p = DepthParams {
@@ -271,11 +268,39 @@ pub(super) fn panel(
             });
             s.save_board()
         }));
-    if i.kind == "video" {
-        root.child(task("seq-depth", "导出深度 PNG 序列", Action::Sequence, cx))
-            .child(task("mp4-depth", "导出深度视频 (MP4)", Action::Mp4, cx))
+
+    let buttons = if i.kind == "video" {
+        bar()
+            .child(cta(
+                task("seq-depth", "", Action::Sequence, cx),
+                "film",
+                "导出 PNG 序列",
+                true,
+            ))
+            .child(cta(
+                task("mp4-depth", "", Action::Mp4, cx),
+                "video",
+                "导出 MP4",
+                false,
+            ))
     } else {
-        root.child(task("copy-depth", "复制原分辨率深度图", Action::Copy, cx))
-            .child(task("png-depth", "导出深度 PNG", Action::Png, cx))
-    }
+        bar()
+            .child(cta(
+                task("copy-depth", "", Action::Copy, cx),
+                "copy",
+                "复制无损深度图",
+                true,
+            ))
+            .child(cta(
+                task("png-depth", "", Action::Png, cx),
+                "export",
+                "导出 PNG",
+                false,
+            ))
+    };
+    let footer = stack()
+        .child(ui::heading("导出与复制"))
+        .child(studio_panel::conflict(policy, cx))
+        .child(buttons);
+    studio_panel::shell(header, body.child(root), footer, "depth-panel")
 }

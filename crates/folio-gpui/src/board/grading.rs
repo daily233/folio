@@ -1,8 +1,8 @@
 use super::*;
 use crate::grade::{Grade, hsv};
 use std::sync::OnceLock;
+use studio_panel::{badge, card, cta, shell, title, track};
 
-pub(super) const WIDTH: f32 = 316.;
 fn disk() -> Arc<RenderImage> {
     static DISK: OnceLock<Arc<RenderImage>> = OnceLock::new();
     DISK.get_or_init(|| {
@@ -79,40 +79,9 @@ fn target(n: usize, wheel: bool, cx: &Context<Studio>) -> Div {
             }),
         )
 }
+
 fn slider(n: usize, val: f32, cx: &Context<Studio>) -> Div {
-    let x = (val / span(n) + 1.) * 0.5;
-    target(n, false, cx)
-        .w_full()
-        .h(px(20.))
-        .flex_shrink_0()
-        .child(
-            div()
-                .absolute()
-                .top(px(9.))
-                .w_full()
-                .h(px(3.))
-                .bg(rgb(0x535463))
-                .rounded_full(),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(7.))
-                .left(relative(0.5))
-                .h(px(7.))
-                .w(px(1.))
-                .bg(rgb(0xafb3c7)),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(5.))
-                .left(relative(x))
-                .ml(px(-5.))
-                .size(px(11.))
-                .rounded_full()
-                .bg(rgb(0x94ddff)),
-        )
+    track(target(n, false, cx), (val / span(n) + 1.) * 0.5, true)
 }
 pub(super) fn panel(i: &BoardItem, cx: &Context<Studio>) -> impl IntoElement + use<> {
     let mut g = Grade::parse(i.grade_json.as_deref());
@@ -125,6 +94,31 @@ pub(super) fn panel(i: &BoardItem, cx: &Context<Studio>) -> impl IntoElement + u
         let disk = target(n, true, cx)
             .size(px(84.))
             .child(img(disk()).size_full())
+            .child(
+                div()
+                    .absolute()
+                    .size_full()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgba(0xffffff48)),
+            )
+            .children(
+                [
+                    (42., 0., 1., 7.),
+                    (42., 77., 1., 7.),
+                    (0., 42., 7., 1.),
+                    (77., 42., 7., 1.),
+                ]
+                .map(|(x, y, w, h)| {
+                    div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(w))
+                        .h(px(h))
+                        .bg(rgba(0xffffff99))
+                }),
+            )
             .child(
                 div()
                     .absolute()
@@ -150,28 +144,10 @@ pub(super) fn panel(i: &BoardItem, cx: &Context<Studio>) -> impl IntoElement + u
                 .child(label)
                 .child(disk)
                 .child(slider(n, t.master, cx))
-                .child(format!("{:+.2}", t.master)),
+                .child(badge(format!("{:+.2}", t.master))),
         )
     }
-    let mut root = stack()
-        .id("grade-panel")
-        .w(px(WIDTH))
-        .h_full()
-        .overflow_y_scroll()
-        .flex_shrink_0()
-        .bg(rgb(0x1d1d25))
-        .p_3()
-        .gap_3()
-        .text_xs()
-        .child(
-            bar()
-                .justify_between()
-                .child(ui::heading("调色盘"))
-                .child(button("close-grade", "×", cx, |s, _, _| {
-                    s.board.grading = None
-                })),
-        )
-        .child(wheels);
+    let mut root = card("一级调色");
     for (n, name) in ["曝光 EV", "对比度", "饱和度", "色温", "色调"]
         .into_iter()
         .enumerate()
@@ -185,33 +161,42 @@ pub(super) fn panel(i: &BoardItem, cx: &Context<Studio>) -> impl IntoElement + u
                     bar()
                         .justify_between()
                         .child(name)
-                        .child(format!("{val:+.2}")),
+                        .child(badge(format!("{val:+.2}"))),
                 )
                 .child(slider(id, val, cx)),
         )
     }
-    root.child(
-        bar()
-            .justify_between()
-            .child(button("reset-grade", "重置调色", cx, |s, _, _| {
-                if let Some(i) = s.board.current_mut() {
-                    i.grade_json = None;
-                    s.save_board()
+
+    let header = bar()
+        .child(title("palette", "调色盘"))
+        .child(button("reset-grade", "重置", cx, |s, _, _| {
+            if let Some(i) = s.board.current_mut() {
+                i.grade_json = None;
+                s.save_board()
+            }
+        }))
+        .child(
+            button("close-grade", "", cx, |s, _, _| s.board.grading = None).child(icon("close")),
+        );
+    let footer = stack()
+        .child(bar().child(cta(
+            button("copy-grade", "", cx, |s, _, _| {
+                if let Some(a) = s.selected_asset() {
+                    s.copy_asset(&a, true)
                 }
-            }))
-            .child(
-                button("copy-grade", "复制无损原图", cx, |s, _, _| {
-                    if let Some(a) = s.selected_asset() {
-                        s.copy_asset(&a, true)
-                    }
-                })
-                .bg(rgb(0x285579)),
-            ),
-    )
-    .child(
-        div()
-            .text_color(rgb(0x9999aa))
-            .child("双击色轮或滑块复位 · 仅作用于当前画布图片"),
+            }),
+            "copy",
+            "复制无损原图",
+            true,
+        )))
+        .child(ui::heading("双击色轮或滑块单项复位"));
+    shell(
+        header,
+        stack()
+            .child(card("三色轮 · 三级校色").child(wheels))
+            .child(root),
+        footer,
+        "grade-panel",
     )
 }
 #[core::prelude::v1::test]

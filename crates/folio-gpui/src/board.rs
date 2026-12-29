@@ -2,8 +2,10 @@ mod collage;
 mod depth_panel;
 pub(crate) mod external;
 mod grading;
+pub(crate) mod layout;
 mod notes;
 mod paint;
+mod studio_panel;
 use super::*;
 use folio_core::models::{Board, BoardItem};
 pub(crate) use paint::Tool;
@@ -148,6 +150,7 @@ enum Gesture {
 pub struct CanvasState {
     ink: paint::Ink,
     collage: collage::Options,
+    conflict: depth::ConflictPolicy,
     pub grading: Option<String>,
     depth_mode: bool,
     depth_drag: Option<(usize, Bounds<Pixels>)>,
@@ -456,6 +459,14 @@ impl Studio {
         self.edit(String::new(), w, cx);
     }
     pub fn action(&mut self, op: &'static str, w: &mut Window, cx: &mut Context<Self>) {
+        if matches!(op, "画笔标注 (B)" | "退出画笔 (Esc)") {
+            self.drawing(if self.board.drawing_active() {
+                Tool::Off
+            } else {
+                Tool::Pen
+            });
+            return;
+        }
         if op == "导入到素材库" {
             self.import_external();
             return;
@@ -491,7 +502,7 @@ impl Studio {
                         .find(|i| Some(&i.id) == state.selected.current.as_ref())
                 {
                     let size = state.region.get().size;
-                    let width = (f32::from(size.width) - grading::WIDTH) as f64;
+                    let width = (f32::from(size.width) - studio_panel::WIDTH) as f64;
                     let height = f32::from(size.height) as f64;
                     let v = &mut state.view;
                     if i.x * v.k + v.x < 0.
@@ -559,6 +570,10 @@ impl Studio {
                         k,
                     };
                 }
+            }
+            "紧密排布" => pack(&mut b.items, &HashSet::new()),
+            op if layout::ACTIONS.contains(&op) => {
+                layout::arrange(&mut b.items, &state.selected.ids, op)
             }
             "自动排布" => pack(&mut b.items, &state.selected.ids),
             "裁切" if state.selected.ids.len() == 1 => {
@@ -647,14 +662,23 @@ impl Studio {
                 box_.child(
                     bar()
                         .justify_end()
+                        .gap_1()
                         .child(button("cancel-board", "取消", cx, |s, _, _| {
                             s.board.panel = ""
                         }))
+                        .when(collage, |d| {
+                            d.child(
+                                button("copy-collage", "复制无损原图", cx, |s, _, _| {
+                                    s.export_collage(true)
+                                })
+                                .bg(rgb(0x264b6b)),
+                            )
+                        })
                         .child(
                             button(
                                 "save-board",
                                 if collage {
-                                    "导出 PNG"
+                                    "保存 PNG 文件"
                                 } else if remove {
                                     "确认删除"
                                 } else if create {
@@ -676,7 +700,7 @@ impl Studio {
     }
     pub fn submit_board(&mut self, cx: &Context<Self>) {
         if self.board.panel == collage::TITLE {
-            self.export_collage();
+            self.export_collage(false);
             return;
         }
         if self.board.panel == "新建画布" {
@@ -748,17 +772,6 @@ impl Studio {
                 })
                 .rounded_full()
                 .bg(rgb(0x292932)),
-            )
-            .child(
-                button("brush", "", cx, |s, _, _| {
-                    s.drawing(if s.board.ink.tool == Tool::Off {
-                        Tool::Pen
-                    } else {
-                        Tool::Off
-                    })
-                })
-                .child(icon("brush"))
-                .when(state.ink.tool != Tool::Off, |d| d.bg(rgb(0x285579))),
             )
             .child(button("pick", "", cx, |s, w, cx| s.pick(w, cx)).child(icon("add")));
         #[cfg(windows)]
@@ -1312,6 +1325,7 @@ impl Studio {
             if state.depth_mode {
                 row = row.child(depth_panel::panel(
                     i,
+                    state.conflict,
                     state.movie.as_ref().filter(|m| m.item == i.id),
                     cx,
                 ))

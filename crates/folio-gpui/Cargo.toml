@@ -1,6 +1,6 @@
 [package]
 name = "folio-gpui"
-version = "0.4.5"
+version = "0.4.6"
 edition = "2024"
 
 [[bin]]
@@ -36,6 +36,7 @@ dirs = "6"
 serde_json = "1"
 serde={version="1",features=["derive"],optional=true}
 tempfile = "3"
+same-file = "1"
 image = { version = "0.25", default-features = false }
 anyhow = "1"
 

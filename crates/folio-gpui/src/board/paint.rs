@@ -309,10 +309,14 @@ pub(super) fn hit(i: &BoardItem, p: P, r: f64) -> bool {
     i.kind == "stroke" && serde_json::from_str::<Stroke>(&i.note_text).is_ok_and(|s| s.hit(p, p, r))
 }
 pub(super) fn translate(i: &mut BoardItem, dx: f64, dy: f64) {
+    transform(i, dx, dy, 1.)
+}
+pub(super) fn transform(i: &mut BoardItem, dx: f64, dy: f64, k: f64) {
     if let Ok(mut s) = serde_json::from_str::<Stroke>(&i.note_text) {
+        s.width *= k;
         for p in &mut s.points {
-            p.0 += dx;
-            p.1 += dy;
+            p.0 = i.x + dx + (p.0 - i.x) * k;
+            p.1 = i.y + dy + (p.1 - i.y) * k;
         }
         if let Ok(raw) = serde_json::to_string(&s) {
             i.note_text = raw;
