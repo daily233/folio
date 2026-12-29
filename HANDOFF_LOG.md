@@ -2,6 +2,8 @@
 
 ## [2026-12-29] v0.5.0 — 画布节点与 API、Agent 管理
 
+- **正式发布（已完成）**：合并提交 `aa5b54ed` · Tag `v0.5.0` · https://github.com/daily233/folio/releases/tag/v0.5.0 · 单次快速发布通道 `Folio GPUI Windows`（Run `52544607345`，总耗时 12 分 50 秒，含 `--release` 复用测试）与 `CI`（Run `52544608300`）全绿通过；已发布 `Folio_0.5.0_x64-setup.exe`（16.31 MB，`sha256:ba722aa33f33dd1f831bb082cf36af63a46884eb6d3ec336d2e05c3a95f0484e`）与 `Folio-Clipper-Extension_0.5.0.zip`（`sha256:0a0c742ad750ce0c0dfd6e10433e9cdfdcd5c695412ffb014a0eb04d1c71bbde`），已更新清爽中文 Release Notes。
+
 [评审分支](https://github.com/daily233/folio/tree/codex/v0.5.0-canvas-nodes-api) 基于 origin/main `d253ab1c60d70bc27ddab2ec16251ab743dc20d9`。六处清单及四份锁文件同步至 0.5.0，Folio UA 取包版本。冻结的 `src/` 未动。
 
 - 新增 `crates/folio-core/src/ai.rs`、`crates/folio-gpui/src/settings_ai.rs`。由 `lib.rs`、`main.rs`、`controls.rs` 接入 OpenAI 与 Gemini 生图及对话、Codex CLI、自定义 CLI、ComfyUI。支持多接口增删改、启停与异步测试。密钥仅随配置写入本机应用配置目录的 `ai_providers.json`，本地明文存储，列表脱敏，编辑留空保留原值。Codex 仅启动本机 CLI，临时目录随任务释放。
