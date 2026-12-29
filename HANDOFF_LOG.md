@@ -1,5 +1,14 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-29] v0.4.8 — 剪藏命名、腾讯视频识别与抓帧快捷键
+
+[评审分支](https://github.com/daily233/folio/tree/codex/v0.4.8-fixes) 在 `17ced30` 上追加。六处清单及锁文件维持 0.4.8。
+
+- `folio-core/src/clip.rs` 按原标题、提示词、站点、Folio 选取安全文件名。GPUI 和 Tauri 传入库根目录，云盘优先时先只读检查重名，上传成功后用 create_new 原子创建。若上传期间同名文件被占用，本地继续递增，云端保留上传时名称，使用 Drive ID 关联。
+- `extensions/folio-clipper` 递归查找开放 Shadow DOM 的视频，清理腾讯视频标题并提取集号，区分 DRM、分片流和缺少直链。Alt+Shift+F 对活动标签页主文档抓帧，复用右键菜单的跨域裁剪、提示与角标。嵌入 iframe 的视频可在播放器上右键抓帧。
+- Linux 验证通过，核心 73 项、GPUI 14 + 85 项（含 embedded_extension），Tauri 检查、扩展脚本语法、tests/clipper.mjs、工作流 YAML 解析、diff 检查以及独立 mf.rs 和 crop.rs Windows GNU 目标检查通过，零错误、零警告。
+- 未打包、未手动触发 Windows 工作流。腾讯视频与快捷键通过模拟页面和扩展 API 验证，下一步在浏览器重新加载扩展后实测快捷键冲突、分集标题和受保护内容的提示，再由维护者提 PR。
+
 ## [2026-12-29] v0.4.8 — 视频裁剪、探索双流与预览界面修复
 
 [评审分支](https://github.com/daily233/folio/tree/codex/v0.4.8-fixes) 基于 origin/main `a4ce81b`。版本清单和锁文件已同步，冻结的 `src/` 未改动。

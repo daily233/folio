@@ -417,11 +417,67 @@ impl Clip {
             .ok_or("目标文件夹不存在".into())
     }
 }
+fn clip_stem(clip: &Clip) -> String {
+    for (source, limit) in [
+        (&clip.title, 64),
+        (&clip.prompt, 48),
+        (&clip.source_site, 64),
+    ] {
+        let clean: String = source
+            .chars()
+            .map(|c| {
+                if c.is_control() || r#"\/:*?"<>|"#.contains(c) {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut stem = String::new();
+        for c in clean.trim_matches([' ', '.']).chars().take(limit) {
+            // Leave room for the extension and collision suffix on byte-limited filesystems.
+            if stem.len() + c.len_utf8() > 232 {
+                break;
+            }
+            stem.push(c);
+        }
+        let stem = stem.trim_end_matches([' ', '.']);
+        let device = stem
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_ascii_uppercase();
+        if stem.is_empty()
+            || matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || matches!(
+                device.as_bytes(),
+                [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+            )
+        {
+            continue;
+        }
+        return stem.to_owned();
+    }
+    "Folio".into()
+}
+
+fn clip_name(stem: &str, ext: &str, n: u32) -> String {
+    if n == 1 {
+        format!("{stem}.{ext}")
+    } else {
+        format!("{stem} ({n}).{ext}")
+    }
+}
+
 pub struct Pending {
     clip: Clip,
     bytes: Vec<u8>,
     folder: String,
-    name: String,
+    stem: String,
+    ext: &'static str,
+    number: u32,
     drive: Option<String>,
 }
 fn video_format(bytes: &[u8]) -> Option<&'static str> {
@@ -447,6 +503,7 @@ fn video_format(bytes: &[u8]) -> Option<&'static str> {
 }
 impl Pending {
     pub async fn prepare(
+        root: &Path,
         clip: Clip,
         bytes: Vec<u8>,
         folder: String,
@@ -479,8 +536,19 @@ impl Pending {
                 .map_err(|_| "图片无效或格式不支持")?;
             *fmt.extensions_str().first().ok_or("未知格式")?
         };
-        let name = format!("Folio-{}.{}", uuid::Uuid::new_v4().simple(), ext);
+        let stem = clip_stem(&clip);
+        let mut number = 1u32;
         let drive = if cloud {
+            // Cloud-first ingest must not reserve a file on disk before upload.
+            let dir = root.join(&folder);
+            let name = loop {
+                let name = clip_name(&stem, ext, number);
+                match dir.join(&name).symlink_metadata() {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break name,
+                    Err(e) => return Err(e.to_string()),
+                    Ok(_) => number = number.checked_add(1).ok_or("同名文件过多")?,
+                }
+            };
             let id = cloud_client
                 .upload(&bytes, &name, &folder)
                 .await
@@ -496,7 +564,9 @@ impl Pending {
             clip,
             bytes,
             folder,
-            name,
+            stem,
+            ext,
+            number,
             drive,
         })
     }
@@ -517,8 +587,17 @@ impl Pending {
         {
             return Err("目标目录无效".into());
         }
-        let path = dir.join(&self.name);
-        let mut file = std::fs::File::create_new(&path).map_err(|e| e.to_string())?;
+        let mut number = self.number;
+        let (path, mut file) = loop {
+            let path = dir.join(clip_name(&self.stem, self.ext, number));
+            match std::fs::File::create_new(&path) {
+                Ok(file) => break (path, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    number = number.checked_add(1).ok_or("同名文件过多")?;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        };
         let result = file.write_all(&self.bytes).map_err(|e| e.to_string());
         drop(file);
         let result = result
@@ -745,6 +824,7 @@ mod tests {
                 }
             }
         }
+        let tmp = tempfile::tempdir().unwrap();
         for (data, ext) in [
             (b"\x00\x00\x00\x14ftypisom0000mp41".as_slice(), "mp4"),
             (b"\x00\x00\x00\x14ftypqt  0000qt  ", "mov"),
@@ -756,6 +836,7 @@ mod tests {
                 ..Default::default()
             };
             assert!(Pending::prepare(
+                tmp.path(),
                 clip.clone(),
                 data.into(),
                 String::new(),
@@ -764,11 +845,17 @@ mod tests {
             )
             .await
             .is_err());
-            let pending =
-                Pending::prepare(clip, data.into(), String::new(), true, &mut Drive(true))
-                    .await
-                    .unwrap();
-            assert!(pending.name.ends_with(ext));
+            let pending = Pending::prepare(
+                tmp.path(),
+                clip,
+                data.into(),
+                String::new(),
+                true,
+                &mut Drive(true),
+            )
+            .await
+            .unwrap();
+            assert_eq!(pending.ext, ext);
             assert_eq!(pending.drive.as_deref(), Some("remote"));
             assert_eq!(pending.bytes, data);
         }
@@ -852,6 +939,7 @@ mod tests {
                 ..Default::default()
             };
             let result = Pending::prepare(
+                &root,
                 clip,
                 data.clone(),
                 String::new(),
@@ -879,11 +967,92 @@ mod tests {
             assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1)
         }
     }
+    #[test]
+    fn readable_stems() {
+        let mut clip = Clip::default();
+        assert_eq!(clip_stem(&clip), "Folio");
+        clip.source_site = "site".into();
+        assert_eq!(clip_stem(&clip), "site");
+        clip.prompt = "海".repeat(80);
+        assert_eq!(clip_stem(&clip), "海".repeat(48));
+        for name in ["con", "PRN", "NUL.txt", "AUX", "com1", "LPT9", "..."] {
+            clip.title = name.into();
+            assert_eq!(clip_stem(&clip), "海".repeat(48));
+        }
+        clip.title = " ...春\\/:*?\"<>|\n 风  . ".into();
+        assert_eq!(clip_stem(&clip), "春 风");
+        clip.title = "风".repeat(200);
+        assert_eq!(clip_stem(&clip), "风".repeat(64));
+    }
+
+    #[tokio::test]
+    async fn cloud_name_and_late_collision() {
+        struct Drive;
+        impl crate::upload::Uploader for Drive {
+            async fn upload(&mut self, _: &[u8], name: &str, _: &str) -> Result<String, String> {
+                assert_eq!(name, "云海 (2).png");
+                Ok("drive".into())
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let db = VaultDb::open(&root.join("db")).unwrap();
+        let clip = Clip {
+            title: "云海".into(),
+            image_url: "https://example.org/cloud".into(),
+            ..Default::default()
+        };
+        std::fs::write(root.join("云海.png"), b"first").unwrap();
+        let pending = Pending::prepare(root, clip, png(), String::new(), true, &mut Drive)
+            .await
+            .unwrap();
+        let second = root.join("云海 (2).png");
+        assert!(!second.exists());
+        std::fs::write(&second, b"second").unwrap();
+        pending.save(root, &db).unwrap();
+        assert_eq!(std::fs::read(second).unwrap(), b"second");
+        assert_eq!(std::fs::read(root.join("云海 (3).png")).unwrap(), png());
+    }
+
+    #[tokio::test]
+    async fn same_title_distinct_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = VaultDb::open(&tmp.path().join("db")).unwrap();
+        let mut drive = MockDrive {
+            client: reqwest::Client::new(),
+            endpoint: String::new(),
+        };
+        for n in 1..=3 {
+            let clip = Clip {
+                image_url: format!("https://example.org/{n}"),
+                title: "春风".into(),
+                ..Default::default()
+            };
+            let mut bytes = png();
+            bytes.push(n);
+            let pending =
+                Pending::prepare(tmp.path(), clip, bytes, String::new(), false, &mut drive)
+                    .await
+                    .unwrap();
+            assert!(!pending.save(tmp.path(), &db).unwrap().1);
+        }
+        for (i, name) in ["春风.png", "春风 (2).png", "春风 (3).png"]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(
+                std::fs::read(tmp.path().join(name)).unwrap().last(),
+                Some(&(i as u8 + 1))
+            );
+        }
+    }
+
     #[tokio::test]
     async fn local_first() {
         let tmp = tempfile::tempdir().unwrap();
         let db = VaultDb::open(&tmp.path().join("db")).unwrap();
         let p = Pending::prepare(
+            tmp.path(),
             Clip::default(),
             png(),
             String::new(),

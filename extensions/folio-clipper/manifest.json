@@ -5,6 +5,12 @@
   "icons": { "128": "icon.png" },
   "action": { "default_popup": "popup.html", "default_icon": "icon.png" },
   "background": { "service_worker": "background.js" },
+  "commands": {
+    "capture-video-frame": {
+      "suggested_key": { "default": "Alt+Shift+F", "mac": "Alt+Shift+F" },
+      "description": "抓取视频当前帧到 Folio"
+    }
+  },
   "permissions": ["storage", "contextMenus", "alarms", "activeTab"],
   "host_permissions": ["http://127.0.0.1/*"],
   "content_scripts": [

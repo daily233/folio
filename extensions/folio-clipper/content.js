@@ -271,8 +271,15 @@
   }
 
   let point;
-  function findVideo() {
-    const videos = [...document.querySelectorAll("video")];
+  function findVideo(point) {
+    const videos = [];
+    function visit(root) {
+      for (const video of root.querySelectorAll("video")) videos.push(video);
+      for (const host of root.querySelectorAll("*")) {
+        if (host.shadowRoot) visit(host.shadowRoot);
+      }
+    }
+    visit(document);
     const visible = video => {
       const r = video.getBoundingClientRect();
       const style = getComputedStyle(video);
@@ -306,24 +313,33 @@
     const seconds = Math.max(0, Math.floor(video.currentTime || 0));
     const stamp = timestamp(seconds);
     const query = selector => document.querySelector(selector)?.textContent?.trim();
-    const title = (query(".video-title") || query("h1.ytd-watch-metadata") || query("h1") ||
+    const tencent = /(^|\.)v\.qq\.com$/i.test(page.hostname);
+    const qqTitle = tencent && (query(".video_title") || query(".player_title") ||
+      document.querySelector('meta[property="og:title"]')?.content);
+    let title = (qqTitle || query(".video-title") || query("h1.ytd-watch-metadata") || query("h1") ||
       document.querySelector('meta[property="og:title"]')?.content || document.title)
       .replace(/\s*[-_|｜–—]\s*(?:哔哩哔哩(?:_bilibili)?|bilibili|YouTube|Vimeo)\s*$/i, "").trim();
-    const part = query("#multi_page .on .part, .video-pod__item.active, .episode-item.active, .multi-page .active");
+    if (tencent) {
+      title = title.replace(/(?:\s*[-_|｜–—]\s*(?:腾讯视频|高清(?:1080P)?在线观看平台))+\s*$/i, "").trim();
+    }
+    const qqPart = tencent && (query(".episode-list .current, .episode-item.active, .mod_episode .current, .episode-number.is-active") ||
+      document.title.match(/第\s*\d+\s*集/)?.[0]);
+    const part = qqPart || query("#multi_page .on .part, .video-pod__item.active, .episode-item.active, .multi-page .active");
     const p = page.searchParams.get("p");
-    const episode = part?.match(/P\d+|第\s*\d+\s*集/i)?.[0] ||
+    const episode = (qqPart && /^\d+$/.test(qqPart) && "第" + qqPart + "集") || part?.match(/P\d+|第\s*\d+\s*集/i)?.[0] ||
       (/^\d+$/.test(p) ? "P" + p : part?.slice(0, 48));
     const label = [title, episode && !title.includes(episode) && episode].filter(Boolean).join(" ");
     page.searchParams.set("t", String(seconds));
     return { title: label + " · " + stamp, pageUrl: page.href, sourceSite: page.hostname, tags: [stamp, label] };
   }
 
-  function captureVideo(frame) {
-    const video = findVideo();
+  function captureVideo(frame, shortcut) {
+    const video = findVideo(shortcut ? null : point);
     if (!video) throw Error("未找到可见视频，请在播放器上右键");
     const clip = videoInfo(video);
     if (!frame) {
-      if (video.mediaKeys) throw Error("该视频为加密/分片流无法直接下载，请使用「抓取视频当前帧」");
+      const advice = "浏览器扩展无法直接下载原片，请改用「抓取视频当前帧到 Folio」参考画面。";
+      if (video.mediaKeys) throw Error("该视频受 DRM 加密保护。" + advice);
       const bv = /(^|\.)bilibili\.com$/i.test(location.hostname) &&
         location.pathname.match(/^\/video\/(BV[a-z0-9]+)/i)?.[1];
       const direct = [video.currentSrc, video.src, ...[...video.querySelectorAll("source")].map(el => el.src)]
@@ -333,8 +349,10 @@
         const part = new URL(location.href).searchParams.get("p");
         if (/^\d+$/.test(part)) url.searchParams.set("p", part);
         clip.imageUrl = url.href;
+      } else if (/^blob:|\.(m3u8|mpd)([?#]|$)/i.test(video.currentSrc || video.src)) {
+        throw Error("检测到分片流或流媒体保护（如腾讯视频正片）。" + advice);
       } else if (direct) clip.imageUrl = direct;
-      else throw Error("该视频为加密/分片流无法直接下载，请使用「抓取视频当前帧」");
+      else throw Error("未找到可下载的视频直链。" + advice);
       clip.video = true;
       return { clip };
     }
@@ -408,7 +426,7 @@
   );
   chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     if (msg.videoAction) {
-      try { reply(captureVideo(msg.videoAction === "frame")); }
+      try { reply(captureVideo(msg.videoAction === "frame", msg.shortcut)); }
       catch (e) { reply({ error: e.message }); }
       return;
     }

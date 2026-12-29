@@ -113,7 +113,7 @@ async fn loopback_routes() {
                     return Ok(json!({"assetId":id,"duplicate":true}));
                 }
                 let bytes = clip.bytes().await?;
-                let pending = Pending::prepare(clip, bytes, folder, true, &mut TestDrive).await?;
+                let pending = Pending::prepare(&path, clip, bytes, folder, true, &mut TestDrive).await?;
                 let (id, duplicate) = pending.save(&path, &db)?;
                 Ok(json!({"assetId":id,"duplicate":duplicate}))
             }
