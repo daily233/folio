@@ -2,6 +2,8 @@
 
 ## [2026-12-29] v0.4.8 — 剪藏命名、腾讯视频识别与抓帧快捷键
 
+- **正式发布（已完成）**：合并提交 `a88b5e7`（PR #5） · Tag `v0.4.8` · https://github.com/daily233/folio/releases/tag/v0.4.8 · Windows `Folio GPUI Windows`（PR 校验 Run `52519821185` + 正式发布 Run `52521617869`）与 `CI`（Run `52521616388`）均全绿通过，已发布 `Folio_0.4.8_x64-setup.exe`（16.06 MB，`sha256:27a3ef9d34fafca964d104ed7e6c4c37d2be732222fd067cc57eaeaf5f09e816`）与 `Folio-Clipper-Extension_0.4.8.zip`（`sha256:0363cd82f23ccb54986a0cf25d6f75f13abd8dae39532a1426b9379a0131afbd`），已更新清爽中文 Release Notes；随后已将 `.github/workflows/gpui-windows.yml` 升级为 `--release` 复用测试编译，下一版起直接合并发版不再重复编 PR 与 Debug/Release 两套。
+
 [评审分支](https://github.com/daily233/folio/tree/codex/v0.4.8-fixes) 在 `17ced30` 上追加。六处清单及锁文件维持 0.4.8。
 
 - `folio-core/src/clip.rs` 按原标题、提示词、站点、Folio 选取安全文件名。GPUI 和 Tauri 传入库根目录，云盘优先时先只读检查重名，上传成功后用 create_new 原子创建。若上传期间同名文件被占用，本地继续递增，云端保留上传时名称，使用 Drive ID 关联。
