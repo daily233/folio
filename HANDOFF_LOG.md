@@ -2,7 +2,9 @@
 
 ## [2026-12-29] v0.4.5 — 等比深度贴图、画布拼图、外部粘贴与探索播放
 
-[评审分支](https://github.com/daily233/folio/tree/codex/v0.4.5-depth-collage) · 基于 origin/main 8b6c8b5。未合并、打标签或打包。
+- **正式发布（已完成）**：合并提交 `3fa5a85` · Tag `v0.4.5` · https://github.com/daily233/folio/releases/tag/v0.4.5 · Windows `Folio GPUI Windows`（PR 校验 Run `52446436279` + 正式发布 Run `52447719082`）与 `CI`（Run `52447710578`）均全绿通过，已发布 `Folio_0.4.5_x64-setup.exe`（15.77 MB，`sha256:13ef8259d06f39459f06ecb477447a65619e2c6ed9330a3fdf331a235c62518e`）与 `Folio-Clipper-Extension_0.4.5.zip`（`sha256:ec764ed9101bb0ab26216ac30486afd528b57750126091564e416163b435901a`）并同步更新中文 Release Notes。
+
+[评审分支](https://github.com/daily233/folio/tree/codex/v0.4.5-depth-collage) · 基于 origin/main 8b6c8b5，已通过 PR #2 合并进 main 并完成正式发布。
 
 - GPUI 的 depth.rs、depth/{engine,fusion,guided,jobs}.rs 和 board/depth_panel.rs 改用 Base / Large，按 Hugging Face 文件元数据固定版本与 SHA-256。默认 Base、精细 1080p。三档等比推理、全局引导四块融合、亮度引导滤波、GPU 失败重试 CPU。模型、精度和视频封面参与缓存键。模型和运行时仍按需获取。
 - controls.rs、board.rs、board/collage.rs 支持多选右键导出拼图 PNG，长边 1920 / 2560，深色或透明背景。后台按图层合成原图、视频当前帧或封面、便签与标注，原子保存到新文件。
