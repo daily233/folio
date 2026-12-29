@@ -11,7 +11,7 @@ use std::{
     collections::{HashMap, VecDeque},
     io::{Read, Write},
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{
         Arc, Condvar, LazyLock, Mutex,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -147,6 +147,17 @@ pub(super) fn check() -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn decoder_installed() {
+    if let Some((queue, _)) = LazyLock::get(&QUEUE) {
+        queue.lock().unwrap().wanted.clear();
+    }
+    let mut s = STATUS.lock().unwrap();
+    if !s.busy {
+        s.text.clear();
+        s.fraction = 0.;
+    }
+    DIRTY.store(true, Relaxed);
+}
 pub(crate) fn collage_pixels(
     a: Arc<Asset>,
     item: BoardItem,
@@ -154,6 +165,10 @@ pub(crate) fn collage_pixels(
     gray: bool,
 ) -> Result<RgbaImage> {
     let params = DepthParams::parse(item.depth_json.as_deref());
+    let frame = frame
+        .map(|f| f.native(a.clone()))
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
     let fx = media::Effects::from_item(&item, gray);
     let job = Job {
         a,
@@ -415,7 +430,19 @@ pub fn action(
     s.fraction = 0.;
     CANCEL.store(false, Relaxed);
     std::thread::spawn(move || {
-        let result = run(op, done, a, item);
+        let result = run(op, done.clone(), a, item);
+        let toast = match &result {
+            Ok(()) => match op {
+                Action::Copy => "深度图已复制",
+                Action::Download | Action::Import => "深度模型已就绪",
+                _ => "深度导出完成",
+            },
+            Err(e) if e.to_string() == "已取消" => "已取消",
+            Err(_) => "深度任务失败，请查看面板提示",
+        };
+        let _ = done.send(Box::new(move |s, _| {
+            s.toast = Some((toast, std::time::Instant::now()))
+        }));
         let mut s = STATUS.lock().unwrap();
         s.busy = false;
         match result {
@@ -471,6 +498,7 @@ fn run(
             let output = output
                 .map(|p| destination(&done, &p, &[&a.abs_path]))
                 .transpose()?;
+            progress("正在生成深度图…".into(), 0.);
             let pixels = Job {
                 a: a.clone(),
                 item,
@@ -487,6 +515,9 @@ fn run(
         }
         Sequence | Mp4 => {
             let movie = matches!(op, Mp4);
+            if movie {
+                encoder_path()?;
+            }
             let path = if movie {
                 dialog
                     .set_file_name(format!("{stem}.mp4"))
@@ -566,35 +597,38 @@ impl Drop for Process {
         let _ = self.0.wait();
     }
 }
+fn encoder_path() -> Result<std::path::PathBuf> {
+    video::find_ffmpeg()
+        .or_else(|| {
+            video::codecs::missing();
+            None
+        })
+        .context("导出 MP4 需要 FFmpeg，请下载内置解码器")
+}
 fn probe(a: &Asset) -> Result<(u32, u32, String)> {
-    let out = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=width,height,avg_frame_rate",
-            "-of",
-            "json",
-            &a.abs_path,
-        ])
-        .output()?;
-    ensure!(out.status.success(), "ffprobe 读取失败");
-    let data: serde_json::Value = serde_json::from_slice(&out.stdout)?;
-    let stream = &data["streams"][0];
-    let rate = stream["avg_frame_rate"]
-        .as_str()
-        .filter(|r| *r != "0/0")
-        .context("未知帧率")?;
-    Ok((
-        stream["width"].as_u64().context("width")? as u32,
-        stream["height"].as_u64().context("height")? as u32,
-        rate.into(),
-    ))
+    if let Some(info) = video::probe(&a.abs_path) {
+        let (w, h) = info.dimensions(false);
+        return Ok((w, h, info.rate.unwrap_or_else(|| video::fps(a).to_string())));
+    }
+    let meta = folio_core::video_meta::inspect(Path::new(&a.abs_path), &a.format);
+    let (w, h) = (
+        meta.width
+            .or(a.width)
+            .context("无法读取视频宽度，请安装 FFprobe")?,
+        meta.height
+            .or(a.height)
+            .context("无法读取视频高度，请安装 FFprobe")?,
+    );
+    ensure!(
+        (1..=40_000_000).contains(&(u64::from(w) * u64::from(h))),
+        "视频尺寸无效"
+    );
+    Ok((w, h, video::fps(a).to_string()))
 }
 fn frames(a: &Asset, mut emit: impl FnMut(RgbaImage) -> Result<()>) -> Result<()> {
     #[cfg(windows)]
+    if video::find_ffmpeg().is_none()
+        || !video::probe(&a.abs_path).is_some_and(|i| i.alpha || i.rotated)
     {
         let mut sent = false;
         let mut outcome = Ok(());
@@ -615,19 +649,20 @@ fn frames(a: &Asset, mut emit: impl FnMut(RgbaImage) -> Result<()>) -> Result<()
     let (w, h, _) = probe(a).context("需要安装 FFmpeg 和 ffprobe")?;
     ensure!(w > 0 && h > 0);
     let mut decoder = Process(
-        Command::new("ffmpeg")
+        video::command(&video::find_ffmpeg().context("视频解码需要 FFmpeg，请下载内置解码器")?)
             .args([
                 "-nostdin",
                 "-v",
                 "error",
                 "-xerror",
-                "-noautorotate",
+                "-protocol_whitelist",
+                "file",
                 "-i",
                 &a.abs_path,
                 "-map",
                 "0:v:0",
-                "-vsync",
-                "0",
+                "-fps_mode",
+                "passthrough",
                 "-f",
                 "rawvideo",
                 "-pix_fmt",
@@ -680,7 +715,22 @@ fn export_frames(
     let mut count = 0;
     let mut encoder: Option<(Process, tempfile::NamedTempFile, (u32, u32))> = None;
     let guidance = "无法使用 FFmpeg H.264 编码，请导出 PNG 序列";
-    let expected = a.duration_sec.unwrap_or(0.) * video::fps(a);
+    let binary = movie.then(encoder_path).transpose()?;
+    progress("正在读取视频…".into(), 0.);
+    let info = video::probe(&a.abs_path);
+    let rate = info
+        .as_ref()
+        .and_then(|v| v.rate.clone())
+        .unwrap_or_else(|| video::fps(a).to_string());
+    let expected = info
+        .as_ref()
+        .and_then(|v| v.duration)
+        .or(a.duration_sec)
+        .unwrap_or(0.)
+        * info
+            .as_ref()
+            .and_then(video::Info::fps)
+            .unwrap_or_else(|| video::fps(a));
 
     decode(&mut |frame| {
         check()?;
@@ -691,12 +741,6 @@ fn export_frames(
         if movie {
             let (w, h) = depth.dimensions();
             if encoder.is_none() {
-                let rate = probe(a).map(|v| v.2).or_else(|_| {
-                    a.fps
-                        .as_ref()
-                        .map(|_| video::fps(a).to_string())
-                        .context("未知帧率，请导出 PNG 序列")
-                })?;
                 let tmp = tempfile::Builder::new()
                     .suffix(".mp4")
                     .tempfile_in(path.parent().unwrap())?;
@@ -705,7 +749,7 @@ fn export_frames(
                 } else {
                     "yuv444p"
                 };
-                let child = Command::new("ffmpeg")
+                let child = video::command(binary.as_deref().context(guidance)?)
                     .args([
                         "-y",
                         "-v",
@@ -981,10 +1025,10 @@ mod tests {
     }
     #[test]
     fn ordered_sequence() {
-        if ["ffmpeg", "ffprobe"]
-            .iter()
-            .any(|bin| Command::new(bin).arg("-version").output().is_err())
-        {
+        let Some(bin) = video::find_ffmpeg() else {
+            return;
+        };
+        if video::find_ffprobe().is_none() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -995,7 +1039,7 @@ mod tests {
                 .unwrap();
         }
         assert!(
-            Command::new("ffmpeg")
+            video::command(&bin)
                 .args(["-v", "error", "-framerate", "5", "-i"])
                 .arg(dir.path().join("in%d.png"))
                 .args(["-pix_fmt", "yuv420p", "-c:v", "libx264"])

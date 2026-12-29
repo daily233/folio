@@ -230,6 +230,7 @@ impl Studio {
                 if view
                     .update(cx, |s, cx| {
                         let mut changed = s.decoder.poll(cx);
+                        changed |= video::codecs::changed();
                         changed |= depth::changed(cx, s.board.active.as_ref());
                         for f in completed.try_iter() {
                             f(s, cx);

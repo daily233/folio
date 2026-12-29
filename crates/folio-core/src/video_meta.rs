@@ -316,12 +316,7 @@ impl Reader {
 }
 
 fn probe(path: &Path) -> Option<Video> {
-    let mut command = std::process::Command::new("ffprobe");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
+    let mut command = crate::video_tools::command(&crate::video_tools::find_ffprobe()?);
     let out = command
         .args([
             "-v",

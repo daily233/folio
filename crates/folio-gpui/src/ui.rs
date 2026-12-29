@@ -148,6 +148,9 @@ pub fn fallback(a: &Asset, n: usize, cx: &Context<Studio>) -> Div {
         .items_center()
         .justify_center()
         .child(heading("此格式暂不支持内置预览"))
+        .when(a.file_type == "video", |d| {
+            d.child(video::codecs::control(n + 2, cx))
+        })
         .child(primary(
             button(("fallback", n), "", cx, move |s, _, _| {
                 if let Err(e) = open::that_detached(&path) {

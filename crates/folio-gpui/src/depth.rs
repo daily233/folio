@@ -6,7 +6,7 @@ mod fusion;
 mod guided;
 mod jobs;
 pub(crate) use jobs::{
-    ConflictPolicy, collage_pixels, default_model, provider, save, select_model,
+    ConflictPolicy, collage_pixels, decoder_installed, default_model, provider, save, select_model,
 };
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Debug)]
 pub enum DepthModel {

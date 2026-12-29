@@ -1,9 +1,10 @@
 //! Keep WASAPI and the synchronous reader off the UI thread. The sink
 //! controls are shared so stop never waits for a blocked decoder.
+use crate::video::{command, find_ffmpeg, find_ffprobe};
 use rodio::{OutputStream, Sink, Source, buffer::SamplesBuffer};
 use std::{
     io::Read,
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -46,18 +47,6 @@ impl Source for Counted {
         self.inner.total_duration()
     }
 }
-fn command(bin: &str) -> Command {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = Command::new(bin);
-        cmd.creation_flags(0x08000000);
-        cmd
-    }
-    #[cfg(not(windows))]
-    Command::new(bin)
-}
-
 pub fn duration(path: &str) -> Option<f64> {
     #[cfg(windows)]
     if let Ok(seconds) = crate::mf::duration(path)
@@ -65,12 +54,8 @@ pub fn duration(path: &str) -> Option<f64> {
     {
         return Some(seconds);
     }
-    for bin in [
-        "ffprobe",
-        "C:/ffmpeg/bin/ffprobe.exe",
-        "C:/Program Files/ffmpeg/bin/ffprobe.exe",
-    ] {
-        if let Ok(out) = command(bin)
+    if let Some(bin) = find_ffprobe() {
+        if let Ok(out) = command(&bin)
             .args([
                 "-v",
                 "error",
@@ -90,6 +75,32 @@ pub fn duration(path: &str) -> Option<f64> {
         }
     }
     None
+}
+pub(crate) fn decode_pcm(path: &str, start: f64) -> std::io::Result<std::process::Child> {
+    let bin = find_ffmpeg().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+    command(&bin)
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-ss",
+            &start.to_string(),
+            "-i",
+            path,
+            "-vn",
+            "-f",
+            "s16le",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "pipe:1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
 }
 struct Control {
     finished: bool,
@@ -198,35 +209,7 @@ impl Audio {
                 sent
             };
             if !sent && !shared.lock().unwrap().stopped {
-                for bin in [
-                    "ffmpeg",
-                    "C:/ffmpeg/bin/ffmpeg.exe",
-                    "C:/Program Files/ffmpeg/bin/ffmpeg.exe",
-                ] {
-                    let Ok(mut child) = command(bin)
-                        .args([
-                            "-nostdin",
-                            "-v",
-                            "error",
-                            "-ss",
-                            &start.to_string(),
-                            "-i",
-                            &path,
-                            "-vn",
-                            "-f",
-                            "s16le",
-                            "-ac",
-                            "2",
-                            "-ar",
-                            "48000",
-                            "pipe:1",
-                        ])
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::null())
-                        .spawn()
-                    else {
-                        continue;
-                    };
+                if let Ok(mut child) = decode_pcm(&path, start) {
                     let mut pipe = child.stdout.take().unwrap();
                     let mut buf = [0; 7680];
                     loop {
@@ -253,7 +236,6 @@ impl Audio {
                     drop(pipe);
                     let _ = child.kill();
                     let _ = child.wait();
-                    break;
                 }
             }
             sink.sleep_until_end();

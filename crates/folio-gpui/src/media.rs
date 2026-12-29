@@ -330,8 +330,16 @@ impl Decoder {
     }
     fn key(a: &Asset, large: Tier, fx: &Effects) -> String {
         format!(
-            "{}:{}:{}:{large:?}:{fx:?}:{:?}",
-            a.id, a.modified_at, a.size_bytes, a.cover_path
+            "{}:{}:{}:{large:?}:{fx:?}:{:?}:{}",
+            a.id,
+            a.modified_at,
+            a.size_bytes,
+            a.cover_path,
+            if a.file_type == "video" {
+                crate::video::codecs::generation()
+            } else {
+                0
+            }
         )
     }
     pub fn effects(&mut self, a: &Arc<Asset>, large: Tier, fx: Effects) -> Option<Media> {

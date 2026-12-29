@@ -188,7 +188,6 @@ impl Studio {
 
 #[core::prelude::v1::test]
 fn managed_video_lifetime() {
-    use std::process::Command;
     let dir = tempfile::tempdir().unwrap();
     assert!(
         cache_video(
@@ -199,10 +198,10 @@ fn managed_video_lifetime() {
         )
         .is_err()
     );
-    if Command::new("ffmpeg").arg("-version").output().is_err() {
+    let Some(bin) = crate::video::find_ffmpeg() else {
         return;
-    }
-    let output = Command::new("ffmpeg")
+    };
+    let output = crate::video::command(&bin)
         .args([
             "-v",
             "error",

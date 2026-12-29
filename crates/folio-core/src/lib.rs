@@ -5,6 +5,7 @@ pub mod import;
 pub mod models;
 pub mod scanner;
 pub mod video_meta;
+pub mod video_tools;
 
 fn pool() -> Result<rayon::ThreadPool, String> {
     rayon::ThreadPoolBuilder::new()
@@ -18,12 +19,12 @@ fn pool() -> Result<rayon::ThreadPool, String> {
 }
 
 pub mod clip;
+pub mod clipper_server;
 pub mod discover;
-#[cfg(test)]
-mod tests;
-pub mod upload;
 pub mod documents;
 pub mod drive;
-pub mod watcher;
-pub mod clipper_server;
+#[cfg(test)]
+mod tests;
 pub mod thumbnails;
+pub mod upload;
+pub mod watcher;

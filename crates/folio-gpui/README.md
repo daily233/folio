@@ -20,6 +20,12 @@ cargo build --release --locked --manifest-path crates/folio-gpui/Cargo.toml
 - Windows 通过 Media Foundation 在独立 MTA 线程解码视频与音频，支持音量、变速、循环和跳转。解码能力取决于系统组件和可用的后备解码器。文档正文可选取复制，宽表格可横向滚动。
 - CG 探索支持分页和可选自动英译。详情优先加载高清原图，支持 50%–500% 滚轮缩放、双击切换倍率、拖动平移和 1:1 原像素查看。带 ▶ 标志的视频在打开详情时下载到临时缓存（最多 64 MiB），退出详情后释放。站点限制或文件过大时可点击「在浏览器播放」。剪藏插件从固定目录加载后会随桌面版本同步，旧版首次升级可能需要手动重载。
 
+## MOV 播放与解码器
+
+Windows 优先使用 Media Foundation。遇到无法播放的 MOV，可在播放失败卡片、深度视频导出区或「设置 → 常规」点击「下载内置解码器 (FFmpeg)」。Folio 会下载 [Gyan FFmpeg 9.1 Essentials](https://github.com/GyanD/codexffmpeg/releases/tag/9.1) Windows x64 压缩包（约 114 MiB），校验 SHA-256 后将 FFmpeg 与 FFprobe 安装到缓存下的 `ffmpeg` 目录。安装包不包含解码器。也可将两个程序放在 Folio 可执行文件旁或加入 PATH。
+
+FFmpeg 支持 ProRes 422 / 4444、HEVC、Animation 和 DNxHR 等 MOV 编码。大画面实时播放时长边最多 1920 像素，截帧与导出使用原生分辨率。透明通道取决于源编码和解码器支持。
+
 ## 视频剪藏
 
 更新扩展后请刷新原有网页。在视频或播放器覆盖层右键，可抓取当前帧或收录视频。时间与标题作为卡片标签显示，不写入像素。优先抓取原尺寸 PNG。跨域限制下仅裁剪当前标签页内完整可见的视频区域，画质与遮挡取决于屏幕显示。无法定位跨域嵌入播放器时请打开视频原页。
@@ -58,4 +64,4 @@ cargo build --release --locked --manifest-path crates/folio-gpui/Cargo.toml
 - [Large](https://huggingface.co/onnx-community/depth-anything-v2-large/blob/0306443f3d6bd5eab8723897d5201f2c8aac95de/onnx/model.onnx) SHA-256 `a93aa89b5e92e30e0afbe0f7c3ec692b35cfca791ae9004a190fb0ca2010e905`
 - Windows x64 首次下载另需约 220 MB。离线机器可在模型旁放置 Microsoft.ML.OnnxRuntime.DirectML 1.22.0 NuGet 包的 `runtimes/win-x64/native/{onnxruntime.dll,onnxruntime_providers_shared.dll}` 和 Microsoft.AI.DirectML 1.15.4 的 `bin/x64-win/DirectML.dll`，按固定摘要校验后导入。已有应用同目录运行时优先。Linux 需自行提供 ONNX Runtime 1.22，设置 `ORT_DYLIB_PATH` 为动态库绝对路径。
 - 预览缓存位于缩略图缓存同一根目录的 `depth` 下，内存保留 32 份，磁盘保留 128 份。模型和运行时不进入安装包。
-- Windows 序列导出优先使用 Media Foundation。其他平台需要 FFmpeg 和 ffprobe。MP4 需要 FFmpeg 的 libx264 编码器，按源平均帧率输出无声恒帧率视频。奇数尺寸用 yuv444p 保留尺寸。需要逐帧无损通道时使用 PNG 序列。
+- Windows 序列导出优先使用 Media Foundation。其他平台需要 FFmpeg 和 ffprobe。MP4 需要 FFmpeg 的 libx264 编码器，按源平均帧率输出无声恒帧率视频。平均帧率不可用时使用素材帧率，仍未知时使用 30 fps。奇数尺寸用 yuv444p 保留尺寸。需要逐帧无损通道时使用 PNG 序列。

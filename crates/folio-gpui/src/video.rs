@@ -1,8 +1,12 @@
 use super::*;
+pub(crate) mod codecs;
+mod probe;
 use board::{Region, measure};
+pub(crate) use folio_core::video_tools::{command, find_ffmpeg, find_ffprobe};
+pub(crate) use probe::{Info, probe};
 use std::{
     io::Read,
-    process::{Command as Process, Stdio},
+    process::Stdio,
     sync::mpsc::{self, Receiver, TryRecvError},
     time::Instant,
 };
@@ -11,6 +15,8 @@ use std::{
 pub struct Frame {
     pub(crate) time: f64,
     duration: Option<f64>,
+    rate: f64,
+    scaled: bool,
     pic: Arc<RenderImage>,
     w: u32,
     h: u32,
@@ -21,12 +27,22 @@ impl Frame {
         Self {
             time,
             duration: None,
+            rate: 30.,
+            scaled: false,
             pic: Arc::new(RenderImage::new(vec![image::Frame::new(
                 image::RgbaImage::new(1, 1),
             )])),
             w: 1,
             h: 1,
         }
+    }
+    pub(crate) fn native(&self, a: Arc<Asset>) -> Result<Self, String> {
+        if !self.scaled {
+            return Ok(self.clone());
+        }
+        stream(a, self.time, true)
+            .recv_timeout(Duration::from_secs(30))
+            .map_err(|_| "原分辨率截帧失败".to_owned())
     }
     pub(crate) fn rgba(&self) -> Result<image::RgbaImage, String> {
         let mut bytes = self.pic.as_bytes(0).ok_or("没有可用画面")?.to_vec();
@@ -53,14 +69,23 @@ pub fn poster(a: Arc<Asset>) -> Option<image::DynamicImage> {
 pub(crate) fn fps(a: &Asset) -> f64 {
     a.fps
         .as_deref()
-        .and_then(|x| x.split_whitespace().next()?.parse::<f64>().ok())
+        .and_then(|x| probe::parse_rate(x.split_whitespace().next()?))
         .filter(|v| v.is_finite() && *v > 0.)
         .unwrap_or(30.)
 }
 fn stream(a: Arc<Asset>, start: f64, once: bool) -> Receiver<Frame> {
+    decode(a, start, once, None)
+}
+fn decode(a: Arc<Asset>, start: f64, once: bool, hover: Option<f32>) -> Receiver<Frame> {
     let (tx, rx) = mpsc::sync_channel(2);
     std::thread::spawn(move || {
-        let send = |w, h, raw, time, duration| {
+        let info = probe(&a.abs_path);
+        let duration = info.as_ref().and_then(|v| v.duration).or(a.duration_sec);
+        let rate = info.as_ref().and_then(Info::fps).unwrap_or_else(|| fps(&a));
+        let start = hover.map_or(start, |fraction| {
+            seek_time(fraction, duration.unwrap_or(0.))
+        });
+        let send = |w, h, raw, time, duration, scaled| {
             let Some(buffer) = image::RgbaImage::from_raw(w, h, raw) else {
                 return false;
             };
@@ -71,77 +96,107 @@ fn stream(a: Arc<Asset>, start: f64, once: bool) -> Receiver<Frame> {
                 w,
                 h,
                 duration,
+                rate,
+                scaled,
             })
             .is_ok()
                 && !once
         };
+        let ffmpeg = find_ffmpeg();
+        // RGB32 discards the alpha plane. Prefer FFmpeg for identified alpha streams.
         #[cfg(windows)]
+        if ffmpeg.is_none()
+            || !info
+                .as_ref()
+                .is_some_and(|v| v.alpha || v.rotated || v.width.max(v.height) > 1920)
         {
             let mut sent = false;
-            let result = crate::mf::stream(&a.abs_path, start, |w, h, b, t, duration| {
+            let result = crate::mf::stream(&a.abs_path, start, |w, h, b, t, len| {
                 sent = true;
-                send(w, h, b, t, duration)
+                send(w, h, b, t, duration.or(len), false)
             });
             if sent && result.is_ok() {
                 return;
             }
         }
-        let (w, h) = (
-            a.width.unwrap_or(1280).clamp(1, 7680),
-            a.height.unwrap_or(720).clamp(1, 4320),
-        );
-        let rate = fps(&a);
-        for bin in [
-            "ffmpeg",
-            "C:/ffmpeg/bin/ffmpeg.exe",
-            "C:/Program Files/ffmpeg/bin/ffmpeg.exe",
-            "/usr/local/bin/ffmpeg",
-            "/opt/homebrew/bin/ffmpeg",
-        ] {
-            let mut cmd = Process::new(bin);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x08000000);
-            }
-            let Ok(mut child) = cmd
-                .args([
-                    "-nostdin",
-                    "-v",
-                    "error",
-                    "-ss",
-                    &start.to_string(),
-                    "-i",
-                    &a.abs_path,
-                    "-an",
-                    "-vf",
-                    &format!("scale={w}:{h},fps={rate}"),
-                    "-f",
-                    "rawvideo",
-                    "-pix_fmt",
-                    "bgra",
-                    "pipe:1",
-                ])
-                .stderr(Stdio::null())
-                .stdout(Stdio::piped())
-                .spawn()
-            else {
-                continue;
-            };
-            let mut pipe = child.stdout.take().unwrap();
-            let mut t = start;
-            loop {
-                let mut bytes = vec![0; (w * h * 4) as usize];
-                if pipe.read_exact(&mut bytes).is_err() || !send(w, h, bytes, t, a.duration_sec) {
-                    break;
-                }
-                t += 1. / rate;
-            }
-            drop(pipe);
-            let _ = child.kill();
-            let _ = child.wait();
-            break;
+        let Some(bin) = ffmpeg else {
+            codecs::missing();
+            return;
+        };
+        let Some(info) = info.or_else(|| {
+            let data =
+                folio_core::video_meta::inspect(std::path::Path::new(&a.abs_path), &a.format);
+            Some(Info {
+                width: data.width.or(a.width)?,
+                height: data.height.or(a.height)?,
+                rate: None,
+                duration: data.duration.or(duration),
+                rotated: false,
+                alpha: false,
+            })
+        }) else {
+            return;
+        };
+        let (w, h) = info.dimensions(!once || hover.is_some());
+        if !(1..=40_000_000).contains(&(u64::from(w) * u64::from(h))) {
+            return;
         }
+        let scaled = (w, h) != info.dimensions(false);
+        let mut cmd = command(&bin);
+        cmd.args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-ss",
+            &start.to_string(),
+            "-i",
+            &a.abs_path,
+            "-map",
+            "0:v:0",
+            "-an",
+        ]);
+        if once {
+            cmd.args(["-frames:v", "1"]);
+        }
+        let mut filters = Vec::new();
+        if scaled {
+            let scaler = if info.alpha {
+                "bilinear"
+            } else {
+                "fast_bilinear"
+            };
+            filters.push(format!("scale={w}:{h}:flags={scaler}"));
+        }
+        if !once {
+            filters.push(format!("fps={rate}"));
+        }
+        if !filters.is_empty() {
+            cmd.args(["-vf", &filters.join(",")]);
+        }
+        let Ok(mut child) = cmd
+            .args(["-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"])
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+        else {
+            return;
+        };
+        let mut pipe = child.stdout.take().unwrap();
+        let mut t = start;
+        loop {
+            let mut bytes = vec![0; (w * h * 4) as usize];
+            if pipe.read_exact(&mut bytes).is_err()
+                || !send(w, h, bytes, t, info.duration.or(duration), scaled)
+            {
+                break;
+            }
+            t += 1. / rate;
+        }
+        drop(pipe);
+        let _ = child.kill();
+        let _ = child.wait();
     });
     rx
 }
@@ -182,7 +237,9 @@ impl Reference {
         } else {
             self.pending_steps = 0;
             if delta < 0 {
-                self.offset = (self.offset - 1. / fps(&self.track.a)).max(0.);
+                self.offset = (self.offset
+                    - 1. / self.frame().map_or_else(|| fps(&self.track.a), |f| f.rate))
+                .max(0.);
                 self.track = Track::new(self.track.a.clone(), self.offset);
             }
         }
@@ -618,23 +675,20 @@ impl Studio {
                     if let Some((_, _, _, Some(f))) = player.hover.take() {
                         cx.drop_image(f.pic, None);
                     }
-                    player.hover = Some((
-                        a.id.clone(),
-                        p,
-                        stream(a.clone(), seek_time(p, a.duration_sec.unwrap_or(0.)), true),
-                        None,
-                    ));
+                    player.hover =
+                        Some((a.id.clone(), p, decode(a.clone(), 0., true, Some(p)), None));
                 })),
         )
     }
     pub fn frame_action(&self, a: &Asset, f: Frame, action: &'static str) {
         let id = a.id.clone();
         let target = id.clone();
+        let a = Arc::new(a.clone());
         let name = format!("{}-{:.3}.png", a.name, f.time);
         let root = self.library.root.clone();
         self.background(
             move || {
-                let image = f.rgba()?;
+                let image = f.native(a)?.rgba()?;
                 match action {
                     "拷贝当前画面" => {
                         controls::clipboard(Some(image), &[]).map_err(|e| e.to_string())?;
@@ -914,11 +968,18 @@ impl Studio {
                     ),
                 )
             } else if self.cg.open && video {
-                surface = surface.child(if track.is_some_and(|t| t.ended) {
-                    "解码失败，请在浏览器播放"
+                surface = if track.is_some_and(|t| t.ended) {
+                    surface.child(
+                        stack()
+                            .items_center()
+                            .gap_2()
+                            .child("解码失败，可在浏览器播放")
+                            .child(codecs::control(n + 2, cx))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                    )
                 } else {
-                    "正在启动播放…"
-                });
+                    surface.child("正在启动播放…")
+                };
             } else if track.is_some_and(|t| t.ended)
                 || (!video && matches!(self.decoder.get(a, true), Some(media::Media::Fallback)))
             {
@@ -1203,6 +1264,8 @@ fn captured_bgra_frame_preserves_alpha_and_channels() {
         h: 1,
         time: 0.,
         duration: None,
+        rate: 30.,
+        scaled: false,
         pic: Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
     };
     assert_eq!(frame.rgba().unwrap().get_pixel(1, 0).0, [178, 24, 13, 207]);
@@ -1220,3 +1283,6 @@ fn media_bounds_and_timecode() {
     assert_eq!(p.pan, (0., 0.));
     assert_eq!(clock(72.3), "01:12");
 }
+
+#[cfg(test)]
+mod mov_tests;

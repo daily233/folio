@@ -1,6 +1,6 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
-## [2026-12-29] v0.4.7 — 深度状态、导出冲突、紧贴拼图与蒙版手柄
+## [2026-12-29] v0.4.7 — MOV 播放、深度导出、紧贴拼图与画布交互
 
 [评审分支](https://github.com/daily233/folio/tree/codex/v0.4.7-ux-fixes) · 基于 origin/main 456ca70。未合并、打标签或打包。
 
@@ -8,7 +8,10 @@
 - board/layout.rs 按画布等比压缩空隙，保留叠加标注。board/grading.rs 直接读取画布卡片边界，支持中心移动、边点缩放、等比缩放、旋转及线性渐变方向与羽化。
 - board/collage.rs 紧贴拼图固定 24 像素空隙，移除选择器。board/{hud,notes,paint}.rs 和 icons.rs 统一便签与画笔浮栏，新增字体预览菜单、字号步进、对齐图标、色环与粗细圆点。
 - board.rs 普通选中项使用四边和四角透明缩放区，图片与视频等比，便签拖边可单独调整宽高。裁切保留可见手柄，调色蒙版优先接收鼠标事件。Windows 对角光标使用系统接口补足 GPUI 支持。
-- Linux 三项 cargo check、core 67 项、GPUI 83 项测试、剪藏用例、扩展 JS 语法、四个新增 SVG、三份工作流 YAML 解析、改动文件 rustfmt 及 git diff --check 通过，无警告。工作区补齐 ALSA 和 xkbcommon-x11 开发库。下一步通过 PR 验证 Windows CI，实机复测模型切换、原生保存对话框、拼图像素、浮栏编辑焦点、边角光标与蒙版拖动撤销。
+- mf.rs 增加 ARGB32 协商、格式变更刷新与定位失败后顺序解码。core/video_tools.rs、video.rs、video/{probe,codecs}.rs、audio.rs、depth/jobs.rs 共用解码器查找。FFprobe 按路径、修改时间和大小缓存。FFmpeg 实时预览长边上限 1920，截帧和导出使用原生分辨率。
+- 视频解码失败卡片、设置常规和深度面板支持按需安装 [Gyan FFmpeg 9.1 Essentials x64](https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip)。已下载实包，SHA-256 `b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd` 与发布元数据一致。校验后仅提取 FFmpeg 和 FFprobe，安装包不内嵌。board/depth_panel.rs 统一解析外部素材，底部固定进度、错误与取消，结束时显示提示。MP4 预检编码器，帧率未知时回退 30 fps。
+- Linux FFmpeg 7.1.5 实测 MOV 的 MPEG-4、ProRes 422 / 4444、HEVC、Animation、DNxHR，覆盖透明通道、竖屏、缩放后原尺寸截帧、PCM 24 位 / AAC / ALAC 解码。设置 `FOLIO_TEST_FFMPEG_ZIP` 指向上述 ZIP 可复测实包提取。
+- Linux 三项 cargo check、core 69 项、GPUI 88 项测试、剪藏用例、扩展 JS 语法、四个新增 SVG、三份工作流 YAML 解析、改动文件 rustfmt 及 git diff --check 通过，无警告。工作区补齐 ALSA 和 xkbcommon-x11 开发库。下一步通过 PR 验证 Windows CI，实机复测 MF 协商与定位、解码器安装、音画同步、外部素材导出、模型切换、原生保存对话框、拼图像素、浮栏编辑焦点、边角光标与蒙版拖动撤销。
 
 ## [2026-12-29] v0.4.6 — 无限画布聚焦、调色蒙版、拼图与视频剪藏
 
