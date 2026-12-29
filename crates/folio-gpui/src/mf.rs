@@ -8,6 +8,29 @@ use windows::{
     },
     core::{GUID, HSTRING},
 };
+
+fn aperture(format: &IMFMediaType) -> Option<(u32, u32, u32, u32)> {
+    for key in [MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_GEOMETRIC_APERTURE] {
+        let mut bytes = [0; size_of::<MFVideoArea>()];
+        let mut len = 0;
+        // MFVideoArea contains only integers. Blob storage need not be aligned.
+        let area = unsafe {
+            if format.GetBlob(&key, &mut bytes, Some(&mut len)).is_err()
+                || len as usize != bytes.len()
+            {
+                continue;
+            }
+            bytes.as_ptr().cast::<MFVideoArea>().read_unaligned()
+        };
+        return Some((
+            area.OffsetX.value.try_into().ok()?,
+            area.OffsetY.value.try_into().ok()?,
+            area.Area.cx.try_into().ok()?,
+            area.Area.cy.try_into().ok()?,
+        ));
+    }
+    None
+}
 struct Com(bool);
 impl Com {
     fn enter() -> anyhow::Result<Self> {
@@ -68,6 +91,7 @@ pub fn stream(
             reader.SetCurrentMediaType(index, None, &ty)?;
         }
         let mut format = reader.GetCurrentMediaType(index)?;
+        let mut area = aperture(&format);
         let duration = reader
             .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
             .ok()
@@ -95,6 +119,7 @@ pub fn stream(
             anyhow::ensure!(flags & MF_SOURCE_READERF_ERROR.0 as u32 == 0, "解码失败");
             if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
                 format = reader.GetCurrentMediaType(index)?;
+                area = aperture(&format);
             }
             let Some(sample) = sample else { continue };
             if stamp.saturating_add(200000) < target {
@@ -108,22 +133,20 @@ pub fn stream(
             let dims = format.GetUINT64(&MF_MT_FRAME_SIZE)?;
             let (w, h) = ((dims >> 32) as u32, dims as u32);
             anyhow::ensure!(w > 0 && h > 0 && (w as u64 * h as u64) <= 40_000_000);
-            let stride = format.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(w * 4) as i32;
-            let pitch = stride.unsigned_abs() as usize;
+            let stride = format
+                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                .map(|s| s as i32)
+                .or_else(|_| MFGetStrideForBitmapInfoHeader(subtype.data1, w))?;
             let buf = sample.ConvertToContiguousBuffer()?;
             let (mut data, mut len) = (std::ptr::null_mut(), 0);
             buf.Lock(&mut data, None, Some(&mut len))?;
             let guard = Locked(&buf);
-            anyhow::ensure!(
-                !data.is_null() && pitch >= w as usize * 4 && pitch * h as usize <= len as usize
-            );
-            // Only borrow validated rows while the contiguous sample is locked.
+            anyhow::ensure!(!data.is_null());
             let bytes = std::slice::from_raw_parts(data, len as usize);
-            let mut frame = Vec::with_capacity((w * h * 4) as usize);
-            for y in 0..h {
-                let offset = (if stride < 0 { h - 1 - y } else { y }) as usize * pitch;
-                frame.extend_from_slice(&bytes[offset..offset + w as usize * 4]);
-            }
+            let rect = area.unwrap_or((0, 0, w, h));
+            let mut frame = crate::crop::copy_bgra(bytes, (w, h), stride, rect)
+                .ok_or_else(|| anyhow::anyhow!("视频裁剪区域或行步长无效"))?;
+            let (_, _, w, h) = rect;
             drop(guard);
             if subtype == MFVideoFormat_RGB32 {
                 for a in frame.iter_mut().skip(3).step_by(4) {

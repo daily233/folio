@@ -285,7 +285,9 @@ impl Clip {
                 .image_url
                 .starts_with("https://www.bilibili.com/video/BV")
             {
-                crate::discover::bili_video(&self.image_url, |_| {}).await?
+                crate::discover::bili_progressive(&self.image_url)
+                    .await?
+                    .video_url
             } else {
                 self.image_url.clone()
             };

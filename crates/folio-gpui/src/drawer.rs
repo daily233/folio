@@ -1,4 +1,78 @@
 use super::*;
+use folio_core::models::FolderNode;
+
+fn drive_web_url(asset: &Asset, folders: &[FolderNode], root_folder_id: Option<&str>) -> String {
+    fn folder<'a>(nodes: &'a [FolderNode], id: &str) -> Option<&'a str> {
+        nodes.iter().find_map(|n| {
+            if n.id == id {
+                n.drive_folder_id.as_deref()
+            } else {
+                folder(&n.children, id)
+            }
+        })
+    }
+    let base = "https://drive.google.com";
+    if let Some(id) = asset
+        .drive_file_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return format!("{base}/file/d/{id}/view");
+    }
+    if let Some(id) = [folder(folders, &asset.folder_id), root_folder_id]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|id| !id.is_empty())
+    {
+        return format!("{base}/drive/folders/{id}");
+    }
+    format!("{base}/drive/my-drive")
+}
+
+#[core::prelude::v1::test]
+fn drive_links() {
+    let mut asset = media::local_record(
+        std::path::Path::new("a"),
+        String::new(),
+        "image",
+        String::new(),
+        0,
+    );
+    asset.folder_id = "local".into();
+    let mut folders = [FolderNode {
+        id: "local".into(),
+        parent_id: None,
+        name: String::new(),
+        relative_path: String::new(),
+        icon: String::new(),
+        color: String::new(),
+        drive_folder_id: Some("folder".into()),
+        cover_asset_id: None,
+        children: vec![],
+    }];
+    asset.drive_file_id = Some("file".into());
+    assert_eq!(
+        drive_web_url(&asset, &folders, Some("root")),
+        "https://drive.google.com/file/d/file/view"
+    );
+    asset.drive_file_id = Some(" ".into());
+    assert_eq!(
+        drive_web_url(&asset, &folders, Some("root")),
+        "https://drive.google.com/drive/folders/folder"
+    );
+    folders[0].drive_folder_id = Some(String::new());
+    assert_eq!(
+        drive_web_url(&asset, &folders, Some("root")),
+        "https://drive.google.com/drive/folders/root"
+    );
+    assert_eq!(
+        drive_web_url(&asset, &folders, None),
+        "https://drive.google.com/drive/my-drive"
+    );
+}
+
 const COLORS: [u32; 9] = [
     0x7dd3fc, 0xc4b5fd, 0x6ee7b7, 0xfcd34d, 0xfda4af, 0x67e8f9, 0xfdba74, 0xa5b4fc, 0xf0abfc,
 ];
@@ -415,7 +489,6 @@ impl Studio {
             .db
             .as_ref()
             .and_then(|db| db.get_drive_config().ok())
-            .map(|c| c.root_folder_name)
             .unwrap_or_default();
         let (label, tint) = match a.sync_status.as_str() {
             "synced" => ("已同步", 0x34d399),
@@ -430,25 +503,61 @@ impl Studio {
                 .child(div().flex_1())
                 .child(ui::heading("镜像路径")),
         );
-        for (key, path) in [
-            ("本地", a.abs_path.clone()),
-            ("Drive", format!("{drive}/{}", a.relative_path)),
-        ] {
-            let value = path.clone();
-            mirror = mirror.child(
-                bar().child(ui::heading(key).w(px(36.))).child(
-                    button(key, "", cx, move |s, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+        let local = a.abs_path.clone();
+        let path = format!("{}/{}", drive.root_folder_name, a.relative_path);
+        let url = drive_web_url(a, &self.library.folders, drive.root_folder_id.as_deref());
+        mirror = mirror
+            .child(
+                bar().child(ui::heading("本地").w(px(36.))).child(
+                    button("local-path", "", cx, move |s, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(local.clone()));
                         s.toast = Some(("已复制路径", std::time::Instant::now()))
                     })
                     .flex_1()
                     .min_w_0()
                     .h(px(20.))
                     .px_0()
-                    .child(div().min_w_0().truncate().text_xs().child(path)),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .child(a.abs_path.clone()),
+                    ),
                 ),
+            )
+            .child(
+                bar()
+                    .child(
+                        button("drive-link", "", cx, move |_, _, cx| cx.open_url(&url))
+                            .tooltip(|w, cx| {
+                                gpui_component::tooltip::Tooltip::new("在 Google Drive 中打开")
+                                    .build(w, cx)
+                            })
+                            .flex_1()
+                            .min_w_0()
+                            .px_0()
+                            .text_color(rgb(0x7dd3fc))
+                            .child("Drive")
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .child(path.clone()),
+                            )
+                            .child(icon("open")),
+                    )
+                    .child(
+                        button("copy-drive", "", cx, move |s, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+                            s.toast = Some(("已复制路径", std::time::Instant::now()))
+                        })
+                        .px_1()
+                        .child(icon("copy")),
+                    ),
             );
-        }
         if !meta.original.is_empty() {
             let url = meta.original;
             let copy = url.clone();
