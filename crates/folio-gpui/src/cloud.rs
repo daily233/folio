@@ -180,6 +180,21 @@ async fn execute(root: &Path, job: Job) -> Result<(), String> {
     Ok(())
 }
 impl Queue {
+    pub fn generated(&self, root: PathBuf, prompt: &str, bytes: Vec<u8>) -> Result<Asset, String> {
+        let clip = Clip {
+            image_url: format!("folio:generated/{}", uuid::Uuid::new_v4()),
+            prompt: prompt.into(),
+            source_site: "Folio".into(),
+            ..Default::default()
+        };
+        let (tx, rx) = oneshot::channel();
+        self.send(root.clone(), Job::Clip(clip, bytes, policy(&root)?, tx))?;
+        let response = rx.blocking_recv().map_err(|_| "收录服务已停止")??;
+        VaultDb::open(&path(&root))?
+            .get_asset(response["assetId"].as_str().ok_or("入库失败")?)?
+            .ok_or("无法读取生成素材".into())
+    }
+
     pub fn send(&self, root: PathBuf, job: Job) -> Result<(), String> {
         self.tx
             .send((root, job))

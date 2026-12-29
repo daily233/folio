@@ -85,6 +85,7 @@ impl<C: Cleanup> Database<C> {
                 PRAGMA foreign_keys = ON;
                 CREATE TABLE IF NOT EXISTS tag_colors(tag TEXT PRIMARY KEY,color_key INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS boards (id TEXT PRIMARY KEY,name TEXT NOT NULL,viewport_json TEXT NOT NULL,global_grayscale INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS board_graphs (board_id TEXT PRIMARY KEY REFERENCES boards(id) ON DELETE CASCADE, graph TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS board_items (id TEXT PRIMARY KEY,board_id TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,kind TEXT NOT NULL,asset_id TEXT REFERENCES assets(id) ON DELETE CASCADE,x REAL NOT NULL,y REAL NOT NULL,width REAL NOT NULL,height REAL NOT NULL,z_index INTEGER NOT NULL,flip_x INTEGER NOT NULL DEFAULT 0,grayscale INTEGER NOT NULL DEFAULT 0,crop_json TEXT,grade_json TEXT,depth_json TEXT,note_text TEXT NOT NULL DEFAULT '');
                 CREATE INDEX IF NOT EXISTS by_board ON board_items(board_id);
                 CREATE INDEX IF NOT EXISTS by_asset ON board_items(asset_id);
@@ -929,6 +930,12 @@ mod tests {
         assert_eq!(db.list_boards().unwrap()[0].name, "B");
         let mut board = db.get_board_detail(id.clone()).unwrap();
         board.global_grayscale = true;
+        assert!(board.nodes.is_empty() && board.edges.is_empty());
+        board.nodes.push(crate::models::BoardNode {
+            id: "node".into(),
+            prompt: "原图".into(),
+            ..Default::default()
+        });
         board.viewport_json = r#"{"k":2}"#.into();
         let reference = BoardItem {
             id: "ref".into(),
@@ -960,6 +967,7 @@ mod tests {
         let saved = db.get_board_detail(id.clone()).unwrap();
         assert!(saved.global_grayscale);
         assert_eq!(saved.viewport_json, board.viewport_json);
+        assert_eq!(saved.nodes, board.nodes);
         assert_eq!(saved.items, board.items);
         db.remove_board_items(id.clone(), vec![note.id.clone()])
             .unwrap();

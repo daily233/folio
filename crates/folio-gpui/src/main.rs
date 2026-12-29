@@ -12,6 +12,7 @@ mod mf;
 mod updater;
 use icons::icon;
 mod navigation;
+mod settings_ai;
 mod shortcuts;
 use navigation::NavSnapshot;
 mod board;
@@ -53,6 +54,7 @@ struct Studio {
     services: cloud::Panel,
     keys: shortcuts::Keys,
     settings: Option<usize>,
+    ai: settings_ai::Panel,
     zoom_step: i32,
     grips: [(bool, f32); 2],
     folder_edit: Option<FolderChange>,
@@ -407,6 +409,7 @@ impl Studio {
             services: cloud::Panel::new(done.clone(), w, cx),
             keys: shortcuts::Keys::load(),
             settings: None,
+            ai: settings_ai::Panel::new(done.clone(), w, cx),
             zoom_step: 0,
             grips: [(false, 0.); 2],
             folder_edit: None,
@@ -701,6 +704,9 @@ impl Studio {
                 }
                 "refresh" => self.send(Command::Scan),
                 "delete" if board => {
+                    if self.remove_selected_node() {
+                        return;
+                    }
                     if !self.board.selected.ids.is_empty() {
                         self.action("移除", w, cx)
                     }

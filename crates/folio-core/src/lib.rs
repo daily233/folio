@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod db;
 pub mod delete;
 pub mod enrichment;

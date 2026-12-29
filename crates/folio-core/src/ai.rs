@@ -1,0 +1,893 @@
+//! Local provider preferences. No vault path, credentials in board data or raw HTTP errors.
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use reqwest::blocking::{multipart, Client, RequestBuilder};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    env, fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+type Result<T> = std::result::Result<T, String>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ProviderKind {
+    #[default]
+    OpenAiImage,
+    GeminiImage,
+    OpenAiChat,
+    GeminiChat,
+    CodexCli,
+    CustomCli,
+    ComfyUi,
+}
+use ProviderKind::*;
+impl ProviderKind {
+    pub fn image(self) -> bool {
+        matches!(self, OpenAiImage | GeminiImage | ComfyUi)
+    }
+    pub fn cli(self) -> bool {
+        matches!(self, CodexCli | CustomCli)
+    }
+    fn gemini(self) -> bool {
+        matches!(self, GeminiImage | GeminiChat)
+    }
+}
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ApiProviderConfig {
+    pub id: String,
+    pub kind: ProviderKind,
+    pub name: String,
+    pub enabled: bool,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub system_prompt: String,
+    pub cli_path: String,
+    pub extra_args: String,
+    pub reasoning_effort: String,
+    pub workflow_json: String,
+}
+impl ApiProviderConfig {
+    pub fn new(kind: ProviderKind) -> Self {
+        let base_url = match kind {
+            ComfyUi => "http://127.0.0.1:8188",
+            GeminiChat | GeminiImage => "https://generativelanguage.googleapis.com/v1beta",
+            OpenAiChat | OpenAiImage => "https://api.openai.com/v1",
+            _ => "",
+        };
+        let model = match kind {
+            OpenAiImage => "gpt-image-1",
+            GeminiImage => "gemini-2.5-flash-image-preview",
+            OpenAiChat => "gpt-4o-mini",
+            GeminiChat => "gemini-2.5-flash",
+            _ => "",
+        };
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: format!("{kind:?}"),
+            kind,
+            enabled: true,
+            base_url: base_url.into(),
+            model: model.into(),
+            ..Self::default()
+        }
+    }
+    fn url(&self, path: &str) -> String {
+        format!("{}/{}", self.base_url.trim_end_matches('/'), path)
+    }
+    fn auth(&self, r: RequestBuilder) -> RequestBuilder {
+        if self.kind.gemini() {
+            r.header("x-goog-api-key", &self.api_key)
+        } else if self.api_key.is_empty() {
+            r
+        } else {
+            r.bearer_auth(&self.api_key)
+        }
+    }
+}
+fn config_file() -> Result<PathBuf> {
+    Ok(dirs::config_dir()
+        .ok_or("找不到应用配置目录")?
+        .join("com.daily233.folio/ai_providers.json"))
+}
+pub fn load_providers() -> Result<Vec<ApiProviderConfig>> {
+    match fs::read(config_file()?) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "接口配置格式错误".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(_) => Err("无法读取接口配置".into()),
+    }
+}
+pub fn save_providers(list: &[ApiProviderConfig]) -> Result<()> {
+    let file = config_file()?;
+    let dir = file.parent().unwrap();
+    fs::create_dir_all(dir).map_err(|_| "无法创建配置目录")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|_| "无法创建配置文件")?;
+    serde_json::to_writer_pretty(&mut tmp, list).map_err(|_| "写入接口配置失败")?;
+    tmp.persist(file).map_err(|_| "保存接口配置失败")?;
+    Ok(())
+}
+pub fn mask_secret(key: &str) -> String {
+    if key.is_empty() {
+        return String::new();
+    }
+    if key.chars().count() < 9 {
+        return "****".into();
+    }
+    format!(
+        "{}****{}",
+        if key.starts_with("sk-") { "sk-" } else { "" },
+        key.chars()
+            .skip(key.chars().count() - 4)
+            .collect::<String>()
+    )
+}
+fn in_path(paths: &std::ffi::OsStr) -> Option<PathBuf> {
+    env::split_paths(paths)
+        .filter(|p| p.is_absolute())
+        .flat_map(|p| ["codex.exe", "codex"].map(|s| p.join(s)))
+        .find(|p| p.is_file())
+}
+pub fn detect_codex() -> Option<PathBuf> {
+    if let Some(p) = env::var_os("PATH").and_then(|s| in_path(&s)) {
+        return Some(p);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(p) = env::var_os("LOCALAPPDATA")
+            .and_then(|d| fs::read_dir(PathBuf::from(d).join("OpenAI/Codex/bin")).ok())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path().join("codex.exe"))
+            .filter(|p| p.is_file())
+            .max_by_key(|p| p.metadata().ok()?.modified().ok())
+        {
+            return Some(p);
+        }
+        return env::var_os("APPDATA")
+            .map(|p| PathBuf::from(p).join("npm/codex.cmd"))
+            .filter(|p| p.is_file());
+    }
+    #[cfg(not(windows))]
+    None
+}
+fn command(c: &ApiProviderConfig) -> Result<Command> {
+    let path = if c.cli_path.is_empty() && c.kind == CodexCli {
+        detect_codex().ok_or("未检测到本机 Codex")?
+    } else {
+        PathBuf::from(&c.cli_path)
+    };
+    if !path.is_file() {
+        return Err("请填写有效的 CLI 可执行文件路径".into());
+    }
+    let mut cmd = Command::new(path);
+    cmd.stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    Ok(cmd)
+}
+fn codex_args(
+    cmd: &mut Command,
+    c: &ApiProviderConfig,
+    out: &Path,
+    images: &[PathBuf],
+) -> Result<()> {
+    cmd.args(["exec", "--skip-git-repo-check", "--output-last-message"])
+        .arg(out);
+    if !c.model.is_empty() {
+        cmd.arg("-m").arg(&c.model);
+    }
+    match c.reasoning_effort.as_str() {
+        "" => (),
+        "low" | "medium" | "high" => {
+            cmd.arg("-c")
+                .arg(format!("model_reasoning_effort={}", c.reasoning_effort));
+        }
+        _ => return Err("推理强度仅支持 low / medium / high".into()),
+    }
+    for path in images {
+        cmd.arg("-i").arg(path);
+    }
+    cmd.arg("-");
+    Ok(())
+}
+fn cli(c: &ApiProviderConfig, prompt: &str, refs: &[Vec<u8>]) -> Result<String> {
+    let mut cmd = command(c)?;
+    let tmp = tempfile::tempdir().map_err(|_| "无法创建临时目录")?;
+    let out = tmp.path().join("answer.txt");
+    if c.kind == CodexCli {
+        cmd.current_dir(tmp.path());
+        let mut paths = vec![];
+        for (i, b) in refs.iter().enumerate() {
+            let p = tmp.path().join(format!("{i}.png"));
+            fs::write(&p, b).map_err(|_| "写入参考图失败")?;
+            paths.push(p)
+        }
+        codex_args(&mut cmd, c, &out, &paths)?;
+    } else {
+        if !refs.is_empty() {
+            return Err("自定义 CLI 仅支持文本输入".into());
+        }
+        cmd.args(c.extra_args.split_whitespace());
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "启动 CLI 失败")?;
+    let mut stdin = child.stdin.take().unwrap();
+    let input = format!("{}\n\n{}", c.system_prompt, prompt);
+    let writer = std::thread::spawn(move || stdin.write_all(input.trim().as_bytes()));
+    let result = child.wait_with_output().map_err(|_| "CLI 执行失败")?;
+    writer
+        .join()
+        .map_err(|_| "CLI 输入异常")?
+        .map_err(|_| "CLI 输入失败")?;
+    if !result.status.success() {
+        return Err(format!(
+            "CLI 执行失败（{}），请检查安装、登录与模型配置",
+            result.status
+        ));
+    }
+    let mut text = fs::read_to_string(out).unwrap_or_default();
+    if text.trim().is_empty() {
+        text = String::from_utf8_lossy(&result.stdout).into_owned()
+    }
+    if text.trim().is_empty() {
+        return Err("CLI 未返回文本".into());
+    }
+    Ok(text)
+}
+fn client() -> Result<Client> {
+    Client::builder()
+        .user_agent(concat!("Folio/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(180))
+        .build()
+        .map_err(|_| "初始化网络失败".into())
+}
+fn error(status: u16, v: &Value, edits: bool) -> String {
+    let msg = v
+        .pointer("/error/message")
+        .or_else(|| v.get("error"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_lowercase();
+    if edits
+        && (matches!(status, 404 | 405 | 501)
+            || msg.contains("unsupported")
+            || msg.contains("not support")
+            || msg.contains("不支持"))
+    {
+        return "该服务不支持图片编辑 /images/edits，请移除参考图或切换接口".into();
+    }
+    let reason = match status {
+        401 | 403 => "请检查密钥与权限",
+        429 => "请求过多或配额不足",
+        404 => "请检查接口地址与模型",
+        400 | 422 => "请检查模型及输入参数",
+        _ => "服务返回错误",
+    };
+    format!("{reason}（HTTP {status}）")
+}
+fn send(r: RequestBuilder, edits: bool) -> Result<Vec<u8>> {
+    let resp = r.send().map_err(|e| {
+        if e.is_timeout() {
+            "接口请求超时"
+        } else {
+            "无法连接接口，请检查地址和代理"
+        }
+    })?;
+    let status = resp.status();
+    let mut bytes = vec![];
+    resp.take(128 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "读取接口响应失败")?;
+    if bytes.len() > 128 * 1024 * 1024 {
+        return Err("接口响应超过 128 MB".into());
+    }
+    if !status.is_success() {
+        return Err(error(
+            status.as_u16(),
+            &serde_json::from_slice(&bytes).unwrap_or_default(),
+            edits,
+        ));
+    }
+    Ok(bytes)
+}
+fn request(r: RequestBuilder, edits: bool) -> Result<Value> {
+    let v: Value = serde_json::from_slice(&send(r, edits)?).map_err(|_| "接口未返回有效 JSON")?;
+    if !v["error"].is_null() {
+        return Err(error(200, &v, edits));
+    }
+    Ok(v)
+}
+pub fn test_provider(c: &ApiProviderConfig) -> Result<String> {
+    if c.kind.cli() {
+        let mut child = command(c)?
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "无法启动 CLI")?;
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(|_| "无法读取 CLI 退出状态")? {
+                break status;
+            }
+            if started.elapsed() > Duration::from_secs(15) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("CLI 版本检测超时".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        if !status.success() {
+            return Err("CLI 版本检测失败".into());
+        }
+    } else {
+        let path = if c.kind == ComfyUi {
+            "system_stats"
+        } else {
+            "models"
+        };
+        let r = client()?.get(c.url(path)).timeout(Duration::from_secs(15));
+        request(
+            if c.kind.gemini() {
+                r.query(&[("key", &c.api_key)])
+            } else {
+                c.auth(r)
+            },
+            false,
+        )?;
+    }
+    Ok("连接成功".into())
+}
+#[derive(Default)]
+pub struct Output {
+    pub text: String,
+    pub images: Vec<Vec<u8>>,
+}
+fn body(
+    c: &ApiProviderConfig,
+    prompt: &str,
+    refs: &[Vec<u8>],
+    ratio: &str,
+) -> Result<(String, Value)> {
+    let model = &c.model;
+    let system = &c.system_prompt;
+    let size = match ratio {
+        "16:9" | "3:2" | "4:3" => "1536x1024",
+        "9:16" => "1024x1536",
+        _ => "1024x1024",
+    };
+    match c.kind {
+        OpenAiImage => Ok((
+            "images/generations".into(),
+            json!({"model":model,"prompt":prompt,"size":size}),
+        )),
+        OpenAiChat => {
+            let mut messages = vec![];
+            if !system.is_empty() {
+                messages.push(json!({"role":"system","content":system}))
+            }
+            let mut parts = vec![json!({"type":"text","text":prompt})];
+            for b in refs {
+                parts.push(json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{}",B64.encode(b))}}))
+            }
+            messages.push(json!({"role":"user","content":if refs.is_empty(){json!(prompt)}else{json!(parts)}}));
+            Ok((
+                "chat/completions".into(),
+                json!({"model":model,"messages":messages}),
+            ))
+        }
+        GeminiImage if model.starts_with("imagen-") => {
+            if !refs.is_empty() {
+                return Err("Imagen 文生图不支持参考图，请使用 Gemini 图片模型".into());
+            }
+            Ok((
+                format!("models/{model}:predict"),
+                json!({"instances":[{"prompt":prompt}],"parameters":{"sampleCount":1,"aspectRatio":ratio}}),
+            ))
+        }
+        GeminiChat | GeminiImage => {
+            let mut parts = vec![json!({"text":prompt})];
+            for b in refs {
+                parts.push(json!({"inlineData":{"mimeType":"image/png","data":B64.encode(b)}}))
+            }
+            let mut v = json!({"contents":[{"role":"user","parts":parts}]});
+            if c.kind.image() {
+                v["generationConfig"] = json!({"responseModalities":["IMAGE","TEXT"],"imageConfig":{"aspectRatio":ratio}})
+            } else if !system.is_empty() {
+                v["systemInstruction"] = json!({"parts":[{"text":system}]})
+            }
+            Ok((format!("models/{model}:generateContent"), v))
+        }
+        _ => Err("接口类型错误".into()),
+    }
+}
+fn decode(data: &Value) -> Result<Vec<u8>> {
+    B64.decode(data.as_str().ok_or("缺少图片数据")?)
+        .map_err(|_| "图片 Base64 解码失败".into())
+}
+fn parse(client: &Client, c: &ApiProviderConfig, v: &Value) -> Result<Output> {
+    let mut out = Output::default();
+    match c.kind {
+        OpenAiChat => {
+            out.text = v["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .into()
+        }
+        OpenAiImage => {
+            for data in v["data"].as_array().into_iter().flatten() {
+                if data["b64_json"].is_string() {
+                    out.images.push(decode(&data["b64_json"])?)
+                } else if let Some(url) = data["url"].as_str() {
+                    out.images.push(send(client.get(url), false)?)
+                }
+            }
+        }
+        _ => {
+            for p in v["predictions"].as_array().into_iter().flatten() {
+                out.images.push(decode(&p["bytesBase64Encoded"])?)
+            }
+            for part in v["candidates"][0]["content"]["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                if let Some(s) = part["text"].as_str() {
+                    out.text.push_str(s)
+                }
+                if let Some(data) = part.get("inlineData").or_else(|| part.get("inline_data")) {
+                    out.images.push(decode(&data["data"])?)
+                }
+            }
+        }
+    }
+    if c.kind.image() && out.images.is_empty() {
+        return Err("模型未返回图片，请检查模型及内容限制".into());
+    }
+    if !c.kind.image() && out.text.trim().is_empty() {
+        return Err("模型未返回文本".into());
+    }
+    Ok(out)
+}
+fn workflow(raw: &str, prompt: &str) -> Result<Value> {
+    if raw.trim().is_empty() {
+        return Err("请在设置中填写 ComfyUI API 格式工作流 JSON".into());
+    }
+    let escaped = json!(prompt).to_string();
+    serde_json::from_str(&raw.replace("{{prompt}}", &escaped[1..escaped.len() - 1]))
+        .map_err(|_| "工作流 JSON 格式错误".into())
+}
+fn comfy(
+    client: &Client,
+    c: &ApiProviderConfig,
+    prompt: &str,
+    ratio: &str,
+    refs: &[Vec<u8>],
+) -> Result<Output> {
+    let mut graph = workflow(&c.workflow_json, prompt)?;
+    // Only bind explicit LoadImage inputs in the user's API workflow.
+    let graph_nodes = graph.as_object_mut().ok_or("需要 API 格式工作流")?;
+    let slots = graph_nodes
+        .values_mut()
+        .filter(|n| n["class_type"] == "LoadImage" && n["inputs"]["image"].is_string())
+        .collect::<Vec<_>>();
+    if refs.len() > slots.len() {
+        return Err("请在 ComfyUI 工作流中为每张参考图配置 LoadImage 节点".into());
+    }
+    for (slot, png) in slots.into_iter().zip(refs) {
+        let part = multipart::Part::bytes(png.clone())
+            .file_name(format!("folio-{}.png", uuid::Uuid::new_v4()))
+            .mime_str("image/png")
+            .map_err(|_| "参考图格式错误")?;
+        let uploaded = request(
+            client
+                .post(c.url("upload/image"))
+                .multipart(multipart::Form::new().part("image", part)),
+            false,
+        )?;
+        slot["inputs"]["image"] =
+            json!(uploaded["name"].as_str().ok_or("ComfyUI 参考图上传失败")?);
+    }
+    let (w, h) = match ratio {
+        "16:9" => (1280, 720),
+        "9:16" => (720, 1280),
+        "4:3" => (1152, 864),
+        "3:2" => (1152, 768),
+        _ => (1024, 1024),
+    };
+    for n in graph_nodes.values_mut() {
+        if n["class_type"] == "EmptyLatentImage"
+            && n["inputs"]["width"].is_number()
+            && n["inputs"]["height"].is_number()
+        {
+            n["inputs"]["width"] = json!(w);
+            n["inputs"]["height"] = json!(h);
+        }
+    }
+    let v = request(
+        client.post(c.url("prompt")).json(&json!({"prompt":graph})),
+        false,
+    )?;
+    let id = v["prompt_id"]
+        .as_str()
+        .ok_or("工作流提交失败，请检查节点和模型")?;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(300) {
+        std::thread::sleep(Duration::from_secs(1));
+        let v = request(
+            client
+                .get(c.url(&format!("history/{id}")))
+                .timeout(Duration::from_secs(12)),
+            false,
+        )?;
+        let job = &v[id];
+        if job["status"]["status_str"] == "error" {
+            return Err("ComfyUI 工作流执行失败".into());
+        }
+        for node in job["outputs"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+        {
+            let img = &node["images"][0];
+            if let Some(name) = img["filename"].as_str() {
+                let bytes = send(
+                    client.get(c.url("view")).query(&[
+                        ("filename", name),
+                        ("subfolder", img["subfolder"].as_str().unwrap_or("")),
+                        ("type", img["type"].as_str().unwrap_or("output")),
+                    ]),
+                    false,
+                )?;
+                return Ok(Output {
+                    text: String::new(),
+                    images: vec![bytes],
+                });
+            }
+        }
+        if job["status"]["completed"] == true {
+            return Err("工作流未输出图片".into());
+        }
+    }
+    Err("ComfyUI 等待超时".into())
+}
+pub fn run(c: &ApiProviderConfig, prompt: &str, refs: &[Vec<u8>], ratio: &str) -> Result<Output> {
+    if !c.enabled {
+        return Err("接口已停用".into());
+    }
+    if c.kind.cli() {
+        return Ok(Output {
+            text: cli(c, prompt, refs)?,
+            images: vec![],
+        });
+    }
+    let client = client()?;
+    if c.kind == ComfyUi {
+        return comfy(&client, c, prompt, ratio, refs);
+    }
+    let (path, v) = body(c, prompt, refs, ratio)?;
+    let edits = c.kind == OpenAiImage && !refs.is_empty();
+    let r = if edits {
+        let mut form = multipart::Form::new()
+            .text("model", c.model.clone())
+            .text("prompt", prompt.to_owned())
+            .text("size", v["size"].as_str().unwrap().to_owned());
+        for (i, bytes) in refs.iter().enumerate() {
+            let part = multipart::Part::bytes(bytes.clone())
+                .file_name(format!("reference-{i}.png"))
+                .mime_str("image/png")
+                .map_err(|_| "参考图格式错误")?;
+            form = form.part(if refs.len() == 1 { "image" } else { "image[]" }, part);
+        }
+        client.post(c.url("images/edits")).multipart(form)
+    } else {
+        client.post(c.url(&path)).json(&v)
+    };
+    let result = request(c.auth(r), edits)?;
+    parse(&client, c, &result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn local_config() {
+        for k in [
+            OpenAiChat,
+            OpenAiImage,
+            GeminiImage,
+            GeminiChat,
+            CustomCli,
+            CodexCli,
+            ComfyUi,
+        ] {
+            let c = ApiProviderConfig::new(k);
+            let d: ApiProviderConfig = serde_json::from_value(json!(c)).unwrap();
+            assert_eq!(d.kind, k);
+            assert_eq!(d.id, c.id);
+            assert!(d.enabled)
+        }
+        assert_eq!(mask_secret("sk-123451234"), "sk-****1234");
+        assert_eq!(mask_secret("短"), "****")
+    }
+    #[test]
+    fn protocols() {
+        let http = client().unwrap();
+        let refs = [vec![1]];
+        let mut c = ApiProviderConfig::new(OpenAiImage);
+        assert_eq!(body(&c, "p", &[], "1:1").unwrap().0, "images/generations");
+        assert_eq!(
+            parse(&http, &c, &json!({"data":[{"b64_json":"AQ=="}]}))
+                .unwrap()
+                .images,
+            refs
+        );
+        c.kind = OpenAiChat;
+        assert_eq!(
+            body(&c, "p", &refs, "").unwrap().1["messages"][0]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AQ=="
+        );
+        c = ApiProviderConfig::new(GeminiImage);
+        let (path, b) = body(&c, "p", &refs, "1:1").unwrap();
+        assert!(path.ends_with(":generateContent"));
+        let parts = &b["contents"][0]["parts"];
+        assert_eq!(parts[1]["inlineData"]["data"], "AQ==");
+        let o = parse(
+            &http,
+            &c,
+            &json!({"candidates":[{"content":{"parts":parts}}]}),
+        )
+        .unwrap();
+        assert_eq!(o.images, refs);
+        assert_eq!(o.text, "p");
+        c.model = "imagen-4".into();
+        assert!(body(&c, "p", &[], "1:1").unwrap().0.ends_with(":predict"));
+        assert_eq!(
+            parse(
+                &http,
+                &c,
+                &json!({"predictions":[{"bytesBase64Encoded":"AQ=="}]})
+            )
+            .unwrap()
+            .images,
+            refs
+        );
+        assert!(
+            error(400, &json!({"error":{"message":"unsupported edits"}}), true).contains("不支持")
+        );
+        assert!(!error(401, &json!({"error":"secret"}), false).contains("secret"))
+    }
+    #[test]
+    fn agent_messages() {
+        let mut c = ApiProviderConfig::new(GeminiChat);
+        c.system_prompt = "system".into();
+        let refs = [vec![0]];
+        let http = client().unwrap();
+        let (_, body_json) = body(&c, "hello", &refs, "").unwrap();
+        assert_eq!(body_json["systemInstruction"]["parts"][0]["text"], "system");
+        assert_eq!(
+            body_json["contents"][0]["parts"][1]["inlineData"]["data"],
+            "AA=="
+        );
+        assert_eq!(
+            parse(
+                &http,
+                &c,
+                &json!({"candidates":[{"content":{"parts":[{"text":"reply"}]}}]})
+            )
+            .unwrap()
+            .text,
+            "reply"
+        );
+        c.kind = OpenAiChat;
+        let (path, request) = body(&c, "hello", &refs, "").unwrap();
+        assert_eq!(path, "chat/completions");
+        assert_eq!(request["messages"][0]["role"], "system");
+        assert_eq!(
+            parse(
+                &http,
+                &c,
+                &json!({"choices":[{"message":{"content":"reply"}}]})
+            )
+            .unwrap()
+            .text,
+            "reply"
+        )
+    }
+    #[test]
+    fn workflow_escape() {
+        let p = "a\n\"\\中";
+        assert_eq!(workflow(r#"{"text":"{{prompt}}"}"#, p).unwrap()["text"], p)
+    }
+    #[test]
+    fn codex() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("codex.exe");
+        fs::write(&exe, []).unwrap();
+        assert_eq!(in_path(dir.path().as_os_str()), Some(exe));
+        let mut cmd = Command::new("codex");
+        let mut c = ApiProviderConfig::new(CodexCli);
+        c.model = "test".into();
+        c.reasoning_effort = "high".into();
+        codex_args(&mut cmd, &c, Path::new("out"), &["a.png".into()]).unwrap();
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            [
+                "exec",
+                "--skip-git-repo-check",
+                "--output-last-message",
+                "out",
+                "-m",
+                "test",
+                "-c",
+                "model_reasoning_effort=high",
+                "-i",
+                "a.png",
+                "-"
+            ]
+        )
+    }
+}
+
+#[cfg(test)]
+mod integration {
+    use super::*;
+    use std::net::TcpListener;
+    fn server(
+        n: usize,
+        reply: impl Fn(usize, &str, &str) -> String + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", socket.local_addr().unwrap());
+        let url = base.clone();
+        let task = std::thread::spawn(move || {
+            for i in 0..n {
+                let (mut stream, _) = socket.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut buffer = vec![];
+                let mut b = [0; 4096];
+                loop {
+                    let read = stream.read(&mut b).unwrap();
+                    assert_ne!(read, 0);
+                    buffer.extend_from_slice(&b[..read]);
+                    let raw = String::from_utf8_lossy(&buffer);
+                    if let Some((head, body)) = raw.split_once("\r\n\r\n") {
+                        let length = head
+                            .lines()
+                            .find_map(|s| {
+                                s.to_lowercase()
+                                    .strip_prefix("content-length: ")
+                                    .and_then(|v| v.parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if body.len() >= length {
+                            break;
+                        }
+                    }
+                }
+                let response = reply(i, &String::from_utf8_lossy(&buffer), &url);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                    response.len(),
+                    response
+                )
+                .unwrap();
+            }
+        });
+        (base, task)
+    }
+    #[test]
+    fn multipart_and_download() {
+        let (base, task) = server(2, |i, raw, url| {
+            if i == 0 {
+                assert!(raw.starts_with("POST /images/edits "));
+                assert!(raw.contains("multipart/form-data"));
+                assert!(raw.contains("image/png"));
+                assert!(raw.contains("sample prompt"));
+                assert!(raw.contains("reference-image"));
+                assert!(raw.contains("Bearer mock-key"));
+                json!({"data":[{"url":format!("{url}/image")}]}).to_string()
+            } else {
+                assert!(raw.starts_with("GET /image "));
+                assert!(!raw.contains("mock-key"));
+                "image bytes".into()
+            }
+        });
+        let mut c = ApiProviderConfig::new(OpenAiImage);
+        c.base_url = base;
+        c.api_key = "mock-key".into();
+        assert_eq!(
+            run(&c, "sample prompt", &[b"reference-image".to_vec()], "1:1")
+                .unwrap()
+                .images[0],
+            b"image bytes"
+        );
+        task.join().unwrap();
+    }
+    #[test]
+    fn comfy_roundtrip() {
+        let (base, task) = server(5, |i, raw, _| match i {
+            0 => {
+                assert!(raw.starts_with("GET /system_stats "));
+                "{}".into()
+            }
+            1 => {
+                assert!(raw.starts_with("POST /upload/image "));
+                assert!(raw.contains("image/png"));
+                json!({"name":"input.png"}).to_string()
+            }
+            2 => {
+                assert!(raw.starts_with("POST /prompt "));
+                assert!(raw.contains("input.png"));
+                assert!(raw.contains("tree"));
+                json!({"prompt_id":"job"}).to_string()
+            }
+            3 => {
+                assert!(raw.starts_with("GET /history/job "));
+                json!({"job":{"outputs":{"1":{"images":[{"filename":"out.png"}]}}}}).to_string()
+            }
+            _ => {
+                assert!(raw.starts_with("GET /view?filename=out.png"));
+                "bytes".into()
+            }
+        });
+        let mut c = ApiProviderConfig::new(ComfyUi);
+        c.base_url = base;
+        c.workflow_json = r#"{"1":{"inputs":{"text":"{{prompt}}"}},"2":{"class_type":"LoadImage","inputs":{"image":"old.png"}}}"#.into();
+        test_provider(&c).unwrap();
+        assert_eq!(
+            run(&c, "tree", &[vec![1]], "1:1").unwrap().images[0],
+            b"bytes"
+        );
+        task.join().unwrap()
+    }
+    #[cfg(unix)]
+    #[test]
+    fn cli_output_and_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("local mock");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then exit 0; fi
+if [ "$1" = "exec" ]; then
+  test -s "$6" || exit 1
+  cat > "$4"
+  echo "$6" > "$0.path"
+  echo ignored
+else
+  cat
+fi
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut c = ApiProviderConfig::new(CodexCli);
+        c.cli_path = script.to_string_lossy().into_owned();
+        c.system_prompt = "system".into();
+        test_provider(&c).unwrap();
+        assert_eq!(cli(&c, "input", &[vec![1]]).unwrap(), "system\n\ninput");
+        let path = fs::read_to_string(script.with_extension("path")).unwrap();
+        assert!(!Path::new(path.trim()).exists());
+        c.kind = CustomCli;
+        assert_eq!(cli(&c, "input", &[]).unwrap(), "system\n\ninput")
+    }
+}

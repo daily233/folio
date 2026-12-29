@@ -405,6 +405,8 @@ fn stroke_hits() {
 fn stroke_world_roundtrip() {
     let mut st = CanvasState {
         active: Some(Board {
+            nodes: vec![],
+            edges: vec![],
             id: "b".into(),
             name: "demo".into(),
             viewport_json: "{}".into(),

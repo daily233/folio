@@ -1,5 +1,16 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-29] v0.5.0 — 画布节点与 API、Agent 管理
+
+[评审分支](https://github.com/daily233/folio/tree/codex/v0.5.0-canvas-nodes-api) 基于 origin/main `d253ab1c60d70bc27ddab2ec16251ab743dc20d9`。六处清单及四份锁文件同步至 0.5.0，Folio UA 取包版本。冻结的 `src/` 未动。
+
+- 新增 `crates/folio-core/src/ai.rs`、`crates/folio-gpui/src/settings_ai.rs`。由 `lib.rs`、`main.rs`、`controls.rs` 接入 OpenAI 与 Gemini 生图及对话、Codex CLI、自定义 CLI、ComfyUI。支持多接口增删改、启停与异步测试。密钥仅随配置写入本机应用配置目录的 `ai_providers.json`，本地明文存储，列表脱敏，编辑留空保留原值。Codex 仅启动本机 CLI，临时目录随任务释放。
+- 核心 `models.rs`、`db.rs`、`db/boards.rs` 给旧画布补空节点与连线，新增 `board_graphs` 与画布项同事务保存。画布仅引用接口 ID，运行状态与错误留在内存。
+- 新增 `board/nodes.rs`、`icons/nodes.svg`。GPUI 的 `board.rs`、`board/hud.rs`、`icons.rs`、`ui.rs` 和菜单接入两类节点、端口拖线、类型与环路检查、断线、撤销重做、上游文本融合、复制和批量生图。`board/notes.rs`、`board/paint.rs` 同步测试数据。
+- 参考图复用 `depth::collage_pixels` 原图管线，保留裁切、翻转、调色、灰度及深度效果。`cloud.rs` 复用剪藏队列、文件名清洗去重、索引和 Drive 上传顺序。服务返回比例有偏差时，画布采用可还原的居中裁切，库中保留完整图片。ComfyUI 需 API 格式工作流，参考图按 LoadImage 输入绑定。Imagen 文生图与自定义 CLI 仅接收文本。
+- Linux stable 全套复验零错误、零警告。Core 81 项、GPUI 14 + 95 项通过，三个 cargo check、剪藏测试、三个扩展脚本语法、三份工作流 YAML 解析（未安装 actionlint）及 git diff --check 通过。HTTP 用本机模拟服务，CLI 用临时测试程序，未调用付费模型。
+- 未打包、未触发 Windows CI、未打标签。Windows 实机待测不同 DPI 下的节点拖线、中文输入与缩放、旧库重开、深度原图、系统代理、Codex 各安装路径与无黑框启动、真实模型和 ComfyUI 工作流、Drive 云盘优先上传失败及去重。由维护者审核后决定合并与发布。
+
 ## [2026-12-29] v0.4.9 — 文件夹排版、更新日志与圆头笔迹
 
 - **正式发布（已完成）**：合并提交 `aa64bb98` · Tag `v0.4.9` · https://github.com/daily233/folio/releases/tag/v0.4.9 · 单次快速发布通道 `Folio GPUI Windows`（Run `52534650690`，总耗时 9 分 8 秒，含 `--release` 复用测试）与 `CI`（Run `52534651269`）全绿通过；已发布 `Folio_0.4.9_x64-setup.exe`（16.12 MB，`sha256:90d496a5dc62a261eed21ff0d226367336b7d776ab7152033ead9d3085cdb872`）与 `Folio-Clipper-Extension_0.4.9.zip`（`sha256:e897d4a9053eef008f72d5d2caee4401d5b657c123646af57044dc668189fbe0`），已更新清爽中文 Release Notes。

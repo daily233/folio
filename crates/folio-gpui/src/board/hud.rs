@@ -61,3 +61,20 @@ pub(super) fn swatch(b: Stateful<Div>, color: u32, selected: bool) -> Stateful<D
                 }),
         )
 }
+
+pub(super) fn add_node(cx: &Context<Studio>) -> Stateful<Div> {
+    button("add-nodes", "", cx, |s, _, _| {
+        let size = s.board.region.get().size;
+        s.board.point = (
+            f32::from(size.width) as f64 * 0.35,
+            f32::from(size.height) as f64 * 0.25,
+        );
+        s.board.panel = if s.board.panel == "节点" {
+            ""
+        } else {
+            "节点"
+        };
+    })
+    .child(icon("nodes"))
+    .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("添加节点").build(w, cx))
+}
