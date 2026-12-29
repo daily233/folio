@@ -3,22 +3,11 @@ use anyhow::{Context as _, Result, ensure};
 use image::{Rgba, RgbaImage, imageops};
 
 pub(super) const TITLE: &str = "导出画布拼图 PNG";
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Options {
     canvas: bool,
-    gap: u32,
     large: bool,
     transparent: bool,
-}
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            canvas: false,
-            gap: 16,
-            large: false,
-            transparent: false,
-        }
-    }
 }
 struct Layout {
     w: u32,
@@ -32,7 +21,7 @@ impl Options {
         let edge = if self.large { 2560. } else { 1920. };
         let inside = edge - 2. * margin;
         let (w, h, mut placements) = if !self.canvas {
-            layout::compress_gaps(&items, self.gap as f64, inside)?
+            layout::compress_gaps(&items, 24., inside)?
         } else {
             let (mut x, mut y, mut r, mut b) = (
                 f64::INFINITY,
@@ -102,21 +91,6 @@ impl Studio {
             ));
         }
         root = root.child(modes);
-        if !opt.canvas {
-            let mut gaps = studio_panel::segments();
-            for gap in [0, 8, 16, 24, 32] {
-                gaps = gaps.child(studio_panel::segment(
-                    button(
-                        ("gap", gap as usize),
-                        format!("{gap}px"),
-                        cx,
-                        move |s, _, _| s.board.collage.gap = gap,
-                    ),
-                    gap == opt.gap,
-                ));
-            }
-            root = root.child(ui::heading("空隙")).child(gaps);
-        }
         for (title, labels, active, res) in [
             (
                 "输出分辨率",
@@ -375,13 +349,13 @@ fn export_geometry_effects_and_safety() {
     .unwrap();
     assert_eq!(canvas.w, 1920);
     assert!(canvas.placements[1].x > 1919.);
-    for gap in [0, 16] {
+    {
+        let gap = 24;
         let mut pair = layers();
         pair[0].item.x = 1e6;
         let img = compose(
             pair,
             Options {
-                gap,
                 transparent: true,
                 ..Default::default()
             },
@@ -417,7 +391,6 @@ fn export_geometry_effects_and_safety() {
         layers(),
         Options {
             canvas: true,
-            gap: 16,
             large: true,
             transparent: true,
         },

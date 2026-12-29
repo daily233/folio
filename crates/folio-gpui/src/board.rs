@@ -2,6 +2,7 @@ mod collage;
 mod depth_panel;
 pub(crate) mod external;
 mod grading;
+mod hud;
 pub(crate) mod layout;
 mod notes;
 mod paint;
@@ -115,20 +116,73 @@ fn apply_crop(i: &mut BoardItem, [l, t, r, b]: [f64; 4]) {
     i.width *= r - l;
     i.height *= b - t;
 }
-fn resize(i: &mut BoardItem, dx: f64, dy: f64, left: bool, top: bool) {
+fn resize(i: &mut BoardItem, dx: f64, dy: f64, x: i8, y: i8) {
     let (w, h) = (i.width, i.height);
-    let k = (1.
-        + (dx * w * if left { -1. } else { 1. } + dy * h * if top { -1. } else { 1. })
-            / (w * w + h * h))
-        .max(16. / w.min(h));
-    if left {
-        i.x += w * (1. - k)
+    let (u, v) = (x as f64, y as f64);
+    // Project motion onto the active axes. A side drag fixes the midpoint
+    // of the opposite side, while a corner drag fixes the opposite corner.
+    let (nw, nh) = if i.kind == "note" && (x == 0 || y == 0) {
+        ((w + u * dx).max(16.), (h + v * dy).max(16.))
+    } else {
+        let (a, b) = (u * w, v * h);
+        let k = (1. + (dx * a + dy * b) / (a * a + b * b)).max(16. / w.min(h));
+        (w * k, h * k)
+    };
+    i.x += (w - nw) * (1. - u) / 2.;
+    i.y += (h - nh) * (1. - v) / 2.;
+    i.width = nw;
+    i.height = nh;
+}
+
+const RESIZE_ZONES: [(i8, i8); 8] = [
+    (0, -1),
+    (0, 1),
+    (-1, 0),
+    (1, 0),
+    (-1, -1),
+    (1, -1),
+    (-1, 1),
+    (1, 1),
+];
+
+fn resize_zone(w: f64, h: f64, x: i8, y: i8) -> (f64, f64, f64, f64) {
+    let corner = 14_f64.min(w.min(h) * 0.25);
+    let edge = 9_f64.min(w.min(h) * 0.18);
+    let depth = if x != 0 && y != 0 { corner } else { edge };
+    let span = |len: f64, axis: i8| match axis {
+        -1 => (0., depth),
+        1 => (len - depth, depth),
+        _ => (corner, len - 2. * corner),
+    };
+    let (left, width) = span(w, x);
+    let (top, height) = span(h, y);
+    (left, top, width, height)
+}
+
+fn resize_cursor(d: Div, x: i8, y: i8) -> Div {
+    let d = d.cursor(match (x, y) {
+        (0, _) => CursorStyle::ResizeUpDown,
+        (_, 0) => CursorStyle::ResizeLeftRight,
+        _ if x == y => CursorStyle::ResizeUpLeftDownRight,
+        _ => CursorStyle::ResizeUpRightDownLeft,
+    });
+    // GPUI 0.2.2 maps diagonal cursors to IDC_ARROW on Windows.
+    #[cfg(windows)]
+    if x != 0 && y != 0 {
+        return d.on_mouse_move(move |_, _, _| {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                IDC_SIZENESW, IDC_SIZENWSE, LoadCursorW, SetCursor,
+            };
+            let shape = if x == y { IDC_SIZENWSE } else { IDC_SIZENESW };
+            // Shared system cursors remain valid for the lifetime of the UI thread.
+            unsafe {
+                if let Ok(cursor) = LoadCursorW(None, shape) {
+                    let _ = SetCursor(Some(cursor));
+                }
+            }
+        });
     }
-    if top {
-        i.y += h * (1. - k)
-    }
-    i.width *= k;
-    i.height *= k;
+    d
 }
 fn pack(items: &mut [BoardItem], ids: &HashSet<String>) {
     let mut items: Vec<_> = items
@@ -188,7 +242,7 @@ enum Gesture {
     Draw,
     Marquee,
     Move,
-    Resize(bool, bool),
+    Resize(i8, i8),
     Crop(i8, i8),
 }
 #[derive(Default)]
@@ -223,6 +277,7 @@ pub struct CanvasState {
     pub panel: &'static str,
     category: String,
     pub editing: Option<String>,
+    font_menu: Option<String>,
 }
 impl CanvasState {
     fn stop_focus(&mut self) {
@@ -1058,8 +1113,8 @@ impl Studio {
                                 }
                                 continue;
                             }
-                            if let Gesture::Resize(left, top) = mode {
-                                resize(i, dx, dy, left, top)
+                            if let Gesture::Resize(x, y) = mode {
+                                resize(i, dx, dy, x, y)
                             } else if let Gesture::Crop(x, y) = mode {
                                 if let Some([l, t, r, b]) = &mut st.draft {
                                     if x < 0 {
@@ -1240,13 +1295,6 @@ impl Studio {
                     );
                 }
             }
-            if chosen
-                && !state.depth_mode
-                && state.grading.as_ref() == Some(&i.id)
-                && state.draft.is_none()
-            {
-                card = grading::outline(card, i, cx);
-            }
             if chosen && !editing {
                 let cropping = state.draft.is_some();
                 let [l, t, r, b] = state.draft.unwrap_or([0., 0., 1., 1.]);
@@ -1263,65 +1311,63 @@ impl Studio {
                             .bg(rgba(0x38bdf814)),
                     );
                 }
-                for (x, y) in [
-                    (-1, -1),
-                    (1, -1),
-                    (-1, 1),
-                    (1, 1),
-                    (0, -1),
-                    (0, 1),
-                    (-1, 0),
-                    (1, 0),
-                ] {
-                    let handle = (w.min(h) * 0.22).clamp(3., 12.);
-                    if w.min(h) < 8. || (!cropping && (x == 0 || y == 0)) {
+                for (x, y) in RESIZE_ZONES {
+                    if w.min(h) < 8. {
                         continue;
                     }
-                    let pos = |a, b, k| {
-                        if k < 0 {
-                            a
-                        } else if k > 0 {
-                            b
-                        } else {
-                            (a + b) / 2.
-                        }
-                    };
-                    card = card.child(
+                    let zone = if cropping {
+                        let handle = (w.min(h) * 0.22).clamp(3., 12.);
+                        let pos = |a: f64, b: f64, k: i8, len: f64| {
+                            let v = match k {
+                                -1 => a,
+                                1 => b,
+                                _ => (a + b) / 2.,
+                            };
+                            coord((v * len - handle / 2.).clamp(0., (len - handle - 2.).max(0.)))
+                        };
                         div()
                             .absolute()
-                            .left(coord(
-                                (pos(l, r, x) * w - handle / 2.)
-                                    .clamp(0., (w - handle - 2.).max(0.)),
-                            ))
-                            .top(coord(
-                                (pos(t, b, y) * h - handle / 2.)
-                                    .clamp(0., (h - handle - 2.).max(0.)),
-                            ))
+                            .left(pos(l, r, x, w))
+                            .top(pos(t, b, y, h))
                             .size(coord(handle))
                             .rounded_sm()
                             .border_1()
                             .border_color(rgb(0x111116))
                             .bg(rgb(0x7dd3fc))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-                                    cx.stop_propagation();
-                                    w.focus(&s.focus);
-                                    s.board.drag = Some((
-                                        if s.board.space {
-                                            Gesture::Pan
-                                        } else if cropping {
-                                            Gesture::Crop(x, y)
-                                        } else {
-                                            Gesture::Resize(x < 0, y < 0)
-                                        },
-                                        e.position,
-                                    ))
-                                }),
-                            ),
-                    );
+                    } else {
+                        let (left, top, width, height) = resize_zone(w - 2., h - 2., x, y);
+                        div()
+                            .absolute()
+                            .left(coord(left))
+                            .top(coord(top))
+                            .w(coord(width))
+                            .h(coord(height))
+                    };
+                    card = card.child(resize_cursor(zone, x, y).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                            cx.stop_propagation();
+                            w.focus(&s.focus);
+                            s.board.drag = Some((
+                                if s.board.space {
+                                    Gesture::Pan
+                                } else if cropping {
+                                    Gesture::Crop(x, y)
+                                } else {
+                                    Gesture::Resize(x, y)
+                                },
+                                e.position,
+                            ))
+                        }),
+                    ));
                 }
+            }
+            if chosen
+                && !state.depth_mode
+                && state.grading.as_ref() == Some(&i.id)
+                && state.draft.is_none()
+            {
+                card = grading::outline(card, i, cx);
             }
             area = area.child(card);
         }
@@ -1329,7 +1375,7 @@ impl Studio {
         if let Some(item) = state.current().filter(|i| i.kind == "note")
             && state.panel.is_empty()
         {
-            area = area.child(notes::toolbar(item, state, cx))
+            area = notes::toolbar(area, item, state, cx)
         }
         if matches!(state.drag, Some((Gesture::Marquee, _))) {
             let (x, y) = state.anchor;
@@ -1556,10 +1602,47 @@ fn crop_roundtrip() {
     assert!((item.x - before.x).abs() < 1e-8);
     assert_eq!(item.width, before.width);
     assert_eq!(item.height, before.height);
-    for (x, y) in [(true, true), (true, false), (false, true), (false, false)] {
-        resize(&mut item, 40., -10., x, y);
-        assert!((item.width / item.height - 200. / 120.).abs() < 1e-8);
+    for (x, y) in RESIZE_ZONES {
+        let mut target = before.clone();
+        let anchor = |i: &BoardItem| {
+            (
+                i.x + i.width * (1. - x as f64) / 2.,
+                i.y + i.height * (1. - y as f64) / 2.,
+            )
+        };
+        resize(&mut target, 40., -10., x, y);
+        assert!((target.width / target.height - 200. / 120.).abs() < 1e-8);
+        let (a, b) = anchor(&target);
+        let (u, v) = anchor(&before);
+        assert!((a - u).abs() < 1e-8 && (b - v).abs() < 1e-8);
+        if x == 0 {
+            assert!((target.height - (120. - 10. * y as f64)).abs() < 1e-8);
+        }
+        if y == 0 {
+            assert!((target.width - (200. + 40. * x as f64)).abs() < 1e-8);
+        }
     }
+    item.kind = "note".into();
+    resize(&mut item, 40., 30., -1, 0);
+    assert_eq!(
+        (item.x, item.y, item.width, item.height),
+        (50., 20., 160., 120.)
+    );
+    resize(&mut item, 60., 30., 0, 1);
+    assert_eq!((item.width, item.height), (160., 150.));
+}
+
+#[core::prelude::v1::test]
+fn border_hit_zones_leave_center_free() {
+    for (w, h) in [(200., 120.), (8., 10.)] {
+        for (x, y) in RESIZE_ZONES {
+            let (l, t, a, b) = resize_zone(w, h, x, y);
+            assert!(l >= 0. && t >= 0. && l + a <= w && t + b <= h);
+            assert!(l > w / 2. || l + a < w / 2. || t > h / 2. || t + b < h / 2.);
+        }
+    }
+    assert_eq!(resize_zone(200., 120., 1, 1), (186., 106., 14., 14.));
+    assert_eq!(resize_zone(200., 120., 0, -1), (14., 0., 172., 9.));
 }
 
 #[core::prelude::v1::test]

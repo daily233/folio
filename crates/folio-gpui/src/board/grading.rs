@@ -497,6 +497,7 @@ pub(super) fn outline(mut card: Div, item: &BoardItem, cx: &Context<Studio>) -> 
                 .ml(offset.x - px(radius))
                 .mt(offset.y - px(radius))
                 .size(px(2. * radius))
+                .occlude()
                 .when(
                     matches!(handle, Handle::Move | Handle::Rotate | Handle::Direction),
                     |d| d.rounded_full(),
