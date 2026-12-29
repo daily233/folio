@@ -62,19 +62,24 @@ pub(super) fn swatch(b: Stateful<Div>, color: u32, selected: bool) -> Stateful<D
         )
 }
 
-pub(super) fn add_node(cx: &Context<Studio>) -> Stateful<Div> {
-    button("add-nodes", "", cx, |s, _, _| {
-        let size = s.board.region.get().size;
-        s.board.point = (
-            f32::from(size.width) as f64 * 0.35,
-            f32::from(size.height) as f64 * 0.25,
-        );
-        s.board.panel = if s.board.panel == "节点" {
-            ""
-        } else {
-            "节点"
-        };
+pub(super) fn line_toggle(mode: nodes::LineMode, cx: &Context<Studio>) -> Stateful<Div> {
+    use nodes::LineMode::*;
+    let (symbol, tip) = match mode {
+        All => ("lines-all", "连线：全部显示 · 点击切换为精简（仅选中显示）"),
+        Compact => (
+            "lines-compact",
+            "连线：精简（仅选中显示） · 点击隐藏全部连线",
+        ),
+        Hidden => ("lines-hidden", "连线：已隐藏 · 点击切换为全部显示"),
+    };
+    button("line-mode", "", cx, |s, _, _| {
+        s.board.line_mode = s.board.line_mode.next();
     })
-    .child(icon("nodes"))
-    .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("添加节点").build(w, cx))
+    .child(
+        icon(symbol)
+            .when(mode == Compact, |i| i.text_color(rgb(0x7dd3fc)))
+            .when(mode == Hidden, |i| i.text_color(rgb(0x9ca3af))),
+    )
+    .when(mode == Compact, |d| d.bg(rgb(0x264b6b)))
+    .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
 }

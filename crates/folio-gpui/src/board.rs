@@ -263,6 +263,7 @@ enum Gesture {
 #[derive(Default)]
 pub struct CanvasState {
     graph: nodes::State,
+    line_mode: nodes::LineMode,
     ink: paint::Ink,
     strokes: paint::Cache,
     collage: collage::Options,
@@ -1030,7 +1031,7 @@ impl Studio {
                 .rounded_full()
                 .bg(rgb(0x292932)),
             )
-            .child(hud::add_node(cx))
+            .child(hud::line_toggle(state.line_mode, cx))
             .child(button("pick", "", cx, |s, w, cx| s.pick(w, cx)).child(icon("add")));
         #[cfg(windows)]
         let tools = tools.child(

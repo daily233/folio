@@ -342,19 +342,50 @@ fn ports(b: &Board) -> Vec<Port> {
     }
     out
 }
-pub(super) fn lines(area: Div, st: &CanvasState) -> Div {
-    let b = st.active.as_ref().unwrap();
-    let v = st.view;
-    let mut pairs: Vec<_> = b
-        .edges
-        .iter()
-        .filter_map(|e| Some((pos(b, &e.from)?, pos(b, &e.to)?)))
-        .collect();
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum LineMode {
+    #[default]
+    All,
+    Compact,
+    Hidden,
+}
+impl LineMode {
+    pub(super) fn next(self) -> Self {
+        match self {
+            Self::All => Self::Compact,
+            Self::Compact => Self::Hidden,
+            Self::Hidden => Self::All,
+        }
+    }
+}
+
+fn line_pairs(st: &CanvasState) -> Vec<(XY, XY)> {
+    let Some(b) = &st.active else { return vec![] };
+    let selected = |port: &Port| match key(port) {
+        (true, id) => st.selected.ids.contains(id),
+        (false, id) => st.graph.selected.as_deref() == Some(id),
+    };
+    let mut pairs = Vec::new();
+    if st.line_mode != LineMode::Hidden {
+        pairs.extend(
+            b.edges
+                .iter()
+                .filter(|e| st.line_mode == LineMode::All || selected(&e.from) || selected(&e.to))
+                .filter_map(|e| Some((pos(b, &e.from)?, pos(b, &e.to)?))),
+        );
+    }
+    // A live drag is feedback for the current gesture, independent of saved edges.
     if let Some(p) = &st.graph.wire
         && let Some(start) = pos(b, p)
     {
-        pairs.push((start, v.world(st.point)))
+        pairs.push((start, st.view.world(st.point)));
     }
+    pairs
+}
+
+pub(super) fn lines(area: Div, st: &CanvasState) -> Div {
+    let v = st.view;
+    let pairs = line_pairs(st);
     if pairs.is_empty() {
         return area;
     }
@@ -942,27 +973,7 @@ impl Studio {
                 area = area.child(dot)
             }
         }
-        if st.panel == "节点" {
-            let mut menu = ui::inset()
-                .absolute()
-                .top(px(6.))
-                .right(px(16.))
-                .shadow_lg()
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-            for (i, (op, label)) in [
-                ("添加 AI 生图节点", "AI 生图节点"),
-                ("添加 Agent 节点", "Agent 节点"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                menu = menu.child(button(("add-kind", i), label, cx, move |s, _, _| {
-                    s.node_action(op);
-                }))
-            }
-            area = area.child(menu)
-        }
+
         area
     }
 }
@@ -979,6 +990,86 @@ mod tests {
     fn prompt(id: &str) -> Port {
         NodePromptIn { node_id: id.into() }
     }
+    #[core::prelude::v1::test]
+    fn line_modes_filter_only_direct_connections() {
+        let mut b = old();
+        let first = route(
+            &mut b,
+            ItemOutput {
+                item_id: "photo".into(),
+            },
+            Agent,
+            (90., 20.),
+        );
+        let second = route(&mut b, text(&first), Agent, (540., 20.));
+        let last = route(&mut b, text(&second), ImageGen, (990., 20.));
+        let mut output = b.items[0].clone();
+        output.id = "output".into();
+        output.x = 1450.;
+        b.items.push(output);
+        assert!(connect(
+            &mut b,
+            NodeImageOut {
+                node_id: last.clone()
+            },
+            ItemInput {
+                item_id: "output".into()
+            }
+        ));
+        node_mut(&mut b, &second).unwrap().output_text = "上游文本".into();
+        let mut st = CanvasState {
+            active: Some(b),
+            ..Default::default()
+        };
+        assert_eq!(st.line_mode, LineMode::All);
+        let all = line_pairs(&st);
+        assert_eq!(all.len(), 4);
+        st.line_mode = st.line_mode.next();
+        assert_eq!(st.line_mode, LineMode::Compact);
+        assert!(line_pairs(&st).is_empty());
+        st.graph.selected = Some(second);
+        assert_eq!(line_pairs(&st), all[1..3]);
+        st.graph.selected = None;
+        st.selected.select("photo".into(), false);
+        assert_eq!(line_pairs(&st), all[..1]);
+        st.selected.select("output".into(), true);
+        assert_eq!(line_pairs(&st), [all[0], all[3]]);
+        st.line_mode = st.line_mode.next();
+        assert_eq!(st.line_mode, LineMode::Hidden);
+        assert!(line_pairs(&st).is_empty());
+        let board = st.active.as_ref().unwrap();
+        assert_eq!(inputs(board, node(board, &first).unwrap()).1[0].id, "photo");
+        assert_eq!(inputs(board, node(board, &last).unwrap()).0, "上游文本");
+        st.line_mode = st.line_mode.next();
+        assert_eq!(st.line_mode, LineMode::All);
+        assert_eq!(line_pairs(&st), all);
+    }
+
+    #[core::prelude::v1::test]
+    fn drag_preview_survives_every_line_mode() {
+        let mut b = old();
+        let id = add(&mut b, Agent, (10., 20.));
+        route(&mut b, text(&id), ImageGen, (500., 20.));
+        let mut st = CanvasState {
+            active: Some(b),
+            point: (210., 120.),
+            view: View {
+                x: 10.,
+                y: 20.,
+                k: 2.,
+            },
+            ..Default::default()
+        };
+        for mode in [LineMode::All, LineMode::Compact, LineMode::Hidden] {
+            st.line_mode = mode;
+            let mut expected = line_pairs(&st);
+            st.graph.wire = Some(text(&id));
+            expected.push(((370., 215.), (100., 50.)));
+            assert_eq!(line_pairs(&st), expected);
+            st.graph.wire = None;
+        }
+    }
+
     #[core::prelude::v1::test]
     fn legacy_and_history() {
         let mut b = old();

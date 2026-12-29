@@ -8,8 +8,9 @@
 - 核心 `models.rs`、`db.rs`、`db/boards.rs` 给旧画布补空节点与连线，新增 `board_graphs` 与画布项同事务保存。画布仅引用接口 ID，运行状态与错误留在内存。
 - 新增 `board/nodes.rs`、`icons/nodes.svg`。GPUI 的 `board.rs`、`board/hud.rs`、`icons.rs`、`ui.rs` 和菜单接入两类节点、端口拖线、类型与环路检查、断线、撤销重做、上游文本融合、复制和批量生图。`board/notes.rs`、`board/paint.rs` 同步测试数据。
 - 参考图复用 `depth::collage_pixels` 原图管线，保留裁切、翻转、调色、灰度及深度效果。`cloud.rs` 复用剪藏队列、文件名清洗去重、索引和 Drive 上传顺序。服务返回比例有偏差时，画布采用可还原的居中裁切，库中保留完整图片。ComfyUI 需 API 格式工作流，参考图按 LoadImage 输入绑定。Imagen 文生图与自定义 CLI 仅接收文本。
-- Linux stable 全套复验零错误、零警告。Core 81 项、GPUI 14 + 95 项通过，三个 cargo check、剪藏测试、三个扩展脚本语法、三份工作流 YAML 解析（未安装 actionlint）及 git diff --check 通过。HTTP 用本机模拟服务，CLI 用临时测试程序，未调用付费模型。
-- 未打包、未触发 Windows CI、未打标签。Windows 实机待测不同 DPI 下的节点拖线、中文输入与缩放、旧库重开、深度原图、系统代理、Codex 各安装路径与无黑框启动、真实模型和 ComfyUI 工作流、Drive 云盘优先上传失败及去重。由维护者审核后决定合并与发布。
+- 顶栏精简（在 `a82d938` 上追加）。移除添加节点按钮与专用浮层，保留画布空白和图片右键的四个入口。`board.rs`、`board/hud.rs`、`board/nodes.rs` 及 `icons.rs`、`icons/lines-*.svg` 实现单图标切换。每次打开画布默认全部显示，点击依次切换为仅显示选中节点或素材的直接连线、隐藏常驻连线、全部显示。只过滤绘制，拖线预览、上游输入、断连与执行保持可用。新增两项测试覆盖选中、未选中、多选、模式循环及缩放平移后的拖线预览。
+- Linux stable 复用共享构建目录，三个 crate 的 cargo check 和 cargo test 均零错误、零警告。Core 81 项、GPUI 14 + 97 项、Tauri 23 项通过，剪藏测试、三个扩展脚本语法、三份工作流 YAML 解析（未安装 actionlint）及 git diff --check 通过。HTTP 用本机模拟服务，CLI 用临时测试程序，未调用付费模型。
+- 未打包、未触发 Windows CI、未打标签。Windows 实机待测不同 DPI 下的连线模式图标、提示和节点拖线、中文输入与缩放、旧库重开、深度原图、系统代理、Codex 各安装路径与无黑框启动、真实模型和 ComfyUI 工作流、Drive 云盘优先上传失败及去重。由维护者审核后决定合并与发布。
 
 ## [2026-12-29] v0.4.9 — 文件夹排版、更新日志与圆头笔迹
 
