@@ -191,6 +191,10 @@ pub fn curated_sites() -> Vec<(&'static str, Vec<CuratedSite>)> {
 }
 #[derive(Clone, Serialize)]
 pub struct Item {
+    #[serde(default)]
+    pub is_video: bool,
+    #[serde(default)]
+    pub video_url: Option<String>,
     pub description: String,
     pub colors: Vec<String>,
     #[serde(flatten)]
@@ -343,6 +347,8 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
                 if c.image_url.starts_with("//") {
                     c.image_url.insert_str(0, "https:")
                 }
+                thumb = c.image_url.clone();
+                c.image_url = full_cover(&c.image_url);
                 let b = string(&v["bvid"]);
                 if !b.is_empty() && b.chars().all(|c| c.is_ascii_alphanumeric()) {
                     c.page_url = format!("https://www.bilibili.com/video/{b}")
@@ -438,7 +444,7 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
                 }
                 let base = format!("https://www.artic.edu/iiif/2/{image}/full");
                 thumb = format!("{base}/600,/0/default.jpg");
-                c.image_url = format!("{base}/1686,/0/default.jpg");
+                c.image_url = format!("{base}/full/0/default.jpg");
                 c.page_url = format!("https://www.artic.edu/artworks/{}", string(&v["id"]));
                 c.title = string(&v["title"]);
                 c.author = string(&v["artist_display"]).replace('\n', " ");
@@ -578,7 +584,18 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
                 c.image_url = string(&v["url"]);
                 c.page_url = format!("https://civitai.com/images/{}", string(&v["id"]));
                 if c.image_url.starts_with("https://image.civitai.com/") {
-                    thumb = c.image_url.replace("/original=true/", "/width=640/");
+                    if video_extension(&c.image_url).is_none() {
+                        if let Some(seg) = c
+                            .image_url
+                            .split('/')
+                            .nth(5)
+                            .filter(|s| s.starts_with("width=") || s.starts_with("height="))
+                        {
+                            c.image_url =
+                                c.image_url.replace(&format!("/{seg}/"), "/original=true/");
+                        }
+                        thumb = c.image_url.replace("/original=true/", "/width=640/");
+                    }
                 }
                 rank = score(&format!("{} {}", c.prompt, c.model), q);
                 if !matches!(q, "" | "concept art" | "Midjourney prompt") && rank == 0 {
@@ -586,6 +603,32 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
                 }
             }
             _ => continue,
+        }
+        let video_url = direct_video(v, &c.image_url);
+        let is_video = source == "bilibili"
+            || video_url.is_some()
+            || string(&v["type"]).eq_ignore_ascii_case("video")
+            || v["is_video"] == true;
+        if video_extension(&c.image_url).is_some() {
+            let poster = first(&[
+                &v["thumbnailUrl"],
+                &v["thumbnail_url"],
+                &v["poster"],
+                &v["previewUrl"],
+            ]);
+            if poster.starts_with("https://") {
+                c.image_url = poster;
+            } else if c.image_url.starts_with("https://image.civitai.com/") {
+                let base = c
+                    .image_url
+                    .split('?')
+                    .next()
+                    .unwrap()
+                    .rsplit_once('.')
+                    .unwrap()
+                    .0;
+                c.image_url = format!("{}.jpeg", base.replace("/original=true/", "/anim=false/"));
+            }
         }
         if (c.width.max(c.height) < min
             && !(matches!(source, "polyhaven" | "bilibili")
@@ -618,6 +661,8 @@ fn parse(source: &str, data: &Value, q: &str, min: u32) -> Result<Vec<Item>, Str
         out.push((
             std::cmp::Reverse(rank),
             Item {
+                is_video,
+                video_url,
                 description,
                 colors,
                 detail_preview: detail,
@@ -975,4 +1020,56 @@ mod tests {
         }
         assert_eq!(curated_sites().iter().map(|s| s.1.len()).sum::<usize>(), 25)
     }
+}
+
+pub use web::bili_video;
+fn full_cover(raw: &str) -> String {
+    let url = raw.split('@').next().unwrap_or_default();
+    if url.starts_with("//") {
+        format!("https:{url}")
+    } else {
+        url.replacen("http://", "https://", 1)
+    }
+}
+pub fn video_extension(url: &str) -> Option<&'static str> {
+    let path = url.split(['?', '#']).next()?;
+    let ext = path.rsplit_once('.')?.1;
+    ["mp4", "webm", "mov", "m4v"]
+        .into_iter()
+        .find(|e| ext.eq_ignore_ascii_case(e))
+}
+fn direct_video(v: &Value, original: &str) -> Option<String> {
+    let variants = v
+        .pointer("/videos/video_list")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|o| o.values())
+        .filter(|r| video_extension(&string(&r["url"])).is_some())
+        .max_by_key(|r| dimension(&r["width"]));
+    variants
+        .and_then(|r| r["url"].as_str())
+        .or_else(|| v["video_url"].as_str())
+        .or_else(|| v["videoUrl"].as_str())
+        .or_else(|| video_extension(original).map(|_| original))
+        .filter(|u| u.starts_with("https://"))
+        .map(str::to_owned)
+}
+
+#[test]
+fn media_details() {
+    let data = serde_json::json!({"items":[{"id":1,"nsfw":false,"url":"https://image.civitai.com/a/b/width=400/abc.jpg"},{"id":2,"nsfw":false,"type":"video","url":"https://cdn.example/test.WEBM?key=q","thumbnailUrl":"https://cdn.example/poster.jpeg"}]});
+    let items = parse("civitai", &data, "", 0).unwrap();
+    assert_eq!(
+        items[0].detail_preview,
+        "https://image.civitai.com/a/b/original=true/abc.jpg"
+    );
+    assert!(!items[0].is_video);
+    assert!(items[1].is_video);
+    assert_eq!(
+        video_extension(items[1].video_url.as_deref().unwrap()),
+        Some("webm")
+    );
+    assert_eq!(items[1].detail_preview, "https://cdn.example/poster.jpeg");
+    assert_eq!(video_extension("https://cdn.example/a.mov"), Some("mov"));
+    assert_eq!(video_extension("https://cdn.example/a.jpg?q=.mp4"), None);
 }

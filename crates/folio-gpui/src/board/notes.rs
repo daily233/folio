@@ -235,3 +235,64 @@ fn note_styles() {
     assert_eq!(Style::parse(Some(&serde_json::to_string(&s).unwrap())), s);
     assert_eq!(Style::parse(Some(r#"{"font_size":2}"#)).font_size, 11)
 }
+
+pub(super) fn raster(
+    i: &BoardItem,
+    w: u32,
+    h: u32,
+    k: f64,
+    fonts: &mut Option<cosmic_text::FontSystem>,
+) -> image::RgbaImage {
+    use cosmic_text::{Align, Attrs, Buffer, Color, Family, Metrics, Shaping, SwashCache, Weight};
+    use image::{Pixel, Rgba, RgbaImage};
+    let s = Style::parse(i.crop_json.as_deref());
+    let mut img = RgbaImage::from_fn(w, h, |x, y| {
+        if x == 0 || y == 0 || x == w - 1 || y == h - 1 {
+            Rgba([48, 48, 56, 255])
+        } else {
+            Rgba(s.bg_color.to_be_bytes())
+        }
+    });
+    if i.note_text.is_empty() {
+        return img;
+    }
+    let fonts = fonts.get_or_insert_with(cosmic_text::FontSystem::new);
+    let size = (s.font_size as f64 * k).clamp(1., h as f64) as f32;
+    let pad = (8. * k).round() as u32;
+    let mut buf = Buffer::new(fonts, Metrics::new(size, size * 1.35));
+    buf.set_size(
+        fonts,
+        Some(w.saturating_sub(2 * pad).max(1) as f32),
+        Some(h as f32),
+    );
+    let attrs = Attrs::new()
+        .family(Family::Name(&s.font_family))
+        .weight(if s.bold { Weight::BOLD } else { Weight::NORMAL });
+    buf.set_text(fonts, &i.note_text, &attrs, Shaping::Advanced);
+    for line in &mut buf.lines {
+        line.set_align(match s.align {
+            1 => Some(Align::Center),
+            2 => Some(Align::Right),
+            _ => None,
+        });
+    }
+    buf.shape_until_scroll(fonts, false);
+    let [_, r, g, b] = s.text_color.to_be_bytes();
+    buf.draw(
+        fonts,
+        &mut SwashCache::new(),
+        Color::rgb(r, g, b),
+        |x, y, width, height, color| {
+            for v in y..y + height as i32 {
+                for u in x..x + width as i32 {
+                    if let Some(p) =
+                        img.get_pixel_mut_checked((u + pad as i32) as u32, (v + pad as i32) as u32)
+                    {
+                        p.blend(&Rgba(color.as_rgba()));
+                    }
+                }
+            }
+        },
+    );
+    img
+}

@@ -554,10 +554,16 @@ impl Studio {
                         }
                     },
                 ))
-                .on_drop(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
+                .on_drop(cx.listener(move |s, paths: &ExternalPaths, w, cx| {
                     cx.stop_propagation();
                     s.external = None;
-                    s.import_to(paths.paths(), dest.clone());
+                    if s.board.active.is_some() {
+                        if !s.board_modal_open() {
+                            s.stage_board(Some(paths.paths().to_vec()), w);
+                        }
+                    } else {
+                        s.import_to(paths.paths(), dest.clone());
+                    }
                     cx.notify()
                 }))
                 .drag_over::<Originals>(|style, _, _, _| style.bg(rgb(0x30546b)))
@@ -942,6 +948,7 @@ impl Studio {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        self.sync_explore_player(cx);
         if self.player.compare {
             let mut items: Vec<_> = self
                 .library
@@ -963,7 +970,9 @@ impl Studio {
         {
             return self.cinema(vec![a.clone()], cx);
         }
-        self.player.clear(cx);
+        if self.explore_video().is_none() {
+            self.player.clear(cx);
+        }
         if self.board.active.is_some() {
             return self.board_view(w.scale_factor(), cx);
         }
@@ -1161,18 +1170,20 @@ impl Render for Studio {
             self.external = None;
         }
         if let Some(target) = &self.external {
-            body =
-                body.relative().child(
-                    div()
-                        .absolute()
-                        .size_full()
-                        .border_2()
-                        .border_color(rgb(BLUE))
-                        .flex()
-                        .justify_center()
-                        .items_end()
-                        .pb_6()
-                        .child(div().rounded_full().bg(rgb(0x225472)).px_4().py_2().child(
+            body = body.relative().child(
+                div()
+                    .absolute()
+                    .size_full()
+                    .border_2()
+                    .border_color(rgb(BLUE))
+                    .flex()
+                    .justify_center()
+                    .items_end()
+                    .pb_6()
+                    .child(div().rounded_full().bg(rgb(0x225472)).px_4().py_2().child(
+                        if self.board.active.is_some() {
+                            "松手添加到画布 · 暂不入库".to_string()
+                        } else {
                             format!(
                                 "松手导入到 {}",
                                 if target.is_empty() {
@@ -1180,9 +1191,10 @@ impl Render for Studio {
                                 } else {
                                     &target
                                 }
-                            ),
-                        )),
-                );
+                            )
+                        },
+                    )),
+            );
         }
         let mut root = stack()
             .relative()
@@ -1249,7 +1261,7 @@ impl Render for Studio {
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
                 if e.pressed_button == Some(MouseButton::Left) {
                     s.grade_motion(e.position, false, cx);
-                    s.depth_motion(e.position,false,cx);
+                    s.depth_motion(e.position, false, cx);
                     s.player.motion(e.position, false, cx)
                 }
             }))
@@ -1271,10 +1283,14 @@ impl Render for Studio {
                     cx.notify()
                 }
             }))
-            .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
+            .on_drop(cx.listener(|s, paths: &ExternalPaths, w, cx| {
                 s.external = None;
                 if !s.board_modal_open() {
-                    s.import(paths.paths());
+                    if s.board.active.is_some() {
+                        s.stage_board(Some(paths.paths().to_vec()), w);
+                    } else {
+                        s.import(paths.paths());
+                    }
                 }
                 cx.notify();
             }))

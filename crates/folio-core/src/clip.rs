@@ -89,6 +89,12 @@ pub async fn download(raw: &str) -> Result<Vec<u8>, String> {
 pub async fn preview_bytes(url: &str) -> Result<Vec<u8>, String> {
     fetch(url, 8 * 1024 * 1024).await
 }
+pub async fn detail_bytes(url: &str) -> Result<Vec<u8>, String> {
+    fetch(url, 64 << 20).await
+}
+pub async fn video_bytes(url: &str, page: &str) -> Result<Vec<u8>, String> {
+    fetch_media(url, 64 << 20, page, reqwest::Client::builder, true).await
+}
 async fn fetch(raw: &str, limit: usize) -> Result<Vec<u8>, String> {
     fetch_with(raw, limit, "", reqwest::Client::builder).await
 }
@@ -97,6 +103,15 @@ async fn fetch_with(
     limit: usize,
     page: &str,
     client_builder: impl Fn() -> reqwest::ClientBuilder,
+) -> Result<Vec<u8>, String> {
+    fetch_media(raw, limit, page, client_builder, false).await
+}
+async fn fetch_media(
+    raw: &str,
+    limit: usize,
+    page: &str,
+    client_builder: impl Fn() -> reqwest::ClientBuilder,
+    video: bool,
 ) -> Result<Vec<u8>, String> {
     let mut url = Url::parse(raw).map_err(|_| "无效网址")?;
     for _ in 0..5 {
@@ -128,7 +143,20 @@ async fn fetch_with(
             .map_err(|e| e.to_string())?;
         let mut res = client
             .get(url.clone())
-            .headers(image_headers(page, &url))
+            .headers({
+                let mut headers = image_headers(page, &url);
+                if video {
+                    headers.insert(
+                        "sec-fetch-dest",
+                        reqwest::header::HeaderValue::from_static("video"),
+                    );
+                    headers.insert(
+                        "accept",
+                        reqwest::header::HeaderValue::from_static("video/*,*/*;q=0.8"),
+                    );
+                }
+                headers
+            })
             .send()
             .await
             .map_err(|_| "下载失败")?;
@@ -456,7 +484,8 @@ mod tests {
             "http://192.168.1.2",
             "http://10.0.0.3",
         ] {
-            assert!(download(u).await.is_err(), "{u}")
+            assert!(download(u).await.is_err(), "{u}");
+            assert!(video_bytes(u, "https://www.bilibili.com/").await.is_err());
         }
         assert!(public("8.8.8.8".parse().unwrap()))
     }
@@ -476,6 +505,14 @@ mod tests {
                     assert_eq!(headers["sec-fetch-mode"], "no-cors");
                     assert!(headers.contains_key("accept-language"));
                     "picture"
+                }),
+            )
+            .route(
+                "/movie",
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(headers["referer"], "https://www.bilibili.com/");
+                    assert_eq!(headers["sec-fetch-dest"], "video");
+                    "movie"
                 }),
             )
             .route(
@@ -505,6 +542,23 @@ mod tests {
             .await
             .unwrap_err(),
             "禁止访问本地地址"
+        );
+        let page = "https://www.bilibili.com/video/BV123";
+        assert_eq!(
+            fetch_media("http://cdn.invalid/movie", 5, page, builder, true)
+                .await
+                .unwrap(),
+            b"movie"
+        );
+        assert!(
+            fetch_media("http://cdn.invalid/movie", 4, page, builder, true)
+                .await
+                .is_err()
+        );
+        assert!(
+            fetch_media("http://cdn.invalid/redirect", 32, page, builder, true)
+                .await
+                .is_err()
         );
         server.abort();
     }

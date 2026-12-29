@@ -1,4 +1,6 @@
+mod collage;
 mod depth_panel;
+pub(crate) mod external;
 mod grading;
 mod notes;
 mod paint;
@@ -145,6 +147,7 @@ enum Gesture {
 #[derive(Default)]
 pub struct CanvasState {
     ink: paint::Ink,
+    collage: collage::Options,
     pub grading: Option<String>,
     depth_mode: bool,
     depth_drag: Option<(usize, Bounds<Pixels>)>,
@@ -171,7 +174,7 @@ pub struct CanvasState {
     pub editing: Option<String>,
 }
 impl CanvasState {
-    fn current(&self) -> Option<&BoardItem> {
+    pub(crate) fn current(&self) -> Option<&BoardItem> {
         let id = self.selected.current.as_ref()?;
         self.active.as_ref()?.items.iter().find(|i| &i.id == id)
     }
@@ -192,8 +195,7 @@ impl CanvasState {
         self.selected.ids.clone_from(&self.base);
         if let Some(b) = &self.active {
             for i in &b.items {
-                if i.kind != "stroke"
-                    && i.x <= x.max(u)
+                if i.x <= x.max(u)
                     && i.y <= y.max(v)
                     && i.x + i.width >= x.min(u)
                     && i.y + i.height >= y.min(v)
@@ -223,16 +225,6 @@ impl CanvasState {
     fn local(&self, p: Point<Pixels>) -> (f64, f64) {
         let d = p - self.region.get().origin;
         (f32::from(d.x) as f64, f32::from(d.y) as f64)
-    }
-    pub fn asset(&self) -> Option<&str> {
-        let id = self.selected.current.as_ref()?;
-        self.active
-            .as_ref()?
-            .items
-            .iter()
-            .find(|v| &v.id == id)?
-            .asset_id
-            .as_deref()
     }
 }
 fn coord(v: f64) -> Pixels {
@@ -464,9 +456,18 @@ impl Studio {
         self.edit(String::new(), w, cx);
     }
     pub fn action(&mut self, op: &'static str, w: &mut Window, cx: &mut Context<Self>) {
+        if op == "导入到素材库" {
+            self.import_external();
+            return;
+        }
         let state = &mut self.board;
         let Some(b) = &mut state.active else { return };
         match op {
+            "导出拼图 PNG…" => {
+                state.collage = Default::default();
+                state.panel = collage::TITLE;
+                return;
+            }
             "重命名" => {
                 state.panel = op;
                 let name = b.name.clone();
@@ -510,7 +511,12 @@ impl Studio {
                 state.grading = state.selected.current.clone();
                 state.depth_mode = op == "深度贴图…";
                 if state.depth_mode {
-                    depth::inspect_cache();
+                    depth::inspect_cache(
+                        depth::DepthParams::parse(
+                            state.current().and_then(|i| i.depth_json.as_deref()),
+                        )
+                        .model,
+                    );
                 }
                 state.ink.tool = Tool::Off;
                 if state.depth_mode
@@ -556,11 +562,10 @@ impl Studio {
             }
             "自动排布" => pack(&mut b.items, &state.selected.ids),
             "裁切" if state.selected.ids.len() == 1 => {
-                if let Some(i) = b
-                    .items
-                    .iter_mut()
-                    .find(|i| state.selected.ids.contains(&i.id) && i.kind == "image")
-                {
+                if let Some(i) = b.items.iter_mut().find(|i| {
+                    state.selected.ids.contains(&i.id)
+                        && matches!(i.kind.as_str(), "image" | "video")
+                }) {
                     if let Some(rect) = state.draft.take() {
                         apply_crop(i, rect)
                     } else {
@@ -592,7 +597,7 @@ impl Studio {
                         "置底" => i.z_index = bottom,
                         "翻转" => i.flip_x ^= true,
                         "灰度" => i.grayscale ^= true,
-                        "还原裁切" if i.kind == "image" => {
+                        "还原裁切" if matches!(i.kind.as_str(), "image" | "video") => {
                             state.draft = None;
                             trim(i)
                         }
@@ -604,16 +609,22 @@ impl Studio {
         self.save_board();
     }
     pub fn board_modal_open(&self) -> bool {
-        matches!(self.board.panel, "新建画布" | "重命名" | "删除画布")
+        matches!(
+            self.board.panel,
+            collage::TITLE | "新建画布" | "重命名" | "删除画布"
+        )
     }
     pub fn board_modal(&self, cx: &Context<Self>) -> Div {
+        let collage = self.board.panel == collage::TITLE;
         let remove = self.board.panel == "删除画布";
         let create = self.board.panel == "新建画布";
         let mut box_ = ui::inset()
             .w(px(380.))
             .shadow_lg()
             .child(ui::heading(self.board.panel));
-        if remove {
+        if collage {
+            box_ = box_.child(self.collage_options(cx));
+        } else if remove {
             box_ = box_.child("将移除画布和便签，保留原素材。");
         } else {
             box_ = box_.child(Input::new(if create {
@@ -642,7 +653,9 @@ impl Studio {
                         .child(
                             button(
                                 "save-board",
-                                if remove {
+                                if collage {
+                                    "导出 PNG"
+                                } else if remove {
                                     "确认删除"
                                 } else if create {
                                     "创建"
@@ -662,6 +675,10 @@ impl Studio {
             )
     }
     pub fn submit_board(&mut self, cx: &Context<Self>) {
+        if self.board.panel == collage::TITLE {
+            self.export_collage();
+            return;
+        }
         if self.board.panel == "新建画布" {
             let name = self.board_name.read(cx).value().trim().to_owned();
             if name.is_empty() {
@@ -786,7 +803,16 @@ impl Studio {
                 cx.listener(|s, e: &MouseDownEvent, w, cx| {
                     cx.stop_propagation();
                     w.focus(&s.focus);
-                    s.board.right = Some((e.position, None));
+                    let st = &s.board;
+                    let pos = st.view.world(st.local(e.position));
+                    let hit = st
+                        .active
+                        .iter()
+                        .flat_map(|b| &b.items)
+                        .rev()
+                        .find(|i| paint::hit(i, pos, 4. / st.view.k))
+                        .map(|i| i.id.clone());
+                    s.board.right = Some((e.position, hit));
                 }),
             )
             .on_mouse_down(
@@ -873,6 +899,12 @@ impl Studio {
                             .filter(|i| st.selected.ids.contains(&i.id))
                         {
                             let (dx, dy) = (x / st.view.k, y / st.view.k);
+                            if i.kind == "stroke" {
+                                if mode == Gesture::Move {
+                                    paint::translate(i, dx, dy);
+                                }
+                                continue;
+                            }
                             if let Gesture::Resize(left, top) = mode {
                                 resize(i, dx, dy, left, top)
                             } else if let Gesture::Crop(x, y) = mode {
@@ -919,6 +951,18 @@ impl Studio {
             let right = id.clone();
             if i.kind == "stroke" {
                 area = area.child(paint::render(i, v));
+                if chosen {
+                    area = area.child(
+                        div()
+                            .absolute()
+                            .left(coord(x))
+                            .top(coord(y))
+                            .w(coord(w))
+                            .h(coord(h))
+                            .border_1()
+                            .border_color(rgb(0x38bdf8)),
+                    );
+                }
                 continue;
             }
             let mut card = div()
@@ -978,14 +1022,11 @@ impl Studio {
                 );
             if is_note {
                 card = notes::card(card, i, editing.then_some(&self.note_input), v.k);
-            } else if let Some(a) = self
-                .library
-                .assets
-                .iter()
-                .find(|a| Some(&a.id) == i.asset_id.as_ref())
-            {
+            } else if let Some(a) = external::resolve(i, &self.library).as_ref() {
                 let movie = state.movie.as_ref().filter(|m| m.item == i.id);
-                if let Some(pic) = depth::preview(a, i, movie.and_then(|m| m.frame())) {
+                if let Some(pic) =
+                    depth::preview(a, i, movie.and_then(|m| m.frame()), b.global_grayscale)
+                {
                     card = card.child(img(pic).size_full().object_fit(ObjectFit::Fill))
                 } else if let Some(pic) = movie.and_then(|m| m.pic()) {
                     card = card.child(img(pic).size_full().object_fit(ObjectFit::Contain))
@@ -1266,7 +1307,7 @@ impl Studio {
         if let Some(i) = state.current().filter(|i| {
             state.selected.ids.len() == 1
                 && Some(&i.id) == state.grading.as_ref()
-                && (i.kind == "image" || (state.depth_mode && i.kind == "video"))
+                && (i.kind == "image" || i.kind == "video")
         }) {
             if state.depth_mode {
                 row = row.child(depth_panel::panel(

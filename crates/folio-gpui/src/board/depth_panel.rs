@@ -1,5 +1,5 @@
 use super::*;
-use crate::depth::{Action, DepthParams, DepthViewMode::*};
+use crate::depth::{Action, DepthModel::*, DepthParams, DepthQuality::*, DepthViewMode::*};
 
 fn range(n: usize) -> (f32, f32) {
     if n == 2 { (0.2, 3.8) } else { (0., 1.) }
@@ -73,18 +73,49 @@ pub(super) fn panel(
                         .bg(rgb(0x25415a))
                         .px_2()
                         .py_1()
-                        .child(status.backend),
+                        .child(depth::provider(p.model)),
                 )
                 .child(button("close-depth", "×", cx, |s, _, _| {
                     s.board.grading = None
                 })),
         );
-    if status.backend == "未下载" {
+    let mut models = bar().gap_1();
+    for (id, label, m) in [
+        ("base", "Base · 默认推荐", Base),
+        ("large", "Large · 影视级高精", Large),
+    ] {
+        models = models.child(
+            button(id, label, cx, move |s, _, _| {
+                s.edit_depth(|p| p.model = m);
+                s.save_board();
+                depth::inspect_cache(m);
+            })
+            .when(m == p.model, |v| v.bg(rgb(0x285579))),
+        );
+    }
+    root = root.child(models);
+    for (id, label, q) in [
+        ("fast", "极速 · 等比 518", Fast),
+        ("hd", "高清 1K · 等比上限 1036", Hd1k),
+        ("fine", "精细 1080p · 默认推荐", Fine1080),
+    ] {
+        root = root.child(
+            button(id, label, cx, move |s, _, _| {
+                s.edit_depth(|p| p.quality = q);
+                s.save_board();
+            })
+            .when(q == p.quality, |v| v.bg(rgb(0x285579))),
+        );
+    }
+    if depth::provider(p.model) == "未下载" {
         root = root.child(
             ui::inset()
                 .p_2()
                 .gap_2()
-                .child("Depth Anything V2 Small · 99.1 MB")
+                .child(match p.model {
+                    Base => "Depth Anything V2 Base · 389 MB",
+                    Large => "Depth Anything V2 Large · 1.34 GB",
+                })
                 .child("Windows 运行时另约 220 MB")
                 .child(
                     bar()

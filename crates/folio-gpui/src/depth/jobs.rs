@@ -1,5 +1,5 @@
 use super::{
-    engine::{Estimator, MODEL, Onnx},
+    engine::{Estimator, Onnx},
     *,
 };
 use crate::{controls, media, video};
@@ -20,14 +20,14 @@ use std::{
 type Picture = Arc<RenderImage>;
 #[derive(Default, Clone)]
 pub struct Status {
-    pub backend: &'static str,
+    providers: [&'static str; 2],
     pub busy: bool,
     pub text: String,
     pub fraction: f32,
 }
 static STATUS: LazyLock<Mutex<Status>> = LazyLock::new(|| {
     Mutex::new(Status {
-        backend: "未下载",
+        providers: ["未下载"; 2],
         ..Default::default()
     })
 });
@@ -37,7 +37,11 @@ pub fn changed(cx: &mut gpui::App, board: Option<&folio_core::models::Board>) ->
     if let Some((lock, _)) = LazyLock::get(&QUEUE) {
         let mut q = lock.lock().unwrap();
         let active = |id: &str| {
-            board.is_some_and(|b| b.items.iter().any(|i| i.id == id && i.depth_json.is_some()))
+            board.is_some_and(|b| {
+                b.items
+                    .iter()
+                    .any(|i| i.id == id && (i.depth_json.is_some() || i.kind == "video"))
+            })
         };
         q.wanted.retain(|id, _| active(id));
         q.pending.retain(|(_, j)| active(&j.item.id));
@@ -60,8 +64,11 @@ pub fn changed(cx: &mut gpui::App, board: Option<&folio_core::models::Board>) ->
 pub fn status() -> Status {
     STATUS.lock().unwrap().clone()
 }
-pub(super) fn backend(v: &'static str) {
-    STATUS.lock().unwrap().backend = v;
+pub(crate) fn provider(m: DepthModel) -> &'static str {
+    STATUS.lock().unwrap().providers[m as usize]
+}
+pub(super) fn backend(m: DepthModel, v: &'static str) {
+    STATUS.lock().unwrap().providers[m as usize] = v;
     DIRTY.store(true, Relaxed)
 }
 pub(super) fn progress(text: String, fraction: f32) {
@@ -75,6 +82,31 @@ pub(super) fn check() -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn collage_pixels(
+    a: Arc<Asset>,
+    item: BoardItem,
+    frame: Option<video::Frame>,
+    gray: bool,
+) -> Result<RgbaImage> {
+    let params = DepthParams::parse(item.depth_json.as_deref());
+    let fx = media::Effects::from_item(&item, gray);
+    let job = Job {
+        a,
+        item,
+        frame,
+        params,
+    };
+    if params.enabled && params.view != DepthViewMode::Original {
+        job.render(Output::Collage(fx), &Onnx(params))
+    } else {
+        Ok(fx.finish(job.source()?))
+    }
+}
+enum Output {
+    Preview,
+    Matte,
+    Collage(media::Effects),
+}
 struct Job {
     a: Arc<Asset>,
     item: BoardItem,
@@ -82,19 +114,25 @@ struct Job {
     params: DepthParams,
 }
 impl Job {
-    fn key(&self, model: &str) -> String {
+    fn key(&self) -> String {
+        format!(
+            "{}:{:?}",
+            self.stream_key(),
+            self.frame.as_ref().map(|f| (f.time * 1000.).round() as i64)
+        )
+    }
+    fn stream_key(&self) -> String {
         let a = &self.a;
         serde_json::json!([
             a.id,
             a.modified_at,
             a.size_bytes,
-            model,
+            self.params.model.hash(),
+            self.params.quality,
+            self.frame.is_none().then_some(&a.cover_path),
+            self.frame.is_some(),
             self.item.crop_json,
             self.item.flip_x,
-            (a.file_type == "video").then(|| self
-                .frame
-                .as_ref()
-                .map_or(0, |f| (f.time * 1000.).round() as i64))
         ])
         .to_string()
     }
@@ -102,7 +140,13 @@ impl Job {
         let img = if let Some(f) = &self.frame {
             image::DynamicImage::ImageRgba8(f.rgba().map_err(anyhow::Error::msg)?)
         } else if self.a.file_type == "video" {
-            video::poster(self.a.clone()).context("无法解码视频")?
+            if let Some(path) = &self.a.cover_path {
+                image::ImageReader::open(path)?
+                    .with_guessed_format()?
+                    .decode()?
+            } else {
+                video::poster(self.a.clone()).context("无法解码视频")?
+            }
         } else {
             image::ImageReader::open(&self.a.abs_path)?
                 .with_guessed_format()?
@@ -112,12 +156,12 @@ impl Job {
             .geometry(img)
             .into_rgba8())
     }
-    fn render(&self, full: bool, estimator: &impl Estimator) -> Result<RgbaImage> {
+    fn render(&self, output: Output, estimator: &impl Estimator) -> Result<RgbaImage> {
         type Entry = (Arc<DepthField>, Arc<RgbaImage>);
         static MAPS: LazyLock<Mutex<Cache<Entry>>> = LazyLock::new(|| Mutex::new(Cache::new(32)));
-        let key = self.key(MODEL);
+        let key = self.key();
         let mut p = self.params;
-        if full {
+        if matches!(output, Output::Matte) {
             p.view = DepthViewMode::PureDepth;
         }
         let mut image = None;
@@ -140,25 +184,31 @@ impl Job {
                 map
             };
             let m = Arc::new(map);
+            let (w, h) = fusion::fit(src.dimensions(), 1280, 1280, false);
             let entry = (
                 m,
                 Arc::new(imageops::resize(
                     &src,
-                    518,
-                    518,
-                    imageops::FilterType::Triangle,
+                    w,
+                    h,
+                    imageops::FilterType::CatmullRom,
                 )),
             );
             MAPS.lock().unwrap().put(key, entry.clone());
             image = Some(src);
             entry
         };
-        if !full {
+        if matches!(output, Output::Preview) {
             return Ok(map.render(&small, p));
         }
         let src = match image {
             Some(s) => s,
             None => self.source()?,
+        };
+        let src = if let Output::Collage(fx) = output {
+            fx.finish(src)
+        } else {
+            src
         };
         Ok(map.render(&src, p))
     }
@@ -166,7 +216,7 @@ impl Job {
 #[derive(Default)]
 struct Queue {
     pending: VecDeque<(String, Job)>,
-    wanted: HashMap<String, String>,
+    wanted: HashMap<String, (String, String)>,
     ready: HashMap<String, Picture>,
     retired: Vec<Picture>,
 }
@@ -183,12 +233,19 @@ fn worker() {
             }
             q.pending.pop_front().unwrap()
         };
-        let result = job.render(false, &Onnx);
+        let result = if job.params.enabled && job.params.view != DepthViewMode::Original {
+            job.render(Output::Preview, &Onnx(job.params))
+        } else {
+            job.source()
+                .map(|src| media::Effects::from_item(&job.item, false).finish(src))
+        };
         match result {
             Ok(pixels) => {
                 if let media::Media::Picture(pic) = media::picture(pixels) {
                     let mut q = QUEUE.0.lock().unwrap();
-                    if q.wanted.get(&job.item.id) == Some(&key) || job.frame.is_some() {
+                    if q.wanted.get(&job.item.id).is_some_and(|(stream, wanted)| {
+                        wanted == &key || (job.frame.is_some() && stream == &job.stream_key())
+                    }) {
                         if let Some(old) = q.ready.insert(job.item.id, pic) {
                             q.retired.push(old);
                         }
@@ -204,22 +261,48 @@ fn worker() {
         DIRTY.store(true, Relaxed);
     }
 }
-pub fn preview(a: &Arc<Asset>, i: &BoardItem, frame: Option<video::Frame>) -> Option<Picture> {
+pub fn preview(
+    a: &Arc<Asset>,
+    i: &BoardItem,
+    frame: Option<video::Frame>,
+    global: bool,
+) -> Option<Picture> {
     let params = DepthParams::parse(i.depth_json.as_deref());
-    if !params.enabled || params.view == DepthViewMode::Original {
+    if (!params.enabled || params.view == DepthViewMode::Original)
+        && (frame.is_none()
+            || !(global
+                || i.grayscale
+                || i.flip_x
+                || i.crop_json.is_some()
+                || i.grade_json.is_some()))
+    {
         return None;
     }
+    let mut item = i.clone();
+    item.grayscale |= global;
     let job = Job {
         a: a.clone(),
-        item: i.clone(),
+        item,
         frame,
         params,
     };
-    let key = format!("{}{:?}", job.key(MODEL), params);
+    let key = format!(
+        "{}{:?}{:?}{}",
+        job.key(),
+        params,
+        i.grade_json,
+        job.item.grayscale
+    );
     let mut q = QUEUE.0.lock().unwrap();
-    if q.wanted.get(&i.id) != Some(&key) {
+    if q.wanted.get(&i.id).is_none_or(|(_, wanted)| wanted != &key) {
+        let stream = job.stream_key();
+        if q.wanted.get(&i.id).is_none_or(|(old, _)| *old != stream)
+            && let Some(pic) = q.ready.remove(&i.id)
+        {
+            q.retired.push(pic);
+        }
         q.pending.retain(|(_, j)| j.item.id != i.id);
-        q.wanted.insert(i.id.clone(), key.clone());
+        q.wanted.insert(i.id.clone(), (stream, key.clone()));
         q.pending.push_back((key, job));
         QUEUE.1.notify_one();
     }
@@ -278,14 +361,14 @@ fn run(op: Action, a: Arc<Asset>, item: BoardItem) -> Result<()> {
             let local = if matches!(op, Import) {
                 Some(
                     dialog
-                        .add_filter("Depth Anything V2 Small", &["onnx"])
+                        .add_filter("Depth Anything V2", &["onnx"])
                         .pick_file()
                         .context("已取消")?,
                 )
             } else {
                 None
             };
-            engine::setup(local)?;
+            engine::setup(params.model, local)?;
             QUEUE.0.lock().unwrap().wanted.clear();
         }
         Copy | Png => {
@@ -306,7 +389,7 @@ fn run(op: Action, a: Arc<Asset>, item: BoardItem) -> Result<()> {
                 frame: None,
                 params,
             }
-            .render(true, &Onnx)?;
+            .render(Output::Matte, &Onnx(params))?;
             check()?;
             if let Some(path) = output {
                 save(&pixels, &path)?
@@ -325,14 +408,14 @@ fn run(op: Action, a: Arc<Asset>, item: BoardItem) -> Result<()> {
                 dialog.pick_folder()
             }
             .context("已取消")?;
-            export(&a, &item, params, &path, movie, &Onnx)?;
+            export(&a, &item, params, &path, movie, &Onnx(params))?;
         }
         Cancel => {}
     }
     Ok(())
 }
 // Never truncate existing files, including aliases of the source.
-fn save(img: &RgbaImage, path: &Path) -> Result<()> {
+pub(crate) fn save(img: &RgbaImage, path: &Path) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
     img.write_to(&mut temp, image::ImageFormat::Png)?;
     temp.persist_noclobber(path)
@@ -591,13 +674,18 @@ mod tests {
         let before = fs::read(&path).unwrap();
         let mut job = fixture(&path);
         let fake = Fake::default();
-        let key = job.key(MODEL);
-        assert_ne!(key, job.key("other"));
-        job.render(false, &fake).unwrap();
+        let key = job.key();
+        job.params.model = DepthModel::Large;
+        assert_ne!(key, job.key());
+        job.params.model = DepthModel::Base;
+        job.params.quality = DepthQuality::Fast;
+        assert_ne!(key, job.key());
+        job.params.quality = DepthQuality::Fine1080;
+        job.render(Output::Preview, &fake).unwrap();
         job.params.view = DepthViewMode::Overlay;
         job.params.gamma = 1.2;
-        job.render(false, &fake).unwrap();
-        let image = job.render(true, &fake).unwrap();
+        job.render(Output::Preview, &fake).unwrap();
+        let image = job.render(Output::Matte, &fake).unwrap();
         assert_eq!(fake.0.get(), 1);
         assert_eq!(image.dimensions(), (20, 15));
         assert!(image[(0, 0)][0] > image[(19, 0)][0]);
@@ -607,21 +695,43 @@ mod tests {
         assert_eq!(image::open(dst).unwrap().into_rgba8(), image);
         assert_eq!(fs::read(path).unwrap(), before);
         Arc::make_mut(&mut job.a).modified_at = "later".into();
-        assert_ne!(key, job.key(MODEL));
-        let key = job.key(MODEL);
+        assert_ne!(key, job.key());
+        let key = job.key();
         Arc::make_mut(&mut job.a).size_bytes += 1;
-        assert_ne!(key, job.key(MODEL));
-        let key = job.key(MODEL);
+        assert_ne!(key, job.key());
+        let key = job.key();
         job.item.flip_x = false;
-        assert_ne!(key, job.key(MODEL));
-        let key = job.key(MODEL);
+        assert_ne!(key, job.key());
+        let key = job.key();
         job.item.crop_json = None;
-        assert_ne!(key, job.key(MODEL));
+        assert_ne!(key, job.key());
         Arc::make_mut(&mut job.a).file_type = "video".into();
         job.frame = Some(video::Frame::test_frame(0.));
-        let first = job.key(MODEL);
+        let first = job.key();
         job.frame = Some(video::Frame::test_frame(0.04));
-        assert_ne!(first, job.key(MODEL));
+        assert_ne!(first, job.key());
+    }
+    #[test]
+    fn cover_and_paused_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cover.png");
+        RgbaImage::from_pixel(40, 15, Rgba([12, 24, 36, 255]))
+            .save(&path)
+            .unwrap();
+        let mut job = fixture(&dir.path().join("movie.mp4"));
+        Arc::make_mut(&mut job.a).file_type = "video".into();
+        let poster = job.key();
+        Arc::make_mut(&mut job.a).cover_path = Some(path.to_string_lossy().into_owned());
+        assert_ne!(poster, job.key());
+        assert_eq!(job.source().unwrap()[(0, 0)].0, [12, 24, 36, 255]);
+        let preview = job.render(Output::Preview, &Fake::default()).unwrap();
+        assert_eq!(preview.dimensions(), (20, 15));
+        job.frame = Some(video::Frame::test_frame(0.));
+        let frame = job.key();
+        assert_ne!(poster, frame);
+        Arc::make_mut(&mut job.a).cover_path = None;
+        assert_eq!(job.key(), frame);
+        assert_eq!(job.source().unwrap().dimensions(), (1, 1));
     }
     #[test]
     fn sequence_without_media_tools() {

@@ -9,8 +9,25 @@ use std::{
     sync::Mutex,
 };
 
-pub(super) const MODEL: &str = "afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c";
-const REV: &str = "f7421df0cc30f121782ab050d42f0a423291dcde";
+impl DepthModel {
+    fn pin(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Base => (
+                "base",
+                "bbfd1e8453c8cdeca624459b8f5b27a9549e4f02",
+                "dab40f67d5ead5e0ed52acfae41a717a708b02bc57f6cb761c5de828f26a7289",
+            ),
+            Self::Large => (
+                "large",
+                "0306443f3d6bd5eab8723897d5201f2c8aac95de",
+                "a93aa89b5e92e30e0afbe0f7c3ec692b35cfca791ae9004a190fb0ca2010e905",
+            ),
+        }
+    }
+    pub(super) fn hash(self) -> &'static str {
+        self.pin().2
+    }
+}
 pub(super) fn root() -> Result<PathBuf> {
     let cache = folio_core::thumbnails::cache_directory()
         .map(|d| {
@@ -85,36 +102,36 @@ fn fetch(url: &str, path: &Path, hash: &str) -> Result<()> {
     let size = response.content_length().unwrap_or(0);
     install(response, path, hash, size)
 }
-fn model() -> Result<PathBuf> {
-    Ok(root()?.join(format!("vits-{REV}.onnx")))
+fn model(m: DepthModel) -> Result<PathBuf> {
+    let (name, rev, _) = m.pin();
+    Ok(root()?.join(format!("{name}-{rev}.onnx")))
 }
-pub(crate) fn inspect_cache() {
-    if jobs::status().backend == "未下载" {
-        std::thread::spawn(|| {
-            if model().is_ok_and(|p| p.is_file()) {
-                if let Err(e) = with_session(|_| Ok(()))
-                    && !jobs::status().busy
-                {
-                    jobs::progress(format!("{e:#}"), 0.);
-                }
+pub(crate) fn inspect_cache(m: DepthModel) {
+    std::thread::spawn(move || {
+        if model(m).is_ok_and(|p| p.is_file()) {
+            if let Err(e) = with_session(m, |_| Ok(()))
+                && !jobs::status().busy
+            {
+                jobs::progress(format!("{e:#}"), 0.);
             }
-        });
-    }
+        }
+    });
 }
-pub(super) fn setup(local: Option<PathBuf>) -> Result<()> {
-    let path = model()?;
+pub(super) fn setup(m: DepthModel, local: Option<PathBuf>) -> Result<()> {
+    let (name, rev, hash) = m.pin();
+    let path = model(m)?;
     if let Some(source) = &local {
         let f = fs::File::open(source)?;
         let size = f.metadata()?.len();
-        install(f, &path, MODEL, size)?;
-    } else if verify(&path, MODEL).is_err() {
+        install(f, &path, hash, size)?;
+    } else if verify(&path, hash).is_err() {
         let get = |host: &str| {
             fetch(
                 &format!(
-                    "https://{host}/onnx-community/depth-anything-v2-small/resolve/{REV}/onnx/model.onnx"
+                    "https://{host}/onnx-community/depth-anything-v2-{name}/resolve/{rev}/onnx/model.onnx"
                 ),
                 &path,
-                MODEL,
+                hash,
             )
         };
         get("huggingface.co").or_else(|_| {
@@ -124,7 +141,7 @@ pub(super) fn setup(local: Option<PathBuf>) -> Result<()> {
     }
     #[cfg(windows)]
     runtime(true, local.as_deref().and_then(Path::parent))?;
-    with_session(|_| Ok(()))
+    with_session(m, |_| Ok(()))
 }
 #[cfg(windows)]
 fn runtime(download: bool, offline: Option<&Path>) -> Result<PathBuf> {
@@ -204,9 +221,9 @@ fn fallback<T>(
         _ => Ok((cpu()?, "CPU")),
     }
 }
-fn open() -> Result<Session> {
-    let path = model()?;
-    verify(&path, MODEL).context("请下载或导入模型")?;
+fn open(m: DepthModel, cpu: bool) -> Result<Session> {
+    let path = model(m)?;
+    verify(&path, m.hash()).context("请下载或导入模型")?;
     #[cfg(windows)]
     let lib = runtime(false, None)?;
     #[cfg(not(windows))]
@@ -228,11 +245,13 @@ fn open() -> Result<Session> {
         DML.get()
     };
     ort::init_from(lib.to_string_lossy()).commit()?;
+    #[cfg(not(windows))]
+    let _ = cpu;
     let (session, backend) = fallback(
         || {
             #[cfg(windows)]
             {
-                ensure!(dml.is_some());
+                ensure!(!cpu && dml.is_some());
                 let ep = ort::execution_providers::DirectMLExecutionProvider::default()
                     .build()
                     .error_on_failure();
@@ -247,17 +266,28 @@ fn open() -> Result<Session> {
         },
         || Ok(Session::builder()?.commit_from_file(&path)?),
     )?;
-    jobs::backend(backend);
+    jobs::backend(m, backend);
     Ok(session)
 }
-fn with_session<T>(f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
-    static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+fn with_session<T>(m: DepthModel, f: impl Fn(&mut Session) -> Result<T>) -> Result<T> {
+    static SESSION: Mutex<Option<(DepthModel, Session)>> = Mutex::new(None);
     let mut guard = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if guard.is_none() {
-            *guard = Some(open()?);
+        if guard.as_ref().is_none_or(|v| v.0 != m) {
+            *guard = None;
+            *guard = Some((m, open(m, false)?));
         }
-        f(guard.as_mut().unwrap())
+        let run = |s: &mut Session| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(s)))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("推理失败")))
+        };
+        let result = run(&mut guard.as_mut().unwrap().1);
+        if result.is_err() && jobs::provider(m) == "DirectML GPU" {
+            *guard = None;
+            *guard = Some((m, open(m, true)?));
+            return run(&mut guard.as_mut().unwrap().1);
+        }
+        result
     }))
     .unwrap_or_else(|_| {
         *guard = None;
@@ -272,23 +302,27 @@ pub(super) trait Estimator {
     }
     fn infer(&self, src: &RgbaImage) -> Result<DepthField>;
 }
-pub(super) struct Onnx;
+pub(super) struct Onnx(pub DepthParams);
 impl Estimator for Onnx {
     fn persistent(&self) -> bool {
         true
     }
     fn infer(&self, src: &RgbaImage) -> Result<DepthField> {
-        const N: usize = 518;
-        let rgb = imageops::resize(src, N as u32, N as u32, imageops::FilterType::Triangle);
-        let mut data = vec![0f32; 3 * N * N];
+        fusion::estimate(src, self.0.quality, |rgb| self.pass(rgb))
+    }
+}
+impl Onnx {
+    fn pass(&self, rgb: &RgbaImage) -> Result<DepthField> {
+        let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+        let mut data = vec![0.; 3 * w * h];
         for (i, p) in rgb.pixels().enumerate() {
             for c in 0..3 {
-                data[c * N * N + i] =
+                data[c * w * h + i] =
                     (p[c] as f32 / 255. - [0.485, 0.456, 0.406][c]) / [0.229, 0.224, 0.225][c];
             }
         }
-        with_session(|session| {
-            let input = ort::value::Tensor::from_array(([1, 3, N, N], data))?;
+        with_session(self.0.model, |session| {
+            let input = ort::value::TensorRef::from_array_view(([1, 3, h, w], data.as_slice()))?;
             let result = session.run(ort::inputs![input])?;
             let (shape, d) = result[0].try_extract_tensor::<f32>()?;
             ensure!(shape.len() >= 2);
@@ -329,4 +363,39 @@ fn integrity_and_cpu() {
         fallback(|| anyhow::bail!("no GPU"), || Ok(7)).unwrap(),
         (7, "CPU")
     );
+}
+
+#[test]
+fn verified_registry_and_legacy_settings() {
+    let legacy: DepthParams = serde_json::from_str(r#"{"enabled":true,"gamma":1.7}"#).unwrap();
+    assert!(legacy.enabled);
+    assert_eq!(legacy.gamma, 1.7);
+    assert_eq!(legacy.model, DepthModel::Base);
+    assert_eq!(legacy.quality, DepthQuality::Fine1080);
+    assert!(serde_json::from_str::<DepthModel>(r#""Small""#).is_err());
+    let invalid = tempfile::NamedTempFile::new().unwrap();
+    for (m, name, sha) in [
+        (
+            DepthModel::Base,
+            "base",
+            "dab40f67d5ead5e0ed52acfae41a717a708b02bc57f6cb761c5de828f26a7289",
+        ),
+        (
+            DepthModel::Large,
+            "large",
+            "a93aa89b5e92e30e0afbe0f7c3ec692b35cfca791ae9004a190fb0ca2010e905",
+        ),
+    ] {
+        let (repo, rev, hash) = m.pin();
+        assert_eq!(repo, name);
+        assert_eq!(rev.len(), 40);
+        assert_eq!(hash, sha);
+        assert!(verify(invalid.path(), hash).is_err());
+        let p = DepthParams {
+            model: m,
+            quality: DepthQuality::Hd1k,
+            ..legacy
+        };
+        assert_eq!(DepthParams::parse(p.encode().as_deref()), p);
+    }
 }

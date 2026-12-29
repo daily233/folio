@@ -200,6 +200,7 @@ pub enum Command {
     Meta(String, Option<Vec<String>>, Option<String>, Option<u8>),
     Relocate(String, Option<String>, Option<String>),
     Scan,
+    BoardImport(String, Vec<(String, PathBuf, String)>),
     Import(String, Vec<String>, ImportMode),
     Delete(HashSet<String>, LocalDeleteMode),
     Pin(String, bool),
@@ -214,6 +215,7 @@ pub struct Library {
     pub index: Vec<Index>,
 }
 pub enum Event {
+    BoardImported(String, Vec<(String, String)>),
     Mirror(PathBuf, folio_core::drive::Mirror),
     Changed(PathBuf, folio_core::watcher::Changes),
     Data(Library),
@@ -332,11 +334,15 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
             }
         }
         // If a batch partially succeeds, reconcile disk and index before reporting the failure.
-        let reconcile = matches!(cmd, Command::Import(..) | Command::Delete(..));
+        let reconcile = matches!(
+            cmd,
+            Command::Import(..) | Command::BoardImport(..) | Command::Delete(..)
+        );
         let mut mirror = folio_core::drive::Mirror::default();
         let sync = matches!(
             cmd,
             Command::Import(..)
+                | Command::BoardImport(..)
                 | Command::Folder(..)
                 | Command::RemoveFolder(..)
                 | Command::Move(..)
@@ -429,6 +435,10 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
                 }
                 Command::Folder(change) => change.apply(&root, &db)?,
                 Command::FolderCover(folder, id) => db.set_folder_cover(&folder, &id)?,
+                Command::BoardImport(board, files) => {
+                    let links = import_board_files(&root, &db, files, report)?;
+                    let _ = out.send(Event::BoardImported(board, links));
+                }
                 Command::Import(rel, paths, mode) => {
                     validate_relative(&rel)?;
                     let added =
@@ -495,6 +505,46 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
     Ok(false)
 }
 
+pub fn import_board_files(
+    root: &Path,
+    db: &VaultDb,
+    files: Vec<(String, PathBuf, String)>,
+    report: impl Fn(ImportProgress) + Sync,
+) -> Result<Vec<(String, String)>, String> {
+    let mut reserved = HashSet::new();
+    let mut jobs = vec![];
+    let mut mapping = vec![];
+    for (item, src, name) in files {
+        if Path::new(&name).file_name().and_then(|n| n.to_str()) != Some(&name)
+            || name.contains(['/', '\\', ':'])
+            || name.starts_with('.')
+        {
+            return Err("文件名无效".into());
+        }
+        let dst = import::unique_dest_path(root, &name, &mut reserved);
+        mapping.push((
+            item,
+            dst.file_name().unwrap().to_string_lossy().into_owned(),
+        ));
+        jobs.push((src, dst));
+    }
+    if jobs.is_empty() {
+        return Err("外部缓存不可用".into());
+    }
+    import::transfer_all(&jobs, ImportMode::Copy, report)?;
+    let indexed =
+        scanner::scan_import(root, db, &mapping.iter().map(|(_, p)| p.clone()).collect())?;
+    mapping
+        .into_iter()
+        .map(|(item, path)| {
+            indexed
+                .iter()
+                .find(|a| a.relative_path == path)
+                .map(|a| (item, a.id.clone()))
+                .ok_or_else(|| format!("未能索引 {path}"))
+        })
+        .collect()
+}
 fn validate_relative(rel: &str) -> Result<(), String> {
     if Path::new(rel).components().any(
         |c| !matches!(c,std::path::Component::Normal(n) if !n.to_string_lossy().starts_with('.')),

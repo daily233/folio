@@ -1,6 +1,6 @@
 [package]
 name = "folio-gpui"
-version = "0.4.4"
+version = "0.4.5"
 edition = "2024"
 
 [[bin]]
@@ -9,9 +9,11 @@ required-features = ["desktop"]
 
 [features]
 default = ["desktop"]
-desktop = ["dep:serde", "dep:rodio", "dep:gpui", "dep:gpui-component", "dep:rfd", "dep:open", "dep:arboard", "dep:semver", "dep:roxmltree"]
+desktop = ["dep:cosmic-text", "dep:tiny-skia", "dep:serde", "dep:rodio", "dep:gpui", "dep:gpui-component", "dep:rfd", "dep:open", "dep:arboard", "dep:semver", "dep:roxmltree"]
 
 [dependencies]
+cosmic-text = { version = "0.14", optional = true }
+tiny-skia = { version = "0.11", optional = true }
 ort={version="=2.0.0-rc.10",default-features=false,features=["std","load-dynamic"]}
 zip={version="4",default-features=false,features=["deflate"]}
 rodio={version="0.20",default-features=false,optional=true}
@@ -20,6 +22,7 @@ ring="0.17"
 roxmltree = { version = "0.21", optional = true }
 axum={version="0.8",default-features=false,features=["tokio","http1","json"]}
 arboard={version="3.7",optional=true}
+chrono = "0.4"
 reqwest={version="0.12",default-features=false,features=["rustls-tls","blocking","system-proxy"]}
 tokio={version="1",features=["rt-multi-thread"]}
 uuid={version="1",features=["v4"]}
