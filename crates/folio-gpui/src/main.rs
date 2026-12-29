@@ -347,6 +347,28 @@ impl Studio {
                                             };
                                         }
                                     }
+                                    // Snapshots cover trash, permanent deletion, folder removal and watcher events.
+                                    if s.library.root == lib.root {
+                                        let kept = lib
+                                            .assets
+                                            .iter()
+                                            .map(|a| (&a.id, &a.abs_path))
+                                            .collect::<std::collections::HashSet<_>>();
+                                        let mut removed = depth::Purge::default();
+                                        for a in &s.library.assets {
+                                            if !kept.contains(&(&a.id, &a.abs_path)) {
+                                                removed.add(a);
+                                            }
+                                        }
+                                        if s.board
+                                            .movie
+                                            .as_ref()
+                                            .is_some_and(|m| m.matches(&removed))
+                                        {
+                                            s.board.movie = None;
+                                        }
+                                        depth::purge(removed);
+                                    }
                                     s.library = lib;
                                     s.refresh();
                                 }

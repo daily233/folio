@@ -1,3 +1,5 @@
+mod cache;
+pub(crate) use cache::Purge;
 mod conflict;
 pub(crate) use conflict::{Conflict, destination};
 mod disk;
@@ -6,7 +8,8 @@ mod fusion;
 mod guided;
 mod jobs;
 pub(crate) use jobs::{
-    ConflictPolicy, collage_pixels, decoder_installed, default_model, provider, save, select_model,
+    ConflictPolicy, cached_segments, collage_pixels, decoder_installed, default_model, provider,
+    purge, save, select_model,
 };
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Debug)]
 pub enum DepthModel {
@@ -100,14 +103,26 @@ struct DepthField {
 type Plane = ImageBuffer<Luma<f32>, Vec<f32>>;
 impl DepthField {
     fn render(&self, src: &RgbaImage, p: DepthParams) -> RgbaImage {
+        self.render_mode(src, p, false)
+    }
+    fn render_mode(&self, src: &RgbaImage, p: DepthParams, live: bool) -> RgbaImage {
         use DepthViewMode::*;
         if p.view == Original {
             return src.clone();
         }
         let (w, h) = src.dimensions();
         let raw = Plane::from_raw(self.width, self.height, self.values.clone()).unwrap();
-        let mut z = imageops::resize(&raw, w, h, imageops::FilterType::CatmullRom);
-        if p.smooth > 0. || self.width != w || self.height != h {
+        let mut z = imageops::resize(
+            &raw,
+            w,
+            h,
+            if live {
+                imageops::FilterType::Triangle
+            } else {
+                imageops::FilterType::CatmullRom
+            },
+        );
+        if !live && (p.smooth > 0. || self.width != w || self.height != h) {
             guided::refine(src, &mut z, unit(p.smooth));
         }
         let far = unit(p.far);
@@ -201,4 +216,21 @@ fn smoothing_respects_edges_and_feather_softens() {
     assert_eq!(img[(3, 1)][0], 255);
     p.feather = 1.;
     assert!(f.render(&src, p)[(3, 1)][0] < 255);
+}
+
+#[test]
+fn live_skips_guidance_while_precise_refines() {
+    let src = RgbaImage::new(9, 9);
+    let mut map = DepthField {
+        width: 9,
+        height: 9,
+        values: vec![0.; 81],
+    };
+    map.values[40] = 1.;
+    let p = DepthParams {
+        smooth: 1.,
+        ..Default::default()
+    };
+    assert_eq!(map.render_mode(&src, p, true)[(4, 4)][0], 255);
+    assert!(map.render(&src, p)[(4, 4)][0] < 255);
 }

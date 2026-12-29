@@ -11,7 +11,9 @@
 - mf.rs 增加 ARGB32 协商、格式变更刷新与定位失败后顺序解码。core/video_tools.rs、video.rs、video/{probe,codecs}.rs、audio.rs、depth/jobs.rs 共用解码器查找。FFprobe 按路径、修改时间和大小缓存。FFmpeg 实时预览长边上限 1920，截帧和导出使用原生分辨率。
 - 视频解码失败卡片、设置常规和深度面板支持按需安装 [Gyan FFmpeg 9.1 Essentials x64](https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip)。已下载实包，SHA-256 `b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd` 与发布元数据一致。校验后仅提取 FFmpeg 和 FFprobe，安装包不内嵌。board/depth_panel.rs 统一解析外部素材，底部固定进度、错误与取消，结束时显示提示。MP4 预检编码器，帧率未知时回退 30 fps。
 - Linux FFmpeg 7.1.5 实测 MOV 的 MPEG-4、ProRes 422 / 4444、HEVC、Animation、DNxHR，覆盖透明通道、竖屏、缩放后原尺寸截帧、PCM 24 位 / AAC / ALAC 解码。设置 `FOLIO_TEST_FFMPEG_ZIP` 指向上述 ZIP 可复测实包提取。
-- Linux 三项 cargo check、core 69 项、GPUI 88 项测试、剪藏用例、扩展 JS 语法、四个新增 SVG、三份工作流 YAML 解析、改动文件 rustfmt 及 git diff --check 通过，无警告。工作区补齐 ALSA 和 xkbcommon-x11 开发库。下一步通过 PR 验证 Windows CI，实机复测 MF 协商与定位、解码器安装、音画同步、外部素材导出、模型切换、原生保存对话框、拼图像素、浮栏编辑焦点、边角光标与蒙版拖动撤销。
+- board/playback.rs、video.rs 新增画布视频播放、暂停、拖动定位与缓存区间。depth/{jobs,engine,fusion,cache}.rs 播放时短边目标 392，单次推理，长边 640 预览，按帧序号滚动保留 360 帧 u16 深度。暂停、逐帧和导出沿用所选精度与引导滤波。
+- board.rs、main.rs、controls.rs、video/probe.rs、depth/disk.rs 在移除画布项、删除画布、素材或文件夹及清空缓存时清理内存和磁盘贴图。旧单哈希文件命中后迁移，未命中的旧文件可在设置中统一清除。Windows 实机需测首帧耗时、循环帧率、拖动定位与暂停清晰度。
+- Linux 三项 cargo check、core 69 项、GPUI 94 项测试、剪藏用例、扩展 JS 语法、四个新增 SVG、三份工作流 YAML 解析、改动文件 rustfmt 及 git diff --check 通过，无警告。工作区补齐 ALSA 和 xkbcommon-x11 开发库。下一步通过 PR 验证 Windows CI，实机复测 MF 协商与定位、解码器安装、音画同步、外部素材导出、模型切换、原生保存对话框、拼图像素、浮栏编辑焦点、边角光标与蒙版拖动撤销。
 
 ## [2026-12-29] v0.4.6 — 无限画布聚焦、调色蒙版、拼图与视频剪藏
 

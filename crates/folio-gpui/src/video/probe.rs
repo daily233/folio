@@ -39,18 +39,32 @@ pub(super) fn parse_rate(s: &str) -> Option<f64> {
     (n.is_finite() && n > 0. && n <= 1000.).then_some(n)
 }
 type Entries = HashMap<String, (SystemTime, u64, Info)>;
-static CACHE: LazyLock<Mutex<Entries>> = LazyLock::new(Default::default);
+#[derive(Default)]
+struct Metadata {
+    entries: Entries,
+    generation: u64,
+}
+static CACHE: LazyLock<Mutex<Metadata>> = LazyLock::new(Default::default);
+pub(crate) fn purge_probe(p: &crate::depth::Purge) {
+    let mut c = CACHE.lock().unwrap();
+    c.generation += 1;
+    c.entries
+        .retain(|path, _| !p.all && !p.paths.contains(path));
+}
 
 // Only called from media workers. Do not hold the lock while running FFprobe.
 pub(crate) fn probe(path: &str) -> Option<Info> {
     let meta = Path::new(path).metadata().ok()?;
     let modified = meta.modified().ok()?;
-    if let Some((stamp, len, info)) = CACHE.lock().unwrap().get(path)
+    let cache = CACHE.lock().unwrap();
+    let generation = cache.generation;
+    if let Some((stamp, len, info)) = cache.entries.get(path)
         && *stamp == modified
         && *len == meta.len()
     {
         return Some(info.clone());
     }
+    drop(cache);
     let entries = concat!(
         "stream=width,height,avg_frame_rate,pix_fmt,duration:",
         "stream_side_data=rotation:format=duration"
@@ -110,6 +124,10 @@ pub(crate) fn probe(path: &str) -> Option<Info> {
         return None;
     }
     let mut cache = CACHE.lock().unwrap();
+    if cache.generation != generation {
+        return Some(info);
+    }
+    let cache = &mut cache.entries;
     if cache.len() >= 256 {
         cache.clear();
     }

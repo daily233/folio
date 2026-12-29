@@ -3,7 +3,7 @@ pub(crate) mod codecs;
 mod probe;
 use board::{Region, measure};
 pub(crate) use folio_core::video_tools::{command, find_ffmpeg, find_ffprobe};
-pub(crate) use probe::{Info, probe};
+pub(crate) use probe::{Info, probe, purge_probe};
 use std::{
     io::Read,
     process::Stdio,
@@ -22,6 +22,12 @@ pub struct Frame {
     h: u32,
 }
 impl Frame {
+    pub(crate) fn index(&self) -> i64 {
+        (self.time * self.rate).round() as i64
+    }
+    pub(crate) fn rate(&self) -> f64 {
+        self.rate
+    }
     #[cfg(test)]
     pub(crate) fn test_frame(time: f64) -> Self {
         Self {
@@ -203,21 +209,82 @@ fn decode(a: Arc<Asset>, start: f64, once: bool, hover: Option<f32>) -> Receiver
 pub struct Reference {
     pub paused: bool,
     pending_steps: u8,
+    pending_seek: Option<f32>,
     offset: f64,
     pub item: String,
     track: Track,
     start: Option<Instant>,
 }
+fn clamp_seek(t: f64, duration: f64) -> f64 {
+    if t.is_finite() {
+        t.clamp(0., duration)
+    } else {
+        0.
+    }
+}
+#[cfg(test)]
+#[core::prelude::v1::test]
+fn board_seek_bounds() {
+    assert_eq!(clamp_seek(-1., 12.), 0.);
+    assert_eq!(clamp_seek(4.5, 12.), 4.5);
+    assert_eq!(clamp_seek(23., 12.), 12.);
+    assert_eq!(clamp_seek(f64::NAN, 12.), 0.);
+}
 impl Reference {
+    pub fn matches(&self, p: &depth::Purge) -> bool {
+        p.matches(&self.track.a)
+    }
     pub fn new(item: String, a: Arc<Asset>) -> Self {
         Self {
             paused: false,
             pending_steps: 0,
+            pending_seek: None,
             offset: 0.,
             item,
             track: Track::new(a, 0.),
             start: None,
         }
+    }
+    pub fn duration(&self) -> f64 {
+        self.track
+            .current
+            .as_ref()
+            .and_then(|f| f.duration)
+            .or(self.track.a.duration_sec)
+            .filter(|v| v.is_finite() && *v > 0.)
+            .unwrap_or(0.)
+    }
+    pub fn rate(&self) -> f64 {
+        self.track
+            .current
+            .as_ref()
+            .map_or_else(|| fps(&self.track.a), Frame::rate)
+    }
+    pub fn position(&self) -> f64 {
+        if !self.track.fresh {
+            return self.offset;
+        }
+        self.track.current.as_ref().map_or(self.offset, |f| f.time)
+    }
+    pub fn seek_fraction(&mut self, f: f32) {
+        if self.duration() > 0. {
+            self.seek(f as f64 * self.duration());
+        } else {
+            self.pending_seek = Some(f);
+        }
+    }
+    pub fn seek(&mut self, t: f64) {
+        let duration = self.duration();
+        self.offset = clamp_seek(t, duration);
+        self.pending_steps = 0;
+        self.pending_seek = None;
+        self.start = None;
+        let target = self.offset.min((duration - 1. / self.rate()).max(0.));
+        // Keep the displayed texture until the new decoder yields a frame.
+        self.track.rx = stream(self.track.a.clone(), target, false);
+        self.track.next = None;
+        self.track.ended = false;
+        self.track.fresh = false;
     }
     pub fn frame(&self) -> Option<Frame> {
         self.track.current.clone()
@@ -230,17 +297,14 @@ impl Reference {
     pub fn step(&mut self, delta: i32) {
         self.paused = true;
         self.start = None;
-        self.offset = self.frame().map_or(self.offset, |f| f.time);
+        self.offset = self.position();
         if delta > 0 {
             // Consume exactly one presentation sample even on variable-rate streams.
             self.pending_steps = self.pending_steps.saturating_add(1);
         } else {
             self.pending_steps = 0;
             if delta < 0 {
-                self.offset = (self.offset
-                    - 1. / self.frame().map_or_else(|| fps(&self.track.a), |f| f.rate))
-                .max(0.);
-                self.track = Track::new(self.track.a.clone(), self.offset);
+                self.seek(self.offset - 1. / self.rate());
             }
         }
     }
@@ -248,8 +312,13 @@ impl Reference {
         Some(self.track.current.as_ref()?.pic.clone())
     }
     pub fn poll(&mut self, cx: &mut App) -> bool {
+        if self.duration() > 0.
+            && let Some(f) = self.pending_seek.take()
+        {
+            self.seek_fraction(f);
+        }
         if self.paused {
-            if self.track.current.is_none() {
+            if !self.track.fresh {
                 return self.track.advance(self.offset, cx);
             }
             if self.pending_steps == 0 {
@@ -272,13 +341,10 @@ impl Reference {
         }
         let t = self.offset + self.start.map_or(0., |i| i.elapsed().as_secs_f64());
         let changed = self.track.advance(t, cx);
-        if self.track.current.is_some() {
+        if self.track.fresh {
             self.start.get_or_insert_with(Instant::now);
             if self.track.ended {
-                self.track.rx = stream(self.track.a.clone(), 0., false);
-                self.track.ended = false;
-                self.offset = 0.;
-                self.start = None;
+                self.seek(0.);
             }
         }
         changed
@@ -380,7 +446,7 @@ fn shared_duration(times: impl Iterator<Item = f64>) -> Option<f64> {
 fn seek_time(f: f32, len: f64) -> f64 {
     (f.clamp(0., 1.) as f64 * len).min((len - 0.04).max(0.))
 }
-fn clock(t: f64) -> String {
+pub(crate) fn clock(t: f64) -> String {
     let t = t.max(0.) as u64;
     format!("{:02}:{:02}", t / 60, t % 60)
 }

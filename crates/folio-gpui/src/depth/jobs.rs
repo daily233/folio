@@ -5,7 +5,7 @@ use super::{
 use crate::{controls, media, video};
 use anyhow::{Context, Result, ensure};
 use folio_core::models::{Asset, BoardItem};
-use folio_gpui::Cache;
+
 use gpui::RenderImage;
 use std::{
     collections::{HashMap, VecDeque},
@@ -171,6 +171,8 @@ pub(crate) fn collage_pixels(
         .map_err(anyhow::Error::msg)?;
     let fx = media::Effects::from_item(&item, gray);
     let job = Job {
+        playing: false,
+        epoch: cache::generation(),
         a,
         item,
         frame,
@@ -188,6 +190,8 @@ enum Output {
     Collage(media::Effects),
 }
 struct Job {
+    playing: bool,
+    epoch: u64,
     a: Arc<Asset>,
     item: BoardItem,
     frame: Option<video::Frame>,
@@ -198,26 +202,27 @@ impl Job {
         format!(
             "{}:{:?}",
             self.stream_key(),
-            self.frame.as_ref().map(|f| (f.time * 1000.).round() as i64)
+            self.frame.as_ref().map(video::Frame::index)
         )
     }
     fn stream_key(&self) -> String {
-        let a = &self.a;
-        serde_json::json!([
-            a.id,
-            a.modified_at,
-            a.size_bytes,
-            self.params.model.hash(),
-            self.params.quality,
-            self.frame.is_none().then_some(&a.cover_path),
+        stream_id(
+            &self.a,
+            &self.item,
+            self.params,
             self.frame.is_some(),
-            self.item.crop_json,
-            self.item.flip_x,
-        ])
-        .to_string()
+            self.playing,
+        )
     }
     fn source(&self) -> Result<RgbaImage> {
         let img = if let Some(f) = &self.frame {
+            let native;
+            let f = if self.playing {
+                f
+            } else {
+                native = f.native(self.a.clone()).map_err(anyhow::Error::msg)?;
+                &native
+            };
             image::DynamicImage::ImageRgba8(f.rgba().map_err(anyhow::Error::msg)?)
         } else if self.a.file_type == "video" {
             if let Some(path) = &self.a.cover_path {
@@ -237,66 +242,188 @@ impl Job {
             .into_rgba8())
     }
     fn render(&self, output: Output, estimator: &impl Estimator) -> Result<RgbaImage> {
-        type Entry = (Arc<DepthField>, Arc<RgbaImage>);
-        static MAPS: LazyLock<Mutex<Cache<Entry>>> = LazyLock::new(|| Mutex::new(Cache::new(32)));
-        let key = self.key();
+        let epoch = self.epoch;
         let mut p = self.params;
         if matches!(output, Output::Matte) {
             p.view = DepthViewMode::PureDepth;
         }
-        let mut image = None;
-        let cached = MAPS.lock().unwrap().get(&key).cloned();
-        let (map, small) = if let Some(m) = cached {
-            m
-        } else {
-            let dir = estimator
-                .persistent()
-                .then(|| engine::root().ok().map(|p| p.join("maps")))
-                .flatten();
+        let live = self.playing && self.frame.is_some() && matches!(output, Output::Preview);
+        let video = self.a.file_type == "video";
+        let key = self.key();
+        let stream = self.stream_key();
+        let index = self.frame.as_ref().map(video::Frame::index);
+        let photo_key = format!("{}:{key}", self.a.abs_path);
+        if !video && let Some(entry) = cache::still(&photo_key) {
+            if matches!(output, Output::Preview) {
+                return Ok(entry.0.render(&entry.1, p));
+            }
             let src = self.source()?;
-            let map = if let Some(map) = dir.as_ref().and_then(|dir| disk::read(dir, &key).ok()) {
+            let src = if let Output::Collage(fx) = output {
+                fx.finish(src)
+            } else {
+                src
+            };
+            return Ok(entry.0.render(&src, p));
+        }
+        let cached = if live {
+            cache::live_frame(&stream, index)
+        } else {
+            None
+        };
+        // A pure cache hit needs no decoder pixel copy, crop or RGB resample.
+        if let Some((map, (w, h))) = &cached
+            && p.view == DepthViewMode::PureDepth
+        {
+            return Ok(map.render_mode(&RgbaImage::new(*w, *h), p, true));
+        }
+        let cached = if video && !live {
+            cache::precise_frame(&stream, index)
+        } else {
+            cached.map(|v| v.0)
+        };
+        let src = self.source()?;
+        let small = if matches!(output, Output::Preview) || !video {
+            let edge = if live { 640 } else { 1280 };
+            let (w, h) = fusion::fit(src.dimensions(), edge, edge, false);
+            Some(imageops::resize(
+                &src,
+                w,
+                h,
+                if live {
+                    imageops::FilterType::Triangle
+                } else {
+                    imageops::FilterType::CatmullRom
+                },
+            ))
+        } else {
+            None
+        };
+
+        let map = if let Some(map) = cached {
+            map
+        } else {
+            // Decoded video frames never touch disk. Posters use the still-file format.
+            let dir = if self.frame.is_none() && estimator.persistent() {
+                engine::root().ok().map(|p| p.join("maps"))
+            } else {
+                None
+            };
+            let map = if live {
+                estimator.playback(small.as_ref().unwrap())?
+            } else if let Some(map) = dir
+                .as_ref()
+                .and_then(|d| disk::read(d, &self.a, &key, epoch).ok())
+            {
                 map
             } else {
                 let map = estimator.infer(&src)?;
                 if let Some(dir) = dir {
-                    let _ = disk::write(&dir, &key, &map);
+                    let _ = disk::write(&dir, &self.a, &key, &map, epoch);
                 }
                 map
             };
-            let m = Arc::new(map);
-            let (w, h) = fusion::fit(src.dimensions(), 1280, 1280, false);
-            let entry = (
-                m,
-                Arc::new(imageops::resize(
-                    &src,
-                    w,
-                    h,
-                    imageops::FilterType::CatmullRom,
-                )),
+            let map = Arc::new(map);
+            if video {
+                cache::save_frame(
+                    epoch,
+                    &self.a,
+                    stream,
+                    index,
+                    live.then(|| small.as_ref().unwrap().dimensions()),
+                    map.clone(),
+                );
+            }
+            map
+        };
+        let small = small.map(Arc::new);
+        if !video {
+            cache::save_still(
+                epoch,
+                &self.a,
+                photo_key,
+                (map.clone(), small.clone().unwrap()),
             );
-            MAPS.lock().unwrap().put(key, entry.clone());
-            image = Some(src);
-            entry
-        };
-        if matches!(output, Output::Preview) {
-            return Ok(map.render(&small, p));
         }
-        let src = match image {
-            Some(s) => s,
-            None => self.source()?,
-        };
-        let src = if let Output::Collage(fx) = output {
-            fx.finish(src)
-        } else {
-            src
-        };
-        Ok(map.render(&src, p))
+        match output {
+            Output::Preview => Ok(map.render_mode(small.as_ref().unwrap(), p, live)),
+            Output::Collage(fx) => Ok(map.render(&fx.finish(src), p)),
+            Output::Matte => Ok(map.render(&src, p)),
+        }
+    }
+}
+
+fn stream_id(a: &Asset, item: &BoardItem, params: DepthParams, frame: bool, live: bool) -> String {
+    let quality = if live {
+        serde_json::json!("live392")
+    } else {
+        serde_json::json!(params.quality)
+    };
+    let legacy = serde_json::json!([
+        a.id,
+        a.modified_at,
+        a.size_bytes,
+        params.model.hash(),
+        quality,
+        (!frame).then_some(&a.cover_path),
+        frame,
+        item.crop_json,
+        item.flip_x,
+    ])
+    .to_string();
+    if frame {
+        format!("{}:{legacy}", a.abs_path)
+    } else {
+        legacy
+    }
+}
+pub(crate) fn cached_segments(a: &Asset, item: &BoardItem, frames: f64) -> Vec<(f32, f32)> {
+    let p = DepthParams::parse(item.depth_json.as_deref());
+    if !p.enabled {
+        return vec![];
+    }
+    cache::segments(&stream_id(a, item, p, true, true), frames)
+}
+
+pub(crate) fn purge(p: Purge) {
+    if !p.all && p.ids.is_empty() && p.paths.is_empty() {
+        return;
+    }
+    if let Some((queue, _)) = LazyLock::get(&QUEUE) {
+        let mut q = queue.lock().unwrap();
+        q.pending.retain(|(_, j)| !p.matches(&j.a));
+        let removed: Vec<_> = q
+            .wanted
+            .iter()
+            .filter(|(_, (_, _, a))| p.matches(a))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in removed {
+            q.wanted.remove(&id);
+            if let Some(pic) = q.ready.remove(&id) {
+                q.retired.push(pic);
+            }
+        }
+    }
+    cache::purge(&p);
+    video::purge_probe(&p);
+    DIRTY.store(true, Relaxed);
+    let clear_all = p.all;
+    let cleanup = move || {
+        if let Ok(root) = engine::root() {
+            let _ = disk::purge(&root.join("maps"), &p);
+        }
+    };
+    // Settings already runs in a background task. Finish before reporting success.
+    if clear_all {
+        cleanup();
+    } else {
+        std::thread::spawn(cleanup);
     }
 }
 #[derive(Default)]
 struct Queue {
     pending: VecDeque<(String, Job)>,
-    wanted: HashMap<String, (String, String)>,
+    wanted: HashMap<String, (String, String, Arc<Asset>)>,
     ready: HashMap<String, Picture>,
     retired: Vec<Picture>,
 }
@@ -324,9 +451,15 @@ fn worker() {
                 preview_result(job.params.model, String::new());
                 if let media::Media::Picture(pic) = media::picture(pixels) {
                     let mut q = QUEUE.0.lock().unwrap();
-                    if q.wanted.get(&job.item.id).is_some_and(|(stream, wanted)| {
-                        wanted == &key || (job.frame.is_some() && stream == &job.stream_key())
-                    }) {
+                    if q.wanted
+                        .get(&job.item.id)
+                        .is_some_and(|(stream, wanted, _)| {
+                            wanted == &key
+                                || (job.playing
+                                    && job.frame.is_some()
+                                    && stream == &job.stream_key())
+                        })
+                    {
                         if let Some(old) = q.ready.insert(job.item.id, pic) {
                             q.retired.push(old);
                         }
@@ -345,6 +478,7 @@ pub fn preview(
     i: &BoardItem,
     frame: Option<video::Frame>,
     global: bool,
+    playing: bool,
 ) -> Option<Picture> {
     let params = DepthParams::parse(i.depth_json.as_deref());
     if (!params.enabled || params.view == DepthViewMode::Original)
@@ -357,9 +491,14 @@ pub fn preview(
     {
         return None;
     }
+    if playing && frame.is_none() {
+        return QUEUE.0.lock().unwrap().ready.get(&i.id).cloned();
+    }
     let mut item = i.clone();
     item.grayscale |= global;
     let job = Job {
+        playing,
+        epoch: cache::generation(),
         a: a.clone(),
         item,
         frame,
@@ -373,15 +512,20 @@ pub fn preview(
         job.item.grayscale
     );
     let mut q = QUEUE.0.lock().unwrap();
-    if q.wanted.get(&i.id).is_none_or(|(_, wanted)| wanted != &key) {
+    if q.wanted
+        .get(&i.id)
+        .is_none_or(|(_, wanted, _)| wanted != &key)
+    {
         let stream = job.stream_key();
-        if q.wanted.get(&i.id).is_none_or(|(old, _)| *old != stream)
+        if i.kind != "video"
+            && q.wanted.get(&i.id).is_none_or(|(old, _, _)| *old != stream)
             && let Some(pic) = q.ready.remove(&i.id)
         {
             q.retired.push(pic);
         }
         q.pending.retain(|(_, j)| j.item.id != i.id);
-        q.wanted.insert(i.id.clone(), (stream, key.clone()));
+        q.wanted
+            .insert(i.id.clone(), (stream, key.clone(), a.clone()));
         q.pending.push_back((key, job));
         QUEUE.1.notify_one();
     }
@@ -500,6 +644,8 @@ fn run(
                 .transpose()?;
             progress("正在生成深度图…".into(), 0.);
             let pixels = Job {
+                playing: false,
+                epoch: cache::generation(),
                 a: a.clone(),
                 item,
                 frame: None,
@@ -848,6 +994,8 @@ mod tests {
             note_text: String::new(),
         };
         Job {
+            playing: false,
+            epoch: cache::generation(),
             a: Arc::new(a),
             item,
             frame: None,
@@ -931,6 +1079,44 @@ mod tests {
         let first = job.key();
         job.frame = Some(video::Frame::test_frame(0.04));
         assert_ne!(first, job.key());
+    }
+    #[test]
+    fn jitter_and_live_to_precise_switch() {
+        struct Modes {
+            fast: Fake,
+            precise: Fake,
+        }
+        impl Estimator for Modes {
+            fn playback(&self, s: &RgbaImage) -> Result<DepthField> {
+                self.fast.infer(s)
+            }
+            fn infer(&self, s: &RgbaImage) -> Result<DepthField> {
+                self.precise.infer(s)
+            }
+        }
+        let modes = Modes {
+            fast: Fake::default(),
+            precise: Fake::default(),
+        };
+        let mut j = fixture(Path::new("jitter.mov"));
+        Arc::make_mut(&mut j.a).file_type = "video".into();
+        j.params.quality = DepthQuality::Fine1080;
+        j.playing = true;
+        j.frame = Some(video::Frame::test_frame(0.0331));
+        let key = j.key();
+        assert_eq!(j.frame.as_ref().unwrap().index(), 1);
+        j.render(Output::Preview, &modes).unwrap();
+        j.frame = Some(video::Frame::test_frame(0.0335));
+        j.params.invert = true;
+        assert_eq!(key, j.key());
+        j.render(Output::Preview, &modes).unwrap();
+        assert_eq!((modes.fast.0.get(), modes.precise.0.get()), (1, 0));
+        j.playing = false;
+        assert_ne!(key, j.key());
+        j.render(Output::Preview, &modes).unwrap();
+        j.frame = Some(video::Frame::test_frame(0.067));
+        j.render(Output::Matte, &modes).unwrap();
+        assert_eq!((modes.fast.0.get(), modes.precise.0.get()), (1, 2));
     }
     #[test]
     fn cover_and_paused_frame() {

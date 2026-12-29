@@ -6,6 +6,7 @@ mod hud;
 pub(crate) mod layout;
 mod notes;
 mod paint;
+mod playback;
 mod studio_panel;
 use super::*;
 use folio_core::models::{Board, BoardItem};
@@ -17,6 +18,24 @@ pub fn measure(area: Region) -> impl IntoElement {
     canvas(move |b, _, _| area.set(b), |_, _, _, _| {})
         .absolute()
         .size_full()
+}
+fn purge_items<'a>(items: impl Iterator<Item = &'a BoardItem>, lib: &Library) {
+    let mut p = depth::Purge::default();
+    for i in items {
+        if let Some(id) = &i.asset_id {
+            p.ids.insert(id.clone());
+        } else if let Some(a) = external::resolve(i, lib) {
+            p.add(&a);
+        }
+    }
+    if !p.ids.is_empty() {
+        for a in &lib.assets {
+            if p.ids.contains(&a.id) {
+                p.paths.insert(a.abs_path.clone());
+            }
+        }
+        depth::purge(p);
+    }
 }
 const MIN_ZOOM: f64 = 0.05;
 const MAX_ZOOM: f64 = 32.;
@@ -262,6 +281,7 @@ pub struct CanvasState {
     right: Option<(Point<Pixels>, Option<String>)>,
     pub draft: Option<[f64; 4]>,
     pub movie: Option<video::Reference>,
+    scrub: Option<playback::Scrub>,
     pub list: Vec<Board>,
     pub active: Option<Board>,
     view: View,
@@ -336,6 +356,7 @@ impl CanvasState {
         self.ink.tool != Tool::Off
     }
     pub fn cancel_drag(&mut self) {
+        self.scrub = None;
         self.drag = None;
         self.right = None;
     }
@@ -455,6 +476,15 @@ impl Studio {
             (&mut st.undo, &mut st.redo)
         };
         if let (Some(old), Some(b)) = (src.pop(), &mut st.active) {
+            let kept = old
+                .items
+                .iter()
+                .map(|i| &i.id)
+                .collect::<std::collections::HashSet<_>>();
+            purge_items(
+                b.items.iter().filter(|i| !kept.contains(&i.id)),
+                &self.library,
+            );
             dst.push(b.clone());
             b.items = old.items;
             b.global_grayscale = old.global_grayscale;
@@ -742,6 +772,12 @@ impl Studio {
             }
             "全灰" => b.global_grayscale ^= true,
             "移除" => {
+                purge_items(
+                    b.items
+                        .iter()
+                        .filter(|i| state.selected.ids.contains(&i.id)),
+                    &self.library,
+                );
                 b.items.retain(|i| !state.selected.ids.contains(&i.id));
                 state.selected = Default::default();
                 state.panel = "";
@@ -933,6 +969,7 @@ impl Studio {
                     self.error(e);
                     return;
                 }
+                purge_items(b.items.iter(), &self.library);
                 self.leave();
                 self.boards();
             }
@@ -1232,14 +1269,31 @@ impl Studio {
                         cx.notify();
                     }),
                 );
+            let asset = external::resolve(i, &self.library);
             if is_note {
                 card = notes::card(card, i, editing.then_some(&self.note_input), v.k);
-            } else if let Some(a) = external::resolve(i, &self.library).as_ref() {
+            } else if let Some(a) = asset.as_ref() {
                 let movie = state.movie.as_ref().filter(|m| m.item == i.id);
-                if let Some(pic) =
-                    depth::preview(a, i, movie.and_then(|m| m.frame()), b.global_grayscale)
-                {
+                if let Some(pic) = depth::preview(
+                    a,
+                    i,
+                    movie.and_then(|m| m.frame()),
+                    b.global_grayscale,
+                    movie.is_some_and(|m| !m.paused),
+                ) {
                     card = card.child(img(pic).size_full().object_fit(ObjectFit::Fill))
+                } else if movie.is_some()
+                    && i.depth_json.as_deref().is_some_and(|json| {
+                        let params = depth::DepthParams::parse(Some(json));
+                        params.enabled && params.view != depth::DepthViewMode::Original
+                    })
+                {
+                    let status = depth::status();
+                    card = card.child(if status.text.is_empty() {
+                        "正在生成深度…".to_owned()
+                    } else {
+                        status.text
+                    });
                 } else if let Some(pic) = movie.and_then(|m| m.pic()) {
                     card = card.child(img(pic).size_full().object_fit(ObjectFit::Contain))
                 } else if let Some(media::Media::Picture(pic)) = self.decoder.board_effects(
@@ -1253,46 +1307,6 @@ impl Studio {
                     card = card.child(img(pic).size_full().object_fit(ObjectFit::Fill));
                 } else {
                     card = card.child(a.name.clone());
-                }
-                if a.file_type == "video" && state.ink.tool == Tool::Off {
-                    let asset = a.clone();
-                    let key = i.id.clone();
-                    let running = movie.is_some_and(|m| !m.paused);
-                    let depth_enabled = depth::DepthParams::parse(i.depth_json.as_deref()).enabled;
-                    card = card.child(
-                        button(
-                            SharedString::from(format!("movie-{key}")),
-                            "",
-                            cx,
-                            move |s, _, _| {
-                                if let Some(m) = s.board.movie.as_mut().filter(|m| m.item == key) {
-                                    if m.paused {
-                                        m.resume();
-                                        return;
-                                    }
-                                    if depth_enabled {
-                                        m.step(0);
-                                        return;
-                                    }
-                                }
-                                s.board.movie = if running {
-                                    None
-                                } else {
-                                    Some(video::Reference::new(key.clone(), asset.clone()))
-                                }
-                            },
-                        )
-                        .absolute()
-                        .left_2()
-                        .bottom_2()
-                        .bg(rgba(0x121219cf))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(icon(if running {
-                            "pause"
-                        } else {
-                            "play"
-                        })),
-                    );
                 }
             }
             if chosen && !editing {
@@ -1361,6 +1375,18 @@ impl Studio {
                         }),
                     ));
                 }
+            }
+            if i.kind == "video"
+                && state.ink.tool == Tool::Off
+                && state.draft.is_none()
+                && (chosen
+                    || state
+                        .movie
+                        .as_ref()
+                        .is_some_and(|m| m.item == i.id && !m.paused))
+                && let Some(a) = asset.as_ref()
+            {
+                card = card.child(playback::controls(i, a, state, w, cx));
             }
             if chosen
                 && !state.depth_mode
@@ -1542,6 +1568,7 @@ impl Studio {
         panel
     }
     pub fn end_drag(&mut self) {
+        self.board.scrub = None;
         if self.board.grade_drag.take().is_some() || self.board.depth_drag.take().is_some() {
             self.save_board()
         }

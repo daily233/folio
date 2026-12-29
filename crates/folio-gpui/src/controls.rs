@@ -5,7 +5,17 @@ impl Studio {
         let root = self.library.root.clone();
         let active = root.clone();
         self.background(
-            move || thumbnails::manage(&root, act).map_err(|e| e.to_string()),
+            move || {
+                let clear = matches!(act, Action::Clear);
+                let info = thumbnails::manage(&root, act).map_err(|e| e.to_string())?;
+                if clear {
+                    depth::purge(depth::Purge {
+                        all: true,
+                        ..Default::default()
+                    });
+                }
+                Ok(info)
+            },
             move |s, v, _| {
                 if s.library.root == active {
                     if s.cache.as_ref().is_none_or(|old| old.dir != v.dir) {

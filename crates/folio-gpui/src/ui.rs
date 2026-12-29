@@ -1313,6 +1313,7 @@ impl Render for Studio {
             .on_key_down(cx.listener(Self::key))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
                 if e.pressed_button == Some(MouseButton::Left) {
+                    s.scrub_board(e.position.x, false, cx);
                     s.grade_motion(e.position, false, cx);
                     s.depth_motion(e.position, false, cx);
                     s.player.motion(e.position, false, cx)
@@ -1321,6 +1322,7 @@ impl Render for Studio {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseUpEvent, _, cx| {
+                    s.scrub_board(e.position.x, true, cx);
                     s.player.motion(e.position, true, cx);
                     s.end_drag();
                     cx.notify()

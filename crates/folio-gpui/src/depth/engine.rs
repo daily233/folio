@@ -299,6 +299,9 @@ pub(super) trait Estimator {
         false
     }
     fn infer(&self, src: &RgbaImage) -> Result<DepthField>;
+    fn playback(&self, src: &RgbaImage) -> Result<DepthField> {
+        self.infer(src)
+    }
 }
 pub(super) struct Onnx(pub DepthParams);
 impl Estimator for Onnx {
@@ -307,6 +310,9 @@ impl Estimator for Onnx {
     }
     fn infer(&self, src: &RgbaImage) -> Result<DepthField> {
         fusion::estimate(src, self.0.quality, |rgb| self.pass(rgb))
+    }
+    fn playback(&self, src: &RgbaImage) -> Result<DepthField> {
+        fusion::playback(src, |rgb| self.pass(rgb))
     }
 }
 impl Onnx {

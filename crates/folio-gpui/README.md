@@ -39,6 +39,7 @@ FFmpeg 支持 ProRes 422 / 4444、HEVC、Animation 和 DNxHR 等 MOV 编码。�
 | 操作 | 使用方式 |
 | --- | --- |
 | 外部素材 | 拖入图片、视频或按 Ctrl+V 粘贴文件、位图和文字。文字生成便签。媒体原件先放在缩略图目录旁的 `board-external` 中。右键外部项 → 导入到素材库，会将选中外部项复制到库根目录并保留画布效果。 |
+| 画布视频 | 选中或播放时显示底部控制条。点击或拖动进度条定位，保持播放或暂停状态。蓝色短线标记已缓存的深度帧。 |
 | 缩放选中项 | 拖动图片或视频的边缘或角落等比缩放。便签拖边可单独调整宽高，拖角等比缩放。裁切模式显示裁切手柄。 |
 | 便签 | 右键空白处新建，双击已有便签编辑。展开字体菜单预览四种字体，用 − 和 + 调整字号。工具条还可调整加粗、对齐、字色和背景。点击外部或 Esc 保存。 |
 | 矢量标注 | 右键选择「画笔标注」或按 B 打开画笔，E 切换橡皮擦。浮栏可选箭头、矩形、颜色和四档粗细。擦除命中整笔，Esc 退出。 |
@@ -63,5 +64,6 @@ FFmpeg 支持 ProRes 422 / 4444、HEVC、Animation 和 DNxHR 等 MOV 编码。�
 - [Base](https://huggingface.co/onnx-community/depth-anything-v2-base/blob/bbfd1e8453c8cdeca624459b8f5b27a9549e4f02/onnx/model.onnx) SHA-256 `dab40f67d5ead5e0ed52acfae41a717a708b02bc57f6cb761c5de828f26a7289`
 - [Large](https://huggingface.co/onnx-community/depth-anything-v2-large/blob/0306443f3d6bd5eab8723897d5201f2c8aac95de/onnx/model.onnx) SHA-256 `a93aa89b5e92e30e0afbe0f7c3ec692b35cfca791ae9004a190fb0ca2010e905`
 - Windows x64 首次下载另需约 220 MB。离线机器可在模型旁放置 Microsoft.ML.OnnxRuntime.DirectML 1.22.0 NuGet 包的 `runtimes/win-x64/native/{onnxruntime.dll,onnxruntime_providers_shared.dll}` 和 Microsoft.AI.DirectML 1.15.4 的 `bin/x64-win/DirectML.dll`，按固定摘要校验后导入。已有应用同目录运行时优先。Linux 需自行提供 ONNX Runtime 1.22，设置 `ORT_DYLIB_PATH` 为动态库绝对路径。
-- 预览缓存位于缩略图缓存同一根目录的 `depth` 下，内存保留 32 份，磁盘保留 128 份。模型和运行时不进入安装包。
+- 预览缓存位于缩略图缓存同一根目录的 `depth` 下，静态图内存保留 32 份，磁盘保留 128 份。模型和运行时不进入安装包。
+- 播放时自动单次推理，滚动缓存最多 360 帧 16 位深度数据，暂停、逐帧查看和导出时使用所选精度。移除画布项、删除画布或删除库中素材时清理对应缓存。设置中清空缓存也会清除深度贴图，保留模型。
 - Windows 序列导出优先使用 Media Foundation。其他平台需要 FFmpeg 和 ffprobe。MP4 需要 FFmpeg 的 libx264 编码器，按源平均帧率输出无声恒帧率视频。平均帧率不可用时使用素材帧率，仍未知时使用 30 fps。奇数尺寸用 yuv444p 保留尺寸。需要逐帧无损通道时使用 PNG 序列。

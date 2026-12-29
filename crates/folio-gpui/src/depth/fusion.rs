@@ -38,6 +38,20 @@ fn pass(
         Ok(imageops::resize(&content, w, h, CatmullRom))
     }
 }
+// Keep the fast path to one pass even on ultrawide video. Bound the
+// long edge for extreme crops and pad to the model's patch grid.
+pub(super) fn playback(
+    src: &RgbaImage,
+    infer: impl Fn(&RgbaImage) -> Result<DepthField>,
+) -> Result<DepthField> {
+    let size = fit(src.dimensions(), 1568, 392, true);
+    let map = pass(src, size, &infer)?;
+    Ok(DepthField {
+        width: size.0,
+        height: size.1,
+        values: map.into_raw(),
+    })
+}
 pub(super) fn estimate(
     src: &RgbaImage,
     q: DepthQuality,
@@ -195,4 +209,21 @@ fn opposing_or_flat_tiles_cannot_invert_depth() {
         let (a, b) = affine(&tile, &g, 0, 0);
         assert!(a > 0. && b.is_finite());
     }
+}
+
+#[test]
+fn playback_is_one_aligned_pass() {
+    let calls = std::cell::Cell::new(0);
+    let field = playback(&RgbaImage::new(360, 640), |src| {
+        calls.set(calls.get() + 1);
+        assert_eq!(src.dimensions(), (392, 700));
+        Ok(DepthField {
+            width: 1,
+            height: 1,
+            values: vec![0.5],
+        })
+    })
+    .unwrap();
+    assert_eq!(calls.get(), 1);
+    assert_eq!((field.width, field.height), (392, 697));
 }
