@@ -1,5 +1,13 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-29] v0.4.7 — 深度状态、导出冲突、紧贴拼图与蒙版手柄
+
+[评审分支](https://github.com/daily233/folio/tree/codex/v0.4.7-ux-fixes) · 基于 origin/main 456ca70。未合并、打标签或打包。
+
+- depth/{engine,jobs,conflict}.rs、board.rs 与 board/{depth_panel,collage}.rs 清理过期预览状态，仅安装 Large 时自动选用。深度默认后缀固定为 `_depth`。仅重名时弹窗，保护源文件，递进命名原子保存，PNG 序列统一递进前缀。
+- board/layout.rs 按画布等比压缩空隙，保留叠加标注。board/grading.rs 直接读取画布卡片边界，支持中心移动、边点缩放、等比缩放、旋转及线性渐变方向与羽化。
+- Linux 三项 cargo check、core 67 项、GPUI 81 项测试、剪藏用例、扩展 JS 语法、三份工作流 YAML 解析及 git diff --check 通过，无警告。工作区补齐 ALSA 和 xkbcommon-x11 开发库。下一步通过 PR 验证 Windows CI，实机复测模型切换、原生保存对话框、拼图像素与蒙版拖动撤销。
+
 ## [2026-12-29] v0.4.6 — 无限画布聚焦、调色蒙版、拼图与视频剪藏
 
 - **正式发布（已完成）**：合并提交 `e98ccee` · Tag `v0.4.6` · https://github.com/daily233/folio/releases/tag/v0.4.6 · Windows `Folio GPUI Windows`（PR 校验 Run `52461435717` + 正式发布 Run `52463260739`）与 `CI`（Run `52463252841`）均全绿通过，已发布 `Folio_0.4.6_x64-setup.exe`（15.89 MB，`sha256:8cce656c5a9d05c86ab6da4630f3b01d782b468f6ac5d80323f6daad30702549`）与 `Folio-Clipper-Extension_0.4.6.zip`（`sha256:f823a32fe7b4574ae9bc83e8cd3821a961594c56e69349984b046ba8bfffaeea`）并同步更新清爽中文 Release Notes。

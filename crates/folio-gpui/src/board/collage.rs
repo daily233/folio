@@ -32,7 +32,7 @@ impl Options {
         let edge = if self.large { 2560. } else { 1920. };
         let inside = edge - 2. * margin;
         let (w, h, mut placements) = if !self.canvas {
-            layout::shelves(&items, self.gap as f64, inside)?
+            layout::compress_gaps(&items, self.gap as f64, inside)?
         } else {
             let (mut x, mut y, mut r, mut b) = (
                 f64::INFINITY,
@@ -150,7 +150,7 @@ impl Studio {
         if let Some(l) = opt.layout(self.collage_items()) {
             root = root.child(format!("{} × {} px", l.w, l.h));
         }
-        root.child(studio_panel::conflict(self.board.conflict, cx))
+        root
     }
     pub(super) fn export_collage(&mut self, copy: bool) {
         self.board.panel = "";
@@ -162,7 +162,7 @@ impl Studio {
         );
         let gray = b.global_grayscale;
         let opt = self.board.collage;
-        let policy = self.board.conflict;
+        let done = self.done.clone();
         let layers: Vec<_> = self
             .collage_items()
             .map(|i| Layer {
@@ -201,6 +201,8 @@ impl Studio {
                     })
                     .collect();
                 let sources: Vec<_> = paths.iter().map(String::as_str).collect();
+                let (path, policy) =
+                    depth::destination(&done, &path, &sources).map_err(|e| e.to_string())?;
                 compose(layers, opt, gray)
                     .and_then(|img| depth::save(&img, &path, policy, &sources))
                     .map_err(|e| format!("拼图导出失败 · {e:#}"))?;
@@ -388,11 +390,14 @@ fn export_geometry_effects_and_safety() {
         .unwrap();
         let end = ((1920 - gap) as f64 * 4. / 6.).round() as u32;
         assert_eq!(img.width(), 1920);
-        assert_eq!(img[(end - 1, 40)][3], 255);
+        // The note starts ten world units below the photo. Sample the
+        // gutter where both layers are present and verify the offset too.
+        assert_eq!(img[(end + gap + 1, 40)][3], 0);
+        assert_eq!(img[(end - 1, 200)][3], 255);
         for x in end..end + gap {
-            assert_eq!(img[(x, 40)][3], 0)
+            assert_eq!(img[(x, 200)][3], 0)
         }
-        assert_eq!(img[(end + gap + 1, 40)][3], 255);
+        assert_eq!(img[(end + gap + 1, 200)][3], 255);
     }
     let opaque = compose(
         layers(),

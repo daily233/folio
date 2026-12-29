@@ -232,3 +232,199 @@ fn scoped_layouts() {
         }
     }
 }
+
+// Work in board units until the final uniform scaling. Each global cut is
+// outside every rectangle, so it cannot split a pinned annotation.
+pub(super) fn compress_gaps(
+    items: &[&BoardItem],
+    gap: f64,
+    edge: f64,
+) -> Option<(f64, f64, Vec<Placement>)> {
+    let n = items.len();
+    if n == 0
+        || items.iter().any(|i| {
+            !(i.width > 0.
+                && i.height > 0.
+                && (i.x + i.width).is_finite()
+                && (i.y + i.height).is_finite())
+        })
+    {
+        return None;
+    }
+    let start: Vec<_> = items.iter().map(|i| [i.x, i.y]).collect();
+    let size: Vec<_> = items.iter().map(|i| [i.width, i.height]).collect();
+    let mut order = [(0..n).collect::<Vec<_>>(), (0..n).collect()];
+    for axis in 0..2 {
+        order[axis].sort_by(|&i, &j| start[i][axis].total_cmp(&start[j][axis]));
+    }
+    // Connected components of the original overlap graph move as rigid units.
+    let mut group: Vec<_> = (0..n).collect();
+    for i in 0..n {
+        for j in 0..i {
+            if group[i] != group[j]
+                && (0..2).all(|a| {
+                    start[i][a] < start[j][a] + size[j][a] && start[j][a] < start[i][a] + size[i][a]
+                })
+            {
+                let (from, to) = (group[i], group[j]);
+                for id in &mut group {
+                    if *id == from {
+                        *id = to;
+                    }
+                }
+            }
+        }
+    }
+    let mut members = vec![vec![]; n];
+    for i in 0..n {
+        members[group[i]].push(i);
+    }
+    let mut g = 0.;
+    for step in 0..16 {
+        let mut pos = start.clone();
+        for a in 0..2 {
+            let mut end = start[order[a][0]][a];
+            let mut cut = end;
+            for &i in &order[a] {
+                let x = start[i][a];
+                cut += (x - end - g).max(0.);
+                pos[i][a] = x - cut;
+                end = end.max(x + size[i][a]);
+            }
+        }
+        // Tighten rows/columns hidden behind a spanning rectangle. Bound the
+        // translation by every member's clearance, retaining any smaller gap.
+        for a in 0..2 {
+            let b = 1 - a;
+            let mut visited = vec![false; n];
+            for &first in &order[a] {
+                let id = group[first];
+                if visited[id] {
+                    continue;
+                }
+                visited[id] = true;
+                let mut shift = pos[first][a];
+                let mut neighbor = false;
+                for &i in &members[id] {
+                    for j in 0..n {
+                        if group[j] == id || start[j][a] >= start[i][a] {
+                            continue;
+                        }
+                        let distance = pos[i][a] - pos[j][a];
+                        shift = shift.min(distance.max(0.));
+                        let cross = (pos[i][b] - pos[j][b] - size[j][b])
+                            .max(pos[j][b] - pos[i][b] - size[i][b]);
+                        if cross < 0. {
+                            neighbor = true;
+                        }
+                        if cross < 0. || cross + 1e-9 < g {
+                            shift = shift.min((distance - size[j][a] - g).max(0.));
+                        }
+                    }
+                }
+                if neighbor && shift > 0. {
+                    for &i in &members[id] {
+                        pos[i][a] -= shift;
+                    }
+                }
+            }
+        }
+        let span = |a: usize| (0..n).map(|i| pos[i][a] + size[i][a]).fold(0., f64::max);
+        let (w, h) = (span(0), span(1));
+        let k = edge / w.max(h);
+        if !k.is_finite() || k <= 0. {
+            return None;
+        }
+        if (g * k - gap).abs() < 1e-8 || step == 15 {
+            return Some((
+                w * k,
+                h * k,
+                pos.into_iter()
+                    .map(|[x, y]| Placement {
+                        x: x * k,
+                        y: y * k,
+                        k,
+                    })
+                    .collect(),
+            ));
+        }
+        g = gap / k;
+    }
+    None
+}
+
+#[core::prelude::v1::test]
+fn compact_topology() {
+    let item = |id: &str, x: f64, kind: &str| BoardItem {
+        id: id.into(),
+        kind: kind.into(),
+        asset_id: None,
+        x,
+        y: 10.,
+        width: 20.,
+        height: 20.,
+        z_index: 0,
+        flip_x: false,
+        grayscale: false,
+        crop_json: None,
+        depth_json: None,
+        grade_json: None,
+        note_text: String::new(),
+    };
+
+    let rect = |x, y, width, height| BoardItem {
+        x,
+        y,
+        width,
+        height,
+        ..item("", x, "image")
+    };
+    let pack = |v: &[BoardItem]| {
+        compress_gaps(&v.iter().collect::<Vec<_>>(), 16., 1920.)
+            .unwrap()
+            .2
+    };
+    let near = |v: f64| assert!(v.abs() < 1e-6, "{v}");
+    let row = pack(&[
+        rect(0., 2., 100., 100.),
+        rect(5000., 0., 80., 90.),
+        rect(9000., 1., 120., 60.),
+    ]);
+    for i in 1..3 {
+        near(row[i].k - row[0].k);
+        near(row[i].x - row[i - 1].x - [100., 80.][i - 1] * row[0].k - 16.);
+    }
+    near(row[0].y - 2. * row[0].k);
+    let grid = pack(&[
+        rect(0., 0., 100., 100.),
+        rect(900., 0., 100., 100.),
+        rect(0., 800., 100., 100.),
+        rect(900., 800., 100., 100.),
+    ]);
+    for i in 0..4 {
+        near(grid[i].x - (i % 2) as f64 * 968.);
+        near(grid[i].y - (i / 2) as f64 * 968.);
+    }
+    // A wide top card removes every global X cut. The rows underneath
+    // must still tighten, including when both right edges share an X.
+    let rows = pack(&[
+        rect(0., 0., 900., 50.),
+        rect(0., 100., 100., 50.),
+        rect(700., 100., 100., 50.),
+        rect(0., 200., 100., 50.),
+        rect(700., 200., 100., 50.),
+    ]);
+    near(rows[2].x - 100. * rows[0].k - 16.);
+    near(rows[4].x - rows[2].x);
+    let p = pack(&[
+        rect(0., 0., 80., 600.),
+        rect(500., 0., 100., 80.),
+        rect(500., 500., 100., 80.),
+        rect(510., 510., 30., 20.),
+    ]);
+    near(p[1].x - p[0].k * 80. - 16.);
+    near(p[2].x - p[1].x);
+    near(p[2].y - p[1].k * 80. - 16.);
+    near(p[3].x - p[2].x - 10. * p[2].k);
+    near(p[3].y - p[2].y - 10. * p[2].k);
+}

@@ -1245,6 +1245,15 @@ impl Render for Studio {
             .text_size(px(13.))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                if !s.board.conflicts.is_empty() {
+                    if e.keystroke.key == "escape" && !e.is_held {
+                        s.resolve_conflict(None);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    return;
+                }
                 if s.board_modal_open() {
                     match e.keystroke.key.as_str() {
                         "escape" => s.board.panel = "",

@@ -40,18 +40,15 @@ impl Studio {
         }
     }
 }
-const SUFFIXES: [&str; 3] = ["_depth", "_zdepth", "_深度"];
 fn task(id: &'static str, label: &'static str, op: Action, cx: &Context<Studio>) -> Stateful<Div> {
     button(id, label, cx, move |s, _, _| {
         if let (Some(a), Some(i)) = (s.selected_asset(), s.board.current()) {
-            depth::action(op, s.board.conflict, SUFFIXES[s.board.suffix], a, i.clone())
+            depth::action(op, s.done.clone(), a, i.clone())
         }
     })
 }
 pub(super) fn panel(
     i: &BoardItem,
-    policy: depth::ConflictPolicy,
-    suffix: usize,
     numeric: Option<&studio_panel::Numeric>,
     movie: Option<&video::Reference>,
     cx: &Context<Studio>,
@@ -84,6 +81,7 @@ pub(super) fn panel(
     for (id, label, m) in [("base", "Base 推荐", Base), ("large", "Large 高精", Large)] {
         models = models.child(segment(
             button(id, label, cx, move |s, _, _| {
+                depth::select_model(m);
                 s.edit_depth(|p| p.model = m);
                 s.save_board();
                 depth::inspect_cache(m);
@@ -297,17 +295,6 @@ pub(super) fn panel(
                 false,
             ))
     };
-    let footer = stack()
-        .child(ui::heading("导出与复制 · 文件名后缀"))
-        .child(
-            segments().children(SUFFIXES.into_iter().enumerate().map(|(n, label)| {
-                segment(
-                    button(label, label, cx, move |s, _, _| s.board.suffix = n),
-                    suffix == n,
-                )
-            })),
-        )
-        .child(studio_panel::conflict(policy, cx))
-        .child(buttons);
+    let footer = stack().child(buttons);
     studio_panel::shell(header, body.child(root), footer, "depth-panel")
 }

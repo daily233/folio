@@ -21,9 +21,74 @@ type Picture = Arc<RenderImage>;
 #[derive(Default, Clone)]
 pub struct Status {
     providers: [&'static str; 2],
+    selected: Option<DepthModel>,
     pub busy: bool,
     pub text: String,
     pub fraction: f32,
+}
+impl Status {
+    fn preview_result(&mut self, model: DepthModel, message: String) {
+        if !self.busy && self.selected.is_none_or(|m| m == model) {
+            self.text = message;
+            self.fraction = 0.;
+        }
+    }
+    fn select(&mut self, m: DepthModel) {
+        self.selected = Some(m);
+        self.preview_result(m, String::new());
+    }
+    fn preferred(&self) -> DepthModel {
+        if self.providers[0] == "未下载" && self.providers[1] != "未下载" {
+            DepthModel::Large
+        } else {
+            DepthModel::Base
+        }
+    }
+}
+pub(crate) fn select_model(m: DepthModel) {
+    STATUS.lock().unwrap().select(m);
+    DIRTY.store(true, Relaxed);
+}
+pub(super) fn preview_result(m: DepthModel, message: String) {
+    STATUS.lock().unwrap().preview_result(m, message);
+    DIRTY.store(true, Relaxed);
+}
+pub(crate) fn default_model() -> DepthModel {
+    for m in [DepthModel::Base, DepthModel::Large] {
+        if provider(m) == "未下载" && engine::model(m).is_ok_and(|path| path.is_file()) {
+            let mut s = STATUS.lock().unwrap();
+            if s.providers[m as usize] == "未下载" {
+                s.providers[m as usize] = "已下载";
+            }
+        }
+    }
+    status().preferred()
+}
+#[test]
+fn preview_status_and_selection() {
+    use DepthModel::*;
+    let mut s = Status {
+        providers: ["未下载", "CPU"],
+        text: "missing".into(),
+        fraction: 0.75,
+        ..Default::default()
+    };
+    assert_eq!(s.preferred(), Large);
+    s.select(Large);
+    assert!(s.text.is_empty() && s.fraction == 0.);
+    s.preview_result(Base, "late error".into());
+    assert!(s.text.is_empty());
+    s.preview_result(Large, "old".into());
+    s.preview_result(Large, String::new());
+    assert!(s.text.is_empty());
+    s.busy = true;
+    s.text = "export".into();
+    s.fraction = 0.5;
+    s.select(Base);
+    s.preview_result(Base, String::new());
+    assert_eq!((s.text.as_str(), s.fraction), ("export", 0.5));
+    s.providers[0] = "CPU";
+    assert_eq!(s.preferred(), Base);
 }
 static STATUS: LazyLock<Mutex<Status>> = LazyLock::new(|| {
     Mutex::new(Status {
@@ -241,6 +306,7 @@ fn worker() {
         };
         match result {
             Ok(pixels) => {
+                preview_result(job.params.model, String::new());
                 if let media::Media::Picture(pic) = media::picture(pixels) {
                     let mut q = QUEUE.0.lock().unwrap();
                     if q.wanted.get(&job.item.id).is_some_and(|(stream, wanted)| {
@@ -253,9 +319,7 @@ fn worker() {
                 }
             }
             Err(e) => {
-                if !status().busy {
-                    progress(format!("{e:#}"), 0.)
-                }
+                preview_result(job.params.model, format!("{e:#}"));
             }
         }
         DIRTY.store(true, Relaxed);
@@ -318,7 +382,7 @@ pub enum Action {
     Mp4,
     Cancel,
 }
-fn export_stem(name: &str, suffix: &str) -> String {
+fn export_stem(name: &str) -> String {
     let clean = |v: &str| {
         v.chars()
             .filter(|c| !c.is_control() && !r#"\/:*?"<>|"#.contains(*c))
@@ -330,18 +394,11 @@ fn export_stem(name: &str, suffix: &str) -> String {
             .and_then(|v| v.to_str())
             .unwrap_or("video"),
     );
-    let suffix = clean(suffix);
-    let suffix = suffix.trim().trim_end_matches('.');
-    format!(
-        "{}{}",
-        stem.trim_end_matches([' ', '.']),
-        if suffix.is_empty() { "_depth" } else { suffix }
-    )
+    format!("{}_depth", stem.trim_end_matches([' ', '.']))
 }
 pub fn action(
     op: Action,
-    policy: ConflictPolicy,
-    suffix: &'static str,
+    done: std::sync::mpsc::Sender<crate::Completion>,
     a: Arc<Asset>,
     item: BoardItem,
 ) {
@@ -358,7 +415,7 @@ pub fn action(
     s.fraction = 0.;
     CANCEL.store(false, Relaxed);
     std::thread::spawn(move || {
-        let result = run(op, policy, suffix, a, item);
+        let result = run(op, done, a, item);
         let mut s = STATUS.lock().unwrap();
         s.busy = false;
         match result {
@@ -376,15 +433,14 @@ pub fn action(
 }
 fn run(
     op: Action,
-    policy: ConflictPolicy,
-    suffix: &'static str,
+    done: std::sync::mpsc::Sender<crate::Completion>,
     a: Arc<Asset>,
     item: BoardItem,
 ) -> Result<()> {
     use Action::*;
     let dialog = rfd::FileDialog::new();
     let params = DepthParams::parse(item.depth_json.as_deref());
-    let stem = export_stem(&a.name, suffix);
+    let stem = export_stem(&a.name);
     match op {
         Download | Import => {
             let local = if matches!(op, Import) {
@@ -412,6 +468,9 @@ fn run(
             } else {
                 None
             };
+            let output = output
+                .map(|p| destination(&done, &p, &[&a.abs_path]))
+                .transpose()?;
             let pixels = Job {
                 a: a.clone(),
                 item,
@@ -420,7 +479,7 @@ fn run(
             }
             .render(Output::Matte, &Onnx(params))?;
             check()?;
-            if let Some(path) = output {
+            if let Some((path, policy)) = output {
                 save(&pixels, &path, policy, &[&a.abs_path])?
             } else {
                 controls::clipboard(Some(pixels), &[])?
@@ -437,6 +496,13 @@ fn run(
                 dialog.pick_folder()
             }
             .context("已取消")?;
+            let (path, stem, policy) = if movie {
+                let (path, policy) = destination(&done, &path, &[&a.abs_path])?;
+                (path, stem, policy)
+            } else {
+                let (stem, policy) = conflict::sequence(&done, &path, &stem, &[&a.abs_path])?;
+                (path, stem, policy)
+            };
             export(
                 &a,
                 &item,
@@ -467,19 +533,7 @@ impl ConflictPolicy {
         sources: &[&str],
     ) -> Result<()> {
         if self == Self::Overwrite {
-            match path.canonicalize() {
-                Ok(dest) => {
-                    for source in sources {
-                        ensure!(
-                            Path::new(source).canonicalize()? != dest
-                                && !same_file::is_same_file(source, &dest)?,
-                            "禁止覆盖源素材"
-                        );
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e.into()),
-            }
+            conflict::protect(path, sources)?;
             temp.persist(path)?;
             return Ok(());
         }
@@ -490,13 +544,7 @@ impl ConflictPolicy {
                 Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => temp = e.file,
                 Err(e) => return Err(e.into()),
             }
-            let mut name = path.file_stem().context("文件名无效")?.to_owned();
-            name.push(format!("_{n}"));
-            if let Some(ext) = path.extension() {
-                name.push(".");
-                name.push(ext);
-            }
-            candidate = path.with_file_name(name);
+            candidate = conflict::numbered(path, n)?;
         }
         unreachable!()
     }
@@ -864,9 +912,9 @@ mod tests {
     }
     #[test]
     fn depth_names() {
-        let stem = export_stem("shot01.mov", r#"_d:e/p*t?h<>"|"#);
+        let stem = export_stem("shot01.mov");
         assert_eq!(stem, "shot01_depth");
-        assert_eq!(export_stem("a.b.png", "_深度"), "a.b_深度");
+        assert_eq!(export_stem("a.b.png"), "a.b_depth");
         let tmp = tempfile::tempdir().unwrap();
         for ext in ["png", "mp4", "sequence"] {
             let base = if ext == "sequence" {

@@ -195,8 +195,7 @@ enum Gesture {
 pub struct CanvasState {
     ink: paint::Ink,
     collage: collage::Options,
-    conflict: depth::ConflictPolicy,
-    suffix: usize,
+    pub(crate) conflicts: std::collections::VecDeque<depth::Conflict>,
     numeric: Option<studio_panel::Numeric>,
     pub grading: Option<String>,
     depth_mode: bool,
@@ -619,25 +618,38 @@ impl Studio {
                 }
                 state.grading = state.selected.current.clone();
                 state.depth_mode = op == "深度贴图…";
-                if state.depth_mode {
-                    depth::inspect_cache(
-                        depth::DepthParams::parse(
-                            state.current().and_then(|i| i.depth_json.as_deref()),
-                        )
-                        .model,
-                    );
-                }
                 state.ink.tool = Tool::Off;
                 if state.depth_mode
-                    && let Some(item) = state.current_mut()
-                    && item.depth_json.is_none()
+                    && let Some(item) = state.current()
                 {
-                    item.depth_json = depth::DepthParams {
-                        enabled: true,
-                        ..Default::default()
+                    if let Some(json) = item.depth_json.as_deref() {
+                        let model = depth::DepthParams::parse(Some(json)).model;
+                        depth::select_model(model);
+                        depth::inspect_cache(model);
+                    } else {
+                        let id = item.id.clone();
+                        self.background(
+                            || Ok(depth::default_model()),
+                            move |s, model, _| {
+                                if s.board.depth_mode
+                                    && s.board.grading.as_ref() == Some(&id)
+                                    && let Some(item) = s.board.current_mut()
+                                    && item.id == id
+                                    && item.depth_json.is_none()
+                                {
+                                    depth::select_model(model);
+                                    depth::inspect_cache(model);
+                                    item.depth_json = depth::DepthParams {
+                                        enabled: true,
+                                        model,
+                                        ..Default::default()
+                                    }
+                                    .encode();
+                                    s.save_board();
+                                }
+                            },
+                        );
                     }
-                    .encode();
-                    self.save_board();
                 }
                 return;
             }
@@ -707,13 +719,66 @@ impl Studio {
         }
         self.save_board();
     }
+    pub fn resolve_conflict(&mut self, policy: Option<depth::ConflictPolicy>) {
+        if let Some(c) = self.board.conflicts.pop_front()
+            && let Some(p) = policy
+            && (!c.protected || p == depth::ConflictPolicy::Increment)
+        {
+            let _ = c.reply.send(p);
+        }
+    }
     pub fn board_modal_open(&self) -> bool {
-        matches!(
-            self.board.panel,
-            collage::TITLE | "新建画布" | "重命名" | "删除画布"
-        )
+        !self.board.conflicts.is_empty()
+            || matches!(
+                self.board.panel,
+                collage::TITLE | "新建画布" | "重命名" | "删除画布"
+            )
     }
     pub fn board_modal(&self, cx: &Context<Self>) -> Div {
+        let overlay = stack()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(rgba(0x00000099))
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+        if let Some(c) = self.board.conflicts.front() {
+            use depth::ConflictPolicy::*;
+            let mut dialog = ui::inset()
+                .w(px(420.))
+                .shadow_lg()
+                .gap_2()
+                .child(ui::heading("文件已存在"))
+                .child(c.name.clone());
+            if c.protected {
+                dialog = dialog.child("源素材受保护，禁止覆盖");
+            } else {
+                dialog = dialog.child(button(
+                    "replace-export",
+                    "覆盖同名文件",
+                    cx,
+                    |s, _, _| s.resolve_conflict(Some(Overwrite)),
+                ));
+            }
+            return overlay.child(
+                dialog.child(format!("递进预览 · {}", c.preview)).child(
+                    bar()
+                        .justify_end()
+                        .child(button("cancel-export", "取消", cx, |s, _, _| {
+                            s.resolve_conflict(None)
+                        }))
+                        .child(
+                            button("increment-export", "自动递进命名", cx, |s, _, _| {
+                                s.resolve_conflict(Some(Increment))
+                            })
+                            .bg(rgb(0x205678)),
+                        ),
+                ),
+            );
+        }
         let collage = self.board.panel == collage::TITLE;
         let remove = self.board.panel == "删除画布";
         let create = self.board.panel == "新建画布";
@@ -732,55 +797,41 @@ impl Studio {
                 &self.field
             }));
         }
-        stack()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(rgba(0x00000099))
-            .items_center()
-            .justify_center()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .child(
-                box_.child(
-                    bar()
-                        .justify_end()
-                        .gap_1()
-                        .child(button("cancel-board", "取消", cx, |s, _, _| {
-                            s.board.panel = ""
-                        }))
-                        .when(collage, |d| {
-                            d.child(
-                                button("copy-collage", "复制无损原图", cx, |s, _, _| {
-                                    s.export_collage(true)
-                                })
-                                .bg(rgb(0x264b6b)),
-                            )
-                        })
-                        .child(
-                            button(
-                                "save-board",
-                                if collage {
-                                    "保存 PNG 文件"
-                                } else if remove {
-                                    "确认删除"
-                                } else if create {
-                                    "创建"
-                                } else {
-                                    "保存"
-                                },
-                                cx,
-                                |s, _, cx| s.submit_board(cx),
-                            )
-                            .bg(rgb(if remove {
-                                0x873448
+        overlay.child(
+            box_.child(
+                bar()
+                    .justify_end()
+                    .gap_1()
+                    .child(button("cancel-board", "取消", cx, |s, _, _| {
+                        s.board.panel = ""
+                    }))
+                    .when(collage, |d| {
+                        d.child(
+                            button("copy-collage", "复制无损原图", cx, |s, _, _| {
+                                s.export_collage(true)
+                            })
+                            .bg(rgb(0x264b6b)),
+                        )
+                    })
+                    .child(
+                        button(
+                            "save-board",
+                            if collage {
+                                "保存 PNG 文件"
+                            } else if remove {
+                                "确认删除"
+                            } else if create {
+                                "创建"
                             } else {
-                                0x205678
-                            })),
-                        ),
-                ),
-            )
+                                "保存"
+                            },
+                            cx,
+                            |s, _, cx| s.submit_board(cx),
+                        )
+                        .bg(rgb(if remove { 0x873448 } else { 0x205678 })),
+                    ),
+            ),
+        )
     }
     pub fn submit_board(&mut self, cx: &Context<Self>) {
         if self.board.panel == collage::TITLE {
@@ -1433,8 +1484,6 @@ impl Studio {
             if state.depth_mode {
                 row = row.child(depth_panel::panel(
                     i,
-                    state.conflict,
-                    state.suffix,
                     state.numeric.as_ref(),
                     state.movie.as_ref().filter(|m| m.item == i.id),
                     cx,

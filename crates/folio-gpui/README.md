@@ -1,4 +1,4 @@
-# Folio GPUI 0.4.6
+# Folio GPUI 0.4.7
 
 主桌面端使用 Rust + GPUI，默认启用 desktop。文件监听、Drive 授权与同步、回环剪藏和更新检查均独立运行。打开既有库前建议备份，不要让多个客户端同时写同一素材库。
 
@@ -37,9 +37,9 @@ cargo build --release --locked --manifest-path crates/folio-gpui/Cargo.toml
 | 矢量标注 | 右键选择「画笔标注」或按 B 打开画笔，E 切换橡皮擦。浮栏可选箭头、矩形、颜色和四档粗细。擦除命中整笔，Esc 退出。 |
 | 图片处理 | H 水平翻转，G 灰度，C 进入裁切，拖动边界后确认。右键图片选择「调色盘…」。 |
 | 调色 | Lift、Gamma、Gain 分别调整暗部、中间调与高光。拖动圆点改变偏色，下方滑块改变主明度或增益。另有曝光、对比度、饱和度、色温和色调。双击控件复位。调色与深度滑块可点击数值直接输入，Enter 或失焦确认，Esc 取消。 |
-| 调色蒙版 | 支持椭圆、矩形、线性渐变及反选。可拖动参考框中心，调整位置、宽高、旋转与羽化。参考框仅用于编辑。 |
+| 调色蒙版 | 支持椭圆、矩形、线性渐变及反选。拖动中心移动蒙版，拖动边点改变宽高，拖动角点等比缩放，拖动圆柄旋转。线性渐变的方向柄可同时调整角度和羽化。参考框仅用于编辑。 |
 | 排列与对齐 | 右键多选项，紧密排布、横排、竖排或按边缘及中心对齐。一次撤销恢复整个选区。空白处右键「紧密排布」整理全画布。 |
-| 导出拼图 | 框选至少两项，右键已选项 → 导出拼图 PNG…。选择长边 1920 或 2560 像素。深色背景留 24 像素边距，透明背景无边距。默认紧贴拼图，空隙 16 像素，可改为 0、8、24 或 32 像素。有叠加标注时可选「保持画布原位」。可直接复制 RGBA 位图或保存 PNG，Enter 保存，Esc 取消。 |
+| 导出拼图 | 框选至少两项，右键已选项 → 导出拼图 PNG…。选择长边 1920 或 2560 像素。深色背景留 24 像素边距，透明背景无边距。默认紧贴拼图，空隙 16 像素，可改为 0、8、24 或 32 像素。紧贴模式只收窄过大的空隙，保留相对大小和叠加标注。「保持画布原位」保留所有空隙。可直接复制 RGBA 位图或保存 PNG，Enter 保存，Esc 取消。 |
 | 无损复制 | 单选画布图片后按 Ctrl+C 或使用「复制无损原图」。从源文件解码，依次裁切、翻转、调色、灰度，按裁切区域的原分辨率写入 RGBA8 位图。需要原始文件字节时使用「复制文件」。 |
 
 ## 实现入口
@@ -50,9 +50,9 @@ cargo build --release --locked --manifest-path crates/folio-gpui/Cargo.toml
 
 ### AI 深度贴图
 
-画布内右击单张图片或视频，打开「深度贴图…」。双击滑块复位，松手记录一次撤销。纯深度和叠加共用推理结果。导出始终使用灰度通道，遵循裁切与水平翻转，不写入素材。拼图与深度导出默认递进命名，同名时依次追加 _1、_2。选「覆盖同名」可替换已有输出，仍保护输入原件。后缀可选 `_depth`、`_zdepth`、`_深度`。序列从 `原名_depth_000001.png` 开始，按帧处理同名冲突。取消序列导出会保留已完成的 PNG。
+画布内右击单张图片或视频，打开「深度贴图…」。双击滑块复位，松手记录一次撤销。纯深度和叠加共用推理结果。导出始终使用灰度通道，遵循裁切与水平翻转，不写入素材。深度导出默认后缀为 `_depth`，序列从 `原名_depth_000001.png` 开始。拼图与深度导出仅在重名时提示覆盖、自动递进命名或取消，禁止覆盖源素材。序列统一递进前缀，例如 `原名_depth_1_000001.png`。取消序列导出会保留已完成的 PNG。
 
-- 首次安装从 Hugging Face 下载（失败时尝试 hf-mirror.com），离线导入同一 FP32 文件。模型与精度按画布项保存，默认 Base、精细 1080p。大图采用全局引导分块融合，显存不足可回退 CPU。
+- 首次安装从 Hugging Face 下载（失败时尝试 hf-mirror.com），离线导入同一 FP32 文件。模型与精度按画布项保存，默认 Base、精细 1080p。仅安装 Large 时，新项目自动使用 Large。大图采用全局引导分块融合，显存不足可回退 CPU。
 - [Base](https://huggingface.co/onnx-community/depth-anything-v2-base/blob/bbfd1e8453c8cdeca624459b8f5b27a9549e4f02/onnx/model.onnx) SHA-256 `dab40f67d5ead5e0ed52acfae41a717a708b02bc57f6cb761c5de828f26a7289`
 - [Large](https://huggingface.co/onnx-community/depth-anything-v2-large/blob/0306443f3d6bd5eab8723897d5201f2c8aac95de/onnx/model.onnx) SHA-256 `a93aa89b5e92e30e0afbe0f7c3ec692b35cfca791ae9004a190fb0ca2010e905`
 - Windows x64 首次下载另需约 220 MB。离线机器可在模型旁放置 Microsoft.ML.OnnxRuntime.DirectML 1.22.0 NuGet 包的 `runtimes/win-x64/native/{onnxruntime.dll,onnxruntime_providers_shared.dll}` 和 Microsoft.AI.DirectML 1.15.4 的 `bin/x64-win/DirectML.dll`，按固定摘要校验后导入。已有应用同目录运行时优先。Linux 需自行提供 ONNX Runtime 1.22，设置 `ORT_DYLIB_PATH` 为动态库绝对路径。

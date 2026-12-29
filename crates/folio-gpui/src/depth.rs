@@ -1,9 +1,13 @@
+mod conflict;
+pub(crate) use conflict::{Conflict, destination};
 mod disk;
 mod engine;
 mod fusion;
 mod guided;
 mod jobs;
-pub(crate) use jobs::{ConflictPolicy, collage_pixels, provider, save};
+pub(crate) use jobs::{
+    ConflictPolicy, collage_pixels, default_model, provider, save, select_model,
+};
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Debug)]
 pub enum DepthModel {
     #[default]
