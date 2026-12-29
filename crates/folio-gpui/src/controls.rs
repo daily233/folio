@@ -840,6 +840,9 @@ impl Studio {
                     .collect();
                 let image = !selected.is_empty() && selected.iter().all(|i| i.kind == "image");
                 entries.clear();
+                if selected.len() >= 2 {
+                    entries.push("导出拼图 PNG…");
+                }
                 if image {
                     entries.push("复制原图")
                 }

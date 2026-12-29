@@ -35,7 +35,7 @@ impl Effects {
         }
         if self.0 { decoded.fliph() } else { decoded }
     }
-    fn finish(&self, mut pixels: image::RgbaImage) -> image::RgbaImage {
+    pub(crate) fn finish(&self, mut pixels: image::RgbaImage) -> image::RgbaImage {
         super::grade::Grade::parse(self.3.as_deref()).apply(&mut pixels, self.1);
         pixels
     }

@@ -1,5 +1,13 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-29] v0.4.5 — 等比深度贴图与画布拼图
+
+[评审分支](https://github.com/daily233/folio/tree/codex/v0.4.5-depth-collage) · 基于 origin/main 8b6c8b5。未合并、打标签或打包。
+
+- GPUI 的 depth.rs、depth/{engine,fusion,guided,jobs}.rs 和 board/depth_panel.rs 改用 Base / Large，按 Hugging Face 文件元数据固定版本与 SHA-256。默认 Base、精细 1080p。三档等比推理、全局引导四块融合、亮度引导滤波、GPU 失败重试 CPU。模型、精度和视频封面参与缓存键。模型和运行时仍按需获取。
+- controls.rs、board.rs、board/collage.rs 支持多选右键导出拼图 PNG，长边 1920 / 2560，深色或透明背景。后台按图层合成原图、视频当前帧或封面、便签与标注，原子保存到新文件。
+- Linux 通过 core 64 项、GPUI 63 项测试、三项 cargo check、剪藏、扩展 JS、工作流 YAML 和 diff 检查。工作区 sysroot 补齐 ALSA 与 xkbcommon-x11。FFmpeg 实测使用测试估计器。云端无法下载模型，待 PR Windows CI 和实机验证模型、DirectML 回退、视频、字体及导出交互。
+
 ## [2026-12-29] v0.4.4 — 画布内达芬奇风格 AI 深度贴图
 
 - **正式发布（已完成）**：合并提交 `6f52860` · Tag `v0.4.4` · https://github.com/daily233/folio/releases/tag/v0.4.4 · Windows `Folio GPUI Windows`（PR 校验 Run `52423874699` + 正式发布 Run `52425731758`）与 `CI`（Run `52425722576`）均全绿通过，已发布 `Folio_0.4.4_x64-setup.exe`（14.93 MB，`sha256:6f3d7a4743d4e8aa7c26373b7a7cc63d85696e07d6b4e6f9d8217f02433bbeff`）与 `Folio-Clipper-Extension_0.4.4.zip`（`sha256:0581789859ad04b2ba94c7d985cb161e3c7aa7cb12a19cdbbd71c23c8d8dea74`）并同步更新中文 Release Notes。

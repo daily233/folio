@@ -1,7 +1,24 @@
 mod disk;
 mod engine;
-pub(crate) use engine::inspect_cache;
+mod fusion;
+mod guided;
 mod jobs;
+pub(crate) use jobs::{collage_pixels, provider, save};
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Debug)]
+pub enum DepthModel {
+    #[default]
+    Base,
+    Large,
+}
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Debug)]
+pub enum DepthQuality {
+    Fast,
+    Hd1k,
+    #[default]
+    Fine1080,
+}
+
+pub(crate) use engine::inspect_cache;
 use image::{ImageBuffer, Luma, Rgba, RgbaImage, imageops};
 pub use jobs::{Action, action, changed, preview, status};
 use serde::{Deserialize, Serialize};
@@ -16,6 +33,8 @@ pub enum DepthViewMode {
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 pub struct DepthParams {
+    pub model: DepthModel,
+    pub quality: DepthQuality,
     pub enabled: bool,
     pub near: f32,
     pub far: f32,
@@ -29,12 +48,14 @@ pub struct DepthParams {
 impl Default for DepthParams {
     fn default() -> Self {
         Self {
+            model: Default::default(),
+            quality: Default::default(),
             enabled: false,
             near: 1.,
             far: 0.,
             gamma: 1.,
             invert: false,
-            smooth: 0.,
+            smooth: 0.5,
             feather: 0.,
             view: DepthViewMode::PureDepth,
             overlay_opacity: 0.55,
@@ -81,23 +102,9 @@ impl DepthField {
         }
         let (w, h) = src.dimensions();
         let raw = Plane::from_raw(self.width, self.height, self.values.clone()).unwrap();
-        let mut z = imageops::resize(&raw, w, h, imageops::FilterType::Triangle);
-        let smooth = unit(p.smooth);
-        if smooth > 0. {
-            let input = z.clone();
-            for (x, y, d) in z.enumerate_pixels_mut() {
-                let c = d[0];
-                let (mut total, mut sum) = (0., 0.);
-                for j in y.saturating_sub(1)..=(y + 1).min(h - 1) {
-                    for i in x.saturating_sub(1)..=(x + 1).min(w - 1) {
-                        let a = input[(i, j)][0];
-                        let weight = 1. / (1. + ((a - c) * 16.).powi(4));
-                        total += weight;
-                        sum += a * weight;
-                    }
-                }
-                d[0] = c + smooth * (sum / total - c);
-            }
+        let mut z = imageops::resize(&raw, w, h, imageops::FilterType::CatmullRom);
+        if p.smooth > 0. || self.width != w || self.height != h {
+            guided::refine(src, &mut z, unit(p.smooth));
         }
         let far = unit(p.far);
         let span = (unit(p.near) - far).max(1e-5);
@@ -145,6 +152,7 @@ fn matte_curves_and_views() {
     let src = RgbaImage::from_pixel(5, 1, Rgba([20, 40, 80, 255]));
     let mut p = DepthParams::default();
     assert!(p.encode().is_none());
+    p.smooth = 0.;
     let values = |p| {
         field
             .render(&src, p)
@@ -179,7 +187,7 @@ fn smoothing_respects_edges_and_feather_softens() {
         height: 3,
         values: [0., 0.04, 0., 1., 1.].repeat(3),
     };
-    let src = RgbaImage::new(5, 3);
+    let src = RgbaImage::from_fn(5, 3, |x, _| Rgba([if x < 3 { 0 } else { 255 }; 4]));
     let mut p = DepthParams {
         smooth: 1.,
         ..Default::default()

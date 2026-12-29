@@ -11,10 +11,10 @@ pub(crate) enum Tool {
     Erase,
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
-struct Stroke {
+pub(super) struct Stroke {
     tool: Tool,
-    color: u32,
-    width: f64,
+    pub(super) color: u32,
+    pub(super) width: f64,
     points: Vec<P>,
 }
 #[derive(Default)]
@@ -52,7 +52,7 @@ fn intersects(a: P, b: P, c: P, d: P, r: f64) -> bool {
         .any(|n| n <= r)
 }
 impl Stroke {
-    fn path(&self) -> Vec<P> {
+    pub(super) fn path(&self) -> Vec<P> {
         let (Some(&a), Some(&b)) = (self.points.first(), self.points.last()) else {
             return vec![];
         };
@@ -303,4 +303,21 @@ fn stroke_world_roundtrip() {
     st.draw(false);
     st.commit_ink();
     assert!(st.active.unwrap().items.is_empty())
+}
+
+pub(super) fn hit(i: &BoardItem, p: P, r: f64) -> bool {
+    i.kind == "stroke" && serde_json::from_str::<Stroke>(&i.note_text).is_ok_and(|s| s.hit(p, p, r))
+}
+pub(super) fn translate(i: &mut BoardItem, dx: f64, dy: f64) {
+    if let Ok(mut s) = serde_json::from_str::<Stroke>(&i.note_text) {
+        for p in &mut s.points {
+            p.0 += dx;
+            p.1 += dy;
+        }
+        if let Ok(raw) = serde_json::to_string(&s) {
+            i.note_text = raw;
+            i.x += dx;
+            i.y += dy;
+        }
+    }
 }

@@ -1,3 +1,4 @@
+mod collage;
 mod depth_panel;
 mod grading;
 mod notes;
@@ -145,6 +146,7 @@ enum Gesture {
 #[derive(Default)]
 pub struct CanvasState {
     ink: paint::Ink,
+    collage: collage::Options,
     pub grading: Option<String>,
     depth_mode: bool,
     depth_drag: Option<(usize, Bounds<Pixels>)>,
@@ -192,8 +194,7 @@ impl CanvasState {
         self.selected.ids.clone_from(&self.base);
         if let Some(b) = &self.active {
             for i in &b.items {
-                if i.kind != "stroke"
-                    && i.x <= x.max(u)
+                if i.x <= x.max(u)
                     && i.y <= y.max(v)
                     && i.x + i.width >= x.min(u)
                     && i.y + i.height >= y.min(v)
@@ -467,6 +468,11 @@ impl Studio {
         let state = &mut self.board;
         let Some(b) = &mut state.active else { return };
         match op {
+            "导出拼图 PNG…" => {
+                state.collage = Default::default();
+                state.panel = collage::TITLE;
+                return;
+            }
             "重命名" => {
                 state.panel = op;
                 let name = b.name.clone();
@@ -510,7 +516,12 @@ impl Studio {
                 state.grading = state.selected.current.clone();
                 state.depth_mode = op == "深度贴图…";
                 if state.depth_mode {
-                    depth::inspect_cache();
+                    depth::inspect_cache(
+                        depth::DepthParams::parse(
+                            state.current().and_then(|i| i.depth_json.as_deref()),
+                        )
+                        .model,
+                    );
                 }
                 state.ink.tool = Tool::Off;
                 if state.depth_mode
@@ -604,16 +615,22 @@ impl Studio {
         self.save_board();
     }
     pub fn board_modal_open(&self) -> bool {
-        matches!(self.board.panel, "新建画布" | "重命名" | "删除画布")
+        matches!(
+            self.board.panel,
+            collage::TITLE | "新建画布" | "重命名" | "删除画布"
+        )
     }
     pub fn board_modal(&self, cx: &Context<Self>) -> Div {
+        let collage = self.board.panel == collage::TITLE;
         let remove = self.board.panel == "删除画布";
         let create = self.board.panel == "新建画布";
         let mut box_ = ui::inset()
             .w(px(380.))
             .shadow_lg()
             .child(ui::heading(self.board.panel));
-        if remove {
+        if collage {
+            box_ = box_.child(self.collage_options(cx));
+        } else if remove {
             box_ = box_.child("将移除画布和便签，保留原素材。");
         } else {
             box_ = box_.child(Input::new(if create {
@@ -642,7 +659,9 @@ impl Studio {
                         .child(
                             button(
                                 "save-board",
-                                if remove {
+                                if collage {
+                                    "导出 PNG"
+                                } else if remove {
                                     "确认删除"
                                 } else if create {
                                     "创建"
@@ -662,6 +681,10 @@ impl Studio {
             )
     }
     pub fn submit_board(&mut self, cx: &Context<Self>) {
+        if self.board.panel == collage::TITLE {
+            self.export_collage();
+            return;
+        }
         if self.board.panel == "新建画布" {
             let name = self.board_name.read(cx).value().trim().to_owned();
             if name.is_empty() {
@@ -786,7 +809,16 @@ impl Studio {
                 cx.listener(|s, e: &MouseDownEvent, w, cx| {
                     cx.stop_propagation();
                     w.focus(&s.focus);
-                    s.board.right = Some((e.position, None));
+                    let st = &s.board;
+                    let pos = st.view.world(st.local(e.position));
+                    let hit = st
+                        .active
+                        .iter()
+                        .flat_map(|b| &b.items)
+                        .rev()
+                        .find(|i| paint::hit(i, pos, 4. / st.view.k))
+                        .map(|i| i.id.clone());
+                    s.board.right = Some((e.position, hit));
                 }),
             )
             .on_mouse_down(
@@ -873,6 +905,12 @@ impl Studio {
                             .filter(|i| st.selected.ids.contains(&i.id))
                         {
                             let (dx, dy) = (x / st.view.k, y / st.view.k);
+                            if i.kind == "stroke" {
+                                if mode == Gesture::Move {
+                                    paint::translate(i, dx, dy);
+                                }
+                                continue;
+                            }
                             if let Gesture::Resize(left, top) = mode {
                                 resize(i, dx, dy, left, top)
                             } else if let Gesture::Crop(x, y) = mode {
@@ -919,6 +957,18 @@ impl Studio {
             let right = id.clone();
             if i.kind == "stroke" {
                 area = area.child(paint::render(i, v));
+                if chosen {
+                    area = area.child(
+                        div()
+                            .absolute()
+                            .left(coord(x))
+                            .top(coord(y))
+                            .w(coord(w))
+                            .h(coord(h))
+                            .border_1()
+                            .border_color(rgb(0x38bdf8)),
+                    );
+                }
                 continue;
             }
             let mut card = div()
