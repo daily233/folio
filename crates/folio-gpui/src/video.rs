@@ -11,6 +11,37 @@ use std::{
     time::Instant,
 };
 
+// Only URLs registered by a live Explore preview may use network protocols.
+static STREAMS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+pub(crate) struct StreamUrl(pub String);
+impl StreamUrl {
+    pub fn register(url: String) -> Self {
+        STREAMS.lock().unwrap().insert(url.clone());
+        Self(url)
+    }
+}
+impl Drop for StreamUrl {
+    fn drop(&mut self) {
+        STREAMS.lock().unwrap().remove(&self.0);
+    }
+}
+fn streaming(path: &str) -> bool {
+    path.starts_with("http://127.0.0.1:") && STREAMS.lock().unwrap().contains(path)
+}
+pub(crate) fn input_options(cmd: &mut std::process::Command, path: &str) {
+    if streaming(path) {
+        let format = if path.ends_with(".webm") {
+            "matroska"
+        } else {
+            "mov"
+        };
+        cmd.env("no_proxy", "127.0.0.1")
+            .args(["-protocol_whitelist", "http,tcp", "-f", format]);
+    } else {
+        cmd.args(["-protocol_whitelist", "file"]);
+    }
+}
 #[derive(Clone)]
 pub struct Frame {
     pub(crate) time: f64,
@@ -149,12 +180,11 @@ fn decode(a: Arc<Asset>, start: f64, once: bool, hover: Option<f32>) -> Receiver
         }
         let scaled = (w, h) != info.dimensions(false);
         let mut cmd = command(&bin);
+        input_options(&mut cmd, &a.abs_path);
         cmd.args([
             "-nostdin",
             "-v",
             "error",
-            "-protocol_whitelist",
-            "file",
             "-ss",
             &start.to_string(),
             "-i",

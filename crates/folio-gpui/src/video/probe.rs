@@ -54,13 +54,18 @@ pub(crate) fn purge_probe(p: &crate::depth::Purge) {
 
 // Only called from media workers. Do not hold the lock while running FFprobe.
 pub(crate) fn probe(path: &str) -> Option<Info> {
-    let meta = Path::new(path).metadata().ok()?;
-    let modified = meta.modified().ok()?;
+    let (modified, size) = if super::streaming(path) {
+        // Each preview owns a unique URL for its entire lifetime.
+        (SystemTime::UNIX_EPOCH, 0)
+    } else {
+        let meta = Path::new(path).metadata().ok()?;
+        (meta.modified().ok()?, meta.len())
+    };
     let cache = CACHE.lock().unwrap();
     let generation = cache.generation;
     if let Some((stamp, len, info)) = cache.entries.get(path)
         && *stamp == modified
-        && *len == meta.len()
+        && *len == size
     {
         return Some(info.clone());
     }
@@ -69,12 +74,12 @@ pub(crate) fn probe(path: &str) -> Option<Info> {
         "stream=width,height,avg_frame_rate,pix_fmt,duration:",
         "stream_side_data=rotation:format=duration"
     );
-    let output = command(&find_ffprobe()?)
+    let mut cmd = command(&find_ffprobe()?);
+    super::input_options(&mut cmd, path);
+    let output = cmd
         .args([
             "-v",
             "error",
-            "-protocol_whitelist",
-            "file",
             "-select_streams",
             "v:0",
             "-show_entries",
@@ -131,6 +136,6 @@ pub(crate) fn probe(path: &str) -> Option<Info> {
     if cache.len() >= 256 {
         cache.clear();
     }
-    cache.insert(path.into(), (modified, meta.len(), info.clone()));
+    cache.insert(path.into(), (modified, size, info.clone()));
     Some(info)
 }

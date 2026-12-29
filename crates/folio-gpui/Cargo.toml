@@ -23,7 +23,7 @@ roxmltree = { version = "0.21", optional = true }
 axum={version="0.8",default-features=false,features=["tokio","http1","json"]}
 arboard={version="3.7",optional=true}
 chrono = "0.4"
-reqwest={version="0.12",default-features=false,features=["rustls-tls","blocking","system-proxy"]}
+reqwest={version="0.12",default-features=false,features=["rustls-tls","blocking","system-proxy","stream"]}
 tokio={version="1",features=["rt-multi-thread"]}
 uuid={version="1",features=["v4"]}
 folio-core = { path = "../folio-core" }

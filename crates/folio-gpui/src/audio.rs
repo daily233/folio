@@ -78,29 +78,28 @@ pub fn duration(path: &str) -> Option<f64> {
 }
 pub(crate) fn decode_pcm(path: &str, start: f64) -> std::io::Result<std::process::Child> {
     let bin = find_ffmpeg().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
-    command(&bin)
-        .args([
-            "-nostdin",
-            "-v",
-            "error",
-            "-protocol_whitelist",
-            "file",
-            "-ss",
-            &start.to_string(),
-            "-i",
-            path,
-            "-vn",
-            "-f",
-            "s16le",
-            "-ac",
-            "2",
-            "-ar",
-            "48000",
-            "pipe:1",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+    let mut cmd = command(&bin);
+    crate::video::input_options(&mut cmd, path);
+    cmd.args([
+        "-nostdin",
+        "-v",
+        "error",
+        "-ss",
+        &start.to_string(),
+        "-i",
+        path,
+        "-vn",
+        "-f",
+        "s16le",
+        "-ac",
+        "2",
+        "-ar",
+        "48000",
+        "pipe:1",
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .spawn()
 }
 struct Control {
     finished: bool,
