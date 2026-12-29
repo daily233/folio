@@ -180,7 +180,7 @@ runInNewContext(background, {
   chrome: {
     alarms: { onAlarm: event },
     storage: { local: { setAccessLevel() {}, get: async () => saved, set: async data => Object.assign(saved, data) } },
-    runtime: { onInstalled: event, onStartup: event, getManifest: () => ({ version: "0.4.3" }),
+    runtime: { onInstalled: event, onStartup: event, getManifest: () => ({ version: "0.4.4" }),
       reload() { assert.equal(saved.reloadedVersion, "0.4.10"); reloads++; },
       onMessage: { addListener(fn) { handle = fn; } } },
     contextMenus: { onClicked: event },

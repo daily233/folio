@@ -85,7 +85,7 @@ impl<C: Cleanup> Database<C> {
                 PRAGMA foreign_keys = ON;
                 CREATE TABLE IF NOT EXISTS tag_colors(tag TEXT PRIMARY KEY,color_key INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS boards (id TEXT PRIMARY KEY,name TEXT NOT NULL,viewport_json TEXT NOT NULL,global_grayscale INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS board_items (id TEXT PRIMARY KEY,board_id TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,kind TEXT NOT NULL,asset_id TEXT REFERENCES assets(id) ON DELETE CASCADE,x REAL NOT NULL,y REAL NOT NULL,width REAL NOT NULL,height REAL NOT NULL,z_index INTEGER NOT NULL,flip_x INTEGER NOT NULL DEFAULT 0,grayscale INTEGER NOT NULL DEFAULT 0,crop_json TEXT,grade_json TEXT,note_text TEXT NOT NULL DEFAULT '');
+                CREATE TABLE IF NOT EXISTS board_items (id TEXT PRIMARY KEY,board_id TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,kind TEXT NOT NULL,asset_id TEXT REFERENCES assets(id) ON DELETE CASCADE,x REAL NOT NULL,y REAL NOT NULL,width REAL NOT NULL,height REAL NOT NULL,z_index INTEGER NOT NULL,flip_x INTEGER NOT NULL DEFAULT 0,grayscale INTEGER NOT NULL DEFAULT 0,crop_json TEXT,grade_json TEXT,depth_json TEXT,note_text TEXT NOT NULL DEFAULT '');
                 CREATE INDEX IF NOT EXISTS by_board ON board_items(board_id);
                 CREATE INDEX IF NOT EXISTS by_asset ON board_items(asset_id);
 
@@ -148,11 +148,18 @@ impl<C: Cleanup> Database<C> {
                 ",
             )
             .map_err(|e| format!("init schema: {e}"))?;
-        if !self.conn.query_row(
- "SELECT EXISTS(SELECT 1 FROM pragma_table_info('board_items') WHERE name='grade_json')",[],|r|r.get::<_,bool>(0)
- ).map_err(|e|e.to_string())? {
- self.conn.execute("ALTER TABLE board_items ADD COLUMN grade_json TEXT",[]).map_err(|e|e.to_string())?;
- }
+        for column in ["grade_json", "depth_json"] {
+            let exists: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('board_items') WHERE name=?1)",
+                [column],
+                |row| row.get(0),
+            ).map_err(|e| e.to_string())?;
+            if !exists {
+                self.conn.execute(
+                    &format!("ALTER TABLE board_items ADD COLUMN {column} TEXT"), []
+                ).map_err(|e| e.to_string())?;
+            }
+        }
         let has_created: bool = self
             .conn
             .query_row(
@@ -934,6 +941,7 @@ mod tests {
             z_index: 2,
             flip_x: true,
             grayscale: true,
+            depth_json: Some(r#"{"enabled":true}"#.into()),
             grade_json: Some(r#"{"exposure":0.5}"#.into()),
             crop_json: Some(r#"{"x":0,"y":0,"w":0.5,"h":1}"#.into()),
             note_text: String::new(),
@@ -943,6 +951,7 @@ mod tests {
             kind: "note".into(),
             asset_id: None,
             note_text: "镜头".into(),
+            depth_json: None,
             grade_json: None,
             ..reference.clone()
         };
@@ -1156,11 +1165,14 @@ fn tag_color_persists() {
 }
 
 #[test]
-fn migrate_legacy_board_grading() {
+fn migrate_legacy_board_grading_and_depth() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("legacy.db");
     let db = Database::<()>::open(&path).unwrap();
     let id = db.create_board("Legacy".into()).unwrap();
+    db.conn
+        .execute("ALTER TABLE board_items DROP COLUMN depth_json", [])
+        .unwrap();
     db.conn
         .execute("ALTER TABLE board_items DROP COLUMN grade_json", [])
         .unwrap();
@@ -1169,11 +1181,37 @@ fn migrate_legacy_board_grading() {
     let db = Database::<()>::open(&path).unwrap();
     let item = db.get_board_detail(id).unwrap().items.remove(0);
     assert_eq!(item.note_text, "原文");
+    assert!(item.depth_json.is_none());
     assert!(item.grade_json.is_none());
     let mut json = serde_json::to_value(&item).unwrap();
+    json.as_object_mut().unwrap().remove("depth_json");
     json.as_object_mut().unwrap().remove("grade_json");
     assert_eq!(
         serde_json::from_value::<crate::models::BoardItem>(json).unwrap(),
         item
     );
+}
+
+#[test]
+fn migrate_v043_preserves_grading_and_depth_on_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("v043.db");
+    let db = Database::<()>::open(&path).unwrap();
+    let id = db.create_board("Depth".into()).unwrap();
+    db.conn.execute("ALTER TABLE board_items DROP COLUMN depth_json", []).unwrap();
+    db.conn.execute(
+        "INSERT INTO board_items(id,board_id,kind,x,y,width,height,z_index,grade_json)
+         VALUES ('still',?1,'image',1,2,3,4,5,?2)",
+        [id.as_str(), r#"{"exposure":1}"#],
+    ).unwrap();
+    drop(db);
+    let db = Database::<()>::open(&path).unwrap();
+    let mut board = db.get_board_detail(id.clone()).unwrap();
+    assert_eq!(board.items[0].grade_json.as_deref(), Some(r#"{"exposure":1}"#));
+    assert!(board.items[0].depth_json.is_none());
+    board.items[0].depth_json = Some(r#"{"enabled":true,"gamma":2}"#.into());
+    db.save_board_state(board.clone()).unwrap();
+    drop(db);
+    let db = Database::<()>::open(&path).unwrap();
+    assert_eq!(db.get_board_detail(id).unwrap().items, board.items);
 }

@@ -1,6 +1,6 @@
 [package]
 name = "folio-gpui"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2024"
 
 [[bin]]
@@ -12,13 +12,15 @@ default = ["desktop"]
 desktop = ["dep:serde", "dep:rodio", "dep:gpui", "dep:gpui-component", "dep:rfd", "dep:open", "dep:arboard", "dep:semver", "dep:roxmltree"]
 
 [dependencies]
+ort={version="=2.0.0-rc.10",default-features=false,features=["std","load-dynamic"]}
+zip={version="4",default-features=false,features=["deflate"]}
 rodio={version="0.20",default-features=false,optional=true}
 semver={version="1",optional=true}
 ring="0.17"
 roxmltree = { version = "0.21", optional = true }
 axum={version="0.8",default-features=false,features=["tokio","http1","json"]}
 arboard={version="3.7",optional=true}
-reqwest={version="0.12",default-features=false,features=["rustls-tls"]}
+reqwest={version="0.12",default-features=false,features=["rustls-tls","blocking","system-proxy"]}
 tokio={version="1",features=["rt-multi-thread"]}
 uuid={version="1",features=["v4"]}
 folio-core = { path = "../folio-core" }
@@ -45,6 +47,8 @@ debug = 0
 stacksafe-macro = { path = "vendor/stacksafe-macro" }
 
 [target.'cfg(windows)'.dependencies]
+ort={version="=2.0.0-rc.10",default-features=false,features=["directml","load-dynamic"]}
+libloading="0.8"
 drag="2.2"
 raw-window-handle="0.6"
 windows = { version="0.62.2", features=["Data_Pdf","Storage","Storage_Streams","Foundation","Win32_System_WinRT","Win32_Media_MediaFoundation","Win32_System_Com","Win32_System_Com_StructuredStorage","Win32_System_Variant","Win32_UI_Input_KeyboardAndMouse","Win32_UI_WindowsAndMessaging"] }

@@ -178,6 +178,7 @@ impl CanvasState {
             z_index: b.items.last().map_or(0, |i| i.z_index + 1),
             note_text: serde_json::to_string(&s).unwrap(),
             crop_json: None,
+            depth_json: None,
             grade_json: None,
             flip_x: false,
             grayscale: false,

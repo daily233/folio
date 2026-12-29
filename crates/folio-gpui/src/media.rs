@@ -20,7 +20,7 @@ impl Effects {
             item.grade_json.clone(),
         )
     }
-    fn geometry(&self, mut decoded: image::DynamicImage) -> image::DynamicImage {
+    pub(crate) fn geometry(&self, mut decoded: image::DynamicImage) -> image::DynamicImage {
         if let Some(json) = &self.2 {
             let [x, y, w, h] = super::board::crop(json);
             let (a, b) = (decoded.width(), decoded.height());
@@ -46,7 +46,7 @@ impl Effects {
         Ok(self.finish(self.geometry(image).into_rgba8()))
     }
 }
-fn picture(mut pixels: image::RgbaImage) -> Media {
+pub(crate) fn picture(mut pixels: image::RgbaImage) -> Media {
     for pixel in pixels.pixels_mut() {
         pixel.0.swap(0, 2)
     }

@@ -1,3 +1,4 @@
+mod depth_panel;
 mod grading;
 mod notes;
 mod paint;
@@ -145,6 +146,8 @@ enum Gesture {
 pub struct CanvasState {
     ink: paint::Ink,
     pub grading: Option<String>,
+    depth_mode: bool,
+    depth_drag: Option<(usize, Bounds<Pixels>)>,
     grade_drag: Option<grading::Drag>,
     undo: Vec<Board>,
     redo: Vec<Board>,
@@ -447,6 +450,7 @@ impl Studio {
             flip_x: false,
             grayscale: false,
             crop_json: None,
+            depth_json: None,
             grade_json: None,
             note_text: String::new(),
         });
@@ -477,7 +481,7 @@ impl Studio {
                 self.pick(w, cx);
                 return;
             }
-            "调色盘…" => {
+            "调色盘…" | "深度贴图…" => {
                 // Reframe only when docking would cut off the selected image.
                 if state.grading != state.selected.current
                     && let Some(i) = b
@@ -504,7 +508,22 @@ impl Studio {
                     }
                 }
                 state.grading = state.selected.current.clone();
+                state.depth_mode = op == "深度贴图…";
+                if state.depth_mode {
+                    depth::inspect_cache();
+                }
                 state.ink.tool = Tool::Off;
+                if state.depth_mode
+                    && let Some(item) = state.current_mut()
+                    && item.depth_json.is_none()
+                {
+                    item.depth_json = depth::DepthParams {
+                        enabled: true,
+                        ..Default::default()
+                    }
+                    .encode();
+                    self.save_board();
+                }
                 return;
             }
             "便签" => {
@@ -966,7 +985,9 @@ impl Studio {
                 .find(|a| Some(&a.id) == i.asset_id.as_ref())
             {
                 let movie = state.movie.as_ref().filter(|m| m.item == i.id);
-                if let Some(pic) = movie.and_then(|m| m.pic()) {
+                if let Some(pic) = depth::preview(a, i, movie.and_then(|m| m.frame())) {
+                    card = card.child(img(pic).size_full().object_fit(ObjectFit::Fill))
+                } else if let Some(pic) = movie.and_then(|m| m.pic()) {
                     card = card.child(img(pic).size_full().object_fit(ObjectFit::Contain))
                 } else if let Some(media::Media::Picture(pic)) = self.decoder.board_effects(
                     &i.id,
@@ -982,13 +1003,24 @@ impl Studio {
                 if a.file_type == "video" && state.ink.tool == Tool::Off {
                     let asset = a.clone();
                     let key = i.id.clone();
-                    let running = movie.is_some();
+                    let running = movie.is_some_and(|m| !m.paused);
+                    let depth_enabled = depth::DepthParams::parse(i.depth_json.as_deref()).enabled;
                     card = card.child(
                         button(
                             SharedString::from(format!("movie-{key}")),
                             "",
                             cx,
                             move |s, _, _| {
+                                if let Some(m) = s.board.movie.as_mut().filter(|m| m.item == key) {
+                                    if m.paused {
+                                        m.resume();
+                                        return;
+                                    }
+                                    if depth_enabled {
+                                        m.step(0);
+                                        return;
+                                    }
+                                }
                                 s.board.movie = if running {
                                     None
                                 } else {
@@ -1234,15 +1266,23 @@ impl Studio {
         if let Some(i) = state.current().filter(|i| {
             state.selected.ids.len() == 1
                 && Some(&i.id) == state.grading.as_ref()
-                && i.kind == "image"
+                && (i.kind == "image" || (state.depth_mode && i.kind == "video"))
         }) {
-            row = row.child(grading::panel(i, cx))
+            if state.depth_mode {
+                row = row.child(depth_panel::panel(
+                    i,
+                    state.movie.as_ref().filter(|m| m.item == i.id),
+                    cx,
+                ))
+            } else {
+                row = row.child(grading::panel(i, cx))
+            }
         }
         panel = panel.child(row);
         panel
     }
     pub fn end_drag(&mut self) {
-        if self.board.grade_drag.take().is_some() {
+        if self.board.grade_drag.take().is_some() || self.board.depth_drag.take().is_some() {
             self.save_board()
         }
         if let Some((mode, _)) = self.board.drag.take()
@@ -1287,6 +1327,7 @@ fn crop_roundtrip() {
         flip_x: true,
         grayscale: false,
         crop_json: None,
+        depth_json: None,
         grade_json: None,
         note_text: String::new(),
     };
@@ -1320,6 +1361,7 @@ fn marquee_in_world_space_preserves_additive_selection() {
         flip_x: false,
         grayscale: false,
         crop_json: None,
+        depth_json: None,
         grade_json: None,
         note_text: String::new(),
     };
