@@ -460,7 +460,7 @@ impl Studio {
                         .bg(rgb(0x202028))
                         .rounded_md()
                         .p_3()
-                        .child(r.notes.clone()),
+                        .children(note_lines(&r.notes).into_iter().map(note_row)),
                 ),
             );
         }
@@ -544,4 +544,71 @@ assert!(url.ends_with(if code==403{"Folio_1.2.3_x64-setup.exe"}else{"Folio-GPUI_
 server.abort()
 }
 });
+}
+
+#[derive(Debug, PartialEq)]
+enum NoteLine {
+    Heading(String),
+    Bullet(String),
+    Paragraph(String),
+}
+fn note_lines(notes: &str) -> Vec<NoteLine> {
+    notes
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty()
+                || (line.len() >= 3
+                    && (line.chars().all(|c| c == '-') || line.chars().all(|c| c == '*')))
+            {
+                return None;
+            }
+            let (kind, text): (fn(String) -> NoteLine, &str) = if line.starts_with('#') {
+                (NoteLine::Heading, line.trim_matches('#'))
+            } else if let Some(rest) = ["- ", "* ", "• "]
+                .into_iter()
+                .find_map(|prefix| line.strip_prefix(prefix))
+            {
+                (NoteLine::Bullet, rest)
+            } else {
+                (NoteLine::Paragraph, line)
+            };
+            let clean = text
+                .trim()
+                .replace("**", "")
+                .replace("__", "")
+                .replace('`', "");
+            (!clean.is_empty()).then(|| kind(clean))
+        })
+        .collect()
+}
+fn note_row(line: NoteLine) -> Div {
+    match line {
+        NoteLine::Heading(text) => div()
+            .mt_2()
+            .mb_1()
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(0xe0f2fe))
+            .child(text),
+        NoteLine::Bullet(text) => bar()
+            .items_start()
+            .gap_2()
+            .child(div().text_color(rgb(0x7dd3fc)).child("•"))
+            .child(div().flex_1().min_w_0().child(text)),
+        NoteLine::Paragraph(text) => div().child(text),
+    }
+}
+#[core::prelude::v1::test]
+fn release_markdown() {
+    use NoteLine::*;
+    assert_eq!(
+        note_lines("# **标题**\n---\n- `PNG`\n* __复制__\n• 导出\n***\n正文"),
+        vec![
+            Heading("标题".into()),
+            Bullet("PNG".into()),
+            Bullet("复制".into()),
+            Bullet("导出".into()),
+            Paragraph("正文".into())
+        ]
+    );
 }

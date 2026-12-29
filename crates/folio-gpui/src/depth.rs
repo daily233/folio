@@ -3,7 +3,7 @@ mod engine;
 mod fusion;
 mod guided;
 mod jobs;
-pub(crate) use jobs::{collage_pixels, provider, save};
+pub(crate) use jobs::{ConflictPolicy, collage_pixels, provider, save};
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Debug)]
 pub enum DepthModel {
     #[default]

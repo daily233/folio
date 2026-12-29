@@ -320,7 +320,23 @@ pub async fn bili_video(page: &str, cover: impl FnOnce(String)) -> Result<String
             )
             .query(&[("bvid", bvid)])
     };
-    let (cid, pic) = view_data(&bili_json(req("web-interface/view")).await?)?;
+    let data = bili_json(req("web-interface/view")).await?;
+    let (mut cid, pic) = view_data(&data)?;
+    if let Some(part) = reqwest::Url::parse(page)
+        .ok()
+        .and_then(|url| {
+            url.query_pairs()
+                .find(|(k, _)| k == "p")
+                .and_then(|(_, v)| v.parse::<usize>().ok())
+        })
+        .filter(|n| *n > 1)
+    {
+        cid = data["data"]["pages"]
+            .get(part - 1)
+            .and_then(|p| p["cid"].as_u64())
+            .filter(|id| *id > 0)
+            .ok_or("找不到视频分集")?;
+    }
     if pic.starts_with("https://") {
         cover(pic);
     }

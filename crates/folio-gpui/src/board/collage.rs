@@ -3,46 +3,74 @@ use anyhow::{Context as _, Result, ensure};
 use image::{Rgba, RgbaImage, imageops};
 
 pub(super) const TITLE: &str = "导出画布拼图 PNG";
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(super) struct Options {
+    canvas: bool,
+    gap: u32,
     large: bool,
     transparent: bool,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            canvas: false,
+            gap: 16,
+            large: false,
+            transparent: false,
+        }
+    }
 }
 struct Layout {
     w: u32,
     h: u32,
-    x: f64,
-    y: f64,
-    k: f64,
+    placements: Vec<layout::Placement>,
 }
 impl Options {
     fn layout<'a>(self, items: impl Iterator<Item = &'a BoardItem>) -> Option<Layout> {
-        let (mut x, mut y, mut r, mut b) = (
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-        );
-        for i in items {
-            x = x.min(i.x);
-            y = y.min(i.y);
-            r = r.max(i.x + i.width);
-            b = b.max(i.y + i.height);
-        }
-        let (w, h) = (r - x, b - y);
-        if !(w > 0. && h > 0. && w.is_finite() && h.is_finite()) {
-            return None;
-        }
+        let items: Vec<_> = items.collect();
         let margin = if self.transparent { 0. } else { 24. };
         let edge = if self.large { 2560. } else { 1920. };
-        let k = (edge - 2. * margin) / w.max(h);
-        let side = |n: f64| (n * k + 2. * margin).round().max(1.) as u32;
+        let inside = edge - 2. * margin;
+        let (w, h, mut placements) = if !self.canvas {
+            layout::shelves(&items, self.gap as f64, inside)?
+        } else {
+            let (mut x, mut y, mut r, mut b) = (
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            );
+            for i in &items {
+                x = x.min(i.x);
+                y = y.min(i.y);
+                r = r.max(i.x + i.width);
+                b = b.max(i.y + i.height);
+            }
+            let (w, h) = (r - x, b - y);
+            if !(w > 0. && h > 0. && w.is_finite() && h.is_finite()) {
+                return None;
+            }
+
+            let k = inside / w.max(h);
+            let placements = items
+                .iter()
+                .map(|i| layout::Placement {
+                    x: (i.x - x) * k,
+                    y: (i.y - y) * k,
+                    k,
+                })
+                .collect();
+            (w * k, h * k, placements)
+        };
+        for p in &mut placements {
+            p.x += margin;
+            p.y += margin;
+        }
+        let side = |v: f64| (v + 2. * margin).round().max(1.) as u32;
         Some(Layout {
             w: side(w),
             h: side(h),
-            x,
-            y,
-            k,
+            placements,
         })
     }
 }
@@ -64,6 +92,31 @@ impl Studio {
         let mut root = stack()
             .gap_2()
             .child(format!("已选 {} 项", self.collage_items().count()));
+        let mut modes = studio_panel::segments();
+        for (name, canvas) in [("紧贴拼图", false), ("保持画布原位", true)] {
+            modes = modes.child(studio_panel::segment(
+                button(name, name, cx, move |s, _, _| {
+                    s.board.collage.canvas = canvas
+                }),
+                opt.canvas == canvas,
+            ));
+        }
+        root = root.child(modes);
+        if !opt.canvas {
+            let mut gaps = studio_panel::segments();
+            for gap in [0, 8, 16, 24, 32] {
+                gaps = gaps.child(studio_panel::segment(
+                    button(
+                        ("gap", gap as usize),
+                        format!("{gap}px"),
+                        cx,
+                        move |s, _, _| s.board.collage.gap = gap,
+                    ),
+                    gap == opt.gap,
+                ));
+            }
+            root = root.child(ui::heading("空隙")).child(gaps);
+        }
         for (title, labels, active, res) in [
             (
                 "输出分辨率",
@@ -78,30 +131,28 @@ impl Studio {
                 false,
             ),
         ] {
-            let mut row = bar().gap_1();
+            let mut row = studio_panel::segments();
             for (n, label) in labels.into_iter().enumerate() {
                 let value = n == 1;
-                row = row.child(
+                row = row.child(studio_panel::segment(
                     button(label, label, cx, move |s, _, _| {
                         if res {
                             s.board.collage.large = value;
                         } else {
                             s.board.collage.transparent = value;
                         }
-                    })
-                    .flex_1()
-                    .justify_center()
-                    .when(active == value, |d| d.bg(rgb(0x285579))),
-                );
+                    }),
+                    active == value,
+                ));
             }
             root = root.child(ui::heading(title)).child(row);
         }
         if let Some(l) = opt.layout(self.collage_items()) {
             root = root.child(format!("{} × {} px", l.w, l.h));
         }
-        root
+        root.child(studio_panel::conflict(self.board.conflict, cx))
     }
-    pub(super) fn export_collage(&mut self) {
+    pub(super) fn export_collage(&mut self, copy: bool) {
         self.board.panel = "";
         let Some(b) = &self.board.active else { return };
         let name = format!(
@@ -111,7 +162,8 @@ impl Studio {
         );
         let gray = b.global_grayscale;
         let opt = self.board.collage;
-        let layers = self
+        let policy = self.board.conflict;
+        let layers: Vec<_> = self
             .collage_items()
             .map(|i| Layer {
                 item: i.clone(),
@@ -126,6 +178,12 @@ impl Studio {
             .collect();
         self.background(
             move || {
+                if copy {
+                    compose(layers, opt, gray)
+                        .and_then(|img| controls::clipboard(Some(img), &[]))
+                        .map_err(|e| format!("拼图复制失败 · {e:#}"))?;
+                    return Ok(true);
+                }
                 let Some(path) = rfd::FileDialog::new()
                     .set_file_name(name)
                     .add_filter("PNG", &["png"])
@@ -133,14 +191,31 @@ impl Studio {
                 else {
                     return Ok(false);
                 };
+                let paths: Vec<_> = layers
+                    .iter()
+                    .filter_map(|l| l.asset.as_ref())
+                    .flat_map(|a| {
+                        std::iter::once(a.abs_path.clone()).chain(a.cover_path.clone().filter(
+                            |p| a.file_type == "video" && std::path::Path::new(p).is_file(),
+                        ))
+                    })
+                    .collect();
+                let sources: Vec<_> = paths.iter().map(String::as_str).collect();
                 compose(layers, opt, gray)
-                    .and_then(|img| depth::save(&img, &path))
+                    .and_then(|img| depth::save(&img, &path, policy, &sources))
                     .map_err(|e| format!("拼图导出失败 · {e:#}"))?;
                 Ok(true)
             },
-            |s, saved, _| {
+            move |s, saved, _| {
                 if saved {
-                    s.toast = Some(("拼图 PNG 已导出", std::time::Instant::now()));
+                    s.toast = Some((
+                        if copy {
+                            "已复制无损拼图原图"
+                        } else {
+                            "拼图 PNG 已导出"
+                        },
+                        std::time::Instant::now(),
+                    ));
                 }
             },
         );
@@ -148,10 +223,10 @@ impl Studio {
 }
 fn compose(mut layers: Vec<Layer>, opt: Options, gray: bool) -> Result<RgbaImage> {
     ensure!(layers.len() >= 2, "请至少选择两项");
+    layers.sort_by_key(|v| v.item.z_index);
     let l = opt
         .layout(layers.iter().map(|v| &v.item))
         .context("画布尺寸无效")?;
-    let pad = if opt.transparent { 0. } else { 24. };
     let mut out = RgbaImage::from_pixel(
         l.w,
         l.h,
@@ -162,20 +237,20 @@ fn compose(mut layers: Vec<Layer>, opt: Options, gray: bool) -> Result<RgbaImage
         }),
     );
     let mut fonts = None;
-    layers.sort_by_key(|v| v.item.z_index);
-    for Layer {
-        item: i,
-        asset,
-        frame,
-    } in layers
+    for (
+        Layer {
+            item: i,
+            asset,
+            frame,
+        },
+        layout::Placement { x, y, k },
+    ) in layers.into_iter().zip(l.placements)
     {
-        let x = (i.x - l.x) * l.k + pad;
-        let y = (i.y - l.y) * l.k + pad;
-        let w = ((x + i.width * l.k).round() - x.round()).clamp(1., l.w as f64) as u32;
-        let h = ((y + i.height * l.k).round() - y.round()).clamp(1., l.h as f64) as u32;
+        let w = ((x + i.width * k).round() - x.round()).clamp(1., l.w as f64) as u32;
+        let h = ((y + i.height * k).round() - y.round()).clamp(1., l.h as f64) as u32;
         let pixels = match i.kind.as_str() {
-            "note" => notes::raster(&i, w, h, l.k, &mut fonts),
-            "stroke" => stroke(&i, w, h, l.k)?,
+            "note" => notes::raster(&i, w, h, k, &mut fonts),
+            "stroke" => stroke(&i, w, h, k)?,
             _ => {
                 let src = depth::collage_pixels(asset.context("找不到源素材")?, i, frame, gray)?;
                 imageops::resize(&src, w, h, imageops::FilterType::CatmullRom)
@@ -285,7 +360,49 @@ fn export_geometry_effects_and_safety() {
             },
         ]
     };
-    let opaque = compose(layers(), Options::default(), false).unwrap();
+    let distant = BoardItem {
+        x: 1e6,
+        ..note.clone()
+    };
+    let canvas = Options {
+        canvas: true,
+        transparent: true,
+        ..Default::default()
+    }
+    .layout([&photo, &distant].into_iter())
+    .unwrap();
+    assert_eq!(canvas.w, 1920);
+    assert!(canvas.placements[1].x > 1919.);
+    for gap in [0, 16] {
+        let mut pair = layers();
+        pair[0].item.x = 1e6;
+        let img = compose(
+            pair,
+            Options {
+                gap,
+                transparent: true,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        let end = ((1920 - gap) as f64 * 4. / 6.).round() as u32;
+        assert_eq!(img.width(), 1920);
+        assert_eq!(img[(end - 1, 40)][3], 255);
+        for x in end..end + gap {
+            assert_eq!(img[(x, 40)][3], 0)
+        }
+        assert_eq!(img[(end + gap + 1, 40)][3], 255);
+    }
+    let opaque = compose(
+        layers(),
+        Options {
+            canvas: true,
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
     assert_eq!(opaque.dimensions(), (1920, 610));
     assert_eq!(opaque[(0, 0)].0, [22, 22, 26, 255]);
     assert!(opaque[(210, 120)][0].abs_diff(180) <= 3);
@@ -294,6 +411,8 @@ fn export_geometry_effects_and_safety() {
     let clear = compose(
         layers(),
         Options {
+            canvas: true,
+            gap: 16,
             large: true,
             transparent: true,
         },
@@ -303,9 +422,17 @@ fn export_geometry_effects_and_safety() {
     assert_eq!(clear.dimensions(), (2560, 768));
     assert_eq!(clear[(2500, 5)][3], 0);
     assert_eq!(clear[(10, 10)][0], clear[(10, 10)][1]);
-    assert!(depth::save(&clear, &path).is_err());
+    assert!(
+        depth::save(
+            &clear,
+            &path,
+            depth::ConflictPolicy::Overwrite,
+            &[&a.abs_path]
+        )
+        .is_err()
+    );
     let dest = tmp.path().join("collage.png");
-    depth::save(&opaque, &dest).unwrap();
+    depth::save(&opaque, &dest, depth::ConflictPolicy::Increment, &[]).unwrap();
     assert_eq!(image::open(dest).unwrap().into_rgba8(), opaque);
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }

@@ -1,5 +1,15 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-29] v0.4.6 — 无限画布聚焦、调色蒙版、拼图与视频剪藏
+
+[评审分支](https://github.com/daily233/folio/tree/codex/v0.4.6-board-ui-polish) · 基于 origin/main 4fc4357。未合并、打标签或打包。
+
+- GPUI 的 board.rs、board/{layout,collage,paint}.rs、controls.rs 和 icons.rs 支持选区紧密排布、横竖排列、六种对齐与分组右键菜单。画笔移至右键。拼图默认紧贴、间隔 16px，可保留原位，支持复制 RGBA 或保存 PNG。
+- board/{studio_panel,grading,depth_panel}.rs 统一调色与深度面板。depth/jobs.rs 为拼图和深度 PNG、序列、MP4 共用默认递进命名及原子覆盖，按规范路径和文件身份保护源文件。updater.rs 原生排版更新说明。
+- board.rs、media.rs、grade.rs 支持 5%–3200% 缩放、双击图片或视频聚焦与还原、选区适应。调色拖动复用裁切翻转后的 1600px 预览，松手最高 4096px。调色与深度支持数值直输。椭圆、矩形、线性蒙版支持反选、旋转、羽化与中心拖动，复制及拼图共用像素处理。深度文件可选后缀，序列示例 `shot01_depth_000001.png`。
+- 扩展 content.js、background.js 处理上下文失效、视频原帧及直链收录。跨域画布受限时使用 activeTab 裁剪可见区域，可能包含播放器遮挡，跨域嵌入页无法定位时需打开原页。core 的 clip.rs、discover/web.rs 支持视频格式识别、哔哩哔哩分集、云盘优先上传。ui.rs 在网格卡片显示时间、标题等彩色标签，不写入图片。
+- Linux 通过三项 cargo check、core 67 项和 GPUI 76 项测试、剪藏与视频模拟用例、扩展 JS 语法、三份工作流 YAML、格式与 diff 检查。FFmpeg 测试使用模拟估计器。下一步通过 PR 验证 Windows CI，实机检查 4K 调色性能、剪贴板、数值输入、DirectML、视频导出及 Chrome/Edge 真实站点。扩展更新后请刷新旧标签页。
+
 ## [2026-12-29] v0.4.5 — 等比深度贴图、画布拼图、外部粘贴与探索播放
 
 - **正式发布（已完成）**：合并提交 `3fa5a85` · Tag `v0.4.5` · https://github.com/daily233/folio/releases/tag/v0.4.5 · Windows `Folio GPUI Windows`（PR 校验 Run `52446436279` + 正式发布 Run `52447719082`）与 `CI`（Run `52447710578`）均全绿通过，已发布 `Folio_0.4.5_x64-setup.exe`（15.77 MB，`sha256:13ef8259d06f39459f06ecb477447a65619e2c6ed9330a3fdf331a235c62518e`）与 `Folio-Clipper-Extension_0.4.5.zip`（`sha256:ec764ed9101bb0ab26216ac30486afd528b57750126091564e416163b435901a`）并同步更新中文 Release Notes。

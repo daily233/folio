@@ -2194,7 +2194,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "folio-core"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2226,7 +2226,7 @@ dependencies = [
 
 [[package]]
 name = "folio-gpui"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2249,6 +2249,7 @@ dependencies = [
  "ring",
  "rodio",
  "roxmltree 0.21.3",
+ "same-file",
  "semver",
  "serde",
  "serde_json",

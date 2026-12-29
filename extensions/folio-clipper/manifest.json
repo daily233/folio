@@ -1,11 +1,11 @@
 {
   "manifest_version": 3,
   "name": "Folio 剪藏",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "icons": { "128": "icon.png" },
   "action": { "default_popup": "popup.html", "default_icon": "icon.png" },
   "background": { "service_worker": "background.js" },
-  "permissions": ["storage", "contextMenus", "alarms"],
+  "permissions": ["storage", "contextMenus", "alarms", "activeTab"],
   "host_permissions": ["http://127.0.0.1/*"],
   "content_scripts": [
     {

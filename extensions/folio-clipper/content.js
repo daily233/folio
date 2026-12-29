@@ -256,6 +256,119 @@
       reader.readAsDataURL(blob);
     });
   }
+  function safeSend(message) {
+    const stale = () => {
+      enabled = false;
+      button.remove();
+      return null;
+    };
+    try {
+      if (!globalThis.chrome?.runtime?.id) return Promise.resolve(stale());
+      return Promise.resolve(chrome.runtime.sendMessage(message)).catch(stale);
+    } catch {
+      return Promise.resolve(stale());
+    }
+  }
+
+  let point;
+  function findVideo() {
+    const videos = [...document.querySelectorAll("video")];
+    const visible = video => {
+      const r = video.getBoundingClientRect();
+      const style = getComputedStyle(video);
+      return r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 &&
+        r.left < innerWidth && r.top < innerHeight &&
+        style.visibility !== "hidden" && style.opacity !== "0";
+    };
+    if (point) {
+      const { x, y } = point;
+      const hit = document.elementsFromPoint(x, y)
+        .find(el => el.tagName === "VIDEO" && visible(el));
+      if (hit) return hit;
+    }
+    const score = video => {
+      const r = video.getBoundingClientRect();
+      const inside = point && point.x >= r.left && point.x < r.right &&
+        point.y >= r.top && point.y < r.bottom;
+      return (inside ? 2e12 : 0) + (video.paused ? 0 : 1e12) + r.width * r.height;
+    };
+    return videos.filter(visible).sort((a, b) => score(b) - score(a))[0];
+  }
+
+  function timestamp(seconds) {
+    const pad = n => String(n).padStart(2, "0");
+    const hours = Math.floor(seconds / 3600);
+    return (hours ? hours + ":" : "") + pad(Math.floor(seconds / 60) % 60) + ":" + pad(seconds % 60);
+  }
+
+  function videoInfo(video) {
+    const page = new URL(location.href);
+    const seconds = Math.max(0, Math.floor(video.currentTime || 0));
+    const stamp = timestamp(seconds);
+    const query = selector => document.querySelector(selector)?.textContent?.trim();
+    const title = (query(".video-title") || query("h1.ytd-watch-metadata") || query("h1") ||
+      document.querySelector('meta[property="og:title"]')?.content || document.title)
+      .replace(/\s*[-_|｜–—]\s*(?:哔哩哔哩(?:_bilibili)?|bilibili|YouTube|Vimeo)\s*$/i, "").trim();
+    const part = query("#multi_page .on .part, .video-pod__item.active, .episode-item.active, .multi-page .active");
+    const p = page.searchParams.get("p");
+    const episode = part?.match(/P\d+|第\s*\d+\s*集/i)?.[0] ||
+      (/^\d+$/.test(p) ? "P" + p : part?.slice(0, 48));
+    const label = [title, episode && !title.includes(episode) && episode].filter(Boolean).join(" ");
+    page.searchParams.set("t", String(seconds));
+    return { title: label + " · " + stamp, pageUrl: page.href, sourceSite: page.hostname, tags: [stamp, label] };
+  }
+
+  function captureVideo(frame) {
+    const video = findVideo();
+    if (!video) throw Error("未找到可见视频，请在播放器上右键");
+    const clip = videoInfo(video);
+    if (!frame) {
+      if (video.mediaKeys) throw Error("该视频为加密/分片流无法直接下载，请使用「抓取视频当前帧」");
+      const bv = /(^|\.)bilibili\.com$/i.test(location.hostname) &&
+        location.pathname.match(/^\/video\/(BV[a-z0-9]+)/i)?.[1];
+      const direct = [video.currentSrc, video.src, ...[...video.querySelectorAll("source")].map(el => el.src)]
+        .find(src => /^https?:\/\//i.test(src) && !/\.(m3u8|mpd)([?#]|$)/i.test(src));
+      if (bv) {
+        const url = new URL("https://www.bilibili.com/video/" + bv);
+        const part = new URL(location.href).searchParams.get("p");
+        if (/^\d+$/.test(part)) url.searchParams.set("p", part);
+        clip.imageUrl = url.href;
+      } else if (direct) clip.imageUrl = direct;
+      else throw Error("该视频为加密/分片流无法直接下载，请使用「抓取视频当前帧」");
+      clip.video = true;
+      return { clip };
+    }
+    if (!video.videoWidth || !video.videoHeight || video.readyState < 2)
+      throw Error("请先播放视频再抓取当前帧");
+    const source = new URL(clip.pageUrl);
+    source.hash = "folio-frame-" + Math.round(video.currentTime * 1000);
+    clip.imageUrl = source.href;
+    const canvas = document.createElement("canvas");
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    try {
+      canvas.getContext("2d").drawImage(video, 0, 0);
+      clip.imageBase64 = canvas.toDataURL("image/png");
+      if (!clip.imageBase64.startsWith("data:image/png;")) throw Error("视频帧尺寸超限");
+      return { clip };
+    } catch (e) {
+      if (e.name !== "SecurityError") throw e;
+      // Only crop when we can map this frame to the top-level viewport.
+      let { left, top, width, height } = video.getBoundingClientRect();
+      let owner = window;
+      while (owner !== owner.top) {
+        const frame = owner.frameElement;
+        if (!frame) throw Error("跨域嵌入视频无法定位，请打开视频原页再抓取");
+        const rect = frame.getBoundingClientRect();
+        left += rect.left + frame.clientLeft;
+        top += rect.top + frame.clientTop;
+        owner = owner.parent;
+      }
+      return { clip, rect: { left, top, width, height, dpr: owner.devicePixelRatio,
+        viewportWidth: owner.innerWidth, viewportHeight: owner.innerHeight } };
+    }
+  }
+
   let timer;
   async function collect(img, src) {
     button.remove();
@@ -265,15 +378,17 @@
         if (/^\/library\/?$/.test(location.pathname)) await fetchStyle(clip);
         completeStyle(clip, img);
       }
-      let result = await chrome.runtime.sendMessage({ clip });
+      let result = await safeSend({ clip });
+      if (!result) return;
       if (result.retryImage) {
         try {
           const imageBase64 = await browserImage(clip.imageUrl, img);
-          result = await chrome.runtime.sendMessage({ clip: { ...clip, imageBase64 } });
+          result = await safeSend({ clip: { ...clip, imageBase64 } });
         } catch {
           // Preserve the original diagnostic if the browser also denies access.
         }
       }
+      if (!result) return;
       toast.textContent =
         result.error || (result.duplicate ? "✓ 已入库" : "✓ 已收入 Folio");
     } catch {
@@ -286,21 +401,34 @@
   document.addEventListener(
     "contextmenu",
     (e) => {
+      point = { x: e.clientX, y: e.clientY };
       last = e.target instanceof HTMLImageElement ? e.target : null;
     },
     true,
   );
   chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+    if (msg.videoAction) {
+      try { reply(captureVideo(msg.videoAction === "frame")); }
+      catch (e) { reply({ error: e.message }); }
+      return;
+    }
+    if (msg.videoStatus) {
+      toast.textContent = msg.videoStatus;
+      document.documentElement.append(toast);
+      clearTimeout(timer);
+      timer = setTimeout(() => toast.remove(), 3500);
+      reply({ accepted: true });
+      return;
+    }
     if (msg.collect) {
       reply({ accepted: true });
       void collect(last, msg.collect);
     }
   });
   function refresh() {
-    chrome.runtime
-      .sendMessage({ hover: true })
+    safeSend({ hover: true })
       .then((v) => {
-        enabled = v.hover;
+        enabled = Boolean(v?.hover);
         if (!enabled) button.remove();
       })
       .catch(() => {});

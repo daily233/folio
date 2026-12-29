@@ -318,7 +318,33 @@ pub enum Action {
     Mp4,
     Cancel,
 }
-pub fn action(op: Action, a: Arc<Asset>, item: BoardItem) {
+fn export_stem(name: &str, suffix: &str) -> String {
+    let clean = |v: &str| {
+        v.chars()
+            .filter(|c| !c.is_control() && !r#"\/:*?"<>|"#.contains(*c))
+            .collect::<String>()
+    };
+    let stem = clean(
+        Path::new(name)
+            .file_stem()
+            .and_then(|v| v.to_str())
+            .unwrap_or("video"),
+    );
+    let suffix = clean(suffix);
+    let suffix = suffix.trim().trim_end_matches('.');
+    format!(
+        "{}{}",
+        stem.trim_end_matches([' ', '.']),
+        if suffix.is_empty() { "_depth" } else { suffix }
+    )
+}
+pub fn action(
+    op: Action,
+    policy: ConflictPolicy,
+    suffix: &'static str,
+    a: Arc<Asset>,
+    item: BoardItem,
+) {
     if matches!(op, Action::Cancel) {
         CANCEL.store(true, Relaxed);
         return;
@@ -332,7 +358,7 @@ pub fn action(op: Action, a: Arc<Asset>, item: BoardItem) {
     s.fraction = 0.;
     CANCEL.store(false, Relaxed);
     std::thread::spawn(move || {
-        let result = run(op, a, item);
+        let result = run(op, policy, suffix, a, item);
         let mut s = STATUS.lock().unwrap();
         s.busy = false;
         match result {
@@ -348,14 +374,17 @@ pub fn action(op: Action, a: Arc<Asset>, item: BoardItem) {
         DIRTY.store(true, Relaxed);
     });
 }
-fn run(op: Action, a: Arc<Asset>, item: BoardItem) -> Result<()> {
+fn run(
+    op: Action,
+    policy: ConflictPolicy,
+    suffix: &'static str,
+    a: Arc<Asset>,
+    item: BoardItem,
+) -> Result<()> {
     use Action::*;
     let dialog = rfd::FileDialog::new();
     let params = DepthParams::parse(item.depth_json.as_deref());
-    let stem = Path::new(&a.name)
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy();
+    let stem = export_stem(&a.name, suffix);
     match op {
         Download | Import => {
             let local = if matches!(op, Import) {
@@ -375,7 +404,7 @@ fn run(op: Action, a: Arc<Asset>, item: BoardItem) -> Result<()> {
             let output = if matches!(op, Png) {
                 Some(
                     dialog
-                        .set_file_name(format!("{stem}_depth.png"))
+                        .set_file_name(format!("{stem}.png"))
                         .add_filter("PNG", &["png"])
                         .save_file()
                         .context("已取消")?,
@@ -384,7 +413,7 @@ fn run(op: Action, a: Arc<Asset>, item: BoardItem) -> Result<()> {
                 None
             };
             let pixels = Job {
-                a,
+                a: a.clone(),
                 item,
                 frame: None,
                 params,
@@ -392,7 +421,7 @@ fn run(op: Action, a: Arc<Asset>, item: BoardItem) -> Result<()> {
             .render(Output::Matte, &Onnx(params))?;
             check()?;
             if let Some(path) = output {
-                save(&pixels, &path)?
+                save(&pixels, &path, policy, &[&a.abs_path])?
             } else {
                 controls::clipboard(Some(pixels), &[])?
             }
@@ -401,26 +430,86 @@ fn run(op: Action, a: Arc<Asset>, item: BoardItem) -> Result<()> {
             let movie = matches!(op, Mp4);
             let path = if movie {
                 dialog
-                    .set_file_name(format!("{stem}_depth.mp4"))
+                    .set_file_name(format!("{stem}.mp4"))
                     .add_filter("MP4", &["mp4"])
                     .save_file()
             } else {
                 dialog.pick_folder()
             }
             .context("已取消")?;
-            export(&a, &item, params, &path, movie, &Onnx(params))?;
+            export(
+                &a,
+                &item,
+                params,
+                &path,
+                movie,
+                policy,
+                &stem,
+                &Onnx(params),
+            )?;
         }
         Cancel => {}
     }
     Ok(())
 }
-// Never truncate existing files, including aliases of the source.
-pub(crate) fn save(img: &RgbaImage, path: &Path) -> Result<()> {
-    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConflictPolicy {
+    #[default]
+    Increment,
+    Overwrite,
+}
+impl ConflictPolicy {
+    fn commit(
+        self,
+        mut temp: tempfile::NamedTempFile,
+        path: &Path,
+        sources: &[&str],
+    ) -> Result<()> {
+        if self == Self::Overwrite {
+            match path.canonicalize() {
+                Ok(dest) => {
+                    for source in sources {
+                        ensure!(
+                            Path::new(source).canonicalize()? != dest
+                                && !same_file::is_same_file(source, &dest)?,
+                            "禁止覆盖源素材"
+                        );
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+            temp.persist(path)?;
+            return Ok(());
+        }
+        let mut candidate = path.to_owned();
+        for n in 1u64.. {
+            match temp.persist_noclobber(&candidate) {
+                Ok(_) => return Ok(()),
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => temp = e.file,
+                Err(e) => return Err(e.into()),
+            }
+            let mut name = path.file_stem().context("文件名无效")?.to_owned();
+            name.push(format!("_{n}"));
+            if let Some(ext) = path.extension() {
+                name.push(".");
+                name.push(ext);
+            }
+            candidate = path.with_file_name(name);
+        }
+        unreachable!()
+    }
+}
+pub(crate) fn save(
+    img: &RgbaImage,
+    path: &Path,
+    policy: ConflictPolicy,
+    sources: &[&str],
+) -> Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().context("路径无效")?)?;
     img.write_to(&mut temp, image::ImageFormat::Png)?;
-    temp.persist_noclobber(path)
-        .context("文件已存在或无法保存")?;
-    Ok(())
+    policy.commit(temp, path, sources)
 }
 struct Process(Child);
 impl Drop for Process {
@@ -519,9 +608,13 @@ fn export(
     p: DepthParams,
     path: &Path,
     movie: bool,
+    policy: ConflictPolicy,
+    stem: &str,
     est: &impl Estimator,
 ) -> Result<()> {
-    export_frames(a, item, p, path, movie, est, |emit| frames(a, emit))
+    export_frames(a, item, p, path, movie, policy, stem, est, |emit| {
+        frames(a, emit)
+    })
 }
 fn export_frames(
     a: &Asset,
@@ -529,6 +622,8 @@ fn export_frames(
     mut p: DepthParams,
     path: &Path,
     movie: bool,
+    policy: ConflictPolicy,
+    stem: &str,
     est: &impl Estimator,
     decode: impl FnOnce(&mut dyn FnMut(RgbaImage) -> Result<()>) -> Result<()>,
 ) -> Result<()> {
@@ -538,9 +633,7 @@ fn export_frames(
     let mut encoder: Option<(Process, tempfile::NamedTempFile, (u32, u32))> = None;
     let guidance = "无法使用 FFmpeg H.264 编码，请导出 PNG 序列";
     let expected = a.duration_sec.unwrap_or(0.) * video::fps(a);
-    if movie {
-        ensure!(!path.exists(), "请选择新文件名");
-    }
+
     decode(&mut |frame| {
         check()?;
         let src = fx.geometry(frame.into()).into_rgba8();
@@ -601,7 +694,12 @@ fn export_frames(
                 .write_all(depth.as_raw())
                 .context(guidance)?;
         } else {
-            save(&depth, &path.join(format!("frame_{count:06}.png")))?;
+            save(
+                &depth,
+                &path.join(format!("{stem}_{count:06}.png")),
+                policy,
+                &[&a.abs_path],
+            )?;
         }
         progress(
             format!("已导出 {count} 帧"),
@@ -614,7 +712,7 @@ fn export_frames(
         drop(child.0.stdin.take());
         ensure!(child.0.wait()?.success(), guidance);
         check()?;
-        tmp.persist_noclobber(path)?;
+        policy.commit(tmp, path, &[&a.abs_path])?;
     }
     Ok(())
 }
@@ -665,6 +763,26 @@ mod tests {
         }
     }
     #[test]
+    fn conflict_aliases_and_concurrent_increment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original.png");
+        fs::write(&path, b"protected").unwrap();
+        let alias = dir.path().join("alias.png");
+        fs::hard_link(&path, &alias).unwrap();
+        let image = RgbaImage::new(2, 2);
+        let source = path.to_str().unwrap();
+        assert!(save(&image, &alias, ConflictPolicy::Overwrite, &[source]).is_err());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| save(&image, &path, ConflictPolicy::Increment, &[source]).unwrap());
+            }
+        });
+        for n in 1..=4 {
+            assert!(dir.path().join(format!("original_{n}.png")).is_file());
+        }
+        assert_eq!(fs::read(path).unwrap(), b"protected");
+    }
+    #[test]
     fn original_resolution_and_reuse() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("src.png");
@@ -689,9 +807,20 @@ mod tests {
         assert_eq!(fake.0.get(), 1);
         assert_eq!(image.dimensions(), (20, 15));
         assert!(image[(0, 0)][0] > image[(19, 0)][0]);
-        assert!(save(&image, &path).is_err());
+        assert!(save(&image, &path, ConflictPolicy::Overwrite, &[&job.a.abs_path]).is_err());
         let dst = dir.path().join("depth.png");
-        save(&image, &dst).unwrap();
+        fs::write(&dst, b"keep").unwrap();
+        for n in 1..=2 {
+            save(&image, &dst, ConflictPolicy::Increment, &[]).unwrap();
+            assert_eq!(
+                image::open(dir.path().join(format!("depth_{n}.png")))
+                    .unwrap()
+                    .into_rgba8(),
+                image
+            );
+        }
+        assert_eq!(fs::read(&dst).unwrap(), b"keep");
+        save(&image, &dst, ConflictPolicy::Overwrite, &[&job.a.abs_path]).unwrap();
         assert_eq!(image::open(dst).unwrap().into_rgba8(), image);
         assert_eq!(fs::read(path).unwrap(), before);
         Arc::make_mut(&mut job.a).modified_at = "later".into();
@@ -734,6 +863,40 @@ mod tests {
         assert_eq!(job.source().unwrap().dimensions(), (1, 1));
     }
     #[test]
+    fn depth_names() {
+        let stem = export_stem("shot01.mov", r#"_d:e/p*t?h<>"|"#);
+        assert_eq!(stem, "shot01_depth");
+        assert_eq!(export_stem("a.b.png", "_深度"), "a.b_深度");
+        let tmp = tempfile::tempdir().unwrap();
+        for ext in ["png", "mp4", "sequence"] {
+            let base = if ext == "sequence" {
+                format!("{stem}_000001")
+            } else {
+                stem.clone()
+            };
+            let ext = if ext == "sequence" { "png" } else { ext };
+            let path = tmp.path().join(format!("{base}.{ext}"));
+            fs::write(&path, b"existing").unwrap();
+            for policy in [ConflictPolicy::Increment, ConflictPolicy::Overwrite] {
+                let mut t = tempfile::NamedTempFile::new_in(tmp.path()).unwrap();
+                t.write_all(b"new").unwrap();
+                policy.commit(t, &path, &[]).unwrap();
+                assert_eq!(
+                    fs::read(tmp.path().join(format!("{base}_1.{ext}"))).unwrap(),
+                    b"new"
+                );
+                assert_eq!(
+                    fs::read(&path).unwrap(),
+                    if policy == ConflictPolicy::Increment {
+                        &b"existing"[..]
+                    } else {
+                        &b"new"[..]
+                    }
+                );
+            }
+        }
+    }
+    #[test]
     fn sequence_without_media_tools() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source.mp4");
@@ -748,6 +911,8 @@ mod tests {
             job.params,
             dir.path(),
             false,
+            ConflictPolicy::Increment,
+            "shot01_depth",
             &fake,
             |emit| {
                 for v in [10, 250, 50] {
@@ -758,7 +923,7 @@ mod tests {
         )
         .unwrap();
         for (i, v) in [245, 5, 205].into_iter().enumerate() {
-            let img = image::open(dir.path().join(format!("frame_{:06}.png", i + 1)))
+            let img = image::open(dir.path().join(format!("shot01_depth_{:06}.png", i + 1)))
                 .unwrap()
                 .into_rgba8();
             assert_eq!(img.dimensions(), (15, 11));
@@ -794,17 +959,37 @@ mod tests {
         let bytes = fs::read(&path).unwrap();
         let job = fixture(&path);
         let fake = Fake::default();
-        export(&job.a, &job.item, job.params, dir.path(), false, &fake).unwrap();
+        export(
+            &job.a,
+            &job.item,
+            job.params,
+            dir.path(),
+            false,
+            ConflictPolicy::Increment,
+            "shot01_depth",
+            &fake,
+        )
+        .unwrap();
         assert_eq!(fake.0.get(), 3);
         for (i, v) in [15u8, 200, 100].into_iter().enumerate() {
-            let img = image::open(dir.path().join(format!("frame_{:06}.png", i + 1)))
+            let img = image::open(dir.path().join(format!("shot01_depth_{:06}.png", i + 1)))
                 .unwrap()
                 .into_rgba8();
             assert_eq!(img.dimensions(), (24, 32));
             assert!(img[(0, 0)][0].abs_diff(v) < 6);
         }
         let mp4 = dir.path().join("out.mp4");
-        export(&job.a, &job.item, job.params, &mp4, true, &fake).unwrap();
+        export(
+            &job.a,
+            &job.item,
+            job.params,
+            &mp4,
+            true,
+            ConflictPolicy::Increment,
+            "shot01_depth",
+            &fake,
+        )
+        .unwrap();
         let output = fixture(&mp4);
         assert_eq!(probe(&output.a).unwrap(), (24, 32, "5/1".into()));
         let mut frames_out = vec![];

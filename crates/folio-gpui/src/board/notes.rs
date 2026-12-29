@@ -42,7 +42,7 @@ impl Style {
         s
     }
     fn format<T: Styled + gpui::prelude::FluentBuilder>(&self, d: T, k: f64) -> T {
-        let size = px(self.font_size as f32 * k as f32);
+        let size = px((self.font_size as f32 * k as f32).clamp(1., 512.));
         d.font_family(self.font_family.clone())
             .text_size(size)
             .line_height(size * 1.35)
@@ -58,7 +58,9 @@ impl Style {
 }
 pub(super) fn card(card: Div, i: &BoardItem, editor: Option<&Entity<InputState>>, k: f64) -> Div {
     let style = Style::parse(i.crop_json.as_deref());
-    let card = card.bg(rgba(style.bg_color)).p(px((8. * k) as f32));
+    let card = card
+        .bg(rgba(style.bg_color))
+        .p(px((8. * k).min(i.width.min(i.height) * k * 0.2) as f32));
     if let Some(input) = editor {
         card.child(style.format(Input::new(input).appearance(false).p_0().size_full(), k))
     } else {
