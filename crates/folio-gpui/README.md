@@ -1,4 +1,4 @@
-# Folio GPUI 0.4.3
+# Folio GPUI 0.4.4
 
 主桌面端使用 Rust + GPUI，默认启用 desktop。文件监听、Drive 授权与同步、回环剪藏和更新检查均独立运行。打开既有库前建议备份，不要让多个客户端同时写同一素材库。
 
@@ -35,3 +35,12 @@ cargo build --release --locked --manifest-path crates/folio-gpui/Cargo.toml
 ## 实现入口
 
 `src/board.rs` 管理视口、选择和撤销历史。`src/board/notes.rs` 在 note 的 crop_json 中保存样式。`src/board/paint.rs` 将世界坐标与笔触参数写入 stroke 的 note_text。`src/board/grading.rs` 管理调色交互，图片参数保存在可空的 grade_json 中。`src/grade.rs` 的颜色计算由 `src/media.rs` 的预览与全分辨率复制共同调用。所有编辑只影响画布项。
+
+### AI 深度贴图
+
+画布内右击单张图片或视频，打开「深度贴图…」。双击滑块复位，松手记录一次撤销。纯深度和叠加共用推理结果。导出始终使用灰度通道，遵循裁切与水平翻转，不写入素材。请使用新文件名或空目录。取消序列导出会保留已完成的 PNG。
+
+- 首次在线安装从 Hugging Face（失败时尝试 hf-mirror.com）下载 [Depth Anything V2 Small ONNX](https://huggingface.co/onnx-community/depth-anything-v2-small/blob/f7421df0cc30f121782ab050d42f0a423291dcde/onnx/model.onnx)，约 99.1 MB。离线导入选择同一份 FP32 文件，SHA-256 为 `afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c`。
+- Windows x64 首次下载另需约 220 MB。离线机器可在模型旁放置 Microsoft.ML.OnnxRuntime.DirectML 1.22.0 NuGet 包的 `runtimes/win-x64/native/{onnxruntime.dll,onnxruntime_providers_shared.dll}` 和 Microsoft.AI.DirectML 1.15.4 的 `bin/x64-win/DirectML.dll`，按固定摘要校验后导入。已有应用同目录运行时优先。Linux 需自行提供 ONNX Runtime 1.22，设置 `ORT_DYLIB_PATH` 为动态库绝对路径。
+- 预览缓存位于缩略图缓存同一根目录的 `depth` 下，内存保留 32 份，磁盘保留 128 份。模型和运行时不进入安装包。
+- Windows 序列导出优先使用 Media Foundation。其他平台需要 FFmpeg 和 ffprobe。MP4 需要 FFmpeg 的 libx264 编码器，按源平均帧率输出无声恒帧率视频。奇数尺寸用 yuv444p 保留尺寸。需要逐帧无损通道时使用 PNG 序列。

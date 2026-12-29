@@ -849,6 +849,13 @@ impl Studio {
                     entries.push("编辑便签")
                 }
                 entries.extend(["置于顶层", "置于底层"]);
+                if one
+                    && selected
+                        .first()
+                        .is_some_and(|i| matches!(i.kind.as_str(), "image" | "video"))
+                {
+                    entries.push("深度贴图…");
+                }
                 if image {
                     entries.extend(["水平翻转", "黑白灰度"]);
                     if one {

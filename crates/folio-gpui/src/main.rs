@@ -15,6 +15,7 @@ use navigation::NavSnapshot;
 mod board;
 mod discover_ui;
 mod grade;
+mod depth;
 mod media;
 mod pdf;
 mod video;
@@ -227,6 +228,7 @@ impl Studio {
                 if view
                     .update(cx, |s, cx| {
                         let mut changed = s.decoder.poll(cx);
+                        changed |= depth::changed(cx,s.board.active.as_ref());
                         for f in completed.try_iter() {
                             f(s, cx);
                             changed = true;

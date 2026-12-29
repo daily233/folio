@@ -9,14 +9,26 @@ use std::{
 
 #[derive(Clone)]
 pub struct Frame {
-    time: f64,
+    pub(crate) time: f64,
     duration: Option<f64>,
     pic: Arc<RenderImage>,
     w: u32,
     h: u32,
 }
 impl Frame {
-    fn rgba(&self) -> Result<image::RgbaImage, String> {
+    #[cfg(test)]
+    pub(crate) fn test_frame(time: f64) -> Self {
+        Self {
+            time,
+            duration: None,
+            pic: Arc::new(RenderImage::new(vec![image::Frame::new(
+                image::RgbaImage::new(1, 1),
+            )])),
+            w: 1,
+            h: 1,
+        }
+    }
+    pub(crate) fn rgba(&self) -> Result<image::RgbaImage, String> {
         let mut bytes = self.pic.as_bytes(0).ok_or("没有可用画面")?.to_vec();
         for pixel in bytes.chunks_exact_mut(4) {
             pixel.swap(0, 2);
@@ -38,7 +50,7 @@ pub fn poster(a: Arc<Asset>) -> Option<image::DynamicImage> {
         .ok()
         .map(image::DynamicImage::ImageRgba8)
 }
-fn fps(a: &Asset) -> f64 {
+pub(crate) fn fps(a: &Asset) -> f64 {
     a.fps
         .as_deref()
         .and_then(|x| x.split_whitespace().next()?.parse::<f64>().ok())
@@ -134,6 +146,9 @@ fn stream(a: Arc<Asset>, start: f64, once: bool) -> Receiver<Frame> {
     rx
 }
 pub struct Reference {
+    pub paused: bool,
+    pending_steps: u8,
+    offset: f64,
     pub item: String,
     track: Track,
     start: Option<Instant>,
@@ -141,22 +156,71 @@ pub struct Reference {
 impl Reference {
     pub fn new(item: String, a: Arc<Asset>) -> Self {
         Self {
+            paused: false,
+            pending_steps: 0,
+            offset: 0.,
             item,
             track: Track::new(a, 0.),
             start: None,
+        }
+    }
+    pub fn frame(&self) -> Option<Frame> {
+        self.track.current.clone()
+    }
+    pub fn resume(&mut self) {
+        self.paused = false;
+        self.pending_steps = 0;
+        self.start = None;
+    }
+    pub fn step(&mut self, delta: i32) {
+        self.paused = true;
+        self.start = None;
+        self.offset = self.frame().map_or(self.offset, |f| f.time);
+        if delta > 0 {
+            // Consume exactly one presentation sample even on variable-rate streams.
+            self.pending_steps = self.pending_steps.saturating_add(1);
+        } else {
+            self.pending_steps = 0;
+            if delta < 0 {
+                self.offset = (self.offset - 1. / fps(&self.track.a)).max(0.);
+                self.track = Track::new(self.track.a.clone(), self.offset);
+            }
         }
     }
     pub fn pic(&self) -> Option<Arc<RenderImage>> {
         Some(self.track.current.as_ref()?.pic.clone())
     }
     pub fn poll(&mut self, cx: &mut App) -> bool {
-        let t = self.start.map_or(0., |i| i.elapsed().as_secs_f64());
+        if self.paused {
+            if self.track.current.is_none() {
+                return self.track.advance(self.offset, cx);
+            }
+            if self.pending_steps == 0 {
+                return false;
+            }
+            if let Some(next) = self
+                .track
+                .next
+                .take()
+                .or_else(|| self.track.rx.try_recv().ok())
+            {
+                self.pending_steps -= 1;
+                self.offset = next.time;
+                if let Some(old) = self.track.current.replace(next) {
+                    cx.drop_image(old.pic, None);
+                }
+                return true;
+            }
+            return false;
+        }
+        let t = self.offset + self.start.map_or(0., |i| i.elapsed().as_secs_f64());
         let changed = self.track.advance(t, cx);
         if self.track.current.is_some() {
             self.start.get_or_insert_with(Instant::now);
             if self.track.ended {
                 self.track.rx = stream(self.track.a.clone(), 0., false);
                 self.track.ended = false;
+                self.offset = 0.;
                 self.start = None;
             }
         }

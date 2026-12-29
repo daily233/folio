@@ -1,0 +1,192 @@
+mod disk;
+mod engine;
+pub(crate) use engine::inspect_cache;
+mod jobs;
+use image::{ImageBuffer, Luma, Rgba, RgbaImage, imageops};
+pub use jobs::{Action, action, changed, preview, status};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Debug)]
+pub enum DepthViewMode {
+    #[default]
+    PureDepth,
+    Overlay,
+    Original,
+}
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(default)]
+pub struct DepthParams {
+    pub enabled: bool,
+    pub near: f32,
+    pub far: f32,
+    pub gamma: f32,
+    pub invert: bool,
+    pub smooth: f32,
+    pub feather: f32,
+    pub view: DepthViewMode,
+    pub overlay_opacity: f32,
+}
+impl Default for DepthParams {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            near: 1.,
+            far: 0.,
+            gamma: 1.,
+            invert: false,
+            smooth: 0.,
+            feather: 0.,
+            view: DepthViewMode::PureDepth,
+            overlay_opacity: 0.55,
+        }
+    }
+}
+fn unit(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0., 1.) } else { 0. }
+}
+impl DepthParams {
+    pub fn parse(s: Option<&str>) -> Self {
+        s.and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default()
+    }
+    pub fn encode(self) -> Option<String> {
+        if self == Self::default() {
+            None
+        } else {
+            serde_json::to_string(&self).ok()
+        }
+    }
+    pub fn slider(&mut self, n: usize) -> &mut f32 {
+        match n {
+            0 => &mut self.near,
+            1 => &mut self.far,
+            2 => &mut self.gamma,
+            3 => &mut self.smooth,
+            4 => &mut self.feather,
+            _ => &mut self.overlay_opacity,
+        }
+    }
+}
+struct DepthField {
+    width: u32,
+    height: u32,
+    values: Vec<f32>,
+}
+type Plane = ImageBuffer<Luma<f32>, Vec<f32>>;
+impl DepthField {
+    fn render(&self, src: &RgbaImage, p: DepthParams) -> RgbaImage {
+        use DepthViewMode::*;
+        if p.view == Original {
+            return src.clone();
+        }
+        let (w, h) = src.dimensions();
+        let raw = Plane::from_raw(self.width, self.height, self.values.clone()).unwrap();
+        let mut z = imageops::resize(&raw, w, h, imageops::FilterType::Triangle);
+        let smooth = unit(p.smooth);
+        if smooth > 0. {
+            let input = z.clone();
+            for (x, y, d) in z.enumerate_pixels_mut() {
+                let c = d[0];
+                let (mut total, mut sum) = (0., 0.);
+                for j in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                    for i in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                        let a = input[(i, j)][0];
+                        let weight = 1. / (1. + ((a - c) * 16.).powi(4));
+                        total += weight;
+                        sum += a * weight;
+                    }
+                }
+                d[0] = c + smooth * (sum / total - c);
+            }
+        }
+        let far = unit(p.far);
+        let span = (unit(p.near) - far).max(1e-5);
+        let power = if p.gamma.is_finite() {
+            p.gamma.clamp(0.2, 4.).recip()
+        } else {
+            1.
+        };
+        for d in z.as_mut() {
+            let v = unit((*d - far) / span).powf(power);
+            *d = if p.invert { 1. - v } else { v };
+        }
+        if unit(p.feather) > 0. {
+            z = imageops::blur(
+                &z,
+                (unit(p.feather) * w.min(h) as f32 / 100.).clamp(0.5, 24.),
+            );
+        }
+        RgbaImage::from_fn(w, h, |x, y| {
+            let v = z[(x, y)][0];
+            let gray = (v * 255.).round() as u8;
+            if p.view == PureDepth {
+                return Rgba([gray, gray, gray, 255]);
+            }
+            let mut color = src[(x, y)];
+            let alpha = unit(p.overlay_opacity);
+            for (c, t) in color
+                .0
+                .iter_mut()
+                .zip([v, 1. - (2. * v - 1.).abs(), 1. - v])
+            {
+                *c = (*c as f32 * (1. - alpha) + 255. * alpha * t).round() as u8;
+            }
+            color
+        })
+    }
+}
+#[test]
+fn matte_curves_and_views() {
+    let field = DepthField {
+        width: 5,
+        height: 1,
+        values: vec![0., 0.25, 0.5, 0.75, 1.],
+    };
+    let src = RgbaImage::from_pixel(5, 1, Rgba([20, 40, 80, 255]));
+    let mut p = DepthParams::default();
+    assert!(p.encode().is_none());
+    let values = |p| {
+        field
+            .render(&src, p)
+            .pixels()
+            .map(|v| v[0])
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(values(p), [0, 64, 128, 191, 255]);
+    p.near = 0.75;
+    p.far = 0.25;
+    p.gamma = 2.;
+    assert_eq!(values(p), [0, 0, 180, 255, 255]);
+    p.invert = true;
+    assert_eq!(values(p), [255, 255, 75, 0, 0]);
+    p.view = DepthViewMode::Original;
+    assert_eq!(field.render(&src, p), src);
+    p.view = DepthViewMode::Overlay;
+    p.overlay_opacity = 0.5;
+    assert_eq!(field.render(&src, p)[(0, 0)].0, [138, 20, 40, 255]);
+    assert_eq!(DepthParams::parse(p.encode().as_deref()), p);
+    p.view = DepthViewMode::PureDepth;
+    p.gamma = f32::NAN;
+    for near in [p.far, 0., f32::NAN] {
+        p.near = near;
+        assert_eq!(values(p), [255, 255, 0, 0, 0]);
+    }
+}
+#[test]
+fn smoothing_respects_edges_and_feather_softens() {
+    let f = DepthField {
+        width: 5,
+        height: 3,
+        values: [0., 0.04, 0., 1., 1.].repeat(3),
+    };
+    let src = RgbaImage::new(5, 3);
+    let mut p = DepthParams {
+        smooth: 1.,
+        ..Default::default()
+    };
+    let img = f.render(&src, p);
+    assert!(img[(1, 1)][0] < 10);
+    assert_eq!(img[(3, 1)][0], 255);
+    p.feather = 1.;
+    assert!(f.render(&src, p)[(3, 1)][0] < 255);
+}

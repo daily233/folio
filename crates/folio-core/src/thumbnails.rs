@@ -348,6 +348,9 @@ struct Session {
 }
 static ACTIVE: Mutex<Option<Session>> = Mutex::new(None);
 pub static CONFIG_WRITE: Mutex<()> = Mutex::new(());
+pub fn cache_directory() -> Option<PathBuf> {
+    Some(ACTIVE.lock().ok()?.as_ref()?.cache.dir().to_owned())
+}
 pub fn initialize(root: &Path, install: &Path, app: &Path) {
     let mut state = ACTIVE.lock().unwrap();
     let _write = CONFIG_WRITE.lock().unwrap();

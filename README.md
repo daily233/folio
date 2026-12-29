@@ -1,4 +1,4 @@
-# Folio 0.4.3
+# Folio 0.4.4
 
 Folio 是面向 Windows x64 的本地优先视觉素材管理器。使用纯 Rust 与 GPUI 管理图片、视频、文档、音频、3D 模型和工程文件。素材保留在本地文件夹中，索引存放于库内的 `.folio/folio.db`。
 

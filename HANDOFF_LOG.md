@@ -1,5 +1,14 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-29] v0.4.4 — 画布内达芬奇风格 AI 深度贴图
+
+[评审分支](https://github.com/daily233/folio/commits/codex/v0.4.4-depth-map) · 基于 origin/main 1ad90f9。未合并、打标签、打包或发布。
+
+- 画布图片与视频右键「深度贴图…」。folio-core 的 board_items 增量迁移 depth_json，参数随画布保存与撤销。GPUI 的 board/depth_panel.rs、depth.rs 和 depth/ 实现近远平面、伽马、反相、边缘平滑、羽化、叠加与原画面对照。后台合并预览请求，复用内存与磁盘深度通道。
+- Depth Anything V2 Small FP32（onnx-community f7421df）、ORT 1.22.0 和 DirectML 1.15.4 按需校验下载或离线导入，安装包不含模型与运行时。图片按原始裁切尺寸复制或导出 PNG。视频可暂停、步进、取消导出 PNG 序列或 H.264。详见 crates/folio-gpui/README.md。
+- Linux 验证包括 core 64 项与 GPUI 54 项测试、三个 cargo check、剪藏、扩展 JS、工作流 YAML 与 diff 检查。实际 FFmpeg 编解码配合测试估计器验证顺序、尺寸与源文件。另用临时 Linux 程序验证微软 NuGet 与 x64 DLL 解包及缓存摘要。云端无法直接下载模型，摘要来自 Hugging Face 文件元数据。
+- 待 Windows CI 和实机验证安装、真实模型、DirectML 与 CPU、MF、剪贴板和交互。后退一帧按素材帧率估算，变帧率 MP4 按平均帧率输出，奇数尺寸用 yuv444p。取消序列保留已完成文件。
+
 ## [2026-12-28] v0.4.3 — 无限画布创作、探索、素材浏览、播放与剪藏
 
 [分支提交](https://github.com/daily233/folio/commits/codex/v0.4.3-release) · 基于 origin/main 9a908a8（v0.4.2）。仅交付评审分支，未打标签或发布。
