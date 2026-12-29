@@ -267,6 +267,7 @@ enum Gesture {
 #[derive(Default)]
 pub struct CanvasState {
     ink: paint::Ink,
+    strokes: paint::Cache,
     collage: collage::Options,
     pub(crate) conflicts: std::collections::VecDeque<depth::Conflict>,
     numeric: Option<studio_panel::Numeric>,
@@ -446,6 +447,7 @@ impl Studio {
                         y: v["y"].as_f64().unwrap_or_default(),
                         k: v["k"].as_f64().unwrap_or(1.).clamp(MIN_ZOOM, MAX_ZOOM),
                     },
+                    strokes: std::mem::take(&mut self.board.strokes),
                     checkpoint: Some(b.clone()),
                     active: Some(b),
                     list: std::mem::take(&mut self.board.list),
@@ -1196,7 +1198,7 @@ impl Studio {
             let is_note = i.kind == "note";
             let right = id.clone();
             if i.kind == "stroke" {
-                area = area.child(paint::render(i, v));
+                area = area.child(paint::render(i, v, &state.strokes));
                 if chosen {
                     area = area.child(
                         div()
@@ -1806,4 +1808,16 @@ fn focus_and_restore() {
     assert_eq!(st.view, fit);
     st.fit_view(true, Some("p"));
     assert_eq!(st.transition.unwrap().1, original);
+}
+
+impl CanvasState {
+    pub(crate) fn prune_strokes(&self, w: &mut Window) {
+        self.strokes.borrow_mut().retain(|_, entry| {
+            if std::mem::take(&mut entry.visible) {
+                return true;
+            }
+            let _ = w.drop_image(entry.image.clone());
+            false
+        });
+    }
 }

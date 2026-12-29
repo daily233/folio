@@ -1,5 +1,15 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-29] v0.4.9 — 文件夹排版、更新日志与圆头笔迹
+
+[评审分支](https://github.com/daily233/folio/tree/codex/v0.4.9-polish) 基于 origin/main `4baa84c`。六处清单和四份锁文件同步到 0.4.9，冻结的 `src/` 未改动。
+
+- `ui.rs` 统一三种视图的文件夹内框、名称和详情行，保留导航、菜单与两类拖放。
+- `updater.rs` 保留 Atom 段落和列表，识别中文标题、中点项目符号，支持长行折行。
+- `board.rs`、`board/paint.rs`、`board/collage.rs` 共用平滑路径与距离场抗锯齿，实时绘制按设备像素裁切、缓存并释放旧图。
+- Linux 补齐 ALSA 和 xkbcommon-x11 开发库后全套复验零错误、零警告。核心 73 项、GPUI 14 + 91 项通过，含 6 项新增回归测试。Tauri 检查、剪藏测试、扩展 JS 语法、工作流 YAML 解析和 diff 检查通过。
+- 未打包、未手动触发 Windows 工作流。下一步由维护者合并发版，在 Windows 实机复核不同 DPI 的卡片对齐、拖放和 DirectX 笔迹。
+
 ## [2026-12-29] v0.4.8 — 剪藏命名、腾讯视频识别与抓帧快捷键
 
 - **正式发布（已完成）**：合并提交 `a88b5e7`（PR #5） · Tag `v0.4.8` · https://github.com/daily233/folio/releases/tag/v0.4.8 · Windows `Folio GPUI Windows`（PR 校验 Run `52519821185` + 正式发布 Run `52521617869`）与 `CI`（Run `52521616388`）均全绿通过，已发布 `Folio_0.4.8_x64-setup.exe`（16.06 MB，`sha256:27a3ef9d34fafca964d104ed7e6c4c37d2be732222fd067cc57eaeaf5f09e816`）与 `Folio-Clipper-Extension_0.4.8.zip`（`sha256:0363cd82f23ccb54986a0cf25d6f75f13abd8dae39532a1426b9379a0131afbd`），已更新清爽中文 Release Notes；随后已将 `.github/workflows/gpui-windows.yml` 升级为 `--release` 复用测试编译，下一版起直接合并发版不再重复编 PR 与 Debug/Release 两套。

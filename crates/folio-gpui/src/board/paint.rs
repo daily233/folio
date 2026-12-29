@@ -57,7 +57,7 @@ impl Stroke {
             return vec![];
         };
         if a == b && self.points.len() <= 2 {
-            return vec![a, (a.0 + 0.1, a.1)];
+            return vec![a, a];
         }
         match self.tool {
             Tool::Rect => vec![a, (b.0, a.1), b, (a.0, b.1), a],
@@ -68,6 +68,23 @@ impl Stroke {
                 let wing = |s: f64| (b.0 + k * (x - s * y), b.1 + k * (y + s * x));
                 vec![a, b, wing(0.45), b, wing(-0.45)]
             }
+            Tool::Pen if self.points.len() > 2 => {
+                // Two Chaikin passes, keeping both ends fixed.
+                let mut points = self.points.clone();
+                for _ in 0..2 {
+                    let mut out = Vec::with_capacity(points.len() * 2);
+                    out.push(a);
+                    for pair in points.windows(2) {
+                        let [u, v] = [pair[0], pair[1]];
+                        for t in [0.25, 0.75] {
+                            out.push((u.0 + (v.0 - u.0) * t, u.1 + (v.1 - u.1) * t));
+                        }
+                    }
+                    out.push(b);
+                    points = out;
+                }
+                points
+            }
             _ => self.points.clone(),
         }
     }
@@ -76,25 +93,114 @@ impl Stroke {
             .windows(2)
             .any(|p| intersects(a, b, p[0], p[1], r + self.width / 2.))
     }
-    fn render(&self, v: View) -> impl IntoElement + use<> {
-        let points = self.path();
-        let color = self.color;
-        let width = coord(self.width * v.k).max(px(0.65));
+    pub(super) fn raster(&self, v: View, width: u32, height: u32, scale: f64) -> Option<Raster> {
+        let radius = (self.width * v.k).max(0.65) * scale * 0.5;
+        let pad = radius + 0.75;
+        let points: Vec<_> = self
+            .path()
+            .into_iter()
+            .map(|(x, y)| ((x * v.k + v.x) * scale, (y * v.k + v.y) * scale))
+            .collect();
+        let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
+        for &(x, y) in &points {
+            left = left.min((x - pad).floor() as u32);
+            top = top.min((y - pad).floor() as u32);
+            right = right.max((x + pad).ceil() as u32).min(width);
+            bottom = bottom.max((y + pad).ceil() as u32).min(height);
+        }
+        if left >= right || top >= bottom {
+            return None;
+        }
+        let [_, r, g, b] = self.color.to_be_bytes();
+        let mut pixels =
+            image::RgbaImage::from_pixel(right - left, bottom - top, image::Rgba([r, g, b, 0]));
+        for pair in points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let (dx, dy) = sub(b, a);
+            let len2 = (dx * dx + dy * dy).max(1e-15);
+            let y0 = top.max((a.1.min(b.1) - pad).floor() as u32);
+            let y1 = bottom.min((a.1.max(b.1) + pad).ceil() as u32);
+            for y in y0..y1 {
+                // Restrict each scanline to the part of the segment within one padded radius.
+                let py = y as f64 + 0.5 - a.1;
+                let at = |offset: f64| a.0 + dx * ((py + offset) / dy).clamp(0., 1.);
+                let (u, v) = if dy == 0. {
+                    (a.0, b.0)
+                } else {
+                    (at(-pad), at(pad))
+                };
+                let x0 = left.max((u.min(v) - pad).floor() as u32);
+                let x1 = right.min((u.max(v) + pad).ceil() as u32);
+                for x in x0..x1 {
+                    let px = x as f64 + 0.5 - a.0;
+                    let t = ((px * dx + py * dy) / len2).clamp(0., 1.);
+                    let d = ((px - t * dx).powi(2) + (py - t * dy).powi(2)).sqrt();
+                    let f = ((pad - d) / 1.5).clamp(0., 1.);
+                    let alpha = (255. * f * f * (3. - 2. * f)).round() as u8;
+                    let dst = &mut pixels.get_pixel_mut(x - left, y - top)[3];
+                    *dst = (*dst).max(alpha);
+                }
+            }
+        }
+        Some(Raster { left, top, pixels })
+    }
+    fn render(self, id: String, v: View, cache: &Cache) -> impl IntoElement + use<> {
+        let cache = cache.clone();
+        if let Some(old) = cache.borrow_mut().get_mut(&id) {
+            old.visible = true;
+        }
         canvas(
             |_, _, _| (),
             move |bounds, _, w, _| {
-                let screen =
-                    |(x, y): P| bounds.origin + point(coord(x * v.k + v.x), coord(y * v.k + v.y));
-                let mut path = PathBuilder::stroke(width);
-                if let Some((a, rest)) = points.split_first() {
-                    path.move_to(screen(*a));
-                    for p in rest {
-                        path.line_to(screen(*p))
-                    }
-                    if let Ok(p) = path.build() {
-                        w.paint_path(p, rgb(color))
-                    }
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let scale = w.scale_factor() as f64;
+                let width = (f32::from(bounds.size.width) as f64 * scale).ceil() as u32;
+                let height = (f32::from(bounds.size.height) as f64 * scale).ceil() as u32;
+                let mut hash = DefaultHasher::new();
+                (self.tool as u8, self.color, width, height).hash(&mut hash);
+                for n in [self.width, v.x, v.y, v.k, scale] {
+                    n.to_bits().hash(&mut hash);
                 }
+                for (x, y) in &self.points {
+                    (x.to_bits(), y.to_bits()).hash(&mut hash);
+                }
+                let key = hash.finish();
+                let mut cache = cache.borrow_mut();
+                if cache.get(&id).is_none_or(|old| old.key != key) {
+                    if let Some(old) = cache.remove(&id) {
+                        let _ = w.drop_image(old.image);
+                    }
+                    let Some(Raster {
+                        left,
+                        top,
+                        mut pixels,
+                    }) = self.raster(v, width, height, scale)
+                    else {
+                        return;
+                    };
+                    let offset = point(coord(left as f64 / scale), coord(top as f64 / scale));
+                    let size = size(
+                        coord(pixels.width() as f64 / scale),
+                        coord(pixels.height() as f64 / scale),
+                    );
+                    for p in pixels.pixels_mut() {
+                        p.0.swap(0, 2);
+                    }
+                    let image = Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]));
+                    cache.insert(
+                        id.clone(),
+                        Cached {
+                            key,
+                            image,
+                            offset,
+                            size,
+                            visible: false,
+                        },
+                    );
+                }
+                let entry = &cache[&id];
+                let rect = Bounds::new(bounds.origin + entry.offset, entry.size);
+                let _ = w.paint_image(rect, Default::default(), entry.image.clone(), 0, false);
             },
         )
         .absolute()
@@ -103,10 +209,23 @@ impl Stroke {
         .size_full()
     }
 }
-pub(super) fn render(i: &BoardItem, v: View) -> impl IntoElement + use<> {
+pub(super) struct Raster {
+    pub left: u32,
+    pub top: u32,
+    pub pixels: image::RgbaImage,
+}
+pub(super) type Cache = Rc<std::cell::RefCell<HashMap<String, Cached>>>;
+pub(super) struct Cached {
+    key: u64,
+    pub image: Arc<RenderImage>,
+    offset: Point<Pixels>,
+    size: Size<Pixels>,
+    pub visible: bool,
+}
+pub(super) fn render(i: &BoardItem, v: View, cache: &Cache) -> impl IntoElement + use<> {
     serde_json::from_str::<Stroke>(&i.note_text)
         .unwrap_or_default()
-        .render(v)
+        .render(i.id.clone(), v, cache)
 }
 impl CanvasState {
     pub(super) fn draw(&mut self, start: bool) {
@@ -139,7 +258,7 @@ impl CanvasState {
                 pts[0] = p
             }
             Tool::Pen => {
-                if distance(last, p, p) * self.view.k >= 0.7 {
+                if distance(last, p, p) * self.view.k >= 1.25 {
                     pts.push(p)
                 }
             }
@@ -203,7 +322,11 @@ pub(super) fn overlay(mut area: Div, st: &CanvasState, cx: &Context<Studio>) -> 
         return area;
     }
     if ink.tool != Tool::Erase && !ink.draft.points.is_empty() {
-        area = area.child(ink.draft.render(st.view))
+        area = area.child(
+            ink.draft
+                .clone()
+                .render(String::new(), st.view, &st.strokes),
+        )
     }
     let mut tools = hud::pill();
     for (t, name, key) in [
@@ -336,5 +459,66 @@ pub(super) fn transform(i: &mut BoardItem, dx: f64, dy: f64, k: f64) {
             i.x += dx;
             i.y += dy;
         }
+    }
+}
+
+#[cfg(test)]
+mod raster_tests {
+    use super::*;
+    fn pen(points: Vec<P>) -> Stroke {
+        Stroke {
+            tool: Tool::Pen,
+            width: 6.,
+            color: 0xff0022,
+            points,
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn round_caps() {
+        let stroke = pen(vec![(8.5, 8.5), (20.5, 8.5)]);
+        let tile = stroke.raster(View::default(), 32, 20, 1.).unwrap();
+        let alpha = |x: u32, y: u32| tile.pixels.get_pixel(x - tile.left, y - tile.top)[3];
+        assert_eq!(alpha(6, 8), 255);
+        assert!((1..255).contains(&alpha(5, 8)));
+        assert_eq!(alpha(5, 5), 0);
+        assert_eq!(alpha(5, 8), alpha(23, 8));
+    }
+
+    #[core::prelude::v1::test]
+    fn diagonal_coverage() {
+        let tile = pen(vec![(0., 0.), (32., 32.)])
+            .raster(View::default(), 32, 32, 1.)
+            .unwrap();
+        let alpha = |x| tile.pixels.get_pixel(x, 12)[3];
+        assert_eq!(alpha(15), 255);
+        assert!(alpha(15) > alpha(16) && alpha(16) > alpha(17) && alpha(17) > 0);
+        assert_eq!(alpha(18), 0);
+    }
+
+    #[core::prelude::v1::test]
+    fn smoothing_preserves_ends() {
+        let s = pen(vec![(0., 0.), (4., 10.), (8., 0.)]);
+        let path = s.path();
+        assert_eq!(path.first(), s.points.first());
+        assert_eq!(path.last(), s.points.last());
+        assert!(path.len() > 3 && path.iter().all(|p| p.1 < 10.));
+    }
+
+    #[core::prelude::v1::test]
+    fn clip_before_allocating() {
+        let v = View {
+            x: 0.,
+            y: 0.,
+            k: 1e8,
+        };
+        let s = pen(vec![(-100., -100.), (100., 100.)]);
+        let tile = s.raster(v, 80, 60, 2.).unwrap();
+        assert_eq!(tile.pixels.dimensions(), (80, 60));
+        assert!(
+            pen(vec![(10., 10.), (20., 20.)])
+                .raster(v, 80, 60, 2.)
+                .is_none()
+        );
     }
 }

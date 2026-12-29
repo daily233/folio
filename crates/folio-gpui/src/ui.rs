@@ -506,7 +506,76 @@ impl Studio {
             }))
     }
     fn nav(&self, key: &str, title: &str, f: Filter, cx: &Context<Self>) -> Stateful<Div> {
-        self.folder_nav(key, title, f, cx, false)
+        self.folder_nav(key, title, f, cx, None)
+    }
+    fn folder_tile(&self, title: &str, glyph: &str, tint: u32, count: usize) -> Div {
+        let list = self.view == ViewMode::List;
+        let big = self.view == ViewMode::LargeGrid;
+        let tile = div()
+            .flex()
+            .p_1()
+            .rounded_md()
+            .size_full()
+            .overflow_hidden()
+            .cursor_pointer()
+            .bg(rgb(CARD))
+            .border_1()
+            .border_color(line());
+        let thumb = div()
+            .rounded_md()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                icons::folder(glyph)
+                    .size(px(if list { 24. } else { 54. }))
+                    .text_color(rgb(tint)),
+            );
+        let name = div().flex_1().min_w_0().truncate().child(title.to_owned());
+        let details = div()
+            .text_xs()
+            .text_color(rgb(DIM))
+            .truncate()
+            .child(format!("{count} 项"));
+        let badge = bar()
+            .flex_shrink_0()
+            .px_2()
+            .py(px(2.))
+            .bg(line())
+            .rounded_full()
+            .text_xs()
+            .child("文件夹");
+        if list {
+            tile.items_center()
+                .py_0()
+                .gap_2()
+                .child(
+                    thumb
+                        .w(px(44.))
+                        .h(px(32.))
+                        .flex_shrink_0()
+                        .bg(rgb(0x16161a)),
+                )
+                .child(name)
+                .child(details.w(px(145.)))
+                .child(badge)
+                .child(div().w(px(78.)))
+        } else {
+            tile.flex_col()
+                .gap_1()
+                .child(
+                    thumb
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .bg(rgb(0x18181d))
+                        .border_t_2()
+                        .border_color(rgb(tint)),
+                )
+                .child(bar().px_1().child(name).when(big, |b| b.child(badge)))
+                .when(big, |d| d.child(details.px_1()))
+        }
     }
     fn folder_nav(
         &self,
@@ -514,7 +583,7 @@ impl Studio {
         title: &str,
         f: Filter,
         cx: &Context<Self>,
-        card: bool,
+        card: Option<(&str, u32)>,
     ) -> Stateful<Div> {
         let selected = self.filter == f && self.board.active.is_none() && !self.cg.open;
         let target = match &f {
@@ -524,28 +593,35 @@ impl Studio {
         };
         let label = title.to_string();
         let count = self.counts.get(key).copied().unwrap_or_default();
-        button(
-            SharedString::from(format!("nav:{card}:{key}")),
-            "",
-            cx,
-            move |s, _, _| {
-                s.title = if let Filter::Folder(p) = &f {
-                    p.replace('/', "  /  ")
-                } else {
-                    label.clone()
-                };
-                if s.filter != f {
-                    s.scroll = Default::default();
-                }
-                s.leave();
-                s.filter = f.clone();
-                s.preview = false;
-                s.refresh();
-            },
-        )
-        .flex_1()
-        .min_w_0()
-        .when_some(target, |d, path| {
+        let action = move |s: &mut Studio, _: &mut Window, _: &mut Context<Studio>| {
+            s.title = if let Filter::Folder(p) = &f {
+                p.replace('/', "  /  ")
+            } else {
+                label.clone()
+            };
+            if s.filter != f {
+                s.scroll = Default::default();
+            }
+            s.leave();
+            s.filter = f.clone();
+            s.preview = false;
+            s.refresh();
+        };
+        let id = SharedString::from(format!("nav:{}:{key}", card.is_some()));
+        let nav = if let Some((glyph, tint)) = card {
+            self.folder_tile(title, glyph, tint, count)
+                .id(id)
+                .hover(|d| d.bg(rgb(0x292931)).border_color(rgb(0x525461)))
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    cx.stop_propagation();
+                    w.focus(&s.focus);
+                    action(s, w, cx);
+                    cx.notify();
+                }))
+        } else {
+            button(id, "", cx, action).flex_1().min_w_0()
+        };
+        let nav = nav.when_some(target, |d, path| {
             let dest = path.clone();
             let over = path.clone();
             d.drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(0x23536c)))
@@ -584,18 +660,21 @@ impl Studio {
                         cx.notify();
                     }
                 }))
-        })
-        .when(selected, |d| d.bg(rgba(0x38bdf81c)).text_color(rgb(BLUE)))
-        .when(key == "*" || key.is_empty(), |b| {
-            b.child(icon(if key == "*" { "all" } else { "loose" }))
-        })
-        .child(div().flex_1().truncate().child(title.to_string()))
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(DIM))
-                .child(count.to_string()),
-        )
+        });
+        if card.is_some() {
+            return nav;
+        }
+        nav.when(selected, |d| d.bg(rgba(0x38bdf81c)).text_color(rgb(BLUE)))
+            .when(key == "*" || key.is_empty(), |b| {
+                b.child(icon(if key == "*" { "all" } else { "loose" }))
+            })
+            .child(div().flex_1().truncate().child(title.to_string()))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child(count.to_string()),
+            )
     }
     fn folders(&self, nodes: &[FolderNode], depth: f32, cx: &Context<Self>) -> Vec<Div> {
         let mut rows = Vec::new();
@@ -1116,53 +1195,29 @@ impl Studio {
                                         u32::from_str_radix(color.trim_start_matches('#'), 16)
                                             .unwrap_or(BLUE);
                                     let target = path.clone();
-                                    bar()
-                                        .size_full()
-                                        .rounded_md()
-                                        .bg(rgb(CARD))
-                                        .p_2()
-                                        .when(s.view != ViewMode::List, |v| {
-                                            v.flex_col().justify_center()
-                                        })
-                                        .child(
-                                            icons::folder(glyph)
-                                                .size(px(if s.view == ViewMode::List {
-                                                    24.
-                                                } else {
-                                                    54.
-                                                }))
-                                                .text_color(rgb(tint)),
-                                        )
-                                        .child(
-                                            s.folder_nav(
-                                                &format!("/{path}"),
-                                                name,
-                                                Filter::Folder(path.clone()),
+                                    s.folder_nav(
+                                        &format!("/{path}"),
+                                        name,
+                                        Filter::Folder(path.clone()),
+                                        cx,
+                                        Some((glyph, tint)),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                                            cx.stop_propagation();
+                                            s.menu(
+                                                "文件夹",
+                                                None,
+                                                target.clone(),
+                                                e.position,
+                                                w,
                                                 cx,
-                                                true,
                                             )
-                                            .absolute()
-                                            .inset_0()
-                                            .size_full()
-                                            .when(s.view != ViewMode::List, |v| v.pt(px(74.)))
-                                            .when(s.view == ViewMode::List, |v| v.pl(px(44.))),
-                                        )
-                                        .on_mouse_down(
-                                            MouseButton::Right,
-                                            cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-                                                cx.stop_propagation();
-                                                s.menu(
-                                                    "文件夹",
-                                                    None,
-                                                    target.clone(),
-                                                    e.position,
-                                                    w,
-                                                    cx,
-                                                )
-                                            }),
-                                        )
-                                        .relative()
-                                        .into_any_element()
+                                        }),
+                                    )
+                                    .relative()
+                                    .into_any_element()
                                 };
 
                                 d = d.child(
@@ -1198,6 +1253,7 @@ impl Render for Studio {
             .min_w_0()
             .h_full()
             .child(self.center(current.as_ref(), w, cx));
+        self.board.prune_strokes(w);
         if !cx.has_active_drag() {
             middle = middle
                 .child(self.handle(true, cx))
