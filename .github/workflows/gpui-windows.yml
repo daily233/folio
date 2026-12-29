@@ -44,8 +44,11 @@ jobs:
             Sort-Object FullName -Descending | Select-Object -First 1
           if (!$fxc) { throw 'Windows SDK fxc.exe unavailable' }
           "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
-      - run: cargo test --manifest-path crates/folio-core/Cargo.toml
-      - run: cargo test --manifest-path crates/folio-gpui/Cargo.toml
+      - run: cargo test --release --manifest-path crates/folio-core/Cargo.toml
+      - run: cargo test --release --manifest-path crates/folio-gpui/Cargo.toml
+        env:
+          FOLIO_GOOGLE_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.FOLIO_GOOGLE_CLIENT_ID || '' }}
+          FOLIO_GOOGLE_CLIENT_SECRET: ${{ github.event_name != 'pull_request' && secrets.FOLIO_GOOGLE_CLIENT_SECRET || '' }}
       - run: cargo build --release --manifest-path crates/folio-gpui/Cargo.toml
         env:
           FOLIO_GOOGLE_CLIENT_ID: ${{ github.event_name != 'pull_request' && secrets.FOLIO_GOOGLE_CLIENT_ID || '' }}
