@@ -2,6 +2,8 @@
 
 ## [2026-12-29] v0.4.9 — 文件夹排版、更新日志与圆头笔迹
 
+- **正式发布（已完成）**：合并提交 `aa64bb98` · Tag `v0.4.9` · https://github.com/daily233/folio/releases/tag/v0.4.9 · 单次快速发布通道 `Folio GPUI Windows`（Run `52534650690`，总耗时 9 分 8 秒，含 `--release` 复用测试）与 `CI`（Run `52534651269`）全绿通过；已发布 `Folio_0.4.9_x64-setup.exe`（16.12 MB，`sha256:90d496a5dc62a261eed21ff0d226367336b7d776ab7152033ead9d3085cdb872`）与 `Folio-Clipper-Extension_0.4.9.zip`（`sha256:e897d4a9053eef008f72d5d2caee4401d5b657c123646af57044dc668189fbe0`），已更新清爽中文 Release Notes。
+
 [评审分支](https://github.com/daily233/folio/tree/codex/v0.4.9-polish) 基于 origin/main `4baa84c`。六处清单和四份锁文件同步到 0.4.9，冻结的 `src/` 未改动。
 
 - `ui.rs` 统一三种视图的文件夹内框、名称和详情行，保留导航、菜单与两类拖放。
