@@ -126,6 +126,10 @@ pub struct Board {
     pub viewport_json: String,
     pub global_grayscale: bool,
     pub items: Vec<BoardItem>,
+    #[serde(default)]
+    pub nodes: Vec<BoardNode>,
+    #[serde(default)]
+    pub edges: Vec<BoardEdge>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -215,4 +219,70 @@ fn note_roundtrip() {
         parse_asset_note_meta("", Some("fallback")).original,
         "fallback"
     );
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum NodeKind {
+    #[default]
+    ImageGen,
+    Agent,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BoardNode {
+    pub id: String,
+    pub kind: NodeKind,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub title: String,
+    pub provider_id: Option<String>,
+    pub prompt: String,
+    pub aspect_ratio: String,
+    pub count: u8,
+    pub output_text: String,
+    pub output_asset_ids: Vec<String>,
+}
+impl Default for BoardNode {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            kind: NodeKind::ImageGen,
+            x: 0.,
+            y: 0.,
+            w: 360.,
+            h: 330.,
+            title: "AI 生图".into(),
+            provider_id: None,
+            prompt: String::new(),
+            aspect_ratio: "1:1".into(),
+            count: 1,
+            output_text: String::new(),
+            output_asset_ids: vec![],
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum NodeEndpoint {
+    ItemOutput { item_id: String },
+    NodeRefImageIn { node_id: String },
+    NodeTextOut { node_id: String },
+    NodePromptIn { node_id: String },
+    NodeImageOut { node_id: String },
+    ItemInput { item_id: String },
+}
+impl Default for NodeEndpoint {
+    fn default() -> Self {
+        Self::ItemOutput {
+            item_id: String::new(),
+        }
+    }
+}
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BoardEdge {
+    pub id: String,
+    pub from: NodeEndpoint,
+    pub to: NodeEndpoint,
 }

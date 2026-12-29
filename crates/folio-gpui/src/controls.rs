@@ -1053,9 +1053,16 @@ impl Studio {
     }
     pub fn settings_panel(&self, tab: usize, cx: &Context<Self>) -> Div {
         let mut tabs = bar().bg(rgb(0x15151a)).p_1().rounded_lg().flex_shrink_0();
-        for (i, title) in ["常规", "快捷键", "谷歌硬盘", "浏览器剪藏", "更新"]
-            .into_iter()
-            .enumerate()
+        for (i, title) in [
+            "常规",
+            "快捷键",
+            "谷歌硬盘",
+            "浏览器剪藏",
+            "更新",
+            "API 与 Agent",
+        ]
+        .into_iter()
+        .enumerate()
         {
             tabs = tabs.child(
                 button(("tab", i), title, cx, move |s, w, cx| {
@@ -1071,6 +1078,7 @@ impl Studio {
             2 => self.google(cx),
             3 => self.clipper(cx),
             4 => self.update_view(cx),
+            5 => self.ai_panel(cx),
             _ => {
                 let mut recent = ui::inset().child(ui::heading("最近使用的资产库"));
                 if let Ok(cfg) = backend::config()
@@ -1284,6 +1292,8 @@ fn board_entries(
         return vec![
             "添加素材",
             "新建便签",
+            "添加 AI 生图节点",
+            "添加 Agent 节点",
             brush,
             "适应全部",
             "重置 100%",
@@ -1306,7 +1316,11 @@ fn board_entries(
         entries.push("导出拼图 PNG…");
     }
     if image {
-        entries.push("复制原图")
+        entries.extend([
+            "作为参考图发到 AI 生图节点",
+            "发给 Agent 节点分析",
+            "复制原图",
+        ])
     }
     if asset {
         entries.push("复制文件")
@@ -1369,6 +1383,10 @@ fn board_symbol(label: &str) -> (&'static str, &'static str) {
         "在资源管理器定位" => ("图层与定位", "locate"),
         "从画布移除" => ("移除", "delete"),
         "添加素材" => ("创建与标注", "add"),
+        "添加 AI 生图节点"
+        | "添加 Agent 节点"
+        | "作为参考图发到 AI 生图节点"
+        | "发给 Agent 节点分析" => ("节点", "nodes"),
         "新建便签" => ("创建与标注", "note"),
         "适应全部" => ("视图与排布", "fit"),
         "重置 100%" | "重置视图" => ("视图与排布", "reset"),

@@ -1379,6 +1379,7 @@ impl Render for Studio {
                 cx.listener(|s, e: &MouseUpEvent, _, cx| {
                     s.scrub_board(e.position.x, true, cx);
                     s.player.motion(e.position, true, cx);
+                    s.finish_wire(e.position);
                     s.end_drag();
                     cx.notify()
                 }),

@@ -61,3 +61,25 @@ pub(super) fn swatch(b: Stateful<Div>, color: u32, selected: bool) -> Stateful<D
                 }),
         )
 }
+
+pub(super) fn line_toggle(mode: nodes::LineMode, cx: &Context<Studio>) -> Stateful<Div> {
+    use nodes::LineMode::*;
+    let (symbol, tip) = match mode {
+        All => ("lines-all", "连线：全部显示 · 点击切换为精简（仅选中显示）"),
+        Compact => (
+            "lines-compact",
+            "连线：精简（仅选中显示） · 点击隐藏全部连线",
+        ),
+        Hidden => ("lines-hidden", "连线：已隐藏 · 点击切换为全部显示"),
+    };
+    button("line-mode", "", cx, |s, _, _| {
+        s.board.line_mode = s.board.line_mode.next();
+    })
+    .child(
+        icon(symbol)
+            .when(mode == Compact, |i| i.text_color(rgb(0x7dd3fc)))
+            .when(mode == Hidden, |i| i.text_color(rgb(0x9ca3af))),
+    )
+    .when(mode == Compact, |d| d.bg(rgb(0x264b6b)))
+    .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
+}

@@ -4,6 +4,7 @@ pub(crate) mod external;
 mod grading;
 mod hud;
 pub(crate) mod layout;
+mod nodes;
 mod notes;
 mod paint;
 mod playback;
@@ -55,23 +56,17 @@ impl Default for View {
     }
 }
 impl View {
-    fn fit<'a>(
-        mut items: impl Iterator<Item = &'a BoardItem>,
+    fn fit(
+        mut items: impl Iterator<Item = (f64, f64, f64, f64)>,
         width: f64,
         height: f64,
     ) -> Option<Self> {
-        let first = items.next()?;
-        let (mut l, mut t, mut r, mut b) = (
-            first.x,
-            first.y,
-            first.x + first.width,
-            first.y + first.height,
-        );
-        for i in items {
-            l = l.min(i.x);
-            t = t.min(i.y);
-            r = r.max(i.x + i.width);
-            b = b.max(i.y + i.height);
+        let (mut l, mut t, mut r, mut b) = items.next()?;
+        for (x, y, right, bottom) in items {
+            l = l.min(x);
+            t = t.min(y);
+            r = r.max(right);
+            b = b.max(bottom);
         }
         let k = (0.9 * (width / (r - l)).min(height / (b - t))).clamp(MIN_ZOOM, MAX_ZOOM);
         Some(Self {
@@ -257,6 +252,7 @@ fn pin(w: &Window, on: bool) -> anyhow::Result<()> {
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Gesture {
+    Node,
     Pan,
     Draw,
     Marquee,
@@ -266,6 +262,8 @@ enum Gesture {
 }
 #[derive(Default)]
 pub struct CanvasState {
+    graph: nodes::State,
+    line_mode: nodes::LineMode,
     ink: paint::Ink,
     strokes: paint::Cache,
     collage: collage::Options,
@@ -301,6 +299,34 @@ pub struct CanvasState {
     font_menu: Option<String>,
 }
 impl CanvasState {
+    fn step_history(&mut self, redo: bool, library: &Library) -> bool {
+        let (src, dst) = if redo {
+            (&mut self.redo, &mut self.undo)
+        } else {
+            (&mut self.undo, &mut self.redo)
+        };
+        if let (Some(old), Some(b)) = (src.pop(), &mut self.active) {
+            let kept = old
+                .items
+                .iter()
+                .map(|i| &i.id)
+                .collect::<std::collections::HashSet<_>>();
+            purge_items(b.items.iter().filter(|i| !kept.contains(&i.id)), library);
+            dst.push(b.clone());
+            b.global_grayscale = old.global_grayscale;
+            b.items = old.items;
+            b.nodes = old.nodes;
+            b.edges = old.edges;
+            self.graph = Default::default();
+            self.checkpoint = Some(b.clone());
+            self.selected = Default::default();
+            self.grading = None;
+            self.movie = None;
+            self.draft = None;
+            return true;
+        }
+        false
+    }
     fn stop_focus(&mut self) {
         self.transition = None;
         self.restore = None;
@@ -327,8 +353,18 @@ impl CanvasState {
                 Some(id) => i.id == id,
                 None => !selected || self.selected.ids.contains(&i.id),
             });
+        let nodes = self
+            .active
+            .iter()
+            .flat_map(|b| &b.nodes)
+            .filter(|n| {
+                double.is_none() && (!selected || self.graph.selected.as_ref() == Some(&n.id))
+            })
+            .map(|n| (n.x, n.y, n.x + n.w, n.y + n.h));
         let Some(mut target) = View::fit(
-            items,
+            items
+                .map(|i| (i.x, i.y, i.x + i.width, i.y + i.height))
+                .chain(nodes),
             f32::from(size.width) as f64,
             f32::from(size.height) as f64,
         ) else {
@@ -357,6 +393,7 @@ impl CanvasState {
         self.ink.tool != Tool::Off
     }
     pub fn cancel_drag(&mut self) {
+        self.graph.dismiss();
         self.scrub = None;
         self.drag = None;
         self.right = None;
@@ -412,6 +449,9 @@ impl Studio {
         }
     }
     pub fn leave(&mut self) {
+        if self.board.graph.end_edit() {
+            self.save_board()
+        }
         self.finish_note();
         self.end_drag();
         self.board.ink = Default::default();
@@ -438,7 +478,8 @@ impl Studio {
         let Some(db) = &self.db else { return };
         match db.get_board_detail(id) {
             Err(e) => self.error(e),
-            Ok(b) => {
+            Ok(mut b) => {
+                nodes::prune(&mut b);
                 self.leave();
                 let v: Value = serde_json::from_str(&b.viewport_json).unwrap_or_default();
                 self.board = CanvasState {
@@ -471,30 +512,7 @@ impl Studio {
     }
     pub fn history(&mut self, redo: bool) {
         self.end_drag();
-        let st = &mut self.board;
-        let (src, dst) = if redo {
-            (&mut st.redo, &mut st.undo)
-        } else {
-            (&mut st.undo, &mut st.redo)
-        };
-        if let (Some(old), Some(b)) = (src.pop(), &mut st.active) {
-            let kept = old
-                .items
-                .iter()
-                .map(|i| &i.id)
-                .collect::<std::collections::HashSet<_>>();
-            purge_items(
-                b.items.iter().filter(|i| !kept.contains(&i.id)),
-                &self.library,
-            );
-            dst.push(b.clone());
-            b.items = old.items;
-            b.global_grayscale = old.global_grayscale;
-            st.checkpoint = Some(b.clone());
-            st.selected = Default::default();
-            st.grading = None;
-            st.movie = None;
-            st.draft = None;
+        if self.board.step_history(redo, &self.library) {
             self.save_board()
         }
     }
@@ -502,6 +520,7 @@ impl Studio {
         if let Some((start, id)) = self.board.right.take() {
             let d = e.position - start;
             if f32::from(d.x).hypot(f32::from(d.y)) <= 4. {
+                self.board.graph.dismiss();
                 self.board.point = self.board.local(e.position);
                 self.board.panel = "";
                 self.board.draft = None;
@@ -530,9 +549,13 @@ impl Studio {
         let v = self.board.view;
         if let (Some(db), Some(b)) = (&self.db, &mut self.board.active) {
             b.viewport_json = json!({"x":v.x,"y":v.y,"k":v.k}).to_string();
+            nodes::prune(b);
             b.items.sort_by_key(|i| i.z_index);
             if let Some(old) = self.board.checkpoint.replace(b.clone())
-                && (old.items != b.items || old.global_grayscale != b.global_grayscale)
+                && (old.nodes != b.nodes
+                    || old.edges != b.edges
+                    || old.items != b.items
+                    || old.global_grayscale != b.global_grayscale)
             {
                 self.board.redo.clear();
                 self.board.undo.push(old);
@@ -641,6 +664,9 @@ impl Studio {
         self.edit(String::new(), w, cx);
     }
     pub fn action(&mut self, op: &'static str, w: &mut Window, cx: &mut Context<Self>) {
+        if self.node_action(op) {
+            return;
+        }
         if matches!(op, "画笔标注 (B)" | "退出画笔 (Esc)") {
             self.drawing(if self.board.drawing_active() {
                 Tool::Off
@@ -1005,6 +1031,7 @@ impl Studio {
                 .rounded_full()
                 .bg(rgb(0x292932)),
             )
+            .child(hud::line_toggle(state.line_mode, cx))
             .child(button("pick", "", cx, |s, w, cx| s.pick(w, cx)).child(icon("add")));
         #[cfg(windows)]
         let tools = tools.child(
@@ -1069,6 +1096,7 @@ impl Studio {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseDownEvent, w, cx| {
+                    s.board.graph.dismiss();
                     s.finish_note();
                     w.focus(&s.focus);
                     if s.board.draft.is_some() {
@@ -1110,6 +1138,9 @@ impl Studio {
                 let st = &mut s.board;
                 if st.panel.is_empty() && s.popup.is_none() {
                     st.point = st.local(e.position);
+                    if st.graph.wire.is_some() {
+                        cx.notify()
+                    }
                 }
                 if let Some((start, _)) = &st.right {
                     let d = e.position - *start;
@@ -1131,7 +1162,9 @@ impl Studio {
                     let delta = e.position - last;
                     st.drag = Some((mode, e.position));
                     let (x, y) = (f32::from(delta.x) as f64, f32::from(delta.y) as f64);
-                    if mode == Gesture::Draw {
+                    if mode == Gesture::Node {
+                        st.move_node(x, y)
+                    } else if mode == Gesture::Draw {
                         st.draw(false)
                     } else if mode == Gesture::Marquee {
                         st.marquee();
@@ -1176,6 +1209,7 @@ impl Studio {
                     cx.notify();
                 }
             }));
+        area = nodes::lines(area, state);
         for i in &b.items {
             let id = i.id.clone();
             let editing = state.editing.as_deref() == Some(&i.id);
@@ -1240,6 +1274,7 @@ impl Studio {
                         if editing {
                             return;
                         }
+                        s.board.graph.dismiss();
                         s.finish_note();
                         w.focus(&s.focus);
                         s.board.panel = "";
@@ -1399,6 +1434,7 @@ impl Studio {
             }
             area = area.child(card);
         }
+        area = self.node_layer(area, cx);
         area = paint::overlay(area, state, cx);
         if let Some(item) = state.current().filter(|i| i.kind == "note")
             && state.panel.is_empty()
@@ -1694,6 +1730,8 @@ fn marquee_in_world_space_preserves_additive_selection() {
     };
     let mut state = CanvasState {
         active: Some(Board {
+            nodes: vec![],
+            edges: vec![],
             id: "a".into(),
             name: "demo".into(),
             viewport_json: String::new(),
@@ -1784,6 +1822,8 @@ fn focus_and_restore() {
     other.x = 10000.;
     let mut st = CanvasState {
         active: Some(Board {
+            nodes: vec![],
+            edges: vec![],
             id: "b".into(),
             name: "".into(),
             viewport_json: String::new(),

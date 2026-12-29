@@ -7,6 +7,8 @@ fn summary(r: &rusqlite::Row) -> rusqlite::Result<Board> {
         viewport_json: r.get(2)?,
         global_grayscale: r.get(3)?,
         items: vec![],
+        nodes: vec![],
+        edges: vec![],
     })
 }
 impl<C: Cleanup> Database<C> {
@@ -42,6 +44,23 @@ impl<C: Cleanup> Database<C> {
             [&id],
             summary,
         )?;
+        let graph: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT graph FROM board_graphs WHERE board_id=?",
+                [&id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(raw) = graph {
+            (board.nodes, board.edges) = serde_json::from_str(&raw).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+        }
         let mut s=self.conn.prepare("SELECT id,kind,asset_id,x,y,width,height,z_index,flip_x,grayscale,crop_json,note_text,grade_json,depth_json FROM board_items WHERE board_id=? ORDER BY z_index,rowid")?;
         board.items = s
             .query_map([id], |r| {
@@ -83,7 +102,8 @@ impl<C: Cleanup> Database<C> {
                 i.grayscale,
                 i.crop_json,
                 i.note_text,
-                i.grade_json, i.depth_json
+                i.grade_json,
+                i.depth_json
             ])?;
         }
         Ok(())
@@ -97,6 +117,12 @@ impl<C: Cleanup> Database<C> {
     }
     pub fn save_board_state(&self, board: Board) -> rusqlite::Result<()> {
         let tx = self.conn.unchecked_transaction()?;
+        let graph = serde_json::to_string(&(&board.nodes, &board.edges))
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO board_graphs(board_id,graph) VALUES (?,?)",
+            params![board.id, graph],
+        )?;
         tx.execute("UPDATE boards SET viewport_json=?2,global_grayscale=?3,updated_at=CURRENT_TIMESTAMP WHERE id=?1",params![board.id,board.viewport_json,board.global_grayscale])?;
         tx.execute("DELETE FROM board_items WHERE board_id=?", [&board.id])?;
         self.insert_items(&board.id, board.items)?;
