@@ -237,37 +237,17 @@ fn compose(mut layers: Vec<Layer>, opt: Options, gray: bool) -> Result<RgbaImage
     Ok(out)
 }
 fn stroke(i: &BoardItem, w: u32, h: u32, k: f64) -> Result<RgbaImage> {
-    use tiny_skia::{LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
     let s: paint::Stroke = serde_json::from_str(&i.note_text)?;
-    let mut path = PathBuilder::new();
-    for (j, (x, y)) in s.path().into_iter().enumerate() {
-        let (x, y) = (((x - i.x) * k) as f32, ((y - i.y) * k) as f32);
-        if j == 0 {
-            path.move_to(x, y)
-        } else {
-            path.line_to(x, y)
-        }
-    }
-    let mut pix = Pixmap::new(w, h).context("标注尺寸无效")?;
-    let mut brush = Paint::default();
-    let [_, r, g, b] = s.color.to_be_bytes();
-    brush.set_color_rgba8(r, g, b, 255);
-    let pen = Stroke {
-        width: (s.width * k).max(0.65) as f32,
-        line_cap: LineCap::Round,
-        line_join: LineJoin::Round,
-        ..Default::default()
+    let mut out = RgbaImage::new(w, h);
+    let v = View {
+        x: -i.x * k,
+        y: -i.y * k,
+        k,
     };
-    pix.stroke_path(
-        &path.finish().context("标注路径无效")?,
-        &brush,
-        &pen,
-        Transform::identity(),
-        None,
-    );
-    Ok(RgbaImage::from_fn(w, h, |x, y| {
-        Rgba([r, g, b, pix.pixel(x, y).unwrap().alpha()])
-    }))
+    if let Some(tile) = s.raster(v, w, h, 1.) {
+        image::imageops::replace(&mut out, &tile.pixels, tile.left.into(), tile.top.into());
+    }
+    Ok(out)
 }
 
 #[core::prelude::v1::test]

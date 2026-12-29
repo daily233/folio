@@ -100,27 +100,40 @@ fn atom_notes(xml: &str, tag: &str) -> Option<(String, Option<String>)> {
             .and_then(|n| n.text())
     };
     let mut plain = String::new();
-    let mut inside = false;
-    for c in field("content").unwrap_or_default().chars() {
-        match c {
-            '<' => inside = true,
-            '>' if inside => {
-                inside = false;
-                plain.push(' ')
+    let mut html = field("content").unwrap_or_default();
+    while let Some((text, rest)) = html.split_once('<') {
+        let Some((tag, tail)) = rest.split_once('>') else {
+            break;
+        };
+        plain.push_str(text);
+        let tag = tag
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        match tag.as_str() {
+            "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                if !plain.is_empty() && !plain.ends_with('\n') {
+                    plain.push('\n');
+                }
+                plain.push_str(if tag == "li" { "• " } else { "# " });
             }
-            _ if !inside => plain.push(c),
-            _ => (),
+            "br" | "/p" | "/div" | "/li" | "/h1" | "/h2" | "/h3" | "/h4" | "/h5" | "/h6"
+            | "/tr" => plain.push('\n'),
+            "/td" | "/th" => plain.push(' '),
+            _ => {}
         }
+        html = tail;
     }
-    let notes = plain
-        .split_whitespace()
+    plain.push_str(html);
+    let notes = html_escape::decode_html_entities(&plain)
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect::<Vec<_>>()
-        .join(" ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&amp;", "&");
+        .join("\n")
+        .trim()
+        .to_owned();
     Some((notes, field("updated").map(String::from)))
 }
 
@@ -453,7 +466,8 @@ impl Studio {
             }
             panel = panel.child(
                 latest.child(
-                    div()
+                    stack()
+                        .gap_1p5()
                         .id("notes-release")
                         .max_h(px(250.))
                         .overflow_y_scroll()
@@ -565,7 +579,17 @@ fn note_lines(notes: &str) -> Vec<NoteLine> {
             }
             let (kind, text): (fn(String) -> NoteLine, &str) = if line.starts_with('#') {
                 (NoteLine::Heading, line.trim_matches('#'))
-            } else if let Some(rest) = ["- ", "* ", "• "]
+            } else if line == "下载与安装"
+                || (line.starts_with("Folio v") && line.ends_with("更新说明"))
+                || line.split_once('、').is_some_and(|(n, _)| {
+                    matches!(
+                        n,
+                        "一" | "二" | "三" | "四" | "五" | "六" | "七" | "八" | "九" | "十"
+                    )
+                })
+            {
+                (NoteLine::Heading, line)
+            } else if let Some(rest) = ["- ", "* ", "• ", "· "]
                 .into_iter()
                 .find_map(|prefix| line.strip_prefix(prefix))
             {
@@ -594,9 +618,12 @@ fn note_row(line: NoteLine) -> Div {
             .items_start()
             .gap_2()
             .child(div().text_color(rgb(0x7dd3fc)).child("•"))
-            .child(div().flex_1().min_w_0().child(text)),
+            .child(div().flex_1().min_w_0().whitespace_normal().child(text)),
         NoteLine::Paragraph(text) => div().child(text),
     }
+    .w_full()
+    .flex_shrink_0()
+    .whitespace_normal()
 }
 #[core::prelude::v1::test]
 fn release_markdown() {
@@ -609,6 +636,29 @@ fn release_markdown() {
             Bullet("复制".into()),
             Bullet("导出".into()),
             Paragraph("正文".into())
+        ]
+    );
+}
+
+#[core::prelude::v1::test]
+fn atom_layout() {
+    let xml = "<feed><entry><id>a/v1</id><content><![CDATA[<p>甲&nbsp; 乙<br>丙<br/>丁</p><ul><li>一</li><li>二 &amp; 三</li></ul>]]></content></entry></feed>";
+    assert_eq!(
+        atom_notes(xml, "v1").unwrap().0,
+        "甲 乙\n丙\n丁\n• 一\n• 二 & 三"
+    );
+}
+#[core::prelude::v1::test]
+fn chinese_notes() {
+    use NoteLine::*;
+    assert_eq!(
+        note_lines("Folio v0.4.9 更新说明\n一、画布\n· 平滑\n十、其他\n下载与安装"),
+        vec![
+            Heading("Folio v0.4.9 更新说明".into()),
+            Heading("一、画布".into()),
+            Bullet("平滑".into()),
+            Heading("十、其他".into()),
+            Heading("下载与安装".into())
         ]
     );
 }

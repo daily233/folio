@@ -2194,7 +2194,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "folio-core"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2226,7 +2226,7 @@ dependencies = [
 
 [[package]]
 name = "folio-gpui"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2238,6 +2238,7 @@ dependencies = [
  "folio-core",
  "gpui",
  "gpui-component",
+ "html-escape",
  "image",
  "libloading",
  "open",
@@ -2254,7 +2255,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tiny-skia",
  "tokio",
  "uuid",
  "windows 0.62.2",
@@ -3282,6 +3282,12 @@ checksum = "cc627f471c528ff0c4a49e1d5e60450c8f6461dd6d10ba9dcd3a61d3dff7728d"
 dependencies = [
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "html-escape"
+version = "0.2.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9356095b4b41197bba32173600e1582792cda618f65d12f68e2e77d273413c5"
 
 [[package]]
 name = "html5ever"
