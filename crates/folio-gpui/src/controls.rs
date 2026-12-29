@@ -5,9 +5,22 @@ impl Studio {
         let root = self.library.root.clone();
         let active = root.clone();
         self.background(
-            move || thumbnails::manage(&root, act).map_err(|e| e.to_string()),
+            move || {
+                let clear = matches!(act, Action::Clear);
+                let info = thumbnails::manage(&root, act).map_err(|e| e.to_string())?;
+                if clear {
+                    depth::purge(depth::Purge {
+                        all: true,
+                        ..Default::default()
+                    });
+                }
+                Ok(info)
+            },
             move |s, v, _| {
                 if s.library.root == active {
+                    if s.cache.as_ref().is_none_or(|old| old.dir != v.dir) {
+                        video::codecs::cache_changed();
+                    }
                     s.cache = Some(v)
                 }
             },
@@ -1078,6 +1091,13 @@ impl Studio {
                 stack()
                     .gap_3()
                     .flex_shrink_0()
+                    .when(cfg!(windows), |d| {
+                        d.child(
+                            ui::inset()
+                                .child(ui::heading("视频解码器"))
+                                .child(video::codecs::control(0, cx)),
+                        )
+                    })
                     .child(
                         ui::inset()
                             .child(ui::heading("当前资产库"))

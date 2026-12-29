@@ -29,8 +29,10 @@ impl Studio {
         }
     }
     fn step_depth(&mut self, delta: i32) {
-        if let (Some(item), Some(a)) = (self.board.selected.current.clone(), self.selected_asset())
+        if let Some(i) = self.board.current()
+            && let Some(a) = external::resolve(i, &self.library)
         {
+            let item = i.id.clone();
             if self.board.movie.as_ref().is_none_or(|m| m.item != item) {
                 self.board.movie = Some(video::Reference::new(item, a));
             }
@@ -40,18 +42,19 @@ impl Studio {
         }
     }
 }
-const SUFFIXES: [&str; 3] = ["_depth", "_zdepth", "_深度"];
 fn task(id: &'static str, label: &'static str, op: Action, cx: &Context<Studio>) -> Stateful<Div> {
     button(id, label, cx, move |s, _, _| {
-        if let (Some(a), Some(i)) = (s.selected_asset(), s.board.current()) {
-            depth::action(op, s.board.conflict, SUFFIXES[s.board.suffix], a, i.clone())
+        if let Some(i) = s.board.current()
+            && let Some(a) = external::resolve(i, &s.library)
+        {
+            depth::action(op, s.done.clone(), a, i.clone())
+        } else {
+            s.toast = Some(("找不到源素材", std::time::Instant::now()));
         }
     })
 }
 pub(super) fn panel(
     i: &BoardItem,
-    policy: depth::ConflictPolicy,
-    suffix: usize,
     numeric: Option<&studio_panel::Numeric>,
     movie: Option<&video::Reference>,
     cx: &Context<Studio>,
@@ -84,6 +87,7 @@ pub(super) fn panel(
     for (id, label, m) in [("base", "Base 推荐", Base), ("large", "Large 高精", Large)] {
         models = models.child(segment(
             button(id, label, cx, move |s, _, _| {
+                depth::select_model(m);
                 s.edit_depth(|p| p.model = m);
                 s.save_board();
                 depth::inspect_cache(m);
@@ -126,27 +130,6 @@ pub(super) fn panel(
                         .child(task("import-depth", "导入本地模型", Action::Import, cx)),
                 ),
         );
-    }
-    if !status.text.is_empty() {
-        root = root.child(div().text_color(rgb(0xadc5db)).child(status.text));
-    }
-    if status.busy {
-        root = root
-            .child(
-                div()
-                    .rounded_full()
-                    .overflow_hidden()
-                    .h(px(4.))
-                    .w_full()
-                    .bg(rgb(0x444452))
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(status.fraction))
-                            .bg(rgb(0x94ddff)),
-                    ),
-            )
-            .child(task("cancel-depth", "取消", Action::Cancel, cx));
     }
     let body = stack().child(root);
     let mut root = card("预览模式").child(
@@ -297,17 +280,31 @@ pub(super) fn panel(
                 false,
             ))
     };
-    let footer = stack()
-        .child(ui::heading("导出与复制 · 文件名后缀"))
-        .child(
-            segments().children(SUFFIXES.into_iter().enumerate().map(|(n, label)| {
-                segment(
-                    button(label, label, cx, move |s, _, _| s.board.suffix = n),
-                    suffix == n,
-                )
-            })),
-        )
-        .child(studio_panel::conflict(policy, cx))
-        .child(buttons);
+    let mut footer = stack();
+    if !status.text.is_empty() {
+        footer = footer.child(div().text_color(rgb(0xadc5db)).child(status.text));
+    }
+    if status.busy {
+        footer = footer
+            .child(
+                div()
+                    .rounded_full()
+                    .overflow_hidden()
+                    .h(px(4.))
+                    .w_full()
+                    .bg(rgb(0x444452))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(status.fraction))
+                            .bg(rgb(0x94ddff)),
+                    ),
+            )
+            .child(task("cancel-depth", "取消", Action::Cancel, cx));
+    }
+    if i.kind == "video" && cfg!(windows) {
+        footer = footer.child(video::codecs::control(1, cx));
+    }
+    let footer = footer.child(buttons);
     studio_panel::shell(header, body.child(root), footer, "depth-panel")
 }

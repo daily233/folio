@@ -63,7 +63,11 @@ pub fn stream(
         let ty = MFCreateMediaType()?;
         ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         ty.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
-        reader.SetCurrentMediaType(index, None, &ty)?;
+        if reader.SetCurrentMediaType(index, None, &ty).is_err() {
+            ty.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_ARGB32)?;
+            reader.SetCurrentMediaType(index, None, &ty)?;
+        }
+        let mut format = reader.GetCurrentMediaType(index)?;
         let duration = reader
             .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
             .ok()
@@ -72,7 +76,8 @@ pub fn stream(
             .filter(|v| *v > 0.);
         let target = (start * 1e7) as i64;
         if target > 0 {
-            reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(target))?;
+            // Fresh reader starts at zero. On unseekable MOVs, trim preroll below.
+            let _ = reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(target));
         }
         loop {
             let (mut flags, mut stamp, mut sample) = (0, 0, None);
@@ -88,11 +93,18 @@ pub fn stream(
                 break;
             }
             anyhow::ensure!(flags & MF_SOURCE_READERF_ERROR.0 as u32 == 0, "解码失败");
+            if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                format = reader.GetCurrentMediaType(index)?;
+            }
             let Some(sample) = sample else { continue };
             if stamp.saturating_add(200000) < target {
                 continue;
             }
-            let format = reader.GetCurrentMediaType(index)?;
+            let subtype = format.GetGUID(&MF_MT_SUBTYPE)?;
+            anyhow::ensure!(
+                subtype == MFVideoFormat_RGB32 || subtype == MFVideoFormat_ARGB32,
+                "视频像素格式已更改"
+            );
             let dims = format.GetUINT64(&MF_MT_FRAME_SIZE)?;
             let (w, h) = ((dims >> 32) as u32, dims as u32);
             anyhow::ensure!(w > 0 && h > 0 && (w as u64 * h as u64) <= 40_000_000);
@@ -113,8 +125,10 @@ pub fn stream(
                 frame.extend_from_slice(&bytes[offset..offset + w as usize * 4]);
             }
             drop(guard);
-            for a in frame.iter_mut().skip(3).step_by(4) {
-                *a = 255;
+            if subtype == MFVideoFormat_RGB32 {
+                for a in frame.iter_mut().skip(3).step_by(4) {
+                    *a = 255;
+                }
             }
             if !send(w, h, frame, stamp as f64 / 1e7, duration) {
                 break;
@@ -170,7 +184,8 @@ pub fn audio(
         }
         let target = (start * 1e7) as i64;
         if target > 0 {
-            reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(target))?
+            // Fresh reader starts at zero. On unseekable MOVs, trim preroll below.
+            let _ = reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(target));
         }
         loop {
             let (mut flags, mut stamp, mut sample) = (0, 0, None);

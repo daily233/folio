@@ -148,6 +148,9 @@ pub fn fallback(a: &Asset, n: usize, cx: &Context<Studio>) -> Div {
         .items_center()
         .justify_center()
         .child(heading("此格式暂不支持内置预览"))
+        .when(a.file_type == "video", |d| {
+            d.child(video::codecs::control(n + 2, cx))
+        })
         .child(primary(
             button(("fallback", n), "", cx, move |s, _, _| {
                 if let Err(e) = open::that_detached(&path) {
@@ -1245,6 +1248,15 @@ impl Render for Studio {
             .text_size(px(13.))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                if !s.board.conflicts.is_empty() {
+                    if e.keystroke.key == "escape" && !e.is_held {
+                        s.resolve_conflict(None);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    return;
+                }
                 if s.board_modal_open() {
                     match e.keystroke.key.as_str() {
                         "escape" => s.board.panel = "",
@@ -1301,6 +1313,7 @@ impl Render for Studio {
             .on_key_down(cx.listener(Self::key))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
                 if e.pressed_button == Some(MouseButton::Left) {
+                    s.scrub_board(e.position.x, false, cx);
                     s.grade_motion(e.position, false, cx);
                     s.depth_motion(e.position, false, cx);
                     s.player.motion(e.position, false, cx)
@@ -1309,6 +1322,7 @@ impl Render for Studio {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseUpEvent, _, cx| {
+                    s.scrub_board(e.position.x, true, cx);
                     s.player.motion(e.position, true, cx);
                     s.end_drag();
                     cx.notify()

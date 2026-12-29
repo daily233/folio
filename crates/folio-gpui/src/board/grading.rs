@@ -18,8 +18,7 @@ fn disk() -> Arc<RenderImage> {
 }
 #[derive(Clone, Copy)]
 pub(super) struct Drag {
-    wheel: bool,
-    n: usize,
+    mode: DragMode,
     bounds: Bounds<Pixels>,
 }
 pub(super) fn range(n: usize) -> (f32, f32) {
@@ -36,23 +35,28 @@ impl Drag {
         let delta = p - self.bounds.origin;
         let norm = |d: Pixels, len: Pixels| 2. * f32::from(d) / f32::from(len).max(1.) - 1.;
         let x = norm(delta.x, self.bounds.size.width);
-        if self.wheel {
-            let y = -norm(delta.y, self.bounds.size.height);
-            let k = x.hypot(y).max(1.);
-            let wheel = g.wheel(self.n);
-            (wheel.x, wheel.y) = if reset { (0., 0.) } else { (x / k, y / k) }
-        } else if self.n == 14 {
-            if let Some(m) = &mut g.mask {
-                m.cx = ((x + 1.) / 2.).clamp(0., 1.);
-                m.cy = ((norm(delta.y, self.bounds.size.height) + 1.) / 2.).clamp(0., 1.);
+        match self.mode {
+            DragMode::Wheel(n) => {
+                let y = -norm(delta.y, self.bounds.size.height);
+                let k = x.hypot(y).max(1.);
+                let wheel = g.wheel(n);
+                (wheel.x, wheel.y) = if reset { (0., 0.) } else { (x / k, y / k) }
             }
-        } else {
-            let (min, max) = range(self.n);
-            *g.slider(self.n) = if reset {
-                *Grade::default().slider(self.n)
-            } else {
-                min + (max - min) * ((x + 1.) / 2.).clamp(0., 1.)
-            };
+            DragMode::Mask {
+                handle,
+                start,
+                initial,
+            } => {
+                g.mask = Some(handle.apply(initial, self.bounds, start, p));
+            }
+            DragMode::Slider(n) => {
+                let (min, max) = range(n);
+                *g.slider(n) = if reset {
+                    *Grade::default().slider(n)
+                } else {
+                    min + (max - min) * ((x + 1.) / 2.).clamp(0., 1.)
+                };
+            }
         }
     }
 }
@@ -92,8 +96,11 @@ fn target(n: usize, wheel: bool, cx: &Context<Studio>) -> Div {
                 cx.stop_propagation();
                 w.focus(&s.focus);
                 s.board.grade_drag = Some(Drag {
-                    wheel,
-                    n,
+                    mode: if wheel {
+                        DragMode::Wheel(n)
+                    } else {
+                        DragMode::Slider(n)
+                    },
                     bounds: region.get(),
                 });
                 s.grade_motion(e.position, e.click_count == 2, cx)
@@ -293,8 +300,7 @@ pub(super) fn panel(
 fn drag_limits() {
     let mut g = Grade::default();
     let mut d = Drag {
-        wheel: true,
-        n: 1,
+        mode: DragMode::Wheel(1),
         bounds: Bounds::new(point(px(10.), px(20.)), size(px(100.), px(100.))),
     };
     let p = point(px(200.), px(70.));
@@ -302,13 +308,78 @@ fn drag_limits() {
     assert_eq!(g.gamma.x, 1.);
     d.apply(&mut g, p, true);
     assert_eq!(g, Grade::default());
-    d.wheel = false;
-    d.n = 3;
+    d.mode = DragMode::Slider(3);
     d.apply(&mut g, p, false);
     assert_eq!(g.exposure, 4.)
 }
 
-pub(super) fn outline(card: Div, item: &BoardItem, cx: &Context<Studio>) -> Div {
+#[derive(Clone, Copy)]
+enum DragMode {
+    Wheel(usize),
+    Slider(usize),
+    Mask {
+        handle: Handle,
+        start: Point<Pixels>,
+        initial: GradeMask,
+    },
+}
+#[derive(Clone, Copy)]
+enum Handle {
+    Move,
+    ResizeX(f32),
+    ResizeY(f32),
+    Scale,
+    Rotate,
+    Direction,
+}
+impl Handle {
+    fn apply(
+        self,
+        mut m: GradeMask,
+        b: Bounds<Pixels>,
+        start: Point<Pixels>,
+        p: Point<Pixels>,
+    ) -> GradeMask {
+        // The renderer rotates in normalized image coordinates. Use the same
+        // space for pointer vectors, always relative to the mouse-down snapshot.
+        let vector = |p: Point<Pixels>| {
+            let d = p - b.origin;
+            (
+                f32::from(d.x) / f32::from(b.size.width).max(1.) - m.cx,
+                f32::from(d.y) / f32::from(b.size.height).max(1.) - m.cy,
+            )
+        };
+        let (u, v) = vector(start);
+        let (x, y) = vector(p);
+        let (dx, dy) = (x - u, y - v);
+        let (sin, cos) = m.angle.to_radians().sin_cos();
+        match self {
+            Self::Move => {
+                m.cx = (m.cx + dx).clamp(0., 1.);
+                m.cy = (m.cy + dy).clamp(0., 1.);
+            }
+            Self::ResizeX(sign) => m.rx = (m.rx + sign * (dx * cos + dy * sin)).clamp(0.02, 1.),
+            Self::ResizeY(sign) => m.ry = (m.ry + sign * (dy * cos - dx * sin)).clamp(0.02, 1.),
+            Self::Scale => {
+                let ratio = (x.hypot(y) / u.hypot(v).max(1e-6))
+                    .clamp(0.02 / m.rx.min(m.ry), 1. / m.rx.max(m.ry));
+                m.rx *= ratio;
+                m.ry *= ratio;
+            }
+            Self::Rotate | Self::Direction => {
+                if x.hypot(y) > 1e-6 {
+                    let delta = (y.atan2(x) - v.atan2(u)).to_degrees();
+                    m.angle = (m.angle + delta + 180.).rem_euclid(360.) - 180.;
+                }
+                if matches!(self, Self::Direction) {
+                    m.feather = (m.feather + (x.hypot(y) - u.hypot(v)) / m.rx).clamp(0., 1.);
+                }
+            }
+        }
+        m
+    }
+}
+pub(super) fn outline(mut card: Div, item: &BoardItem, cx: &Context<Studio>) -> Div {
     let Some(m) = Grade::parse(item.grade_json.as_deref())
         .mask
         .filter(|m| m.show_outline)
@@ -316,73 +387,169 @@ pub(super) fn outline(card: Div, item: &BoardItem, cx: &Context<Studio>) -> Div 
         return card;
     };
     let region = Region::default();
-    card.child(measure(region.clone()))
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, window, _| {
-                    let (sin, cos) = m.angle.to_radians().sin_cos();
-                    let screen = |(x, y): (f32, f32)| {
-                        bounds.origin
-                            + point(
-                                bounds.size.width * (m.cx + x * m.rx * cos - y * m.ry * sin),
-                                bounds.size.height * (m.cy + x * m.rx * sin + y * m.ry * cos),
-                            )
-                    };
-                    let points: Vec<_> = match m.shape {
-                        Shape::Rect => vec![(-1., -1.), (1., -1.), (1., 1.), (-1., 1.), (-1., -1.)],
-                        Shape::Linear => vec![(0., -1.), (0., 1.)],
-                        Shape::Ellipse => (0..=128)
-                            .map(|n| {
-                                let a = n as f32 * std::f32::consts::TAU / 128.;
-                                (a.cos(), a.sin())
-                            })
-                            .collect(),
-                    };
+    let painted = region.clone();
+    let (sin, cos) = m.angle.to_radians().sin_cos();
+    let local = move |x: f32, y: f32| {
+        (
+            m.cx + x * m.rx * cos - y * m.ry * sin,
+            m.cy + x * m.rx * sin + y * m.ry * cos,
+        )
+    };
+    let linear = m.shape == Shape::Linear;
+    // Extend the transformed axis by a fixed screen distance, even on
+    // wide cards where the screen angle differs from the image angle.
+    let (base, dx, dy) = if linear {
+        (local(m.feather, 0.), cos, sin)
+    } else {
+        (local(0., -1.), sin, -cos)
+    };
+    let (dx, dy) = (dx * item.width as f32, dy * item.height as f32);
+    let length = 22. / dx.hypot(dy).max(f32::EPSILON);
+    let offset = point(px(dx * length), px(dy * length));
+    card = card.child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                painted.set(bounds);
+                let screen = |(x, y): (f32, f32)| {
+                    bounds.origin + point(bounds.size.width * x, bounds.size.height * y)
+                };
+                let mut draw = |points: Vec<(f32, f32)>, color| {
                     let mut path = PathBuilder::stroke(px(1.25));
                     path.move_to(screen(points[0]));
-                    for &p in &points[1..] {
+                    for p in points.into_iter().skip(1) {
                         path.line_to(screen(p));
                     }
-                    if m.shape == Shape::Linear {
-                        for x in [-m.feather, m.feather] {
-                            path.move_to(screen((x, -1.)));
-                            path.line_to(screen((x, 1.)));
-                        }
-                    }
                     if let Ok(line) = path.build() {
-                        window.paint_path(line, rgba(0xe0f2fecc));
+                        window.paint_path(line, rgba(color));
                     }
-                },
-            )
-            .absolute()
-            .inset_0()
-            .size_full(),
+                };
+                let shape = |r: f32| match m.shape {
+                    Shape::Rect => [(-r, -r), (r, -r), (r, r), (-r, r), (-r, -r)]
+                        .map(|(x, y)| local(x, y))
+                        .to_vec(),
+                    Shape::Ellipse => (0..=128)
+                        .map(|n| {
+                            let (y, x) = (n as f32 * std::f32::consts::TAU / 128.).sin_cos();
+                            local(x * r, y * r)
+                        })
+                        .collect(),
+                    Shape::Linear => vec![local(r, -2. / m.ry), local(r, 2. / m.ry)],
+                };
+                draw(shape(if linear { 0. } else { 1. }), 0x7dd3fccc);
+                if m.feather > 0.01 {
+                    if linear {
+                        for r in [-m.feather, m.feather] {
+                            draw(shape(r), 0x7dd3fc55);
+                        }
+                    } else {
+                        draw(shape(1. + m.feather), 0x7dd3fc55);
+                    }
+                }
+                let mut stem = PathBuilder::stroke(px(1.));
+                stem.move_to(screen(if linear { local(0., 0.) } else { base }));
+                stem.line_to(screen(base) + offset);
+                if let Ok(line) = stem.build() {
+                    window.paint_path(line, rgba(0x7dd3fccc));
+                }
+            },
         )
-        .child(
+        .absolute()
+        .inset_0()
+        .size_full(),
+    );
+    let zero = point(px(0.), px(0.));
+    let mut handles = vec![];
+    if !linear {
+        for sign in [-1., 1.] {
+            handles.push((Handle::ResizeX(sign), local(sign, 0.), zero));
+            handles.push((Handle::ResizeY(sign), local(0., sign), zero));
+        }
+        let r = if m.shape == Shape::Rect {
+            1.
+        } else {
+            std::f32::consts::FRAC_1_SQRT_2
+        };
+        handles.push((Handle::Scale, local(r, r), zero));
+    }
+    handles.push((
+        if linear {
+            Handle::Direction
+        } else {
+            Handle::Rotate
+        },
+        base,
+        offset,
+    ));
+    handles.push((Handle::Move, local(0., 0.), zero));
+    for (handle, (x, y), offset) in handles {
+        let region = region.clone();
+        let radius = if matches!(handle, Handle::Move) {
+            6.
+        } else {
+            5.
+        };
+        card = card.child(
             div()
                 .absolute()
-                .left(relative(m.cx))
-                .top(relative(m.cy))
-                .ml(px(-6.))
-                .mt(px(-6.))
-                .size(px(12.))
-                .rounded_full()
+                .left(relative(x))
+                .top(relative(y))
+                .ml(offset.x - px(radius))
+                .mt(offset.y - px(radius))
+                .size(px(2. * radius))
+                .occlude()
+                .when(
+                    matches!(handle, Handle::Move | Handle::Rotate | Handle::Direction),
+                    |d| d.rounded_full(),
+                )
                 .bg(rgba(0x0f172acc))
                 .border_2()
                 .border_color(rgb(0x7dd3fc))
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |s, _: &MouseDownEvent, w, cx| {
+                    cx.listener(move |s, e: &MouseDownEvent, w, cx| {
                         cx.stop_propagation();
                         w.focus(&s.focus);
                         s.board.grade_drag = Some(Drag {
-                            wheel: false,
-                            n: 14,
+                            mode: DragMode::Mask {
+                                handle,
+                                start: e.position,
+                                initial: m,
+                            },
                             bounds: region.get(),
-                        })
+                        });
+                        cx.notify();
                     }),
                 ),
-        )
+        );
+    }
+    card
+}
+
+#[core::prelude::v1::test]
+fn mask_handles_on_non_square_card() {
+    let b = Bounds::new(point(px(10.), px(20.)), size(px(800.), px(400.)));
+    let m = GradeMask {
+        angle: 90.,
+        rx: 0.2,
+        ry: 0.3,
+        ..Default::default()
+    };
+    let drag = |h: Handle, x: f32, y: f32, a: f32, c: f32| {
+        h.apply(m, b, point(px(x), px(y)), point(px(a), px(c)))
+    };
+    let near = |v: f32, w: f32| assert!((v - w).abs() < 0.0001, "{v} != {w}");
+    let moved = drag(Handle::Move, 413., 222., 493., 182.);
+    near(moved.cx, 0.6);
+    near(moved.cy, 0.4);
+    near(drag(Handle::ResizeX(1.), 410., 300., 410., 340.).rx, 0.3);
+    near(drag(Handle::ResizeY(1.), 170., 220., 90., 220.).ry, 0.4);
+    let scaled = drag(Handle::Scale, 170., 300., 50., 340.);
+    near(scaled.rx, 0.3);
+    near(scaled.ry, 0.45);
+    near(drag(Handle::Rotate, 650., 220., 410., 100.).angle, 0.);
+    let linear = drag(Handle::Direction, 410., 260., 530., 220.);
+    near(linear.angle, 0.);
+    near(linear.feather, 0.5);
 }

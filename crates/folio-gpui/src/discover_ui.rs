@@ -602,11 +602,7 @@ impl Studio {
                     }
                 })
                 .child(icon("open"))
-                .child(if video {
-                    "在浏览器播放"
-                } else {
-                    "在浏览器打开原页"
-                }),
+                .child("在浏览器打开原页"),
             )
             .child(ui::primary(button(
                 "collect",

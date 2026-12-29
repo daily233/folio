@@ -102,17 +102,15 @@ fn fetch(url: &str, path: &Path, hash: &str) -> Result<()> {
     let size = response.content_length().unwrap_or(0);
     install(response, path, hash, size)
 }
-fn model(m: DepthModel) -> Result<PathBuf> {
+pub(super) fn model(m: DepthModel) -> Result<PathBuf> {
     let (name, rev, _) = m.pin();
     Ok(root()?.join(format!("{name}-{rev}.onnx")))
 }
 pub(crate) fn inspect_cache(m: DepthModel) {
     std::thread::spawn(move || {
         if model(m).is_ok_and(|p| p.is_file()) {
-            if let Err(e) = with_session(m, |_| Ok(()))
-                && !jobs::status().busy
-            {
-                jobs::progress(format!("{e:#}"), 0.);
+            if let Err(e) = with_session(m, |_| Ok(())) {
+                jobs::preview_result(m, format!("{e:#}"));
             }
         }
     });
@@ -301,6 +299,9 @@ pub(super) trait Estimator {
         false
     }
     fn infer(&self, src: &RgbaImage) -> Result<DepthField>;
+    fn playback(&self, src: &RgbaImage) -> Result<DepthField> {
+        self.infer(src)
+    }
 }
 pub(super) struct Onnx(pub DepthParams);
 impl Estimator for Onnx {
@@ -309,6 +310,9 @@ impl Estimator for Onnx {
     }
     fn infer(&self, src: &RgbaImage) -> Result<DepthField> {
         fusion::estimate(src, self.0.quality, |rgb| self.pass(rgb))
+    }
+    fn playback(&self, src: &RgbaImage) -> Result<DepthField> {
+        fusion::playback(src, |rgb| self.pass(rgb))
     }
 }
 impl Onnx {

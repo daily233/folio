@@ -205,46 +205,59 @@ pub(super) fn overlay(mut area: Div, st: &CanvasState, cx: &Context<Studio>) -> 
     if ink.tool != Tool::Erase && !ink.draft.points.is_empty() {
         area = area.child(ink.draft.render(st.view))
     }
-    let mut tools = bar()
-        .id("ink")
-        .absolute()
-        .occlude()
-        .left_2()
-        .top_2()
-        .max_w_full()
-        .overflow_x_scroll()
-        .bg(rgb(0x262630))
-        .p_1()
-        .rounded_lg()
-        .shadow_lg()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-    for (t, name) in [
-        (Tool::Pen, "画笔"),
-        (Tool::Arrow, "箭头"),
-        (Tool::Rect, "矩形"),
-        (Tool::Erase, "橡皮擦"),
+    let mut tools = hud::pill();
+    for (t, name, key) in [
+        (Tool::Pen, "画笔", "brush"),
+        (Tool::Arrow, "箭头", "arrow"),
+        (Tool::Rect, "矩形", "rect"),
+        (Tool::Erase, "橡皮擦", "eraser"),
     ] {
-        tools = tools.child(
-            button(name, name, cx, move |s, _, _| s.board.ink.tool = t)
-                .when(ink.tool == t, |v| v.bg(rgb(0x285579))),
-        )
+        tools = tools.child(hud::active(
+            button(name, "", cx, move |s, _, _| s.board.ink.tool = t)
+                .gap_1()
+                .child(icon(key))
+                .child(name),
+            ink.tool == t,
+        ));
     }
+    let mut colors = bar().flex_shrink_0().gap_0p5();
     for (n, c) in COLORS.into_iter().enumerate() {
-        tools = tools.child(
-            button(("pigment", n), "", cx, move |s, _, _| s.board.ink.color = n)
-                .size(px(20.))
-                .rounded_full()
-                .bg(rgb(c))
-                .when(n == ink.color, |v| v.border_2().border_color(rgb(0x93c5fd))),
-        )
+        colors = colors.child(hud::swatch(
+            button(("pigment", n), "", cx, move |s, _, _| s.board.ink.color = n),
+            c << 8 | 255,
+            n == ink.color,
+        ));
     }
-    for (n, label) in ["细", "中", "粗", "特粗"].into_iter().enumerate() {
-        tools = tools.child(
-            button(label, label, cx, move |s, _, _| s.board.ink.width = n)
-                .when(n == ink.width, |v| v.bg(rgb(0x285579))),
-        )
+    let mut widths = hud::pill();
+    for (n, d) in [4., 6., 8., 11.].into_iter().enumerate() {
+        widths = widths.child(hud::active(
+            button(("thickness", n), "", cx, move |s, _, _| {
+                s.board.ink.width = n
+            })
+            .w(px(26.))
+            .px_0()
+            .child(div().size(px(d)).rounded_full().bg(rgb(0xe0e5ef))),
+            n == ink.width,
+        ));
     }
-    area.child(tools.child(button("exit-ink", "×", cx, |s, _, _| s.drawing(Tool::Off))))
+    area.child(
+        hud::toolbar("ink")
+            .left_2()
+            .top_2()
+            .child(tools)
+            .child(hud::divider())
+            .child(colors)
+            .child(hud::divider())
+            .child(widths)
+            .child(hud::divider())
+            .child(
+                button("exit-ink", "", cx, |s, _, _| s.drawing(Tool::Off))
+                    .size(px(26.))
+                    .px_0()
+                    .justify_center()
+                    .child(icon("close")),
+            ),
+    )
 }
 #[core::prelude::v1::test]
 fn stroke_hits() {

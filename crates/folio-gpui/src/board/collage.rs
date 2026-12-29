@@ -3,22 +3,11 @@ use anyhow::{Context as _, Result, ensure};
 use image::{Rgba, RgbaImage, imageops};
 
 pub(super) const TITLE: &str = "导出画布拼图 PNG";
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Options {
     canvas: bool,
-    gap: u32,
     large: bool,
     transparent: bool,
-}
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            canvas: false,
-            gap: 16,
-            large: false,
-            transparent: false,
-        }
-    }
 }
 struct Layout {
     w: u32,
@@ -32,7 +21,7 @@ impl Options {
         let edge = if self.large { 2560. } else { 1920. };
         let inside = edge - 2. * margin;
         let (w, h, mut placements) = if !self.canvas {
-            layout::shelves(&items, self.gap as f64, inside)?
+            layout::compress_gaps(&items, 24., inside)?
         } else {
             let (mut x, mut y, mut r, mut b) = (
                 f64::INFINITY,
@@ -102,21 +91,6 @@ impl Studio {
             ));
         }
         root = root.child(modes);
-        if !opt.canvas {
-            let mut gaps = studio_panel::segments();
-            for gap in [0, 8, 16, 24, 32] {
-                gaps = gaps.child(studio_panel::segment(
-                    button(
-                        ("gap", gap as usize),
-                        format!("{gap}px"),
-                        cx,
-                        move |s, _, _| s.board.collage.gap = gap,
-                    ),
-                    gap == opt.gap,
-                ));
-            }
-            root = root.child(ui::heading("空隙")).child(gaps);
-        }
         for (title, labels, active, res) in [
             (
                 "输出分辨率",
@@ -150,7 +124,7 @@ impl Studio {
         if let Some(l) = opt.layout(self.collage_items()) {
             root = root.child(format!("{} × {} px", l.w, l.h));
         }
-        root.child(studio_panel::conflict(self.board.conflict, cx))
+        root
     }
     pub(super) fn export_collage(&mut self, copy: bool) {
         self.board.panel = "";
@@ -162,7 +136,7 @@ impl Studio {
         );
         let gray = b.global_grayscale;
         let opt = self.board.collage;
-        let policy = self.board.conflict;
+        let done = self.done.clone();
         let layers: Vec<_> = self
             .collage_items()
             .map(|i| Layer {
@@ -201,6 +175,8 @@ impl Studio {
                     })
                     .collect();
                 let sources: Vec<_> = paths.iter().map(String::as_str).collect();
+                let (path, policy) =
+                    depth::destination(&done, &path, &sources).map_err(|e| e.to_string())?;
                 compose(layers, opt, gray)
                     .and_then(|img| depth::save(&img, &path, policy, &sources))
                     .map_err(|e| format!("拼图导出失败 · {e:#}"))?;
@@ -373,13 +349,13 @@ fn export_geometry_effects_and_safety() {
     .unwrap();
     assert_eq!(canvas.w, 1920);
     assert!(canvas.placements[1].x > 1919.);
-    for gap in [0, 16] {
+    {
+        let gap = 24;
         let mut pair = layers();
         pair[0].item.x = 1e6;
         let img = compose(
             pair,
             Options {
-                gap,
                 transparent: true,
                 ..Default::default()
             },
@@ -388,11 +364,14 @@ fn export_geometry_effects_and_safety() {
         .unwrap();
         let end = ((1920 - gap) as f64 * 4. / 6.).round() as u32;
         assert_eq!(img.width(), 1920);
-        assert_eq!(img[(end - 1, 40)][3], 255);
+        // The note starts ten world units below the photo. Sample the
+        // gutter where both layers are present and verify the offset too.
+        assert_eq!(img[(end + gap + 1, 40)][3], 0);
+        assert_eq!(img[(end - 1, 200)][3], 255);
         for x in end..end + gap {
-            assert_eq!(img[(x, 40)][3], 0)
+            assert_eq!(img[(x, 200)][3], 0)
         }
-        assert_eq!(img[(end + gap + 1, 40)][3], 255);
+        assert_eq!(img[(end + gap + 1, 200)][3], 255);
     }
     let opaque = compose(
         layers(),
@@ -412,7 +391,6 @@ fn export_geometry_effects_and_safety() {
         layers(),
         Options {
             canvas: true,
-            gap: 16,
             large: true,
             transparent: true,
         },

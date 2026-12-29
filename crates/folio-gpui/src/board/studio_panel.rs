@@ -65,17 +65,6 @@ pub(super) fn segment(b: Stateful<Div>, active: bool) -> Stateful<Div> {
         .h(px(26.))
         .when(active, |b| b.bg(rgb(0x264b6b)).text_color(rgb(0xe0f2fe)))
 }
-pub(super) fn conflict(policy: depth::ConflictPolicy, cx: &Context<Studio>) -> Div {
-    use depth::ConflictPolicy::*;
-    segments().children(
-        [("递进命名", Increment), ("覆盖同名", Overwrite)].map(|(label, p)| {
-            segment(
-                button(label, label, cx, move |s, _, _| s.board.conflict = p),
-                policy == p,
-            )
-        }),
-    )
-}
 pub(super) fn badge(text: String) -> Div {
     div()
         .font_family("Consolas")

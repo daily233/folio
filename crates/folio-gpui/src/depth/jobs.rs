@@ -5,13 +5,13 @@ use super::{
 use crate::{controls, media, video};
 use anyhow::{Context, Result, ensure};
 use folio_core::models::{Asset, BoardItem};
-use folio_gpui::Cache;
+
 use gpui::RenderImage;
 use std::{
     collections::{HashMap, VecDeque},
     io::{Read, Write},
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{
         Arc, Condvar, LazyLock, Mutex,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -21,9 +21,74 @@ type Picture = Arc<RenderImage>;
 #[derive(Default, Clone)]
 pub struct Status {
     providers: [&'static str; 2],
+    selected: Option<DepthModel>,
     pub busy: bool,
     pub text: String,
     pub fraction: f32,
+}
+impl Status {
+    fn preview_result(&mut self, model: DepthModel, message: String) {
+        if !self.busy && self.selected.is_none_or(|m| m == model) {
+            self.text = message;
+            self.fraction = 0.;
+        }
+    }
+    fn select(&mut self, m: DepthModel) {
+        self.selected = Some(m);
+        self.preview_result(m, String::new());
+    }
+    fn preferred(&self) -> DepthModel {
+        if self.providers[0] == "未下载" && self.providers[1] != "未下载" {
+            DepthModel::Large
+        } else {
+            DepthModel::Base
+        }
+    }
+}
+pub(crate) fn select_model(m: DepthModel) {
+    STATUS.lock().unwrap().select(m);
+    DIRTY.store(true, Relaxed);
+}
+pub(super) fn preview_result(m: DepthModel, message: String) {
+    STATUS.lock().unwrap().preview_result(m, message);
+    DIRTY.store(true, Relaxed);
+}
+pub(crate) fn default_model() -> DepthModel {
+    for m in [DepthModel::Base, DepthModel::Large] {
+        if provider(m) == "未下载" && engine::model(m).is_ok_and(|path| path.is_file()) {
+            let mut s = STATUS.lock().unwrap();
+            if s.providers[m as usize] == "未下载" {
+                s.providers[m as usize] = "已下载";
+            }
+        }
+    }
+    status().preferred()
+}
+#[test]
+fn preview_status_and_selection() {
+    use DepthModel::*;
+    let mut s = Status {
+        providers: ["未下载", "CPU"],
+        text: "missing".into(),
+        fraction: 0.75,
+        ..Default::default()
+    };
+    assert_eq!(s.preferred(), Large);
+    s.select(Large);
+    assert!(s.text.is_empty() && s.fraction == 0.);
+    s.preview_result(Base, "late error".into());
+    assert!(s.text.is_empty());
+    s.preview_result(Large, "old".into());
+    s.preview_result(Large, String::new());
+    assert!(s.text.is_empty());
+    s.busy = true;
+    s.text = "export".into();
+    s.fraction = 0.5;
+    s.select(Base);
+    s.preview_result(Base, String::new());
+    assert_eq!((s.text.as_str(), s.fraction), ("export", 0.5));
+    s.providers[0] = "CPU";
+    assert_eq!(s.preferred(), Base);
 }
 static STATUS: LazyLock<Mutex<Status>> = LazyLock::new(|| {
     Mutex::new(Status {
@@ -82,6 +147,17 @@ pub(super) fn check() -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn decoder_installed() {
+    if let Some((queue, _)) = LazyLock::get(&QUEUE) {
+        queue.lock().unwrap().wanted.clear();
+    }
+    let mut s = STATUS.lock().unwrap();
+    if !s.busy {
+        s.text.clear();
+        s.fraction = 0.;
+    }
+    DIRTY.store(true, Relaxed);
+}
 pub(crate) fn collage_pixels(
     a: Arc<Asset>,
     item: BoardItem,
@@ -89,8 +165,14 @@ pub(crate) fn collage_pixels(
     gray: bool,
 ) -> Result<RgbaImage> {
     let params = DepthParams::parse(item.depth_json.as_deref());
+    let frame = frame
+        .map(|f| f.native(a.clone()))
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
     let fx = media::Effects::from_item(&item, gray);
     let job = Job {
+        playing: false,
+        epoch: cache::generation(),
         a,
         item,
         frame,
@@ -108,6 +190,8 @@ enum Output {
     Collage(media::Effects),
 }
 struct Job {
+    playing: bool,
+    epoch: u64,
     a: Arc<Asset>,
     item: BoardItem,
     frame: Option<video::Frame>,
@@ -118,26 +202,27 @@ impl Job {
         format!(
             "{}:{:?}",
             self.stream_key(),
-            self.frame.as_ref().map(|f| (f.time * 1000.).round() as i64)
+            self.frame.as_ref().map(video::Frame::index)
         )
     }
     fn stream_key(&self) -> String {
-        let a = &self.a;
-        serde_json::json!([
-            a.id,
-            a.modified_at,
-            a.size_bytes,
-            self.params.model.hash(),
-            self.params.quality,
-            self.frame.is_none().then_some(&a.cover_path),
+        stream_id(
+            &self.a,
+            &self.item,
+            self.params,
             self.frame.is_some(),
-            self.item.crop_json,
-            self.item.flip_x,
-        ])
-        .to_string()
+            self.playing,
+        )
     }
     fn source(&self) -> Result<RgbaImage> {
         let img = if let Some(f) = &self.frame {
+            let native;
+            let f = if self.playing {
+                f
+            } else {
+                native = f.native(self.a.clone()).map_err(anyhow::Error::msg)?;
+                &native
+            };
             image::DynamicImage::ImageRgba8(f.rgba().map_err(anyhow::Error::msg)?)
         } else if self.a.file_type == "video" {
             if let Some(path) = &self.a.cover_path {
@@ -157,66 +242,188 @@ impl Job {
             .into_rgba8())
     }
     fn render(&self, output: Output, estimator: &impl Estimator) -> Result<RgbaImage> {
-        type Entry = (Arc<DepthField>, Arc<RgbaImage>);
-        static MAPS: LazyLock<Mutex<Cache<Entry>>> = LazyLock::new(|| Mutex::new(Cache::new(32)));
-        let key = self.key();
+        let epoch = self.epoch;
         let mut p = self.params;
         if matches!(output, Output::Matte) {
             p.view = DepthViewMode::PureDepth;
         }
-        let mut image = None;
-        let cached = MAPS.lock().unwrap().get(&key).cloned();
-        let (map, small) = if let Some(m) = cached {
-            m
-        } else {
-            let dir = estimator
-                .persistent()
-                .then(|| engine::root().ok().map(|p| p.join("maps")))
-                .flatten();
+        let live = self.playing && self.frame.is_some() && matches!(output, Output::Preview);
+        let video = self.a.file_type == "video";
+        let key = self.key();
+        let stream = self.stream_key();
+        let index = self.frame.as_ref().map(video::Frame::index);
+        let photo_key = format!("{}:{key}", self.a.abs_path);
+        if !video && let Some(entry) = cache::still(&photo_key) {
+            if matches!(output, Output::Preview) {
+                return Ok(entry.0.render(&entry.1, p));
+            }
             let src = self.source()?;
-            let map = if let Some(map) = dir.as_ref().and_then(|dir| disk::read(dir, &key).ok()) {
+            let src = if let Output::Collage(fx) = output {
+                fx.finish(src)
+            } else {
+                src
+            };
+            return Ok(entry.0.render(&src, p));
+        }
+        let cached = if live {
+            cache::live_frame(&stream, index)
+        } else {
+            None
+        };
+        // A pure cache hit needs no decoder pixel copy, crop or RGB resample.
+        if let Some((map, (w, h))) = &cached
+            && p.view == DepthViewMode::PureDepth
+        {
+            return Ok(map.render_mode(&RgbaImage::new(*w, *h), p, true));
+        }
+        let cached = if video && !live {
+            cache::precise_frame(&stream, index)
+        } else {
+            cached.map(|v| v.0)
+        };
+        let src = self.source()?;
+        let small = if matches!(output, Output::Preview) || !video {
+            let edge = if live { 640 } else { 1280 };
+            let (w, h) = fusion::fit(src.dimensions(), edge, edge, false);
+            Some(imageops::resize(
+                &src,
+                w,
+                h,
+                if live {
+                    imageops::FilterType::Triangle
+                } else {
+                    imageops::FilterType::CatmullRom
+                },
+            ))
+        } else {
+            None
+        };
+
+        let map = if let Some(map) = cached {
+            map
+        } else {
+            // Decoded video frames never touch disk. Posters use the still-file format.
+            let dir = if self.frame.is_none() && estimator.persistent() {
+                engine::root().ok().map(|p| p.join("maps"))
+            } else {
+                None
+            };
+            let map = if live {
+                estimator.playback(small.as_ref().unwrap())?
+            } else if let Some(map) = dir
+                .as_ref()
+                .and_then(|d| disk::read(d, &self.a, &key, epoch).ok())
+            {
                 map
             } else {
                 let map = estimator.infer(&src)?;
                 if let Some(dir) = dir {
-                    let _ = disk::write(&dir, &key, &map);
+                    let _ = disk::write(&dir, &self.a, &key, &map, epoch);
                 }
                 map
             };
-            let m = Arc::new(map);
-            let (w, h) = fusion::fit(src.dimensions(), 1280, 1280, false);
-            let entry = (
-                m,
-                Arc::new(imageops::resize(
-                    &src,
-                    w,
-                    h,
-                    imageops::FilterType::CatmullRom,
-                )),
+            let map = Arc::new(map);
+            if video {
+                cache::save_frame(
+                    epoch,
+                    &self.a,
+                    stream,
+                    index,
+                    live.then(|| small.as_ref().unwrap().dimensions()),
+                    map.clone(),
+                );
+            }
+            map
+        };
+        let small = small.map(Arc::new);
+        if !video {
+            cache::save_still(
+                epoch,
+                &self.a,
+                photo_key,
+                (map.clone(), small.clone().unwrap()),
             );
-            MAPS.lock().unwrap().put(key, entry.clone());
-            image = Some(src);
-            entry
-        };
-        if matches!(output, Output::Preview) {
-            return Ok(map.render(&small, p));
         }
-        let src = match image {
-            Some(s) => s,
-            None => self.source()?,
-        };
-        let src = if let Output::Collage(fx) = output {
-            fx.finish(src)
-        } else {
-            src
-        };
-        Ok(map.render(&src, p))
+        match output {
+            Output::Preview => Ok(map.render_mode(small.as_ref().unwrap(), p, live)),
+            Output::Collage(fx) => Ok(map.render(&fx.finish(src), p)),
+            Output::Matte => Ok(map.render(&src, p)),
+        }
+    }
+}
+
+fn stream_id(a: &Asset, item: &BoardItem, params: DepthParams, frame: bool, live: bool) -> String {
+    let quality = if live {
+        serde_json::json!("live392")
+    } else {
+        serde_json::json!(params.quality)
+    };
+    let legacy = serde_json::json!([
+        a.id,
+        a.modified_at,
+        a.size_bytes,
+        params.model.hash(),
+        quality,
+        (!frame).then_some(&a.cover_path),
+        frame,
+        item.crop_json,
+        item.flip_x,
+    ])
+    .to_string();
+    if frame {
+        format!("{}:{legacy}", a.abs_path)
+    } else {
+        legacy
+    }
+}
+pub(crate) fn cached_segments(a: &Asset, item: &BoardItem, frames: f64) -> Vec<(f32, f32)> {
+    let p = DepthParams::parse(item.depth_json.as_deref());
+    if !p.enabled {
+        return vec![];
+    }
+    cache::segments(&stream_id(a, item, p, true, true), frames)
+}
+
+pub(crate) fn purge(p: Purge) {
+    if !p.all && p.ids.is_empty() && p.paths.is_empty() {
+        return;
+    }
+    if let Some((queue, _)) = LazyLock::get(&QUEUE) {
+        let mut q = queue.lock().unwrap();
+        q.pending.retain(|(_, j)| !p.matches(&j.a));
+        let removed: Vec<_> = q
+            .wanted
+            .iter()
+            .filter(|(_, (_, _, a))| p.matches(a))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in removed {
+            q.wanted.remove(&id);
+            if let Some(pic) = q.ready.remove(&id) {
+                q.retired.push(pic);
+            }
+        }
+    }
+    cache::purge(&p);
+    video::purge_probe(&p);
+    DIRTY.store(true, Relaxed);
+    let clear_all = p.all;
+    let cleanup = move || {
+        if let Ok(root) = engine::root() {
+            let _ = disk::purge(&root.join("maps"), &p);
+        }
+    };
+    // Settings already runs in a background task. Finish before reporting success.
+    if clear_all {
+        cleanup();
+    } else {
+        std::thread::spawn(cleanup);
     }
 }
 #[derive(Default)]
 struct Queue {
     pending: VecDeque<(String, Job)>,
-    wanted: HashMap<String, (String, String)>,
+    wanted: HashMap<String, (String, String, Arc<Asset>)>,
     ready: HashMap<String, Picture>,
     retired: Vec<Picture>,
 }
@@ -241,11 +448,18 @@ fn worker() {
         };
         match result {
             Ok(pixels) => {
+                preview_result(job.params.model, String::new());
                 if let media::Media::Picture(pic) = media::picture(pixels) {
                     let mut q = QUEUE.0.lock().unwrap();
-                    if q.wanted.get(&job.item.id).is_some_and(|(stream, wanted)| {
-                        wanted == &key || (job.frame.is_some() && stream == &job.stream_key())
-                    }) {
+                    if q.wanted
+                        .get(&job.item.id)
+                        .is_some_and(|(stream, wanted, _)| {
+                            wanted == &key
+                                || (job.playing
+                                    && job.frame.is_some()
+                                    && stream == &job.stream_key())
+                        })
+                    {
                         if let Some(old) = q.ready.insert(job.item.id, pic) {
                             q.retired.push(old);
                         }
@@ -253,9 +467,7 @@ fn worker() {
                 }
             }
             Err(e) => {
-                if !status().busy {
-                    progress(format!("{e:#}"), 0.)
-                }
+                preview_result(job.params.model, format!("{e:#}"));
             }
         }
         DIRTY.store(true, Relaxed);
@@ -266,6 +478,7 @@ pub fn preview(
     i: &BoardItem,
     frame: Option<video::Frame>,
     global: bool,
+    playing: bool,
 ) -> Option<Picture> {
     let params = DepthParams::parse(i.depth_json.as_deref());
     if (!params.enabled || params.view == DepthViewMode::Original)
@@ -278,9 +491,14 @@ pub fn preview(
     {
         return None;
     }
+    if playing && frame.is_none() {
+        return QUEUE.0.lock().unwrap().ready.get(&i.id).cloned();
+    }
     let mut item = i.clone();
     item.grayscale |= global;
     let job = Job {
+        playing,
+        epoch: cache::generation(),
         a: a.clone(),
         item,
         frame,
@@ -294,15 +512,20 @@ pub fn preview(
         job.item.grayscale
     );
     let mut q = QUEUE.0.lock().unwrap();
-    if q.wanted.get(&i.id).is_none_or(|(_, wanted)| wanted != &key) {
+    if q.wanted
+        .get(&i.id)
+        .is_none_or(|(_, wanted, _)| wanted != &key)
+    {
         let stream = job.stream_key();
-        if q.wanted.get(&i.id).is_none_or(|(old, _)| *old != stream)
+        if i.kind != "video"
+            && q.wanted.get(&i.id).is_none_or(|(old, _, _)| *old != stream)
             && let Some(pic) = q.ready.remove(&i.id)
         {
             q.retired.push(pic);
         }
         q.pending.retain(|(_, j)| j.item.id != i.id);
-        q.wanted.insert(i.id.clone(), (stream, key.clone()));
+        q.wanted
+            .insert(i.id.clone(), (stream, key.clone(), a.clone()));
         q.pending.push_back((key, job));
         QUEUE.1.notify_one();
     }
@@ -318,7 +541,7 @@ pub enum Action {
     Mp4,
     Cancel,
 }
-fn export_stem(name: &str, suffix: &str) -> String {
+fn export_stem(name: &str) -> String {
     let clean = |v: &str| {
         v.chars()
             .filter(|c| !c.is_control() && !r#"\/:*?"<>|"#.contains(*c))
@@ -330,18 +553,11 @@ fn export_stem(name: &str, suffix: &str) -> String {
             .and_then(|v| v.to_str())
             .unwrap_or("video"),
     );
-    let suffix = clean(suffix);
-    let suffix = suffix.trim().trim_end_matches('.');
-    format!(
-        "{}{}",
-        stem.trim_end_matches([' ', '.']),
-        if suffix.is_empty() { "_depth" } else { suffix }
-    )
+    format!("{}_depth", stem.trim_end_matches([' ', '.']))
 }
 pub fn action(
     op: Action,
-    policy: ConflictPolicy,
-    suffix: &'static str,
+    done: std::sync::mpsc::Sender<crate::Completion>,
     a: Arc<Asset>,
     item: BoardItem,
 ) {
@@ -358,7 +574,19 @@ pub fn action(
     s.fraction = 0.;
     CANCEL.store(false, Relaxed);
     std::thread::spawn(move || {
-        let result = run(op, policy, suffix, a, item);
+        let result = run(op, done.clone(), a, item);
+        let toast = match &result {
+            Ok(()) => match op {
+                Action::Copy => "深度图已复制",
+                Action::Download | Action::Import => "深度模型已就绪",
+                _ => "深度导出完成",
+            },
+            Err(e) if e.to_string() == "已取消" => "已取消",
+            Err(_) => "深度任务失败，请查看面板提示",
+        };
+        let _ = done.send(Box::new(move |s, _| {
+            s.toast = Some((toast, std::time::Instant::now()))
+        }));
         let mut s = STATUS.lock().unwrap();
         s.busy = false;
         match result {
@@ -376,15 +604,14 @@ pub fn action(
 }
 fn run(
     op: Action,
-    policy: ConflictPolicy,
-    suffix: &'static str,
+    done: std::sync::mpsc::Sender<crate::Completion>,
     a: Arc<Asset>,
     item: BoardItem,
 ) -> Result<()> {
     use Action::*;
     let dialog = rfd::FileDialog::new();
     let params = DepthParams::parse(item.depth_json.as_deref());
-    let stem = export_stem(&a.name, suffix);
+    let stem = export_stem(&a.name);
     match op {
         Download | Import => {
             let local = if matches!(op, Import) {
@@ -412,7 +639,13 @@ fn run(
             } else {
                 None
             };
+            let output = output
+                .map(|p| destination(&done, &p, &[&a.abs_path]))
+                .transpose()?;
+            progress("正在生成深度图…".into(), 0.);
             let pixels = Job {
+                playing: false,
+                epoch: cache::generation(),
                 a: a.clone(),
                 item,
                 frame: None,
@@ -420,7 +653,7 @@ fn run(
             }
             .render(Output::Matte, &Onnx(params))?;
             check()?;
-            if let Some(path) = output {
+            if let Some((path, policy)) = output {
                 save(&pixels, &path, policy, &[&a.abs_path])?
             } else {
                 controls::clipboard(Some(pixels), &[])?
@@ -428,6 +661,9 @@ fn run(
         }
         Sequence | Mp4 => {
             let movie = matches!(op, Mp4);
+            if movie {
+                encoder_path()?;
+            }
             let path = if movie {
                 dialog
                     .set_file_name(format!("{stem}.mp4"))
@@ -437,6 +673,13 @@ fn run(
                 dialog.pick_folder()
             }
             .context("已取消")?;
+            let (path, stem, policy) = if movie {
+                let (path, policy) = destination(&done, &path, &[&a.abs_path])?;
+                (path, stem, policy)
+            } else {
+                let (stem, policy) = conflict::sequence(&done, &path, &stem, &[&a.abs_path])?;
+                (path, stem, policy)
+            };
             export(
                 &a,
                 &item,
@@ -467,19 +710,7 @@ impl ConflictPolicy {
         sources: &[&str],
     ) -> Result<()> {
         if self == Self::Overwrite {
-            match path.canonicalize() {
-                Ok(dest) => {
-                    for source in sources {
-                        ensure!(
-                            Path::new(source).canonicalize()? != dest
-                                && !same_file::is_same_file(source, &dest)?,
-                            "禁止覆盖源素材"
-                        );
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e.into()),
-            }
+            conflict::protect(path, sources)?;
             temp.persist(path)?;
             return Ok(());
         }
@@ -490,13 +721,7 @@ impl ConflictPolicy {
                 Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => temp = e.file,
                 Err(e) => return Err(e.into()),
             }
-            let mut name = path.file_stem().context("文件名无效")?.to_owned();
-            name.push(format!("_{n}"));
-            if let Some(ext) = path.extension() {
-                name.push(".");
-                name.push(ext);
-            }
-            candidate = path.with_file_name(name);
+            candidate = conflict::numbered(path, n)?;
         }
         unreachable!()
     }
@@ -518,35 +743,38 @@ impl Drop for Process {
         let _ = self.0.wait();
     }
 }
+fn encoder_path() -> Result<std::path::PathBuf> {
+    video::find_ffmpeg()
+        .or_else(|| {
+            video::codecs::missing();
+            None
+        })
+        .context("导出 MP4 需要 FFmpeg，请下载内置解码器")
+}
 fn probe(a: &Asset) -> Result<(u32, u32, String)> {
-    let out = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=width,height,avg_frame_rate",
-            "-of",
-            "json",
-            &a.abs_path,
-        ])
-        .output()?;
-    ensure!(out.status.success(), "ffprobe 读取失败");
-    let data: serde_json::Value = serde_json::from_slice(&out.stdout)?;
-    let stream = &data["streams"][0];
-    let rate = stream["avg_frame_rate"]
-        .as_str()
-        .filter(|r| *r != "0/0")
-        .context("未知帧率")?;
-    Ok((
-        stream["width"].as_u64().context("width")? as u32,
-        stream["height"].as_u64().context("height")? as u32,
-        rate.into(),
-    ))
+    if let Some(info) = video::probe(&a.abs_path) {
+        let (w, h) = info.dimensions(false);
+        return Ok((w, h, info.rate.unwrap_or_else(|| video::fps(a).to_string())));
+    }
+    let meta = folio_core::video_meta::inspect(Path::new(&a.abs_path), &a.format);
+    let (w, h) = (
+        meta.width
+            .or(a.width)
+            .context("无法读取视频宽度，请安装 FFprobe")?,
+        meta.height
+            .or(a.height)
+            .context("无法读取视频高度，请安装 FFprobe")?,
+    );
+    ensure!(
+        (1..=40_000_000).contains(&(u64::from(w) * u64::from(h))),
+        "视频尺寸无效"
+    );
+    Ok((w, h, video::fps(a).to_string()))
 }
 fn frames(a: &Asset, mut emit: impl FnMut(RgbaImage) -> Result<()>) -> Result<()> {
     #[cfg(windows)]
+    if video::find_ffmpeg().is_none()
+        || !video::probe(&a.abs_path).is_some_and(|i| i.alpha || i.rotated)
     {
         let mut sent = false;
         let mut outcome = Ok(());
@@ -567,19 +795,20 @@ fn frames(a: &Asset, mut emit: impl FnMut(RgbaImage) -> Result<()>) -> Result<()
     let (w, h, _) = probe(a).context("需要安装 FFmpeg 和 ffprobe")?;
     ensure!(w > 0 && h > 0);
     let mut decoder = Process(
-        Command::new("ffmpeg")
+        video::command(&video::find_ffmpeg().context("视频解码需要 FFmpeg，请下载内置解码器")?)
             .args([
                 "-nostdin",
                 "-v",
                 "error",
                 "-xerror",
-                "-noautorotate",
+                "-protocol_whitelist",
+                "file",
                 "-i",
                 &a.abs_path,
                 "-map",
                 "0:v:0",
-                "-vsync",
-                "0",
+                "-fps_mode",
+                "passthrough",
                 "-f",
                 "rawvideo",
                 "-pix_fmt",
@@ -632,7 +861,22 @@ fn export_frames(
     let mut count = 0;
     let mut encoder: Option<(Process, tempfile::NamedTempFile, (u32, u32))> = None;
     let guidance = "无法使用 FFmpeg H.264 编码，请导出 PNG 序列";
-    let expected = a.duration_sec.unwrap_or(0.) * video::fps(a);
+    let binary = movie.then(encoder_path).transpose()?;
+    progress("正在读取视频…".into(), 0.);
+    let info = video::probe(&a.abs_path);
+    let rate = info
+        .as_ref()
+        .and_then(|v| v.rate.clone())
+        .unwrap_or_else(|| video::fps(a).to_string());
+    let expected = info
+        .as_ref()
+        .and_then(|v| v.duration)
+        .or(a.duration_sec)
+        .unwrap_or(0.)
+        * info
+            .as_ref()
+            .and_then(video::Info::fps)
+            .unwrap_or_else(|| video::fps(a));
 
     decode(&mut |frame| {
         check()?;
@@ -643,12 +887,6 @@ fn export_frames(
         if movie {
             let (w, h) = depth.dimensions();
             if encoder.is_none() {
-                let rate = probe(a).map(|v| v.2).or_else(|_| {
-                    a.fps
-                        .as_ref()
-                        .map(|_| video::fps(a).to_string())
-                        .context("未知帧率，请导出 PNG 序列")
-                })?;
                 let tmp = tempfile::Builder::new()
                     .suffix(".mp4")
                     .tempfile_in(path.parent().unwrap())?;
@@ -657,7 +895,7 @@ fn export_frames(
                 } else {
                     "yuv444p"
                 };
-                let child = Command::new("ffmpeg")
+                let child = video::command(binary.as_deref().context(guidance)?)
                     .args([
                         "-y",
                         "-v",
@@ -756,6 +994,8 @@ mod tests {
             note_text: String::new(),
         };
         Job {
+            playing: false,
+            epoch: cache::generation(),
             a: Arc::new(a),
             item,
             frame: None,
@@ -841,6 +1081,44 @@ mod tests {
         assert_ne!(first, job.key());
     }
     #[test]
+    fn jitter_and_live_to_precise_switch() {
+        struct Modes {
+            fast: Fake,
+            precise: Fake,
+        }
+        impl Estimator for Modes {
+            fn playback(&self, s: &RgbaImage) -> Result<DepthField> {
+                self.fast.infer(s)
+            }
+            fn infer(&self, s: &RgbaImage) -> Result<DepthField> {
+                self.precise.infer(s)
+            }
+        }
+        let modes = Modes {
+            fast: Fake::default(),
+            precise: Fake::default(),
+        };
+        let mut j = fixture(Path::new("jitter.mov"));
+        Arc::make_mut(&mut j.a).file_type = "video".into();
+        j.params.quality = DepthQuality::Fine1080;
+        j.playing = true;
+        j.frame = Some(video::Frame::test_frame(0.0331));
+        let key = j.key();
+        assert_eq!(j.frame.as_ref().unwrap().index(), 1);
+        j.render(Output::Preview, &modes).unwrap();
+        j.frame = Some(video::Frame::test_frame(0.0335));
+        j.params.invert = true;
+        assert_eq!(key, j.key());
+        j.render(Output::Preview, &modes).unwrap();
+        assert_eq!((modes.fast.0.get(), modes.precise.0.get()), (1, 0));
+        j.playing = false;
+        assert_ne!(key, j.key());
+        j.render(Output::Preview, &modes).unwrap();
+        j.frame = Some(video::Frame::test_frame(0.067));
+        j.render(Output::Matte, &modes).unwrap();
+        assert_eq!((modes.fast.0.get(), modes.precise.0.get()), (1, 2));
+    }
+    #[test]
     fn cover_and_paused_frame() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cover.png");
@@ -864,9 +1142,9 @@ mod tests {
     }
     #[test]
     fn depth_names() {
-        let stem = export_stem("shot01.mov", r#"_d:e/p*t?h<>"|"#);
+        let stem = export_stem("shot01.mov");
         assert_eq!(stem, "shot01_depth");
-        assert_eq!(export_stem("a.b.png", "_深度"), "a.b_深度");
+        assert_eq!(export_stem("a.b.png"), "a.b_depth");
         let tmp = tempfile::tempdir().unwrap();
         for ext in ["png", "mp4", "sequence"] {
             let base = if ext == "sequence" {
@@ -933,10 +1211,10 @@ mod tests {
     }
     #[test]
     fn ordered_sequence() {
-        if ["ffmpeg", "ffprobe"]
-            .iter()
-            .any(|bin| Command::new(bin).arg("-version").output().is_err())
-        {
+        let Some(bin) = video::find_ffmpeg() else {
+            return;
+        };
+        if video::find_ffprobe().is_none() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -947,7 +1225,7 @@ mod tests {
                 .unwrap();
         }
         assert!(
-            Command::new("ffmpeg")
+            video::command(&bin)
                 .args(["-v", "error", "-framerate", "5", "-i"])
                 .arg(dir.path().join("in%d.png"))
                 .args(["-pix_fmt", "yuv420p", "-c:v", "libx264"])

@@ -2,9 +2,11 @@ mod collage;
 mod depth_panel;
 pub(crate) mod external;
 mod grading;
+mod hud;
 pub(crate) mod layout;
 mod notes;
 mod paint;
+mod playback;
 mod studio_panel;
 use super::*;
 use folio_core::models::{Board, BoardItem};
@@ -16,6 +18,24 @@ pub fn measure(area: Region) -> impl IntoElement {
     canvas(move |b, _, _| area.set(b), |_, _, _, _| {})
         .absolute()
         .size_full()
+}
+fn purge_items<'a>(items: impl Iterator<Item = &'a BoardItem>, lib: &Library) {
+    let mut p = depth::Purge::default();
+    for i in items {
+        if let Some(id) = &i.asset_id {
+            p.ids.insert(id.clone());
+        } else if let Some(a) = external::resolve(i, lib) {
+            p.add(&a);
+        }
+    }
+    if !p.ids.is_empty() {
+        for a in &lib.assets {
+            if p.ids.contains(&a.id) {
+                p.paths.insert(a.abs_path.clone());
+            }
+        }
+        depth::purge(p);
+    }
 }
 const MIN_ZOOM: f64 = 0.05;
 const MAX_ZOOM: f64 = 32.;
@@ -115,20 +135,73 @@ fn apply_crop(i: &mut BoardItem, [l, t, r, b]: [f64; 4]) {
     i.width *= r - l;
     i.height *= b - t;
 }
-fn resize(i: &mut BoardItem, dx: f64, dy: f64, left: bool, top: bool) {
+fn resize(i: &mut BoardItem, dx: f64, dy: f64, x: i8, y: i8) {
     let (w, h) = (i.width, i.height);
-    let k = (1.
-        + (dx * w * if left { -1. } else { 1. } + dy * h * if top { -1. } else { 1. })
-            / (w * w + h * h))
-        .max(16. / w.min(h));
-    if left {
-        i.x += w * (1. - k)
+    let (u, v) = (x as f64, y as f64);
+    // Project motion onto the active axes. A side drag fixes the midpoint
+    // of the opposite side, while a corner drag fixes the opposite corner.
+    let (nw, nh) = if i.kind == "note" && (x == 0 || y == 0) {
+        ((w + u * dx).max(16.), (h + v * dy).max(16.))
+    } else {
+        let (a, b) = (u * w, v * h);
+        let k = (1. + (dx * a + dy * b) / (a * a + b * b)).max(16. / w.min(h));
+        (w * k, h * k)
+    };
+    i.x += (w - nw) * (1. - u) / 2.;
+    i.y += (h - nh) * (1. - v) / 2.;
+    i.width = nw;
+    i.height = nh;
+}
+
+const RESIZE_ZONES: [(i8, i8); 8] = [
+    (0, -1),
+    (0, 1),
+    (-1, 0),
+    (1, 0),
+    (-1, -1),
+    (1, -1),
+    (-1, 1),
+    (1, 1),
+];
+
+fn resize_zone(w: f64, h: f64, x: i8, y: i8) -> (f64, f64, f64, f64) {
+    let corner = 14_f64.min(w.min(h) * 0.25);
+    let edge = 9_f64.min(w.min(h) * 0.18);
+    let depth = if x != 0 && y != 0 { corner } else { edge };
+    let span = |len: f64, axis: i8| match axis {
+        -1 => (0., depth),
+        1 => (len - depth, depth),
+        _ => (corner, len - 2. * corner),
+    };
+    let (left, width) = span(w, x);
+    let (top, height) = span(h, y);
+    (left, top, width, height)
+}
+
+fn resize_cursor(d: Div, x: i8, y: i8) -> Div {
+    let d = d.cursor(match (x, y) {
+        (0, _) => CursorStyle::ResizeUpDown,
+        (_, 0) => CursorStyle::ResizeLeftRight,
+        _ if x == y => CursorStyle::ResizeUpLeftDownRight,
+        _ => CursorStyle::ResizeUpRightDownLeft,
+    });
+    // GPUI 0.2.2 maps diagonal cursors to IDC_ARROW on Windows.
+    #[cfg(windows)]
+    if x != 0 && y != 0 {
+        return d.on_mouse_move(move |_, _, _| {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                IDC_SIZENESW, IDC_SIZENWSE, LoadCursorW, SetCursor,
+            };
+            let shape = if x == y { IDC_SIZENWSE } else { IDC_SIZENESW };
+            // Shared system cursors remain valid for the lifetime of the UI thread.
+            unsafe {
+                if let Ok(cursor) = LoadCursorW(None, shape) {
+                    let _ = SetCursor(Some(cursor));
+                }
+            }
+        });
     }
-    if top {
-        i.y += h * (1. - k)
-    }
-    i.width *= k;
-    i.height *= k;
+    d
 }
 fn pack(items: &mut [BoardItem], ids: &HashSet<String>) {
     let mut items: Vec<_> = items
@@ -188,15 +261,14 @@ enum Gesture {
     Draw,
     Marquee,
     Move,
-    Resize(bool, bool),
+    Resize(i8, i8),
     Crop(i8, i8),
 }
 #[derive(Default)]
 pub struct CanvasState {
     ink: paint::Ink,
     collage: collage::Options,
-    conflict: depth::ConflictPolicy,
-    suffix: usize,
+    pub(crate) conflicts: std::collections::VecDeque<depth::Conflict>,
     numeric: Option<studio_panel::Numeric>,
     pub grading: Option<String>,
     depth_mode: bool,
@@ -209,6 +281,7 @@ pub struct CanvasState {
     right: Option<(Point<Pixels>, Option<String>)>,
     pub draft: Option<[f64; 4]>,
     pub movie: Option<video::Reference>,
+    scrub: Option<playback::Scrub>,
     pub list: Vec<Board>,
     pub active: Option<Board>,
     view: View,
@@ -224,6 +297,7 @@ pub struct CanvasState {
     pub panel: &'static str,
     category: String,
     pub editing: Option<String>,
+    font_menu: Option<String>,
 }
 impl CanvasState {
     fn stop_focus(&mut self) {
@@ -282,6 +356,7 @@ impl CanvasState {
         self.ink.tool != Tool::Off
     }
     pub fn cancel_drag(&mut self) {
+        self.scrub = None;
         self.drag = None;
         self.right = None;
     }
@@ -401,6 +476,15 @@ impl Studio {
             (&mut st.undo, &mut st.redo)
         };
         if let (Some(old), Some(b)) = (src.pop(), &mut st.active) {
+            let kept = old
+                .items
+                .iter()
+                .map(|i| &i.id)
+                .collect::<std::collections::HashSet<_>>();
+            purge_items(
+                b.items.iter().filter(|i| !kept.contains(&i.id)),
+                &self.library,
+            );
             dst.push(b.clone());
             b.items = old.items;
             b.global_grayscale = old.global_grayscale;
@@ -619,25 +703,38 @@ impl Studio {
                 }
                 state.grading = state.selected.current.clone();
                 state.depth_mode = op == "深度贴图…";
-                if state.depth_mode {
-                    depth::inspect_cache(
-                        depth::DepthParams::parse(
-                            state.current().and_then(|i| i.depth_json.as_deref()),
-                        )
-                        .model,
-                    );
-                }
                 state.ink.tool = Tool::Off;
                 if state.depth_mode
-                    && let Some(item) = state.current_mut()
-                    && item.depth_json.is_none()
+                    && let Some(item) = state.current()
                 {
-                    item.depth_json = depth::DepthParams {
-                        enabled: true,
-                        ..Default::default()
+                    if let Some(json) = item.depth_json.as_deref() {
+                        let model = depth::DepthParams::parse(Some(json)).model;
+                        depth::select_model(model);
+                        depth::inspect_cache(model);
+                    } else {
+                        let id = item.id.clone();
+                        self.background(
+                            || Ok(depth::default_model()),
+                            move |s, model, _| {
+                                if s.board.depth_mode
+                                    && s.board.grading.as_ref() == Some(&id)
+                                    && let Some(item) = s.board.current_mut()
+                                    && item.id == id
+                                    && item.depth_json.is_none()
+                                {
+                                    depth::select_model(model);
+                                    depth::inspect_cache(model);
+                                    item.depth_json = depth::DepthParams {
+                                        enabled: true,
+                                        model,
+                                        ..Default::default()
+                                    }
+                                    .encode();
+                                    s.save_board();
+                                }
+                            },
+                        );
                     }
-                    .encode();
-                    self.save_board();
                 }
                 return;
             }
@@ -675,6 +772,12 @@ impl Studio {
             }
             "全灰" => b.global_grayscale ^= true,
             "移除" => {
+                purge_items(
+                    b.items
+                        .iter()
+                        .filter(|i| state.selected.ids.contains(&i.id)),
+                    &self.library,
+                );
                 b.items.retain(|i| !state.selected.ids.contains(&i.id));
                 state.selected = Default::default();
                 state.panel = "";
@@ -707,13 +810,66 @@ impl Studio {
         }
         self.save_board();
     }
+    pub fn resolve_conflict(&mut self, policy: Option<depth::ConflictPolicy>) {
+        if let Some(c) = self.board.conflicts.pop_front()
+            && let Some(p) = policy
+            && (!c.protected || p == depth::ConflictPolicy::Increment)
+        {
+            let _ = c.reply.send(p);
+        }
+    }
     pub fn board_modal_open(&self) -> bool {
-        matches!(
-            self.board.panel,
-            collage::TITLE | "新建画布" | "重命名" | "删除画布"
-        )
+        !self.board.conflicts.is_empty()
+            || matches!(
+                self.board.panel,
+                collage::TITLE | "新建画布" | "重命名" | "删除画布"
+            )
     }
     pub fn board_modal(&self, cx: &Context<Self>) -> Div {
+        let overlay = stack()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(rgba(0x00000099))
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+        if let Some(c) = self.board.conflicts.front() {
+            use depth::ConflictPolicy::*;
+            let mut dialog = ui::inset()
+                .w(px(420.))
+                .shadow_lg()
+                .gap_2()
+                .child(ui::heading("文件已存在"))
+                .child(c.name.clone());
+            if c.protected {
+                dialog = dialog.child("源素材受保护，禁止覆盖");
+            } else {
+                dialog = dialog.child(button(
+                    "replace-export",
+                    "覆盖同名文件",
+                    cx,
+                    |s, _, _| s.resolve_conflict(Some(Overwrite)),
+                ));
+            }
+            return overlay.child(
+                dialog.child(format!("递进预览 · {}", c.preview)).child(
+                    bar()
+                        .justify_end()
+                        .child(button("cancel-export", "取消", cx, |s, _, _| {
+                            s.resolve_conflict(None)
+                        }))
+                        .child(
+                            button("increment-export", "自动递进命名", cx, |s, _, _| {
+                                s.resolve_conflict(Some(Increment))
+                            })
+                            .bg(rgb(0x205678)),
+                        ),
+                ),
+            );
+        }
         let collage = self.board.panel == collage::TITLE;
         let remove = self.board.panel == "删除画布";
         let create = self.board.panel == "新建画布";
@@ -732,55 +888,41 @@ impl Studio {
                 &self.field
             }));
         }
-        stack()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(rgba(0x00000099))
-            .items_center()
-            .justify_center()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .child(
-                box_.child(
-                    bar()
-                        .justify_end()
-                        .gap_1()
-                        .child(button("cancel-board", "取消", cx, |s, _, _| {
-                            s.board.panel = ""
-                        }))
-                        .when(collage, |d| {
-                            d.child(
-                                button("copy-collage", "复制无损原图", cx, |s, _, _| {
-                                    s.export_collage(true)
-                                })
-                                .bg(rgb(0x264b6b)),
-                            )
-                        })
-                        .child(
-                            button(
-                                "save-board",
-                                if collage {
-                                    "保存 PNG 文件"
-                                } else if remove {
-                                    "确认删除"
-                                } else if create {
-                                    "创建"
-                                } else {
-                                    "保存"
-                                },
-                                cx,
-                                |s, _, cx| s.submit_board(cx),
-                            )
-                            .bg(rgb(if remove {
-                                0x873448
+        overlay.child(
+            box_.child(
+                bar()
+                    .justify_end()
+                    .gap_1()
+                    .child(button("cancel-board", "取消", cx, |s, _, _| {
+                        s.board.panel = ""
+                    }))
+                    .when(collage, |d| {
+                        d.child(
+                            button("copy-collage", "复制无损原图", cx, |s, _, _| {
+                                s.export_collage(true)
+                            })
+                            .bg(rgb(0x264b6b)),
+                        )
+                    })
+                    .child(
+                        button(
+                            "save-board",
+                            if collage {
+                                "保存 PNG 文件"
+                            } else if remove {
+                                "确认删除"
+                            } else if create {
+                                "创建"
                             } else {
-                                0x205678
-                            })),
-                        ),
-                ),
-            )
+                                "保存"
+                            },
+                            cx,
+                            |s, _, cx| s.submit_board(cx),
+                        )
+                        .bg(rgb(if remove { 0x873448 } else { 0x205678 })),
+                    ),
+            ),
+        )
     }
     pub fn submit_board(&mut self, cx: &Context<Self>) {
         if self.board.panel == collage::TITLE {
@@ -827,6 +969,7 @@ impl Studio {
                     self.error(e);
                     return;
                 }
+                purge_items(b.items.iter(), &self.library);
                 self.leave();
                 self.boards();
             }
@@ -1007,8 +1150,8 @@ impl Studio {
                                 }
                                 continue;
                             }
-                            if let Gesture::Resize(left, top) = mode {
-                                resize(i, dx, dy, left, top)
+                            if let Gesture::Resize(x, y) = mode {
+                                resize(i, dx, dy, x, y)
                             } else if let Gesture::Crop(x, y) = mode {
                                 if let Some([l, t, r, b]) = &mut st.draft {
                                     if x < 0 {
@@ -1126,14 +1269,31 @@ impl Studio {
                         cx.notify();
                     }),
                 );
+            let asset = external::resolve(i, &self.library);
             if is_note {
                 card = notes::card(card, i, editing.then_some(&self.note_input), v.k);
-            } else if let Some(a) = external::resolve(i, &self.library).as_ref() {
+            } else if let Some(a) = asset.as_ref() {
                 let movie = state.movie.as_ref().filter(|m| m.item == i.id);
-                if let Some(pic) =
-                    depth::preview(a, i, movie.and_then(|m| m.frame()), b.global_grayscale)
-                {
+                if let Some(pic) = depth::preview(
+                    a,
+                    i,
+                    movie.and_then(|m| m.frame()),
+                    b.global_grayscale,
+                    movie.is_some_and(|m| !m.paused),
+                ) {
                     card = card.child(img(pic).size_full().object_fit(ObjectFit::Fill))
+                } else if movie.is_some()
+                    && i.depth_json.as_deref().is_some_and(|json| {
+                        let params = depth::DepthParams::parse(Some(json));
+                        params.enabled && params.view != depth::DepthViewMode::Original
+                    })
+                {
+                    let status = depth::status();
+                    card = card.child(if status.text.is_empty() {
+                        "正在生成深度…".to_owned()
+                    } else {
+                        status.text
+                    });
                 } else if let Some(pic) = movie.and_then(|m| m.pic()) {
                     card = card.child(img(pic).size_full().object_fit(ObjectFit::Contain))
                 } else if let Some(media::Media::Picture(pic)) = self.decoder.board_effects(
@@ -1148,53 +1308,6 @@ impl Studio {
                 } else {
                     card = card.child(a.name.clone());
                 }
-                if a.file_type == "video" && state.ink.tool == Tool::Off {
-                    let asset = a.clone();
-                    let key = i.id.clone();
-                    let running = movie.is_some_and(|m| !m.paused);
-                    let depth_enabled = depth::DepthParams::parse(i.depth_json.as_deref()).enabled;
-                    card = card.child(
-                        button(
-                            SharedString::from(format!("movie-{key}")),
-                            "",
-                            cx,
-                            move |s, _, _| {
-                                if let Some(m) = s.board.movie.as_mut().filter(|m| m.item == key) {
-                                    if m.paused {
-                                        m.resume();
-                                        return;
-                                    }
-                                    if depth_enabled {
-                                        m.step(0);
-                                        return;
-                                    }
-                                }
-                                s.board.movie = if running {
-                                    None
-                                } else {
-                                    Some(video::Reference::new(key.clone(), asset.clone()))
-                                }
-                            },
-                        )
-                        .absolute()
-                        .left_2()
-                        .bottom_2()
-                        .bg(rgba(0x121219cf))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(icon(if running {
-                            "pause"
-                        } else {
-                            "play"
-                        })),
-                    );
-                }
-            }
-            if chosen
-                && !state.depth_mode
-                && state.grading.as_ref() == Some(&i.id)
-                && state.draft.is_none()
-            {
-                card = grading::outline(card, i, cx);
             }
             if chosen && !editing {
                 let cropping = state.draft.is_some();
@@ -1212,65 +1325,75 @@ impl Studio {
                             .bg(rgba(0x38bdf814)),
                     );
                 }
-                for (x, y) in [
-                    (-1, -1),
-                    (1, -1),
-                    (-1, 1),
-                    (1, 1),
-                    (0, -1),
-                    (0, 1),
-                    (-1, 0),
-                    (1, 0),
-                ] {
-                    let handle = (w.min(h) * 0.22).clamp(3., 12.);
-                    if w.min(h) < 8. || (!cropping && (x == 0 || y == 0)) {
+                for (x, y) in RESIZE_ZONES {
+                    if w.min(h) < 8. {
                         continue;
                     }
-                    let pos = |a, b, k| {
-                        if k < 0 {
-                            a
-                        } else if k > 0 {
-                            b
-                        } else {
-                            (a + b) / 2.
-                        }
-                    };
-                    card = card.child(
+                    let zone = if cropping {
+                        let handle = (w.min(h) * 0.22).clamp(3., 12.);
+                        let pos = |a: f64, b: f64, k: i8, len: f64| {
+                            let v = match k {
+                                -1 => a,
+                                1 => b,
+                                _ => (a + b) / 2.,
+                            };
+                            coord((v * len - handle / 2.).clamp(0., (len - handle - 2.).max(0.)))
+                        };
                         div()
                             .absolute()
-                            .left(coord(
-                                (pos(l, r, x) * w - handle / 2.)
-                                    .clamp(0., (w - handle - 2.).max(0.)),
-                            ))
-                            .top(coord(
-                                (pos(t, b, y) * h - handle / 2.)
-                                    .clamp(0., (h - handle - 2.).max(0.)),
-                            ))
+                            .left(pos(l, r, x, w))
+                            .top(pos(t, b, y, h))
                             .size(coord(handle))
                             .rounded_sm()
                             .border_1()
                             .border_color(rgb(0x111116))
                             .bg(rgb(0x7dd3fc))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-                                    cx.stop_propagation();
-                                    w.focus(&s.focus);
-                                    s.board.drag = Some((
-                                        if s.board.space {
-                                            Gesture::Pan
-                                        } else if cropping {
-                                            Gesture::Crop(x, y)
-                                        } else {
-                                            Gesture::Resize(x < 0, y < 0)
-                                        },
-                                        e.position,
-                                    ))
-                                }),
-                            ),
-                    );
+                    } else {
+                        let (left, top, width, height) = resize_zone(w - 2., h - 2., x, y);
+                        div()
+                            .absolute()
+                            .left(coord(left))
+                            .top(coord(top))
+                            .w(coord(width))
+                            .h(coord(height))
+                    };
+                    card = card.child(resize_cursor(zone, x, y).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                            cx.stop_propagation();
+                            w.focus(&s.focus);
+                            s.board.drag = Some((
+                                if s.board.space {
+                                    Gesture::Pan
+                                } else if cropping {
+                                    Gesture::Crop(x, y)
+                                } else {
+                                    Gesture::Resize(x, y)
+                                },
+                                e.position,
+                            ))
+                        }),
+                    ));
                 }
+            }
+            if i.kind == "video"
+                && state.ink.tool == Tool::Off
+                && state.draft.is_none()
+                && (chosen
+                    || state
+                        .movie
+                        .as_ref()
+                        .is_some_and(|m| m.item == i.id && !m.paused))
+                && let Some(a) = asset.as_ref()
+            {
+                card = card.child(playback::controls(i, a, state, w, cx));
+            }
+            if chosen
+                && !state.depth_mode
+                && state.grading.as_ref() == Some(&i.id)
+                && state.draft.is_none()
+            {
+                card = grading::outline(card, i, cx);
             }
             area = area.child(card);
         }
@@ -1278,7 +1401,7 @@ impl Studio {
         if let Some(item) = state.current().filter(|i| i.kind == "note")
             && state.panel.is_empty()
         {
-            area = area.child(notes::toolbar(item, state, cx))
+            area = notes::toolbar(area, item, state, cx)
         }
         if matches!(state.drag, Some((Gesture::Marquee, _))) {
             let (x, y) = state.anchor;
@@ -1433,8 +1556,6 @@ impl Studio {
             if state.depth_mode {
                 row = row.child(depth_panel::panel(
                     i,
-                    state.conflict,
-                    state.suffix,
                     state.numeric.as_ref(),
                     state.movie.as_ref().filter(|m| m.item == i.id),
                     cx,
@@ -1447,6 +1568,7 @@ impl Studio {
         panel
     }
     pub fn end_drag(&mut self) {
+        self.board.scrub = None;
         if self.board.grade_drag.take().is_some() || self.board.depth_drag.take().is_some() {
             self.save_board()
         }
@@ -1507,10 +1629,47 @@ fn crop_roundtrip() {
     assert!((item.x - before.x).abs() < 1e-8);
     assert_eq!(item.width, before.width);
     assert_eq!(item.height, before.height);
-    for (x, y) in [(true, true), (true, false), (false, true), (false, false)] {
-        resize(&mut item, 40., -10., x, y);
-        assert!((item.width / item.height - 200. / 120.).abs() < 1e-8);
+    for (x, y) in RESIZE_ZONES {
+        let mut target = before.clone();
+        let anchor = |i: &BoardItem| {
+            (
+                i.x + i.width * (1. - x as f64) / 2.,
+                i.y + i.height * (1. - y as f64) / 2.,
+            )
+        };
+        resize(&mut target, 40., -10., x, y);
+        assert!((target.width / target.height - 200. / 120.).abs() < 1e-8);
+        let (a, b) = anchor(&target);
+        let (u, v) = anchor(&before);
+        assert!((a - u).abs() < 1e-8 && (b - v).abs() < 1e-8);
+        if x == 0 {
+            assert!((target.height - (120. - 10. * y as f64)).abs() < 1e-8);
+        }
+        if y == 0 {
+            assert!((target.width - (200. + 40. * x as f64)).abs() < 1e-8);
+        }
     }
+    item.kind = "note".into();
+    resize(&mut item, 40., 30., -1, 0);
+    assert_eq!(
+        (item.x, item.y, item.width, item.height),
+        (50., 20., 160., 120.)
+    );
+    resize(&mut item, 60., 30., 0, 1);
+    assert_eq!((item.width, item.height), (160., 150.));
+}
+
+#[core::prelude::v1::test]
+fn border_hit_zones_leave_center_free() {
+    for (w, h) in [(200., 120.), (8., 10.)] {
+        for (x, y) in RESIZE_ZONES {
+            let (l, t, a, b) = resize_zone(w, h, x, y);
+            assert!(l >= 0. && t >= 0. && l + a <= w && t + b <= h);
+            assert!(l > w / 2. || l + a < w / 2. || t > h / 2. || t + b < h / 2.);
+        }
+    }
+    assert_eq!(resize_zone(200., 120., 1, 1), (186., 106., 14., 14.));
+    assert_eq!(resize_zone(200., 120., 0, -1), (14., 0., 172., 9.));
 }
 
 #[core::prelude::v1::test]

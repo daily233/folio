@@ -93,8 +93,33 @@ pub async fn preview_bytes(url: &str) -> Result<Vec<u8>, String> {
 pub async fn detail_bytes(url: &str) -> Result<Vec<u8>, String> {
     fetch(url, 64 << 20).await
 }
-pub async fn video_bytes(url: &str, page: &str) -> Result<Vec<u8>, String> {
-    fetch_media(url, 64 << 20, page, reqwest::Client::builder, true).await
+/// The caller supplies a fresh client builder so system proxy settings (or
+/// an explicitly configured proxy) apply independently on every redirect.
+pub async fn video_response(
+    url: &str,
+    page: &str,
+    head: bool,
+    range: Option<&str>,
+    builder: impl Fn() -> reqwest::ClientBuilder,
+) -> Result<reqwest::Response, String> {
+    request(
+        url,
+        page,
+        builder,
+        RequestMode {
+            head,
+            range,
+            video: true,
+            limit: None,
+        },
+    )
+    .await
+}
+struct RequestMode<'a> {
+    limit: Option<usize>,
+    video: bool,
+    head: bool,
+    range: Option<&'a str>,
 }
 async fn fetch(raw: &str, limit: usize) -> Result<Vec<u8>, String> {
     fetch_with(raw, limit, "", reqwest::Client::builder).await
@@ -114,6 +139,33 @@ async fn fetch_media(
     client_builder: impl Fn() -> reqwest::ClientBuilder,
     video: bool,
 ) -> Result<Vec<u8>, String> {
+    let mut res = request(
+        raw,
+        page,
+        client_builder,
+        RequestMode {
+            limit: Some(limit),
+            video,
+            head: false,
+            range: None,
+        },
+    )
+    .await?;
+    let mut bytes = vec![];
+    while let Some(chunk) = res.chunk().await.map_err(|_| "下载中断")? {
+        if bytes.len() + chunk.len() > limit {
+            return Err(format!("素材超过 {} MiB", limit / 1024 / 1024));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+async fn request(
+    raw: &str,
+    page: &str,
+    client_builder: impl Fn() -> reqwest::ClientBuilder,
+    mode: RequestMode<'_>,
+) -> Result<reqwest::Response, String> {
     let mut url = Url::parse(raw).map_err(|_| "无效网址")?;
     for _ in 0..5 {
         if !matches!(url.scheme(), "https" | "http")
@@ -138,15 +190,34 @@ async fn fetch_media(
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .connect_timeout(Duration::from_secs(8))
             .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(std::sync::Arc::new(DestinationDns {host:host.to_owned(), https:url.scheme()=="https"}))
-            .timeout(Duration::from_secs(if limit<=8*1024*1024{18}else{90}))
-            .build()
-            .map_err(|e| e.to_string())?;
-        let mut res = client
-            .get(url.clone())
+            .dns_resolver(std::sync::Arc::new(DestinationDns {host:host.to_owned(), https:url.scheme()=="https"}));
+        let client = match mode.limit {
+            Some(limit) => client.timeout(Duration::from_secs(if limit <= 8 * 1024 * 1024 {
+                18
+            } else {
+                90
+            })),
+            None => client.read_timeout(Duration::from_secs(20)),
+        }
+        .build()
+        .map_err(|e| e.to_string())?;
+        let method = if mode.head {
+            reqwest::Method::HEAD
+        } else {
+            reqwest::Method::GET
+        };
+        let res = client
+            .request(method, url.clone())
             .headers({
                 let mut headers = image_headers(page, &url);
-                if video {
+                if mode.video {
+                    headers.insert(
+                        "accept-encoding",
+                        reqwest::header::HeaderValue::from_static("identity"),
+                    );
+                    if let Some(range) = mode.range {
+                        headers.insert("range", range.parse().map_err(|_| "无效范围")?);
+                    }
                     headers.insert(
                         "sec-fetch-dest",
                         reqwest::header::HeaderValue::from_static("video"),
@@ -173,14 +244,7 @@ async fn fetch_media(
         if !res.status().is_success() {
             return Err(format!("下载失败 {}", res.status()));
         }
-        let mut bytes = vec![];
-        while let Some(chunk) = res.chunk().await.map_err(|_| "下载中断")? {
-            if bytes.len() + chunk.len() > limit {
-                return Err(format!("素材超过 {} MiB", limit / 1024 / 1024));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        return Ok(bytes);
+        return Ok(res);
     }
     Err("重定向过多".into())
 }
@@ -529,7 +593,15 @@ mod tests {
             "http://10.0.0.3",
         ] {
             assert!(download(u).await.is_err(), "{u}");
-            assert!(video_bytes(u, "https://www.bilibili.com/").await.is_err());
+            assert!(video_response(
+                u,
+                "https://www.bilibili.com/",
+                false,
+                None,
+                reqwest::Client::builder
+            )
+            .await
+            .is_err());
         }
         assert!(public("8.8.8.8".parse().unwrap()))
     }
@@ -556,6 +628,9 @@ mod tests {
                 get(|headers: HeaderMap| async move {
                     assert_eq!(headers["referer"], "https://www.bilibili.com/");
                     assert_eq!(headers["sec-fetch-dest"], "video");
+                    if let Some(range) = headers.get("range") {
+                        assert_eq!(range, "bytes=0-4");
+                    }
                     "movie"
                 }),
             )
@@ -599,8 +674,24 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert_eq!(
+            video_response(
+                "http://cdn.invalid/movie",
+                page,
+                false,
+                Some("bytes=0-4"),
+                builder
+            )
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .as_ref(),
+            b"movie"
+        );
         assert!(
-            fetch_media("http://cdn.invalid/redirect", 32, page, builder, true)
+            video_response("http://cdn.invalid/redirect", page, true, None, builder)
                 .await
                 .is_err()
         );
