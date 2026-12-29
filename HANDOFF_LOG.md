@@ -1,19 +1,40 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
-## [2026-12-29] v0.4.7 — MOV 播放、深度导出、紧贴拼图与画布交互
+## [2026-12-29] v0.4.7 — 画布交互、MOV 与深度播放、探索视频按需串流
 
-[评审分支](https://github.com/daily233/folio/tree/codex/v0.4.7-ux-fixes) · 基于 origin/main 456ca70。未合并、打标签或打包。
+[评审分支](https://github.com/daily233/folio/tree/codex/v0.4.7-ux-fixes) · 已同步 origin/main 的跨机交接提交 d4639f2。五轮改动均在功能分支，待 PR 验证，未合入 main、打标签或打包。
+
+**第一轮 · 684710b · 深度导出、拼图布局与蒙版**
 
 - depth/{engine,jobs,conflict}.rs、board.rs 与 board/{depth_panel,collage}.rs 清理过期预览状态，仅安装 Large 时自动选用。深度默认后缀固定为 `_depth`。仅重名时弹窗，保护源文件，递进命名原子保存，PNG 序列统一递进前缀。
 - board/layout.rs 按画布等比压缩空隙，保留叠加标注。board/grading.rs 直接读取画布卡片边界，支持中心移动、边点缩放、等比缩放、旋转及线性渐变方向与羽化。
+
+**第二轮 · 22c85b0 · 浮栏与边缘缩放**
+
 - board/collage.rs 紧贴拼图固定 24 像素空隙，移除选择器。board/{hud,notes,paint}.rs 和 icons.rs 统一便签与画笔浮栏，新增字体预览菜单、字号步进、对齐图标、色环与粗细圆点。
 - board.rs 普通选中项使用四边和四角透明缩放区，图片与视频等比，便签拖边可单独调整宽高。裁切保留可见手柄，调色蒙版优先接收鼠标事件。Windows 对角光标使用系统接口补足 GPUI 支持。
+
+**第三轮 · dc0fcc1 · MOV 解码与导出反馈**
+
 - mf.rs 增加 ARGB32 协商、格式变更刷新与定位失败后顺序解码。core/video_tools.rs、video.rs、video/{probe,codecs}.rs、audio.rs、depth/jobs.rs 共用解码器查找。FFprobe 按路径、修改时间和大小缓存。FFmpeg 实时预览长边上限 1920，截帧和导出使用原生分辨率。
 - 视频解码失败卡片、设置常规和深度面板支持按需安装 [Gyan FFmpeg 9.1 Essentials x64](https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip)。已下载实包，SHA-256 `b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd` 与发布元数据一致。校验后仅提取 FFmpeg 和 FFprobe，安装包不内嵌。board/depth_panel.rs 统一解析外部素材，底部固定进度、错误与取消，结束时显示提示。MP4 预检编码器，帧率未知时回退 30 fps。
 - Linux FFmpeg 7.1.5 实测 MOV 的 MPEG-4、ProRes 422 / 4444、HEVC、Animation、DNxHR，覆盖透明通道、竖屏、缩放后原尺寸截帧、PCM 24 位 / AAC / ALAC 解码。设置 `FOLIO_TEST_FFMPEG_ZIP` 指向上述 ZIP 可复测实包提取。
+
+**第四轮 · 286f3bb · 画布视频与深度缓存**
+
 - board/playback.rs、video.rs 新增画布视频播放、暂停、拖动定位与缓存区间。depth/{jobs,engine,fusion,cache}.rs 播放时短边目标 392，单次推理，长边 640 预览，按帧序号滚动保留 360 帧 u16 深度。暂停、逐帧和导出沿用所选精度与引导滤波。
 - board.rs、main.rs、controls.rs、video/probe.rs、depth/disk.rs 在移除画布项、删除画布、素材或文件夹及清空缓存时清理内存和磁盘贴图。旧单哈希文件命中后迁移，未命中的旧文件可在设置中统一清除。Windows 实机需测首帧耗时、循环帧率、拖动定位与暂停清晰度。
-- Linux 三项 cargo check、core 69 项、GPUI 94 项测试、剪藏用例、扩展 JS 语法、四个新增 SVG、三份工作流 YAML 解析、改动文件 rustfmt 及 git diff --check 通过，无警告。工作区补齐 ALSA 和 xkbcommon-x11 开发库。下一步通过 PR 验证 Windows CI，实机复测 MF 协商与定位、解码器安装、音画同步、外部素材导出、模型切换、原生保存对话框、拼图像素、浮栏编辑焦点、边角光标与蒙版拖动撤销。
+
+**第五轮 · f673df2 · 探索视频按需串流**
+
+- discover_ui/playback.rs 与 playback/stream.rs 为每次预览创建独立回环地址，先探测并在内存保留至多 64 KiB，再按 GET / HEAD 和 Range 请求传输。预览不写临时视频文件，解除原 64 MiB 上限。剪藏入库仍保留 200 MiB 限制。
+- core/clip.rs 复用公网地址、逐跳重定向校验和系统代理，发送 Chrome UA 与来源页 Referer。video.rs、video/probe.rs 和 audio.rs 仅对已注册的预览地址开放 HTTP 解码。切换视频或关闭详情会停止监听并取消传输。站点不支持 Range 时只能顺序播放，拒绝访问或解码失败可在浏览器打开原页。
+- Linux 内存 MP4 实测跨 64 KiB 取片、FFprobe 探测、FFmpeg 定位取帧和音频解码。关闭预览时阻塞的 HTTP 请求及两个解码进程均在 2 秒测试时限内退出。模拟 1 GiB 响应验证仅取首段和尾部 4 字节，另测 403 和 HTML 拒绝。
+
+**验证与下一步**
+
+- 六份版本清单及关联锁文件均为 0.4.7，src/ 无变动，Tauri 未引入 GPUI。Linux 三项 cargo check、Core 69 项和 GPUI 96 项测试、剪藏用例、扩展 JS 语法、三份工作流 YAML 解析、本轮 Rust 格式及 git diff --check 全部通过，零错误、零警告。
+- 由维护者提 PR 核验 Windows CI 与 Folio GPUI Windows。Windows 实机复测 MF 协商、MOV 与回环流定位、长视频首帧、音画同步、系统代理及 B 站来源、切换详情释放连接、解码器安装。另测深度模型切换与导出、外部素材、重名弹窗与源文件保护、拼图像素、便签焦点、边角光标、蒙版拖动与撤销。
 
 ## [2026-12-29] v0.4.6 — 无限画布聚焦、调色蒙版、拼图与视频剪藏
 
