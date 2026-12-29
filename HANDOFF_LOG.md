@@ -10,6 +10,7 @@
 - controls.rs、board.rs、board/collage.rs 支持多选右键导出拼图 PNG，长边 1920 / 2560，深色或透明背景。后台按图层合成原图、视频当前帧或封面、便签与标注，原子保存到新文件。
 - board/external.rs、backend.rs 支持画布 Ctrl+V、外部文件拖放和文字便签。图片与视频原件按 UUID 存在缩略图目录旁的 board-external，沿用 image / video，asset_id 为空，note_text 保存缓存文件名和元信息。仅右键外部项可批量复制到库根目录，索引并触发镜像，原位保留调色和深度。缓存副本保留用于撤销。
 - core 的 discover.rs、discover/web.rs、clip.rs 与 GPUI 的 discover_ui/playback.rs、video.rs 接入哔哩哔哩渐进式 MP4 与直链视频。播放临时文件随详情释放，单次下载上限 64 MiB，受限时可跳转浏览器。大图独立下载，支持 50%–500% 和原像素查看。
+- **下一版（v0.4.6）已记录小优化**：crates/folio-gpui/src/updater.rs 的更新日志预览区需解析或自动清洗 Markdown 符号（#、**、`  `、-），以标题与圆点列表原生排版展示，避免今后任何 Release Notes 显示裸符号（0.4.5 GitHub Release 文案已先行改为无 Markdown 符号的清爽纯文本）。
 - Linux 通过 core 66 项、GPUI 66 项测试、三项 cargo check、剪藏、扩展 JS、工作流 YAML 和 diff 检查。工作区 sysroot 补齐 ALSA 与 xkbcommon-x11。FFmpeg 实测使用测试估计器。云端无法下载模型，待 PR Windows CI 和实机验证模型、DirectML 回退、视频、字体、CF_HDROP、跨应用拖放、Drive 同步及导出交互。已验证模拟代理和 FFmpeg 临时预览，真实站点限流、登录和编码兼容性待实测。
 
 ## [2026-12-29] v0.4.4 — 画布内达芬奇风格 AI 深度贴图
