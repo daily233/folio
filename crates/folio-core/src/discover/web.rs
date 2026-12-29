@@ -3,7 +3,7 @@ use reqwest::{header, Client, RequestBuilder};
 use std::time::Instant;
 use tokio::sync::Mutex;
 
-const UA:&str="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 #[derive(Clone)]
 struct Session {
     cookie: String,
@@ -297,7 +297,69 @@ async fn bili_json(request: RequestBuilder) -> Result<Value, String> {
     serde_json::from_slice(&bytes).map_err(|_| "视频信息不可用".into())
 }
 
-pub async fn bili_video(page: &str, cover: impl FnOnce(String)) -> Result<String, String> {
+#[derive(Default)]
+pub struct BiliStream {
+    pub video_url: String,
+    pub audio_url: Option<String>,
+    pub width: u32,
+    pub height: u32,
+}
+fn dimensions(v: &Value) -> Option<(u32, u32)> {
+    let w = u32::try_from(v["width"].as_u64()?).ok()?;
+    let h = u32::try_from(v["height"].as_u64()?).ok()?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+fn view_dimensions(data: &Value, index: usize) -> (u32, u32) {
+    dimensions(&data["pages"][index]["dimension"])
+        .or_else(|| dimensions(&data["dimension"]))
+        .unwrap_or_default()
+}
+fn dash_stream(d: &Value, fallback: (u32, u32)) -> Option<BiliStream> {
+    fn tracks(v: &Value) -> impl Iterator<Item = (&Value, &str, &str)> {
+        v.as_array().into_iter().flatten().filter_map(|t| {
+            let url = ["baseUrl", "base_url"]
+                .into_iter()
+                .filter_map(|k| t[k].as_str())
+                .find(|u| {
+                    reqwest::Url::parse(u)
+                        .is_ok_and(|u| matches!(u.scheme(), "https" | "http") && u.host().is_some())
+                })?;
+            Some((t, t["codecs"].as_str()?, url))
+        })
+    }
+    let (v, _, video) = tracks(&d["video"])
+        .filter(|(_, c, _)| ["avc1", "hev1", "av01"].iter().any(|p| c.starts_with(p)))
+        .max_by_key(|(v, c, _)| {
+            let (w, h) = dimensions(v).unwrap_or_default();
+            (
+                c.starts_with("avc1"),
+                u64::from(w) * u64::from(h),
+                v["id"].as_u64(),
+                v["bandwidth"].as_u64(),
+            )
+        })?;
+    let (_, _, audio) = tracks(&d["audio"])
+        .filter(|(_, c, _)| c.starts_with("mp4a"))
+        .max_by_key(|(v, _, _)| v["bandwidth"].as_u64())?;
+    let (width, height) = dimensions(v).unwrap_or(fallback);
+    Some(BiliStream {
+        video_url: video.into(),
+        audio_url: Some(audio.into()),
+        width,
+        height,
+    })
+}
+pub async fn bili_video(page: &str, cover: impl FnOnce(String)) -> Result<BiliStream, String> {
+    resolve_video(page, cover, true).await
+}
+pub async fn bili_progressive(page: &str) -> Result<BiliStream, String> {
+    resolve_video(page, |_| {}, false).await
+}
+async fn resolve_video(
+    page: &str,
+    cover: impl FnOnce(String),
+    dash: bool,
+) -> Result<BiliStream, String> {
     let bvid = page
         .strip_prefix("https://www.bilibili.com/video/")
         .and_then(|s| s.split(['?', '/', '#']).next())
@@ -322,15 +384,16 @@ pub async fn bili_video(page: &str, cover: impl FnOnce(String)) -> Result<String
     };
     let data = bili_json(req("web-interface/view")).await?;
     let (mut cid, pic) = view_data(&data)?;
-    if let Some(part) = reqwest::Url::parse(page)
+    let part = reqwest::Url::parse(page)
         .ok()
         .and_then(|url| {
             url.query_pairs()
                 .find(|(k, _)| k == "p")
                 .and_then(|(_, v)| v.parse::<usize>().ok())
         })
-        .filter(|n| *n > 1)
-    {
+        .unwrap_or(1)
+        .max(1);
+    if part > 1 {
         cid = data["data"]["pages"]
             .get(part - 1)
             .and_then(|p| p["cid"].as_u64())
@@ -340,15 +403,31 @@ pub async fn bili_video(page: &str, cover: impl FnOnce(String)) -> Result<String
     if pic.starts_with("https://") {
         cover(pic);
     }
-    progressive(
-        &bili_json(req("player/playurl").query(&[("cid", cid)]).query(&[
-            ("qn", "64"),
-            ("fnval", "1"),
-            ("platform", "html5"),
-            ("high_quality", "1"),
-        ]))
-        .await?,
-    )
+    let (width, height) = view_dimensions(&data["data"], part - 1);
+    let play = || {
+        req("player/playurl")
+            .query(&[("cid", cid)])
+            .query(&[("qn", "80")])
+    };
+    if dash {
+        let response = bili_json(play().query(&[("fnval", "16"), ("try_look", "1")])).await;
+        if let Some(stream) = response
+            .ok()
+            .and_then(|v| dash_stream(&v["data"]["dash"], (width, height)))
+        {
+            return Ok(stream);
+        }
+    }
+    let v = bili_json(play().query(&[("fnval", "1"), ("high_quality", "1")])).await?;
+    single_stream(&v, (width, height))
+}
+fn single_stream(v: &Value, (width, height): (u32, u32)) -> Result<BiliStream, String> {
+    Ok(BiliStream {
+        video_url: progressive(v)?,
+        audio_url: None,
+        width,
+        height,
+    })
 }
 #[test]
 fn video_detail_responses() {
@@ -361,4 +440,31 @@ fn video_detail_responses() {
         "https://cdn.example/a.mp4"
     );
     assert!(progressive(&serde_json::json!({"code":-403})).is_err());
+}
+
+#[test]
+fn dash_selection() {
+    use serde_json::json;
+    let view = json!({"dimension":{"width":640,"height":480},"pages":[{},{"dimension":{"width":1280,"height":720}}]});
+    assert_eq!(view_dimensions(&view, 0), (640, 480));
+    assert_eq!(view_dimensions(&view, 1), (1280, 720));
+    let mut d = json!({"video":[
+ {"baseUrl":"https://cdn/720","codecs":"avc1","width":1280,"height":720},
+ {"base_url":"https://cdn/1080","codecs":"avc1.64","width":1920,"height":1080},
+ {"baseUrl":"https://cdn/4k","codecs":"hev1","width":3840,"height":2160}],
+ "audio":[{"baseUrl":"https://cdn/high","codecs":"mp4a.40","bandwidth":200},{"baseUrl":"https://cdn/low","codecs":"mp4a","bandwidth":50}]});
+    let s = dash_stream(&d, (0, 0)).unwrap();
+    assert_eq!((s.width, s.height), (1920, 1080));
+    assert_eq!(s.video_url, "https://cdn/1080");
+    assert_eq!(s.audio_url.as_deref(), Some("https://cdn/high"));
+    d["audio"] = json!([]);
+    assert!(dash_stream(&d, (0, 0)).is_none());
+    let fallback = single_stream(
+        &json!({"data":{"durl":[{"url":"https://cdn/mp4"}]}}),
+        view_dimensions(&view, 1),
+    )
+    .unwrap();
+    assert_eq!(fallback.video_url, "https://cdn/mp4");
+    assert_eq!((fallback.width, fallback.height), (1280, 720));
+    assert!(fallback.audio_url.is_none());
 }

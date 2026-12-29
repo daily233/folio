@@ -127,10 +127,17 @@ for (const canvas of [false, true]) {
 }
 console.log("12 site fixtures and both 403 retry paths passed");
 
+const event = { addListener() {} };
+const manifest = JSON.parse(readFileSync(new URL("../extensions/folio-clipper/manifest.json", import.meta.url)));
+assert.deepEqual(manifest.commands["capture-video-frame"], {
+  suggested_key: { default: "Alt+Shift+F", mac: "Alt+Shift+F" },
+  description: "抓取视频当前帧到 Folio",
+});
 let handle;
 const background = readFileSync(new URL("../extensions/folio-clipper/background.js", import.meta.url), "utf8");
 runInNewContext(background, {
   chrome: {
+    commands: { onCommand: event },
     storage: { local: { setAccessLevel() {}, async get() { return { port: 41595, token: "test" }; } } },
     alarms: { onAlarm: { addListener() {} } },
     runtime: { onStartup: { addListener() {} }, onInstalled: { addListener() {} }, onMessage: { addListener(fn) { handle = fn; } } },
@@ -176,9 +183,10 @@ for (const list of [true, false]) {
 }
 let reloads = 0;
 const saved = { port: 41595, token: "test" };
-const event = { addListener() {} };
+
 runInNewContext(background, {
   chrome: {
+    commands: { onCommand: event },
     alarms: { onAlarm: event },
     storage: { local: { setAccessLevel() {}, get: async () => saved, set: async data => Object.assign(saved, data) } },
     runtime: { onInstalled: event, onStartup: event, getManifest: () => ({ version: "0.4.7" }),
@@ -194,11 +202,11 @@ assert.equal(reloads, 1);
 console.log("MidLibrary detail/list and extension reload passed");
 
 // Exercise video selection behind player overlays and context invalidation in the real script.
-function videoPage({ stale, cors, seconds = 135, host = "www.bilibili.com/video/BV123?p=2", src = "blob:test" } = {}) {
+function videoPage({ stale, cors, shadow, mediaKeys, qqTitle, seconds = 135, host = "www.bilibili.com/video/BV123?p=2", src = "blob:test" } = {}) {
   let message, menu, focus, removed = 0, sent = 0;
   const video = {
     tagName: "VIDEO", currentTime: seconds, videoWidth: 2560, videoHeight: 1440,
-    readyState: 4, currentSrc: src, paused: true, querySelectorAll: () => [],
+    readyState: 4, mediaKeys, currentSrc: src, paused: true, querySelectorAll: () => [],
     getBoundingClientRect: () => ({ left: 20, top: 30, width: 640, height: 360, right: 660, bottom: 390 }),
   };
   const other = { ...video, paused: false, currentTime: 0,
@@ -216,8 +224,10 @@ function videoPage({ stale, cors, seconds = 135, host = "www.bilibili.com/video/
     },
   };
   const document = {
-    title: "Fallback - YouTube",
-    querySelector: selector => selector === ".video-title" ? { textContent: "黑神话_哔哩哔哩_bilibili" } : null,
+    title: qqTitle || "Fallback - YouTube",
+    querySelector: selector => qqTitle
+      ? (selector.includes(".episode-list") ? { textContent: "12" } : null)
+      : selector === ".video-title" ? { textContent: "黑神话_哔哩哔哩_bilibili" } : null,
     querySelectorAll: selector => selector === "video" ? [other, video] : [],
     elementsFromPoint: () => [{ tagName: "DIV" }],
     addEventListener(name, fn) { if (name === "contextmenu") menu = fn; },
@@ -232,6 +242,11 @@ function videoPage({ stale, cors, seconds = 135, host = "www.bilibili.com/video/
       },
     }),
   };
+  if (shadow) {
+    const inner = { querySelectorAll: selector => selector === "video" ? [video] : [] };
+    const hostRoot = shadowRoot => selector => selector === "*" ? [{ shadowRoot }] : [];
+    document.querySelectorAll = hostRoot({ querySelectorAll: hostRoot(inner) });
+  }
   runInNewContext(js, { document, window, URL, chrome: { runtime }, location: new URL("https://" + host),
     HTMLImageElement: class {}, innerWidth: 1000, innerHeight: 800, getComputedStyle: () => ({}) });
   focus();
@@ -259,6 +274,14 @@ const stream = videoPage({ host: "example.org", seconds: 3872 });
 assert.equal(stream("frame").clip.tags[0], "1:04:32");
 assert.match(stream("video").error, /分片流/);
 assert.equal(videoPage({ host: "example.org", src: "https://cdn.example/a.mp4" })("video").clip.imageUrl, "https://cdn.example/a.mp4");
+const qq = { shadow: true, host: "v.qq.com/x/cover/abc.html" };
+for (const suffix of [" - 腾讯视频", "_腾讯视频", "_腾讯视频_高清1080P在线观看平台"]) {
+  const page = videoPage({ ...qq, qqTitle: "三体" + suffix });
+  assert.equal(page("frame").clip.title, "三体 第12集 · 02:15");
+  assert.match(page("video").error, /分片流.*腾讯视频.*抓取视频当前帧到 Folio/);
+}
+assert.match(videoPage({ ...qq, mediaKeys: {}, src: "https://cdn.example/a.mp4" })("video").error,
+  /DRM.*无法直接下载原片.*抓取视频当前帧到 Folio/);
 const fallback = videoPage({ cors: true })("frame");
 assert.equal(fallback.rect.dpr, 2);
 assert.equal(fallback.clip.imageBase64, undefined);
@@ -266,6 +289,7 @@ let crop;
 const active = { id: 1, windowId: 3, url: "https://example.org" };
 const worker = {
   chrome: {
+    commands: { onCommand: event },
     storage: { local: { setAccessLevel() {} } }, runtime: { onInstalled: event, onStartup: event, onMessage: event },
     alarms: { onAlarm: event }, contextMenus: { onClicked: event },
     tabs: { query: async () => [active], captureVisibleTab: async () => "screenshot" },
@@ -285,9 +309,12 @@ await assert.rejects(worker.visibleFrame(active, { ...fallback.rect, left: -20 }
 console.log("Stale context, native video frames, metadata, direct video and screenshot crop passed");
 
 const menus = [], installed = [], posted = [];
-let clickMenu;
+let clickMenu, command, shortcutResponse = fallback;
+const badges = [], statuses = [];
 runInNewContext(background, {
+  ...worker,
   chrome: {
+    commands: { onCommand: { addListener(fn) { command = fn; } } },
     storage: { local: { setAccessLevel() {}, get: async () => ({ port: 41595, token: "local-test", folderId: "target" }) } },
     alarms: { onAlarm: event },
     runtime: { onInstalled: { addListener(fn) { installed.push(fn); } }, onStartup: event, onMessage: event },
@@ -295,14 +322,22 @@ runInNewContext(background, {
       create(item) { menus.push(item); },
       onClicked: { addListener(fn) { clickMenu = fn; } },
     },
-    tabs: { async sendMessage(id, msg, options) {
+    tabs: { ...worker.chrome.tabs, async sendMessage(id, msg, options) {
+      if (options.frameId === 0) {
+        assert.equal(id, active.id);
+        if (msg.videoStatus) return statuses.push(msg.videoStatus);
+        assert.equal(msg.videoAction, "frame");
+        assert.equal(msg.shortcut, true);
+        return shortcutResponse;
+      }
       assert.equal(id, active.id);
       assert.equal(options.frameId, 7);
       return msg.videoAction ? player(msg.videoAction) : { accepted: true };
     } },
-    action: { async setBadgeText({ text }) { assert.equal(text, "✓"); } },
+    action: { async setBadgeText({ text }) { badges.push(text); } },
   },
   fetch: async (url, options) => {
+    if (url === "screenshot") return worker.fetch(url);
     assert.equal(url, "http://127.0.0.1:41595/api/clip");
     assert.equal(options.method, "POST");
     assert.equal(options.headers["X-Folio-Token"], "local-test");
@@ -322,3 +357,15 @@ assert.equal(posted[1].video, true);
 assert.equal(posted[1].folderId, "target");
 assert.equal(posted[1].imageBase64, undefined);
 console.log("Both video context menus submitted to the authenticated local clip endpoint fixture");
+
+await command("unrelated");
+assert.equal(posted.length, 2);
+await command("capture-video-frame");
+assert.equal(posted[2].imageBase64, "data:image/png;base64,cG5n");
+assert.match(statuses[0], /已收入 Folio/);
+shortcutResponse = { error: "未找到可见视频" };
+await command("capture-video-frame");
+assert.equal(posted.length, 3);
+assert.equal(statuses[1], shortcutResponse.error);
+assert.deepEqual(badges, ["✓", "✓", "✓", "!"]);
+console.log("Nested shadow video, Tencent titles, DRM and shortcut fallback passed");

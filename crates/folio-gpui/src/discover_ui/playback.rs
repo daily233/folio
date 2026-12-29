@@ -23,7 +23,7 @@ async fn load(
     generation: uuid::Uuid,
 ) -> Result<(Arc<Asset>, stream::Server), String> {
     let page = &item.clip.page_url;
-    let url = if item.clip.source_site == "bilibili" {
+    let resolved = if item.clip.source_site == "bilibili" {
         discover::bili_video(page, move |url| {
             let _ = done.send(Box::new(move |s, _| {
                 if let Some(p) =
@@ -37,18 +37,46 @@ async fn load(
         })
         .await?
     } else {
-        item.video_url.ok_or("站点未提供视频直链")?
+        discover::BiliStream {
+            video_url: item.video_url.ok_or("站点未提供视频直链")?,
+            ..Default::default()
+        }
     };
-    stream::open(
+    let dash = resolved.audio_url.is_some();
+    match open_media(page, &item.clip.title, resolved).await {
+        Err(_) if dash => {
+            open_media(
+                page,
+                &item.clip.title,
+                discover::bili_progressive(page).await?,
+            )
+            .await
+        }
+        result => result,
+    }
+}
+async fn open_media(
+    page: &str,
+    title: &str,
+    resolved: discover::BiliStream,
+) -> Result<(Arc<Asset>, stream::Server), String> {
+    let (mut asset, server) = stream::open(
         stream::Source {
-            url,
-            page: page.clone(),
+            url: resolved.video_url,
+            page: page.to_owned(),
             #[cfg(test)]
             proxy: None,
         },
-        item.clip.title,
+        resolved.audio_url,
+        title.to_owned(),
     )
-    .await
+    .await?;
+    if resolved.width > 0 && resolved.height > 0 {
+        let a = Arc::make_mut(&mut asset);
+        a.width = Some(resolved.width);
+        a.height = Some(resolved.height);
+    }
+    Ok((asset, server))
 }
 impl Studio {
     pub(crate) fn close_explore_preview(&mut self, cx: &mut App) {
@@ -120,6 +148,13 @@ impl Studio {
             }
             self.cg.playback = Some(preview);
         }
+    }
+    pub(crate) fn explore_audio(&self, id: &str) -> Option<String> {
+        let (asset, server) = self.cg.playback.as_ref()?.stream.as_ref()?;
+        if asset.id != id {
+            return None;
+        }
+        Some(server.audio.as_ref()?.0.clone())
     }
     pub(crate) fn explore_video(&self) -> Option<Arc<Asset>> {
         self.cg
@@ -228,9 +263,15 @@ mod tests {
                 proxy: Some(proxy.clone()),
             };
             for name in ["blocked", "html"] {
-                assert!(stream::open(source(name), String::new()).await.is_err());
+                assert!(
+                    stream::open(source(name), None, String::new())
+                        .await
+                        .is_err()
+                );
             }
-            let (asset, _guard) = stream::open(source("large"), String::new()).await.unwrap();
+            let (asset, _guard) = stream::open(source("large"), None, String::new())
+                .await
+                .unwrap();
             assert_eq!(asset.size_bytes, 1 << 30);
             let response = reqwest::Client::builder()
                 .no_proxy()
@@ -349,7 +390,15 @@ mod tests {
                 })
             };
             let before = files();
-            let (asset, server) = stream::open(source, "preview".into()).await.unwrap();
+            let (asset, server) = stream::open(
+                source,
+                Some("http://cdn.invalid/movie.mp4?audio".into()),
+                "preview".into(),
+            )
+            .await
+            .unwrap();
+            let audio_url = server.audio.as_ref().unwrap().0.clone();
+            assert_eq!(audio_url, asset.abs_path.replace("/video", "/audio"));
             let preview = Preview {
                 page,
                 video_url: None,
@@ -367,6 +416,15 @@ mod tests {
                 .timeout(Duration::from_secs(5))
                 .build()
                 .unwrap();
+            let sound_range = client
+                .get(&audio_url)
+                .header(RANGE, "bytes=70000-71000")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(sound_range.status(), 206);
+            assert_eq!(sound_range.headers()[CONTENT_TYPE], "audio/mp4");
+            assert_eq!(sound_range.bytes().await.unwrap(), mp4.slice(70000..=71000));
             let head = client.head(url).send().await.unwrap();
             assert_eq!(head.status(), 200);
             assert_eq!(head.headers()[CONTENT_LENGTH], mp4.len().to_string());
@@ -465,7 +523,7 @@ mod tests {
                 .args(["-v", "quiet", "-i", url, "-an", "-f", "null", "-"])
                 .spawn()
                 .unwrap();
-            let mut sound = audio::decode_pcm(url, 0.).unwrap();
+            let mut sound = audio::decode_pcm(&audio_url, 0.).unwrap();
             let waiting = tokio::spawn(client.get(url).header(RANGE, "bytes=70707-70708").send());
             tokio::time::timeout(Duration::from_secs(5), stalled.acquire_many(3))
                 .await

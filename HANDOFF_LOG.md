@@ -1,5 +1,24 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-29] v0.4.8 — 剪藏命名、腾讯视频识别与抓帧快捷键
+
+[评审分支](https://github.com/daily233/folio/tree/codex/v0.4.8-fixes) 在 `17ced30` 上追加。六处清单及锁文件维持 0.4.8。
+
+- `folio-core/src/clip.rs` 按原标题、提示词、站点、Folio 选取安全文件名。GPUI 和 Tauri 传入库根目录，云盘优先时先只读检查重名，上传成功后用 create_new 原子创建。若上传期间同名文件被占用，本地继续递增，云端保留上传时名称，使用 Drive ID 关联。
+- `extensions/folio-clipper` 递归查找开放 Shadow DOM 的视频，清理腾讯视频标题并提取集号，区分 DRM、分片流和缺少直链。Alt+Shift+F 对活动标签页主文档抓帧，复用右键菜单的跨域裁剪、提示与角标。嵌入 iframe 的视频可在播放器上右键抓帧。
+- Linux 验证通过，核心 73 项、GPUI 14 + 85 项（含 embedded_extension），Tauri 检查、扩展脚本语法、tests/clipper.mjs、工作流 YAML 解析、diff 检查以及独立 mf.rs 和 crop.rs Windows GNU 目标检查通过，零错误、零警告。
+- 未打包、未手动触发 Windows 工作流。腾讯视频与快捷键通过模拟页面和扩展 API 验证，下一步在浏览器重新加载扩展后实测快捷键冲突、分集标题和受保护内容的提示，再由维护者提 PR。
+
+## [2026-12-29] v0.4.8 — 视频裁剪、探索双流与预览界面修复
+
+[评审分支](https://github.com/daily233/folio/tree/codex/v0.4.8-fixes) 基于 origin/main `a4ce81b`。版本清单和锁文件已同步，冻结的 `src/` 未改动。
+
+- `mf.rs`、`crop.rs` 按显示区域和有符号步长复制可见像素，媒体类型改变时刷新裁剪区域。`video.rs` 固定 FFmpeg 输出尺寸并支持独立音频地址。
+- `discover/web.rs`、`discover_ui/playback.rs` 和 `stream.rs` 优先请求 1080p DASH，按 AVC 和 AAC 选流，共享回环代理及取消生命周期。缺轨或代理预读失败时回退单文件，剪藏下载仍用带声音的 MP4。详情页优先展示解码帧尺寸并回写条目。
+- `ui.rs`、`video.rs` 移除预览底部规格栏，保留抽屉属性。`drawer.rs` 支持打开 Drive 文件、所在目录、配置根目录或我的云端硬盘，另设复制路径按钮。
+- Linux 全量检查通过，核心 70 项、GPUI 14 + 85 项测试通过，Tauri 兼容检查、扩展测试、JS 语法、工作流 YAML 解析和 diff 检查通过。独立检查工程引用仓库 mf.rs 和 crop.rs，以 x86_64-pc-windows-gnu 执行 cargo check --tests 通过。最终验证零错误、零警告。
+- 未打包、未手动触发 Windows 工作流。下一步由维护者提 PR，在 Windows 实机核对非整宏块视频、B 站在线清晰度及拖动音画同步后发布。选流和代理使用本地测试数据，实际清晰度取决于站点返回。
+
 ## [2026-12-29] v0.4.7 — 画布交互、MOV 与深度播放、探索视频按需串流
 
 - **正式发布（已完成）**：合并提交 `6eabdf9`（PR #4） · Tag `v0.4.7` · https://github.com/daily233/folio/releases/tag/v0.4.7 · Windows `Folio GPUI Windows`（PR 校验 Run `52508513151` + 正式发布 Run `52511063036`）与 `CI`（Run `52511061421`）均全绿通过，已发布 `Folio_0.4.7_x64-setup.exe`（16.05 MB，`sha256:e97bb673f05ab76a32df959322339cf0a0c93b03bb19985fe4df162a8f84cfc8`）与 `Folio-Clipper-Extension_0.4.7.zip`（`sha256:5e174b6d7345e19d5b2de07c50d4b8619d82bbbe791d0d55767db1c330247912`）并同步更新清爽中文 Release Notes。

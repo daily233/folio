@@ -49,8 +49,8 @@ pub struct Frame {
     rate: f64,
     scaled: bool,
     pic: Arc<RenderImage>,
-    w: u32,
-    h: u32,
+    pub(crate) w: u32,
+    pub(crate) h: u32,
 }
 impl Frame {
     pub(crate) fn index(&self) -> i64 {
@@ -197,7 +197,8 @@ fn decode(a: Arc<Asset>, start: f64, once: bool, hover: Option<f32>) -> Receiver
             cmd.args(["-frames:v", "1"]);
         }
         let mut filters = Vec::new();
-        if scaled {
+        // Pin rawvideo row length even when dimensions came from metadata.
+        {
             let scaler = if info.alpha {
                 "bilinear"
             } else {
@@ -381,6 +382,7 @@ impl Reference {
     }
 }
 struct Track {
+    audio_path: String,
     a: Arc<Asset>,
     rx: Receiver<Frame>,
     current: Option<Frame>,
@@ -393,6 +395,7 @@ impl Track {
     fn new(a: Arc<Asset>, t: f64) -> Self {
         let audio_only = a.file_type == "audio";
         Self {
+            audio_path: a.abs_path.clone(),
             rx: if audio_only {
                 mpsc::channel().1
             } else {
@@ -505,7 +508,7 @@ impl Player {
             let volume = if self.muted[i] { 0. } else { self.volume };
             if t.audio.is_none() && self.playing {
                 t.audio = Some(audio::Audio::new(
-                    t.a.abs_path.clone(),
+                    t.audio_path.clone(),
                     self.position,
                     self.speed,
                     volume,
@@ -850,7 +853,13 @@ impl Studio {
             let tracks: Vec<_> = items
                 .iter()
                 .filter(|a| matches!(a.file_type.as_str(), "video" | "audio"))
-                .map(|a| Track::new(a.clone(), 0.))
+                .map(|a| {
+                    let mut track = Track::new(a.clone(), 0.);
+                    if let Some(path) = self.explore_audio(&a.id) {
+                        track.audio_path = path;
+                    }
+                    track
+                })
                 .collect();
             let duration = shared_duration(tracks.iter().filter_map(|t| t.a.duration_sec));
             if items[0].file_type == "audio" {
@@ -1111,16 +1120,7 @@ impl Studio {
                         .flex_1()
                         .min_w_0()
                         .h_full()
-                        .child(div().flex_1().min_h_0().child(surface))
-                        .child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .truncate()
-                                .text_xs()
-                                .text_color(rgb(0x9ca3b4))
-                                .child(format!("{}   {}", a.name, ui::spec(a))),
-                        ),
+                        .child(div().flex_1().min_h_0().child(surface)),
                 )
             }
         }

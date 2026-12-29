@@ -1050,8 +1050,7 @@ impl Studio {
                     } else {
                         div().flex_1().min_h_0().child(self.artwork(a, true))
                     }
-                })
-                .child(bar().justify_center().text_color(rgb(DIM)).child(spec(a)));
+                });
         }
         let center = center
             .on_mouse_down(

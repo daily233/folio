@@ -81,6 +81,7 @@ async fn commit(root: &Path, clip: Clip, bytes: Vec<u8>, required: bool) -> Resu
     let folder = clip.folder(&db)?;
     let client = DriveClient::new(&file)?;
     let pending = Pending::prepare(
+        root,
         clip,
         bytes,
         folder,
@@ -813,6 +814,10 @@ fn embedded_extension() {
     let manifest: Value =
         serde_json::from_slice(&std::fs::read(dir.path().join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        manifest["commands"]["capture-video-frame"]["suggested_key"]["default"],
+        "Alt+Shift+F"
+    );
     for name in ["popup.js", "background.js"] {
         let js = std::fs::read_to_string(dir.path().join(name)).unwrap();
         assert!(

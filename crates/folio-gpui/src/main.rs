@@ -2,6 +2,8 @@
 mod audio;
 mod cloud;
 mod controls;
+#[cfg(any(windows, test))]
+mod crop;
 mod drag_out;
 mod drawer;
 mod icons;

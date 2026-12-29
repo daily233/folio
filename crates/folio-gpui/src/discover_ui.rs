@@ -434,6 +434,19 @@ impl Studio {
             .child(ui::heading("加载中…"))
     }
     fn detail_view(&mut self, i: usize, scale: f32, cx: &mut Context<Self>) -> Div {
+        let resolved = self.explore_video().and_then(|a| {
+            self.player
+                .frame(&a.id)
+                .map(|f| (f.w, f.h))
+                .or_else(|| a.width.zip(a.height))
+        });
+        if let Some((w, h)) = resolved
+            && (w, h) != (self.cg.items[i].clip.width, self.cg.items[i].clip.height)
+        {
+            let clip = &mut Arc::make_mut(&mut self.cg.items)[i].clip;
+            clip.width = w;
+            clip.height = h;
+        }
         let item = &self.cg.items[i];
         let c = item.clip.clone();
         let busy = self.cg.pending.contains(&c.image_url);
@@ -463,7 +476,15 @@ impl Studio {
                     .child(if c.width > 0 && c.height > 0 {
                         format!("{} × {}", c.width, c.height)
                     } else {
-                        "分辨率未知".into()
+                        self.cg
+                            .thumbnails
+                            .get(&format!("true:{url}"))
+                            .and_then(Option::as_ref)
+                            .map(|pic| {
+                                let size = pic.size(0);
+                                format!("{} × {}", i32::from(size.width), i32::from(size.height))
+                            })
+                            .unwrap_or_else(|| "读取中…".into())
                     }),
             )
             .child(div().text_lg().child(c.title));

@@ -81,8 +81,13 @@ pub async fn ingest(app: AppHandle, clip: Clip) -> Result<Value, String> {
     if cloud {
         state.drive.drain().await?
     }
-    let (folder, mut cfg) =
-        state.read(|rt| Ok((clip.folder(&rt.db)?, rt.db.get_drive_config()?)))?;
+    let (root, folder, mut cfg) = state.read(|rt| {
+        Ok((
+            rt.root_path.clone(),
+            clip.folder(&rt.db)?,
+            rt.db.get_drive_config()?,
+        ))
+    })?;
     if cloud && (!cfg.enabled || cfg.access_token.is_none()) {
         return Err("请先连接并启用 Google Drive，未保存本地文件".into());
     }
@@ -92,6 +97,7 @@ pub async fn ingest(app: AppHandle, clip: Clip) -> Result<Value, String> {
     let bytes = clip.bytes().await?;
     let client = DriveClient::new(&*state)?;
     let pending = Pending::prepare(
+        &root,
         clip,
         bytes,
         folder,

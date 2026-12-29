@@ -75,24 +75,33 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   );
   return true;
 });
+async function collectVideo(tab, frameId, videoAction, shortcut = false) {
+  const send = data => chrome.tabs.sendMessage(tab.id, data, { frameId });
+  let status, ok = false;
+  try {
+    const response = await send({ videoAction, shortcut });
+    if (!response?.clip) throw Error(response?.error || "请刷新网页再重试");
+    const { clip, rect } = response;
+    if (rect) clip.imageBase64 = await visibleFrame(tab, rect);
+    const result = await call(clip);
+    ok = true;
+    status = result.duplicate ? "✓ 已入库" : "✓ 已收入 Folio";
+  } catch (error) {
+    status = error.message || "视频剪藏失败";
+  }
+  await send({ videoStatus: status }).catch(() => {});
+  await chrome.action.setBadgeText({ tabId: tab.id, text: ok ? "✓" : "!" });
+}
+
+chrome.commands.onCommand.addListener(async command => {
+  if (command !== "capture-video-frame") return;
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (tab?.id != null) await collectVideo(tab, 0, "frame", true);
+});
+
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId === "folio-frame" || info.menuItemId === "folio-video") {
-    const send = data => chrome.tabs.sendMessage(tab.id, data, { frameId: info.frameId });
-    let status, ok = false;
-    try {
-      const response = await send({ videoAction: info.menuItemId === "folio-frame" ? "frame" : "video" });
-      if (!response?.clip) throw Error(response?.error || "请刷新网页再重试");
-      const { clip, rect } = response;
-      if (rect) clip.imageBase64 = await visibleFrame(tab, rect);
-      const result = await call(clip);
-      ok = true;
-      status = result.duplicate ? "✓ 已入库" : "✓ 已收入 Folio";
-    } catch (error) {
-      status = error.message || "视频剪藏失败";
-    }
-    await send({ videoStatus: status }).catch(() => {});
-    await chrome.action.setBadgeText({ tabId: tab.id, text: ok ? "✓" : "!" });
-    return;
+    return collectVideo(tab, info.frameId, info.menuItemId === "folio-frame" ? "frame" : "video");
   }
   if (info.menuItemId !== "folio") return;
   try {

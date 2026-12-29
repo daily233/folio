@@ -10,6 +10,7 @@ use axum::{
 use folio_core::{clip, discover};
 use std::sync::Arc;
 
+#[derive(Clone)]
 pub(super) struct Source {
     pub url: String,
     pub page: String,
@@ -38,6 +39,7 @@ struct Stream {
     seekable: bool,
 }
 pub(super) struct Server {
+    pub audio: Option<video::StreamUrl>,
     _url: video::StreamUrl,
     _stop: tokio::sync::oneshot::Sender<()>,
 }
@@ -88,10 +90,7 @@ pub(super) fn format(bytes: &[u8], url: &str) -> Option<(&'static str, &'static 
 fn length(headers: &HeaderMap) -> Option<u64> {
     headers.get(CONTENT_LENGTH)?.to_str().ok()?.parse().ok()
 }
-pub(super) async fn open(
-    source: Source,
-    title: String,
-) -> Result<(Arc<folio_core::models::Asset>, Server), String> {
+async fn prepare(source: Source, audio: bool) -> Result<(Arc<Stream>, &'static str), String> {
     let mut response = source.request(false, Some("bytes=0-65535")).await?;
     let invalid = "站点未返回可播放的视频";
     let (size, count, seekable) = match response.status() {
@@ -129,25 +128,52 @@ pub(super) async fn open(
         .to_owned();
     let state = Arc::new(Stream {
         source,
-        mime,
+        mime: if audio { "audio/mp4".into() } else { mime },
         size,
         prefix: prefix.into(),
         seekable,
     });
-    let path = format!("/stream/{}.{ext}", uuid::Uuid::new_v4());
+    Ok((state, ext))
+}
+pub(super) async fn open(
+    source: Source,
+    audio_url: Option<String>,
+    title: String,
+) -> Result<(Arc<folio_core::models::Asset>, Server), String> {
+    let audio = audio_url.map(|url| Source {
+        url,
+        ..source.clone()
+    });
+    let (state, ext) = prepare(source, false).await?;
+    let size = state.size;
+    let token = uuid::Uuid::new_v4();
+    let path = if ext == "webm" {
+        format!("/{token}/video.webm")
+    } else {
+        format!("/{token}/video")
+    };
+
     let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
     socket.set_nonblocking(true).map_err(|e| e.to_string())?;
     let addr = socket.local_addr().map_err(|e| e.to_string())?;
     let url = format!("http://{addr}{path}");
     let mut asset = media::local_record(
-        std::path::Path::new(&path),
+        std::path::Path::new(&format!("{token}.{ext}")),
         title,
         "video",
         ext.to_uppercase(),
         size,
     );
     asset.abs_path = url.clone();
-    let router = Router::new().route(&path, get(serve)).with_state(state);
+    let mut router = Router::new().route(&path, get(serve).with_state(state));
+    let audio = if let Some(source) = audio {
+        let (audio, _) = prepare(source, true).await?;
+        let path = format!("/{token}/audio");
+        router = router.route(&path, get(serve).with_state(audio));
+        Some(video::StreamUrl::register(format!("http://{addr}{path}")))
+    } else {
+        None
+    };
     let (stop, closed) = tokio::sync::oneshot::channel();
     // Axum spawns a task per connection. Dropping this private runtime also
     // cancels established readers, including blocked upstream body reads.
@@ -173,6 +199,7 @@ pub(super) async fn open(
         Arc::new(asset),
         Server {
             _url: video::StreamUrl::register(url),
+            audio,
             _stop: stop,
         },
     ))
