@@ -314,3 +314,75 @@ fn full_resolution_copy() {
     assert_eq!(gray.get_pixel(0, 0).0, [76, 76, 76, 142]);
     assert_eq!(std::fs::read(path).unwrap(), bytes);
 }
+
+// Temporary media shares the decoder and player, never the vault index.
+pub(crate) fn local_asset(path: &std::path::Path, name: String) -> anyhow::Result<Asset> {
+    let ext = path
+        .extension()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default();
+    let (kind, format) = folio_core::scanner::classify_extension(ext);
+    anyhow::ensure!(matches!(kind, "image" | "video"), "仅支持图片和视频");
+    let mut a = local_record(path, name, kind, format, path.metadata()?.len());
+    if kind == "video" {
+        let v = folio_core::video_meta::inspect(path, &a.format);
+        a.width = v.width;
+        a.height = v.height;
+        a.duration_sec = v.duration;
+        a.fps = v.fps;
+        a.codec = v.codec;
+    } else {
+        let (w, h) = image::ImageReader::open(path)?
+            .with_guessed_format()?
+            .into_dimensions()?;
+        a.width = Some(w);
+        a.height = Some(h);
+    }
+    Ok(a)
+}
+pub(crate) fn cache_child(name: &str) -> Option<std::path::PathBuf> {
+    Some(
+        folio_core::thumbnails::cache_directory()?
+            .parent()?
+            .join(name),
+    )
+}
+
+pub(crate) fn local_record(
+    path: &std::path::Path,
+    name: String,
+    kind: &str,
+    format: String,
+    bytes: u64,
+) -> Asset {
+    Asset {
+        id: path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        name,
+        relative_path: String::new(),
+        abs_path: path.to_string_lossy().into_owned(),
+        folder_id: String::new(),
+        file_type: kind.into(),
+        format,
+        size_bytes: bytes,
+        width: None,
+        height: None,
+        duration_sec: None,
+        fps: None,
+        codec: None,
+        rating: 0,
+        pinned: false,
+        tags: vec![],
+        note: String::new(),
+        source_url: None,
+        palette: vec![],
+        cover_path: None,
+        drive_file_id: None,
+        sync_status: String::new(),
+        created_at: String::new(),
+        modified_at: String::new(),
+    }
+}

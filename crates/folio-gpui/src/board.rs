@@ -1,5 +1,6 @@
 mod collage;
 mod depth_panel;
+pub(crate) mod external;
 mod grading;
 mod notes;
 mod paint;
@@ -173,7 +174,7 @@ pub struct CanvasState {
     pub editing: Option<String>,
 }
 impl CanvasState {
-    fn current(&self) -> Option<&BoardItem> {
+    pub(crate) fn current(&self) -> Option<&BoardItem> {
         let id = self.selected.current.as_ref()?;
         self.active.as_ref()?.items.iter().find(|i| &i.id == id)
     }
@@ -224,16 +225,6 @@ impl CanvasState {
     fn local(&self, p: Point<Pixels>) -> (f64, f64) {
         let d = p - self.region.get().origin;
         (f32::from(d.x) as f64, f32::from(d.y) as f64)
-    }
-    pub fn asset(&self) -> Option<&str> {
-        let id = self.selected.current.as_ref()?;
-        self.active
-            .as_ref()?
-            .items
-            .iter()
-            .find(|v| &v.id == id)?
-            .asset_id
-            .as_deref()
     }
 }
 fn coord(v: f64) -> Pixels {
@@ -465,6 +456,10 @@ impl Studio {
         self.edit(String::new(), w, cx);
     }
     pub fn action(&mut self, op: &'static str, w: &mut Window, cx: &mut Context<Self>) {
+        if op == "导入到素材库" {
+            self.import_external();
+            return;
+        }
         let state = &mut self.board;
         let Some(b) = &mut state.active else { return };
         match op {
@@ -567,11 +562,10 @@ impl Studio {
             }
             "自动排布" => pack(&mut b.items, &state.selected.ids),
             "裁切" if state.selected.ids.len() == 1 => {
-                if let Some(i) = b
-                    .items
-                    .iter_mut()
-                    .find(|i| state.selected.ids.contains(&i.id) && i.kind == "image")
-                {
+                if let Some(i) = b.items.iter_mut().find(|i| {
+                    state.selected.ids.contains(&i.id)
+                        && matches!(i.kind.as_str(), "image" | "video")
+                }) {
                     if let Some(rect) = state.draft.take() {
                         apply_crop(i, rect)
                     } else {
@@ -603,7 +597,7 @@ impl Studio {
                         "置底" => i.z_index = bottom,
                         "翻转" => i.flip_x ^= true,
                         "灰度" => i.grayscale ^= true,
-                        "还原裁切" if i.kind == "image" => {
+                        "还原裁切" if matches!(i.kind.as_str(), "image" | "video") => {
                             state.draft = None;
                             trim(i)
                         }
@@ -1028,14 +1022,11 @@ impl Studio {
                 );
             if is_note {
                 card = notes::card(card, i, editing.then_some(&self.note_input), v.k);
-            } else if let Some(a) = self
-                .library
-                .assets
-                .iter()
-                .find(|a| Some(&a.id) == i.asset_id.as_ref())
-            {
+            } else if let Some(a) = external::resolve(i, &self.library).as_ref() {
                 let movie = state.movie.as_ref().filter(|m| m.item == i.id);
-                if let Some(pic) = depth::preview(a, i, movie.and_then(|m| m.frame())) {
+                if let Some(pic) =
+                    depth::preview(a, i, movie.and_then(|m| m.frame()), b.global_grayscale)
+                {
                     card = card.child(img(pic).size_full().object_fit(ObjectFit::Fill))
                 } else if let Some(pic) = movie.and_then(|m| m.pic()) {
                     card = card.child(img(pic).size_full().object_fit(ObjectFit::Contain))
@@ -1316,7 +1307,7 @@ impl Studio {
         if let Some(i) = state.current().filter(|i| {
             state.selected.ids.len() == 1
                 && Some(&i.id) == state.grading.as_ref()
-                && (i.kind == "image" || (state.depth_mode && i.kind == "video"))
+                && (i.kind == "image" || i.kind == "video")
         }) {
             if state.depth_mode {
                 row = row.child(depth_panel::panel(

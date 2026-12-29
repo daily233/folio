@@ -47,7 +47,10 @@ impl Drag {
 impl Studio {
     pub(crate) fn grade_motion(&mut self, p: Point<Pixels>, reset: bool, cx: &mut Context<Self>) {
         if let Some(drag) = self.board.grade_drag
-            && let Some(item) = self.board.current_mut().filter(|i| i.kind == "image")
+            && let Some(item) = self
+                .board
+                .current_mut()
+                .filter(|i| matches!(i.kind.as_str(), "image" | "video"))
         {
             let mut g = Grade::parse(item.grade_json.as_deref());
             drag.apply(&mut g, p, reset);

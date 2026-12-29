@@ -1,0 +1,413 @@
+use super::*;
+use anyhow::{Context as _, Result, ensure};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+fn supported(p: &Path) -> bool {
+    p.extension().and_then(|v| v.to_str()).is_some_and(|e| {
+        matches!(
+            folio_core::scanner::classify_extension(e).0,
+            "video" | "image"
+        )
+    })
+}
+pub(crate) fn external(i: &BoardItem) -> bool {
+    i.asset_id.is_none() && matches!(i.kind.as_str(), "image" | "video")
+}
+fn directory() -> Option<PathBuf> {
+    media::cache_child("board-external")
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Source {
+    file: String,
+    name: String,
+    width: Option<u32>,
+    height: Option<u32>,
+    bytes: u64,
+    duration: Option<f64>,
+    fps: Option<String>,
+    codec: Option<String>,
+}
+impl Source {
+    fn asset(self, dir: &Path, kind: &str) -> Option<Arc<Asset>> {
+        let p = Path::new(&self.file);
+        let id = uuid::Uuid::parse_str(p.file_stem()?.to_str()?).ok()?;
+        let ext = p.extension()?.to_str()?;
+        let (ty, format) = folio_core::scanner::classify_extension(ext);
+        if ty != kind || self.file != format!("{id}.{ext}") || !supported(Path::new(&self.name)) {
+            return None;
+        }
+        let mut a = media::local_record(&dir.join(p), self.name, kind, format, self.bytes);
+        a.width = self.width;
+        a.height = self.height;
+        a.duration_sec = self.duration;
+        a.fps = self.fps;
+        a.codec = self.codec;
+        Some(Arc::new(a))
+    }
+}
+pub(crate) fn resolve(i: &BoardItem, lib: &Library) -> Option<Arc<Asset>> {
+    if let Some(id) = &i.asset_id {
+        return lib.assets.iter().find(|a| &a.id == id).cloned();
+    }
+    if !external(i) {
+        return None;
+    }
+    serde_json::from_str::<Source>(&i.note_text)
+        .ok()?
+        .asset(&directory()?, &i.kind)
+}
+
+enum Input {
+    Files(Vec<PathBuf>),
+    Bitmap(image::RgbaImage),
+    Text(String),
+}
+fn clipboard() -> Result<Input> {
+    let mut c = arboard::Clipboard::new()?;
+    // arboard's Windows guard reads CF_HDROP through clipboard-win and closes on drop.
+    if let Ok(paths) = c.get().file_list()
+        && !paths.is_empty()
+    {
+        return Ok(Input::Files(paths));
+    }
+    if let Ok(img) = c.get_image() {
+        return Ok(Input::Bitmap(
+            image::RgbaImage::from_raw(
+                img.width.try_into()?,
+                img.height.try_into()?,
+                img.bytes.into_owned(),
+            )
+            .context("剪贴板图片无效")?,
+        ));
+    }
+    let text = c
+        .get_text()
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .context("剪贴板没有图片、视频或文字")?;
+    Ok(Input::Text(text))
+}
+fn item(kind: &str, text: String, width: f64, height: f64) -> BoardItem {
+    BoardItem {
+        id: uuid::Uuid::new_v4().to_string(),
+        kind: kind.into(),
+        asset_id: None,
+        x: 0.,
+        y: 0.,
+        width,
+        height,
+        z_index: 0,
+        flip_x: false,
+        grayscale: false,
+        crop_json: None,
+        grade_json: None,
+        depth_json: None,
+        note_text: text,
+    }
+}
+fn note(text: String) -> BoardItem {
+    let widths: Vec<usize> = text
+        .lines()
+        .map(|l| l.chars().map(|c| if c.is_ascii() { 10 } else { 18 }).sum())
+        .collect();
+    let w = widths.iter().copied().max().unwrap_or(0).clamp(200, 540);
+    let rows: usize = widths.iter().map(|n| n.div_ceil(w).max(1)).sum();
+    item(
+        "note",
+        text,
+        (w + 24) as f64,
+        (rows * 24 + 24).clamp(96, 960) as f64,
+    )
+}
+fn stage(
+    dir: &Path,
+    name: String,
+    write: impl FnOnce(&mut fs::File) -> Result<()>,
+) -> Result<BoardItem> {
+    let ext = Path::new(&name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .context("未知格式")?;
+    ensure!(supported(Path::new(&name)), "仅支持图片和视频");
+    let file = format!("{}.{}", uuid::Uuid::new_v4(), ext);
+    let mut tmp = tempfile::Builder::new()
+        .suffix(&format!(".{ext}"))
+        .tempfile_in(dir)?;
+    write(tmp.as_file_mut())?;
+    let a = media::local_asset(tmp.path(), name)?;
+    let height = 280. * a.height.unwrap_or(9) as f64 / a.width.unwrap_or(16).max(1) as f64;
+    let meta = Source {
+        file: file.clone(),
+        name: a.name,
+        width: a.width,
+        height: a.height,
+        bytes: a.size_bytes,
+        duration: a.duration_sec,
+        fps: a.fps,
+        codec: a.codec,
+    };
+    tmp.persist_noclobber(dir.join(file))?;
+    Ok(item(
+        &a.file_type,
+        serde_json::to_string(&meta)?,
+        280.,
+        height.clamp(30., 1600.),
+    ))
+}
+fn prepare(input: Input, dir: Option<&Path>, root: &Path) -> Result<(Vec<BoardItem>, usize)> {
+    if let Input::Text(t) = input {
+        return Ok((vec![note(t)], 0));
+    }
+    let dir = dir.context("缓存目录不可用")?;
+    fs::create_dir_all(dir)?;
+    ensure!(
+        !dir.canonicalize()?.starts_with(root.canonicalize()?),
+        "缓存目录不能位于素材库内"
+    );
+    match input {
+        Input::Files(paths) => {
+            let total = paths.len();
+            let mut items = vec![];
+            for path in paths {
+                if !supported(&path) || !path.is_file() {
+                    continue;
+                }
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if let Ok(i) = stage(dir, name, |out| {
+                    let mut src = fs::File::open(path)?;
+                    let n = std::io::copy(&mut src, out)?;
+                    ensure!(n == src.metadata()?.len(), "复制不完整");
+                    Ok(())
+                }) {
+                    items.push(i);
+                }
+            }
+            let skipped = total - items.len();
+            Ok((items, skipped))
+        }
+        Input::Bitmap(img) => Ok((
+            vec![stage(
+                dir,
+                format!(
+                    "Pasted-{}.png",
+                    chrono::Local::now().format("%Y%m%d-%H%M%S")
+                ),
+                |out| Ok(img.write_to(out, image::ImageFormat::Png)?),
+            )?],
+            0,
+        )),
+        Input::Text(_) => unreachable!(),
+    }
+}
+fn upgrade(b: &mut Board, links: &[(String, String)]) {
+    for (id, asset) in links {
+        if let Some(i) = b.items.iter_mut().find(|i| i.id == *id && external(i)) {
+            i.asset_id = Some(asset.clone());
+            i.note_text.clear();
+        }
+    }
+}
+impl Studio {
+    pub(crate) fn stage_board(&mut self, paths: Option<Vec<PathBuf>>, w: &Window) {
+        let st = &self.board;
+        let Some(b) = &st.active else { return };
+        let id = b.id.clone();
+        let bounds = st.region.get();
+        let pos = w.mouse_position();
+        let local = if bounds.contains(&pos) {
+            st.local(pos)
+        } else {
+            (
+                f32::from(bounds.size.width) as f64 / 2.,
+                f32::from(bounds.size.height) as f64 / 2.,
+            )
+        };
+        let (x, y) = st.view.world(local);
+        let root = self.library.root.clone();
+        let dir = directory();
+        self.background(
+            move || {
+                let input = match paths {
+                    Some(v) => Input::Files(v),
+                    None => clipboard().map_err(|e| e.to_string())?,
+                };
+                prepare(input, dir.as_deref(), &root).map_err(|e| format!("画布粘贴失败 · {e}"))
+            },
+            move |s, (items, skipped), _| {
+                let Some(b) = s.board.active.as_mut().filter(|b| b.id == id) else {
+                    return;
+                };
+                if skipped > 0 {
+                    s.toast = Some((
+                        "已跳过目录、不支持或无法读取的文件",
+                        std::time::Instant::now(),
+                    ));
+                }
+                if items.is_empty() {
+                    return;
+                }
+                s.board.selected = Default::default();
+                s.board.grading = None;
+                for (n, mut i) in items.into_iter().enumerate() {
+                    i.x = x - i.width / 2. + (n % 4) as f64 * 300.;
+                    i.y = y - i.height / 2. + (n / 4) as f64 * 260.;
+                    i.z_index = b.items.last().map_or(0, |v| v.z_index + 1);
+                    s.board.selected.ids.insert(i.id.clone());
+                    s.board.selected.current = Some(i.id.clone());
+                    b.items.push(i);
+                }
+                s.save_board();
+            },
+        );
+    }
+    pub(super) fn import_external(&mut self) {
+        let Some(b) = &self.board.active else { return };
+        let jobs = b
+            .items
+            .iter()
+            .filter(|i| external(i) && self.board.selected.ids.contains(&i.id))
+            .filter_map(|i| {
+                let a = resolve(i, &self.library)?;
+                Some((i.id.clone(), PathBuf::from(&a.abs_path), a.name.clone()))
+            })
+            .collect();
+        self.send(Command::BoardImport(b.id.clone(), jobs));
+    }
+    pub(crate) fn imported_board(&mut self, id: String, links: Vec<(String, String)>) {
+        if let Some(b) = self.board.active.as_mut().filter(|b| b.id == id) {
+            upgrade(b, &links);
+            self.save_board();
+        } else if let Some(db) = &self.db
+            && let Ok(mut b) = db.get_board_detail(id)
+        {
+            upgrade(&mut b, &links);
+            if let Err(e) = db.save_board_state(b) {
+                self.error(e);
+                return;
+            }
+        }
+        self.toast = Some(("已导入素材库", std::time::Instant::now()));
+    }
+}
+
+#[core::prelude::v1::test]
+fn routing_and_visibility() {
+    for path in ["a.MOV", "b.mp4", "c.JpEg", "d.WEBM"] {
+        assert!(supported(Path::new(path)))
+    }
+    for path in ["folder", "video.mov.exe", "x.txt"] {
+        assert!(!supported(Path::new(path)))
+    }
+    let t = prepare(Input::Text("原文\n第二行".into()), None, Path::new("."))
+        .unwrap()
+        .0
+        .pop()
+        .unwrap();
+    assert_eq!(t.kind, "note");
+    assert_eq!(t.note_text, "原文\n第二行");
+    assert!(!external(&t));
+    assert!(!external(&item("stroke", String::new(), 1., 1.)));
+    for kind in ["image", "video"] {
+        let mut i = item(kind, String::new(), 1., 1.);
+        assert!(external(&i));
+        i.asset_id = Some("library".into());
+        assert!(!external(&i));
+    }
+}
+
+#[core::prelude::v1::test]
+fn staged_media_roundtrip_and_import() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("vault");
+    let dir = tmp.path().join("cache/board-external");
+    fs::create_dir_all(root.join(".folio")).unwrap();
+    let db = VaultDb::open(&root.join(".folio/folio.db")).unwrap();
+    let src = tmp.path().join("original.png");
+    let movie = tmp.path().join("sample.mp4");
+    let pixels = image::RgbaImage::from_pixel(30, 20, image::Rgba([80, 20, 15, 255]));
+    pixels.save(&src).unwrap();
+    fs::write(&movie, b"video fixture").unwrap();
+    let (mut items, skipped) = prepare(
+        Input::Files(vec![src.clone(), movie.clone(), root.clone()]),
+        Some(&dir),
+        &root,
+    )
+    .unwrap();
+    assert_eq!(skipped, 1);
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(external));
+    let (bitmap, _) = prepare(Input::Bitmap(pixels.clone()), Some(&dir), &root).unwrap();
+    let source = |i: &BoardItem| {
+        serde_json::from_str::<Source>(&i.note_text)
+            .unwrap()
+            .asset(&dir, &i.kind)
+            .unwrap()
+    };
+    assert_eq!(
+        image::open(&source(&bitmap[0]).abs_path)
+            .unwrap()
+            .into_rgba8(),
+        pixels
+    );
+    assert_eq!(
+        fs::read(&source(&items[1]).abs_path).unwrap(),
+        b"video fixture"
+    );
+    assert!(db.list_assets().unwrap().is_empty());
+    assert!(!root.join("original.png").exists());
+    let i = &mut items[0];
+    i.x = -5.;
+    i.y = 7.;
+    i.flip_x = true;
+    i.grayscale = true;
+    i.crop_json = Some(r#"{"x":0,"y":0,"w":0.5,"h":1}"#.into());
+    i.grade_json = Some(r#"{"exposure":1}"#.into());
+    i.depth_json = Some(r#"{"enabled":true,"view":"Original","model":"Large"}"#.into());
+    let out = depth::collage_pixels(source(i), i.clone(), None, false).unwrap();
+    assert_eq!(out.dimensions(), (15, 20));
+    assert_eq!(out[(0, 0)][0], out[(0, 0)][1]);
+    assert_eq!(
+        depth::DepthParams::parse(i.depth_json.as_deref()).model,
+        depth::DepthModel::Large
+    );
+    let frame = depth::collage_pixels(
+        source(&items[1]),
+        items[1].clone(),
+        Some(video::Frame::test_frame(0.)),
+        false,
+    )
+    .unwrap();
+    assert_eq!(frame.dimensions(), (1, 1));
+    let id = db.create_board("demo".into()).unwrap();
+    let mut b = db.get_board_detail(id.clone()).unwrap();
+    b.items = items.clone();
+    db.save_board_state(b).unwrap();
+    let mut b = db.get_board_detail(id.clone()).unwrap();
+    assert_eq!(b.items, items);
+    fs::write(root.join("original.png"), b"keep").unwrap();
+    let jobs = items
+        .iter()
+        .map(|i| {
+            let a = source(i);
+            (i.id.clone(), PathBuf::from(&a.abs_path), a.name.clone())
+        })
+        .collect();
+    let links = backend::import_board_files(&root, &db, jobs, |_| {}).unwrap();
+    upgrade(&mut b, &links);
+    for (i, (_, asset)) in items.iter_mut().zip(&links) {
+        i.asset_id = Some(asset.clone());
+        i.note_text.clear();
+    }
+    db.save_board_state(b).unwrap();
+    assert_eq!(db.get_board_detail(id).unwrap().items, items);
+    assert_eq!(fs::read(root.join("original.png")).unwrap(), b"keep");
+    assert_eq!(
+        fs::read(root.join("original (1).png")).unwrap(),
+        fs::read(src).unwrap()
+    );
+    assert_eq!(db.list_assets().unwrap().len(), 2);
+}

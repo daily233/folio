@@ -432,6 +432,11 @@ impl Player {
     pub fn frame(&self, id: &str) -> Option<Frame> {
         self.tracks.iter().find(|t| t.a.id == id)?.current.clone()
     }
+    pub(crate) fn decode_failed(&self, id: &str) -> bool {
+        self.tracks
+            .iter()
+            .any(|t| t.a.id == id && t.ended && !t.fresh)
+    }
     pub fn has_video(&self) -> bool {
         !self.tracks.is_empty()
     }
@@ -864,6 +869,9 @@ impl Studio {
                     MouseButton::Right,
                     cx.listener(move |s, e: &MouseDownEvent, w, cx| {
                         cx.stop_propagation();
+                        if s.cg.open {
+                            return;
+                        }
                         s.selection.current = Some(context.id.clone());
                         s.menu(
                             "预览素材",
@@ -905,6 +913,12 @@ impl Studio {
                             .object_fit(ObjectFit::Contain),
                     ),
                 )
+            } else if self.cg.open && video {
+                surface = surface.child(if track.is_some_and(|t| t.ended) {
+                    "解码失败，请在浏览器播放"
+                } else {
+                    "正在启动播放…"
+                });
             } else if track.is_some_and(|t| t.ended)
                 || (!video && matches!(self.decoder.get(a, true), Some(media::Media::Fallback)))
             {

@@ -343,6 +343,16 @@ impl Studio {
     pub fn copy_asset(&self, a: &Asset, original: bool) {
         let mut paths = vec![a.abs_path.clone()];
         if let Some(b) = &self.board.active {
+            paths.extend(
+                b.items
+                    .iter()
+                    .filter(|i| {
+                        self.board.selected.ids.contains(&i.id) && board::external::external(i)
+                    })
+                    .filter_map(|i| board::external::resolve(i, &self.library))
+                    .filter(|v| v.id != a.id)
+                    .map(|v| v.abs_path.clone()),
+            );
             let ids: HashSet<_> = b
                 .items
                 .iter()
@@ -367,7 +377,7 @@ impl Studio {
                     .iter()
                     .find(|i| {
                         Some(&i.id) == self.board.selected.current.as_ref()
-                            && i.asset_id.as_ref() == Some(&a.id)
+                            && (board::external::external(i) || i.asset_id.as_ref() == Some(&a.id))
                     })
                     .map(|i| media::Effects::from_item(i, b.global_grayscale))
             })
@@ -840,6 +850,9 @@ impl Studio {
                     .collect();
                 let image = !selected.is_empty() && selected.iter().all(|i| i.kind == "image");
                 entries.clear();
+                if self.board.current().is_some_and(board::external::external) {
+                    entries.push("导入到素材库");
+                }
                 if selected.len() >= 2 {
                     entries.push("导出拼图 PNG…");
                 }
@@ -859,7 +872,7 @@ impl Studio {
                 {
                     entries.push("深度贴图…");
                 }
-                if image {
+                if image || (one && selected.first().is_some_and(|i| i.kind == "video")) {
                     entries.extend(["水平翻转", "黑白灰度"]);
                     if one {
                         entries.push("调色盘…");

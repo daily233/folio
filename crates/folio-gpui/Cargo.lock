@@ -2231,6 +2231,7 @@ dependencies = [
  "anyhow",
  "arboard",
  "axum",
+ "chrono",
  "cosmic-text",
  "dirs 6.0.0",
  "drag",

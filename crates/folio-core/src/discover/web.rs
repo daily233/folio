@@ -160,8 +160,10 @@ mod tests {
     use serde_json::json;
     #[test]
     fn video() {
-        let data = json!({"data":{"result":[{"title":"<em class='keyword'>绘画</em> &amp; CG","bvid":"BV1","pic":"//i.example/a.jpg","tag":"a,b,a","play":12,"description":"过程","duration":"3:30"}]}});
+        let data = json!({"data":{"result":[{"title":"<em class='keyword'>绘画</em> &amp; CG","bvid":"BV1","pic":"//i.example/a.jpg@320w","tag":"a,b,a","play":12,"description":"过程","duration":"3:30"}]}});
         let i = parse("bilibili", &data, "绘画", 0).unwrap().pop().unwrap();
+        assert!(i.is_video);
+        assert_eq!(i.clip.page_url, "https://www.bilibili.com/video/BV1");
         assert_eq!(i.clip.title, "绘画 & CG");
         assert_eq!(i.clip.tags, ["a", "b"]);
         assert_eq!(i.detail_preview, "https://i.example/a.jpg");
@@ -181,6 +183,14 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].clip.width, 1234);
         assert_eq!(items[0].preview, "https://example/b");
+        assert_eq!(items[0].detail_preview, "https://example/a");
+        data["resource_response"]["data"]["results"][0]["videos"] = json!({"video_list":{"small":{"width":240,"url":"https://example/v.mp4"},"large":{"width":720,"url":"https://example/hd.mp4"}}});
+        let video = parse("pinterest", &data, "", 0).unwrap();
+        assert!(video[0].is_video);
+        assert_eq!(
+            video[0].video_url.as_deref(),
+            Some("https://example/hd.mp4")
+        );
         assert_eq!(items[0].description, "sky\n画板 · Art");
         assert_eq!(bookmark(&data).as_deref(), Some("next"));
         data["resource_response"]["bookmark"] = json!("-end-");
@@ -253,4 +263,86 @@ mod tests {
         }
         task.abort();
     }
+}
+
+fn view_data(v: &Value) -> Result<(u64, String), String> {
+    let d = &v["data"];
+    let cid = d["cid"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or("无法读取视频编号")?;
+    Ok((cid, full_cover(&string(&d["pic"]))))
+}
+fn progressive(v: &Value) -> Result<String, String> {
+    let url = string(&v["data"]["durl"][0]["url"]);
+    if url.starts_with("https://") || url.starts_with("http://") {
+        Ok(url)
+    } else {
+        Err("站点未提供可播放的 MP4".into())
+    }
+}
+async fn bili_json(request: RequestBuilder) -> Result<Value, String> {
+    let mut r = request
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|_| "哔哩哔哩连接失败")?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = r.chunk().await.map_err(|_| "响应中断")? {
+        if bytes.len() + chunk.len() > 2 << 20 {
+            return Err("视频信息过大".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "视频信息不可用".into())
+}
+
+pub async fn bili_video(page: &str, cover: impl FnOnce(String)) -> Result<String, String> {
+    let bvid = page
+        .strip_prefix("https://www.bilibili.com/video/")
+        .and_then(|s| s.split(['?', '/', '#']).next())
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .ok_or("视频链接无效")?;
+    let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|_| "无法连接")?;
+    let s = session(&client, true).await?;
+    let req = |api: &str| {
+        client
+            .get(format!("https://api.bilibili.com/x/{api}"))
+            .header(header::USER_AGENT, UA)
+            .header(header::COOKIE, &s.cookie)
+            .header(
+                header::REFERER,
+                format!("https://www.bilibili.com/video/{bvid}"),
+            )
+            .query(&[("bvid", bvid)])
+    };
+    let (cid, pic) = view_data(&bili_json(req("web-interface/view")).await?)?;
+    if pic.starts_with("https://") {
+        cover(pic);
+    }
+    progressive(
+        &bili_json(req("player/playurl").query(&[("cid", cid)]).query(&[
+            ("qn", "64"),
+            ("fnval", "1"),
+            ("platform", "html5"),
+            ("high_quality", "1"),
+        ]))
+        .await?,
+    )
+}
+#[test]
+fn video_detail_responses() {
+    let (cid, pic) =
+        view_data(&serde_json::json!({"data":{"cid":123,"pic":"//i.example/a.jpg@200w"}})).unwrap();
+    assert_eq!((cid, pic), (123, "https://i.example/a.jpg".into()));
+    assert_eq!(
+        progressive(&serde_json::json!({"data":{"durl":[{"url":"https://cdn.example/a.mp4"}]}}))
+            .unwrap(),
+        "https://cdn.example/a.mp4"
+    );
+    assert!(progressive(&serde_json::json!({"code":-403})).is_err());
 }

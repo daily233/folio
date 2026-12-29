@@ -37,7 +37,11 @@ pub fn changed(cx: &mut gpui::App, board: Option<&folio_core::models::Board>) ->
     if let Some((lock, _)) = LazyLock::get(&QUEUE) {
         let mut q = lock.lock().unwrap();
         let active = |id: &str| {
-            board.is_some_and(|b| b.items.iter().any(|i| i.id == id && i.depth_json.is_some()))
+            board.is_some_and(|b| {
+                b.items
+                    .iter()
+                    .any(|i| i.id == id && (i.depth_json.is_some() || i.kind == "video"))
+            })
         };
         q.wanted.retain(|id, _| active(id));
         q.pending.retain(|(_, j)| active(&j.item.id));
@@ -229,7 +233,12 @@ fn worker() {
             }
             q.pending.pop_front().unwrap()
         };
-        let result = job.render(Output::Preview, &Onnx(job.params));
+        let result = if job.params.enabled && job.params.view != DepthViewMode::Original {
+            job.render(Output::Preview, &Onnx(job.params))
+        } else {
+            job.source()
+                .map(|src| media::Effects::from_item(&job.item, false).finish(src))
+        };
         match result {
             Ok(pixels) => {
                 if let media::Media::Picture(pic) = media::picture(pixels) {
@@ -252,18 +261,38 @@ fn worker() {
         DIRTY.store(true, Relaxed);
     }
 }
-pub fn preview(a: &Arc<Asset>, i: &BoardItem, frame: Option<video::Frame>) -> Option<Picture> {
+pub fn preview(
+    a: &Arc<Asset>,
+    i: &BoardItem,
+    frame: Option<video::Frame>,
+    global: bool,
+) -> Option<Picture> {
     let params = DepthParams::parse(i.depth_json.as_deref());
-    if !params.enabled || params.view == DepthViewMode::Original {
+    if (!params.enabled || params.view == DepthViewMode::Original)
+        && (frame.is_none()
+            || !(global
+                || i.grayscale
+                || i.flip_x
+                || i.crop_json.is_some()
+                || i.grade_json.is_some()))
+    {
         return None;
     }
+    let mut item = i.clone();
+    item.grayscale |= global;
     let job = Job {
         a: a.clone(),
-        item: i.clone(),
+        item,
         frame,
         params,
     };
-    let key = format!("{}{:?}", job.key(), params);
+    let key = format!(
+        "{}{:?}{:?}{}",
+        job.key(),
+        params,
+        i.grade_json,
+        job.item.grayscale
+    );
     let mut q = QUEUE.0.lock().unwrap();
     if q.wanted.get(&i.id).is_none_or(|(_, wanted)| wanted != &key) {
         let stream = job.stream_key();

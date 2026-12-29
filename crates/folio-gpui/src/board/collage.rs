@@ -115,11 +115,7 @@ impl Studio {
             .collage_items()
             .map(|i| Layer {
                 item: i.clone(),
-                asset: i
-                    .asset_id
-                    .as_ref()
-                    .and_then(|id| self.library.assets.iter().find(|a| &a.id == id))
-                    .cloned(),
+                asset: external::resolve(i, &self.library),
                 frame: self
                     .board
                     .movie

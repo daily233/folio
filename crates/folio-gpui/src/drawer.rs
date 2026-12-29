@@ -14,7 +14,7 @@ impl Studio {
 
     pub fn selected_asset(&self) -> Option<Arc<Asset>> {
         let id = if self.board.active.is_some() {
-            self.board.asset()?
+            return board::external::resolve(self.board.current()?, &self.library);
         } else {
             self.selection.current.as_deref()?
         };
@@ -41,6 +41,21 @@ impl Studio {
             .gap_3()
             .overflow_y_scroll();
         let board = self.board.active.is_some();
+        if let Some(a) = current
+            && self.board.current().is_some_and(board::external::external)
+        {
+            return shell
+                .child(
+                    panel
+                        .child(ui::heading("外部 · 尚未入库"))
+                        .child(a.name.clone())
+                        .child(ui::spec(a))
+                        .child("原件保存在画布缓存中。右键可导入素材库。"),
+                )
+                .child(footer("从画布移除", cx, |s, w, cx| {
+                    s.action("移除", w, cx)
+                }));
+        }
         let ids = if let Some(b) = &self.board.active {
             b.items
                 .iter()

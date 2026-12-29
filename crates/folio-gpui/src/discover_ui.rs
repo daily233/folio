@@ -1,3 +1,4 @@
+mod playback;
 use super::*;
 use folio_core::{
     clip::Clip,
@@ -20,6 +21,7 @@ fn responsive_columns() {
 }
 #[derive(Default)]
 pub struct Explore {
+    playback: Option<playback::Preview>,
     pub open: bool,
     pub detail: Option<usize>,
     scroll: UniformListScrollHandle,
@@ -109,7 +111,7 @@ impl Explore {
     }
     fn scale(&mut self, delta: i32) {
         self.zoom.native = false;
-        self.zoom.percent = (self.zoom.percent + delta).clamp(50, 400);
+        self.zoom.percent = (self.zoom.percent + delta).clamp(50, 500);
         if self.zoom.percent <= 100 {
             self.zoom.pan = Default::default()
         }
@@ -297,20 +299,39 @@ impl Studio {
                     panel.child(picture)
                 }
                 Some(pic) => panel.child(img(pic.clone()).size_full().object_fit(ObjectFit::Cover)),
-                None => panel.child(
-                    button(
-                        SharedString::from(key.clone()),
-                        "预览失败 · 重试",
-                        cx,
-                        move |s, _, _| {
-                            s.cg.thumbnails.remove(&key);
-                        },
-                    )
-                    .text_color(rgb(0x7dd3fc)),
-                ),
+                None => {
+                    let cached = self
+                        .cg
+                        .detail
+                        .filter(|_| large)
+                        .and_then(|i| self.cg.items.get(i))
+                        .and_then(|item| self.cg.thumbnails.get(&format!("false:{}", item.preview)))
+                        .and_then(|v| v.clone());
+                    panel
+                        .relative()
+                        .when_some(cached, |d, pic| {
+                            d.child(img(pic).size_full().object_fit(ObjectFit::Contain))
+                        })
+                        .child(
+                            button(
+                                SharedString::from(key.clone()),
+                                "预览失败 · 重试",
+                                cx,
+                                move |s, _, _| {
+                                    s.cg.thumbnails.remove(&key);
+                                },
+                            )
+                            .absolute()
+                            .bottom_2()
+                            .bg(rgb(0x16161a))
+                            .text_color(rgb(0x7dd3fc)),
+                        )
+                }
             };
         }
-        if self.cg.loading.len() < 5 && self.cg.loading.insert(key.clone()) {
+        if self.cg.loading.len() < (if large { 6 } else { 5 })
+            && self.cg.loading.insert(key.clone())
+        {
             let epoch = self.cg.epoch;
             let Ok(rt) = runtime() else {
                 self.cg.loading.remove(&key);
@@ -318,13 +339,18 @@ impl Studio {
             };
             let done = self.done.clone();
             rt.spawn(async move {
-                let bytes = folio_core::clip::preview_bytes(&url).await.ok();
+                let bytes = if large {
+                    folio_core::clip::detail_bytes(&url).await
+                } else {
+                    folio_core::clip::preview_bytes(&url).await
+                }
+                .ok();
                 let pic = tokio::task::spawn_blocking(move || {
                     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes?))
                         .with_guessed_format()
                         .ok()?;
                     let mut limits = image::Limits::default();
-                    limits.max_alloc = Some(128 << 20);
+                    limits.max_alloc = Some(if large { 384 << 20 } else { 128 << 20 });
                     reader.limits(limits);
                     let decoded = reader.decode().ok()?;
                     let mut pixels = if large {
@@ -341,12 +367,24 @@ impl Studio {
                 .await
                 .ok()
                 .flatten();
-                let _ = done.send(Box::new(move |s, cx| {
-                    s.cg.loading.remove(&key);
-                    if s.cg.epoch == epoch {
-                        if large {
-                            let stale: Vec<_> =
-                                s.cg.thumbnails
+                let _ =
+                    done.send(Box::new(move |s, cx| {
+                        s.cg.loading.remove(&key);
+                        if s.cg.epoch == epoch {
+                            if large {
+                                if !s.cg.detail.and_then(|i| s.cg.items.get(i)).is_some_and(
+                                    |item| {
+                                        s.cg.playback
+                                            .as_ref()
+                                            .map_or(&item.detail_preview, |p| &p.cover)
+                                            == &url
+                                    },
+                                ) {
+                                    return;
+                                }
+                                let stale: Vec<_> = s
+                                    .cg
+                                    .thumbnails
                                     .keys()
                                     .filter(|k| {
                                         k.starts_with("true:")
@@ -354,45 +392,58 @@ impl Studio {
                                     })
                                     .cloned()
                                     .collect();
-                            for old in stale {
-                                if let Some(Some(old)) = s.cg.thumbnails.remove(&old) {
+                                for old in stale {
+                                    if let Some(Some(old)) = s.cg.thumbnails.remove(&old) {
+                                        cx.drop_image(old, None);
+                                    }
+                                }
+                            }
+                            if !large {
+                                s.cg.recent.retain(|k| k != &key);
+                                s.cg.recent.push_back(key.clone());
+                                if s.cg.recent.len() > 128
+                                    && let Some(old) = s.cg.recent.pop_front()
+                                    && let Some(Some(old)) = s.cg.thumbnails.remove(&old)
+                                {
                                     cx.drop_image(old, None);
                                 }
                             }
+                            s.cg.thumbnails.insert(key, pic);
                         }
-                        if !large {
-                            s.cg.recent.retain(|k| k != &key);
-                            s.cg.recent.push_back(key.clone());
-                            if s.cg.recent.len() > 128
-                                && let Some(old) = s.cg.recent.pop_front()
-                                && let Some(Some(old)) = s.cg.thumbnails.remove(&old)
-                            {
-                                cx.drop_image(old, None);
-                            }
-                        }
-                        s.cg.thumbnails.insert(key, pic);
-                    }
-                }));
+                    }));
             });
+        }
+        if large
+            && let Some(item) = self.cg.detail.and_then(|i| self.cg.items.get(i))
+            && let Some(Some(pic)) = self.cg.thumbnails.get(&format!("false:{}", item.preview))
+        {
+            return panel
+                .relative()
+                .child(img(pic.clone()).size_full().object_fit(ObjectFit::Contain))
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_2()
+                        .bg(rgb(0x16161a))
+                        .px_2()
+                        .child("加载高清图…"),
+                );
         }
         panel
             .child(icon("image").size(px(22.)))
             .child(ui::heading("加载中…"))
     }
-    fn detail_view(&mut self, i: usize, scale: f32, cx: &Context<Self>) -> Div {
+    fn detail_view(&mut self, i: usize, scale: f32, cx: &mut Context<Self>) -> Div {
         let item = &self.cg.items[i];
         let c = item.clip.clone();
         let busy = self.cg.pending.contains(&c.image_url);
         let saved = item.saved;
-        let url = item.detail_preview.clone();
-        let thumb = item.preview.clone();
-        let url = if matches!(self.cg.thumbnails.get(&format!("true:{url}")), Some(None))
-            && url != thumb
-        {
-            thumb
-        } else {
-            url
-        };
+        let video = item.is_video;
+        let url = self
+            .cg
+            .playback
+            .as_ref()
+            .map_or_else(|| item.detail_preview.clone(), |p| p.cover.clone());
         let page = c.page_url.clone();
         let ingest = c.clone();
         let mut info = ui::inset()
@@ -476,46 +527,51 @@ impl Studio {
                 .truncate(),
             );
         }
-        let stage = self
-            .thumbnail(url, Some(scale), cx)
-            .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
-                let delta = f32::from(e.delta.pixel_delta(px(20.)).y);
-                if delta != 0. {
-                    s.cg.scale(if delta > 0. { 10 } else { -10 });
-                    cx.notify()
-                }
-                cx.stop_propagation();
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|s, e: &MouseDownEvent, _, cx| {
-                    if e.click_count == 2 {
-                        let zoomed = s.cg.zoom.percent > 100 || s.cg.zoom.native;
-                        s.cg.reset_zoom();
-                        if !zoomed {
-                            s.cg.scale(100)
-                        }
-                    } else if s.cg.zoom.percent > 100 || s.cg.zoom.native {
-                        s.cg.zoom.drag = Some(e.position)
+        let stage = if let Some(asset) = self.explore_video() {
+            self.cinema(vec![asset], cx).size_full()
+        } else if discover::video_extension(&url).is_some() {
+            bar().size_full().justify_center().child(icon("video"))
+        } else {
+            self.thumbnail(url, Some(scale), cx)
+                .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
+                    let delta = f32::from(e.delta.pixel_delta(px(20.)).y);
+                    if delta != 0. {
+                        s.cg.scale(if delta > 0. { 10 } else { -10 });
+                        cx.notify()
                     }
-                    cx.notify();
-                }),
-            )
-            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
-                let z = &mut s.cg.zoom;
-                if e.pressed_button != Some(MouseButton::Left) {
-                    z.drag = None
-                }
-                if let Some(last) = z.drag {
-                    z.pan += e.position - last;
-                    z.drag = Some(e.position);
-                    cx.notify()
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|s, _, _, _| s.cg.zoom.drag = None),
-            );
+                    cx.stop_propagation();
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                        if e.click_count == 2 {
+                            let zoomed = s.cg.zoom.percent > 100 || s.cg.zoom.native;
+                            s.cg.reset_zoom();
+                            if !zoomed {
+                                s.cg.scale(100)
+                            }
+                        } else if s.cg.zoom.percent > 100 || s.cg.zoom.native {
+                            s.cg.zoom.drag = Some(e.position)
+                        }
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                    let z = &mut s.cg.zoom;
+                    if e.pressed_button != Some(MouseButton::Left) {
+                        z.drag = None
+                    }
+                    if let Some(last) = z.drag {
+                        z.pan += e.position - last;
+                        z.drag = Some(e.position);
+                        cx.notify()
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|s, _, _, _| s.cg.zoom.drag = None),
+                )
+        };
         let controls = bar()
             .justify_center()
             .flex_shrink_0()
@@ -533,7 +589,7 @@ impl Studio {
                     }),
             )
             .child(button("cg-plus", "+", cx, |s, _, _| s.cg.scale(25)))
-            .child(button("cg-native", "1:1", cx, |s, _, _| {
+            .child(button("cg-native", "1:1 原像素", cx, |s, _, _| {
                 s.cg.reset_zoom();
                 s.cg.zoom.native = true
             }));
@@ -546,7 +602,11 @@ impl Studio {
                     }
                 })
                 .child(icon("open"))
-                .child("在浏览器打开原页"),
+                .child(if video {
+                    "在浏览器播放"
+                } else {
+                    "在浏览器打开原页"
+                }),
             )
             .child(ui::primary(button(
                 "collect",
@@ -579,7 +639,11 @@ impl Studio {
                     .min_w_0()
                     .bg(rgb(0x15151a))
                     .child(div().flex_1().min_h_0().overflow_hidden().child(stage))
-                    .child(controls),
+                    .child(if video {
+                        self.playback_controls(cx)
+                    } else {
+                        controls
+                    }),
             )
             .child(
                 stack()
@@ -594,7 +658,7 @@ impl Studio {
                     .child(info.child(tags)),
             )
     }
-    pub fn discover_view(&mut self, width: f32, scale: f32, cx: &Context<Self>) -> Div {
+    pub fn discover_view(&mut self, width: f32, scale: f32, cx: &mut Context<Self>) -> Div {
         if let Some(i) = self.cg.detail {
             return self.detail_view(i, scale, cx);
         }
@@ -839,6 +903,7 @@ impl Studio {
                             let mut line = bar().w_full().gap_2().h(px(260.));
                             for i in row(r, cols, s.cg.items.len()) {
                                 let item = &s.cg.items[i];
+                                let video = item.is_video;
                                 let clip = item.clip.clone();
                                 let busy = s.cg.pending.contains(&clip.image_url);
                                 let saved = item.saved;
@@ -872,7 +937,33 @@ impl Studio {
                                             div()
                                                 .relative()
                                                 .w_full()
-                                                .child(s.thumbnail(item.preview.clone(), None, cx))
+                                                .child(
+                                                    if video
+                                                        && discover::video_extension(&item.preview)
+                                                            .is_some()
+                                                    {
+                                                        bar()
+                                                            .h(px(210.))
+                                                            .w_full()
+                                                            .justify_center()
+                                                            .child(icon("video"))
+                                                    } else {
+                                                        s.thumbnail(item.preview.clone(), None, cx)
+                                                    },
+                                                )
+                                                .when(video, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .absolute()
+                                                            .bottom_2()
+                                                            .left_2()
+                                                            .rounded_md()
+                                                            .bg(rgba(0x101018dd))
+                                                            .px_2()
+                                                            .text_xs()
+                                                            .child("▶ 视频"),
+                                                    )
+                                                })
                                                 .child(
                                                     bar()
                                                         .absolute()
@@ -963,7 +1054,7 @@ fn cloud_guard() {
 fn detail_scale_limits() {
     let mut cg = Explore::default();
     cg.scale(400);
-    assert_eq!(cg.zoom.percent, 400);
+    assert_eq!(cg.zoom.percent, 500);
     cg.zoom.pan = point(px(20.), px(15.));
     cg.scale(-500);
     assert_eq!(cg.zoom.percent, 50);

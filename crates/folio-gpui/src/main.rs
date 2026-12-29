@@ -13,9 +13,9 @@ mod navigation;
 mod shortcuts;
 use navigation::NavSnapshot;
 mod board;
+mod depth;
 mod discover_ui;
 mod grade;
-mod depth;
 mod media;
 mod pdf;
 mod video;
@@ -103,13 +103,15 @@ struct Studio {
 }
 impl Studio {
     fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
-        cx.on_release(|s, _| {
+        cx.on_release(|s, cx| {
+            s.close_explore_preview(cx);
             s.finish_note();
             s.end_drag();
             s.flush_view()
         })
         .detach();
-        cx.on_app_quit(|s, _| {
+        cx.on_app_quit(|s, cx| {
+            s.close_explore_preview(cx);
             s.finish_note();
             s.end_drag();
             s.flush_view();
@@ -228,7 +230,7 @@ impl Studio {
                 if view
                     .update(cx, |s, cx| {
                         let mut changed = s.decoder.poll(cx);
-                        changed |= depth::changed(cx,s.board.active.as_ref());
+                        changed |= depth::changed(cx, s.board.active.as_ref());
                         for f in completed.try_iter() {
                             f(s, cx);
                             changed = true;
@@ -352,6 +354,7 @@ impl Studio {
                                     s.status = Some((label, n, total))
                                 }
                                 Event::Error(msg) => s.error(msg),
+                                Event::BoardImported(id, links) => s.imported_board(id, links),
                                 Event::Idle => s.status = None,
                             }
                         }
@@ -615,6 +618,13 @@ impl Studio {
         }
         let board = self.board.active.is_some();
         if board && !self.board.panel.is_empty() {
+            return;
+        }
+        if board && self.board.editing.is_none() && e.keystroke.unparse() == "ctrl-v" {
+            if !e.is_held {
+                self.stage_board(None, w);
+            }
+            cx.stop_propagation();
             return;
         }
         let key = self

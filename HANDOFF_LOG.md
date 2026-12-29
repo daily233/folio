@@ -1,12 +1,14 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
-## [2026-12-29] v0.4.5 — 等比深度贴图与画布拼图
+## [2026-12-29] v0.4.5 — 等比深度贴图、画布拼图、外部粘贴与探索播放
 
 [评审分支](https://github.com/daily233/folio/tree/codex/v0.4.5-depth-collage) · 基于 origin/main 8b6c8b5。未合并、打标签或打包。
 
 - GPUI 的 depth.rs、depth/{engine,fusion,guided,jobs}.rs 和 board/depth_panel.rs 改用 Base / Large，按 Hugging Face 文件元数据固定版本与 SHA-256。默认 Base、精细 1080p。三档等比推理、全局引导四块融合、亮度引导滤波、GPU 失败重试 CPU。模型、精度和视频封面参与缓存键。模型和运行时仍按需获取。
 - controls.rs、board.rs、board/collage.rs 支持多选右键导出拼图 PNG，长边 1920 / 2560，深色或透明背景。后台按图层合成原图、视频当前帧或封面、便签与标注，原子保存到新文件。
-- Linux 通过 core 64 项、GPUI 63 项测试、三项 cargo check、剪藏、扩展 JS、工作流 YAML 和 diff 检查。工作区 sysroot 补齐 ALSA 与 xkbcommon-x11。FFmpeg 实测使用测试估计器。云端无法下载模型，待 PR Windows CI 和实机验证模型、DirectML 回退、视频、字体及导出交互。
+- board/external.rs、backend.rs 支持画布 Ctrl+V、外部文件拖放和文字便签。图片与视频原件按 UUID 存在缩略图目录旁的 board-external，沿用 image / video，asset_id 为空，note_text 保存缓存文件名和元信息。仅右键外部项可批量复制到库根目录，索引并触发镜像，原位保留调色和深度。缓存副本保留用于撤销。
+- core 的 discover.rs、discover/web.rs、clip.rs 与 GPUI 的 discover_ui/playback.rs、video.rs 接入哔哩哔哩渐进式 MP4 与直链视频。播放临时文件随详情释放，单次下载上限 64 MiB，受限时可跳转浏览器。大图独立下载，支持 50%–500% 和原像素查看。
+- Linux 通过 core 66 项、GPUI 66 项测试、三项 cargo check、剪藏、扩展 JS、工作流 YAML 和 diff 检查。工作区 sysroot 补齐 ALSA 与 xkbcommon-x11。FFmpeg 实测使用测试估计器。云端无法下载模型，待 PR Windows CI 和实机验证模型、DirectML 回退、视频、字体、CF_HDROP、跨应用拖放、Drive 同步及导出交互。已验证模拟代理和 FFmpeg 临时预览，真实站点限流、登录和编码兼容性待实测。
 
 ## [2026-12-29] v0.4.4 — 画布内达芬奇风格 AI 深度贴图
 
