@@ -2,7 +2,9 @@
 
 ## [2026-12-29] v0.4.4 — 画布内达芬奇风格 AI 深度贴图
 
-[评审分支](https://github.com/daily233/folio/commits/codex/v0.4.4-depth-map) · 基于 origin/main 1ad90f9。未合并、打标签、打包或发布。
+- **正式发布（已完成）**：合并提交 `6f52860` · Tag `v0.4.4` · https://github.com/daily233/folio/releases/tag/v0.4.4 · Windows `Folio GPUI Windows`（PR 校验 Run `52423874699` + 正式发布 Run `52425731758`）与 `CI`（Run `52425722576`）均全绿通过，已发布 `Folio_0.4.4_x64-setup.exe`（14.93 MB，`sha256:6f3d7a4743d4e8aa7c26373b7a7cc63d85696e07d6b4e6f9d8217f02433bbeff`）与 `Folio-Clipper-Extension_0.4.4.zip`（`sha256:0581789859ad04b2ba94c7d985cb161e3c7aa7cb12a19cdbbd71c23c8d8dea74`）并同步更新中文 Release Notes。
+
+[评审分支](https://github.com/daily233/folio/commits/codex/v0.4.4-depth-map) · 基于 origin/main 1ad90f9，已通过 PR #1 合并进 main 并完成正式发布。
 
 - 画布图片与视频右键「深度贴图…」。folio-core 的 board_items 增量迁移 depth_json，参数随画布保存与撤销。GPUI 的 board/depth_panel.rs、depth.rs 和 depth/ 实现近远平面、伽马、反相、边缘平滑、羽化、叠加与原画面对照。后台合并预览请求，复用内存与磁盘深度通道。
 - Depth Anything V2 Small FP32（onnx-community f7421df）、ORT 1.22.0 和 DirectML 1.15.4 按需校验下载或离线导入，安装包不含模型与运行时。图片按原始裁切尺寸复制或导出 PNG。视频可暂停、步进、取消导出 PNG 序列或 H.264。详见 crates/folio-gpui/README.md。
