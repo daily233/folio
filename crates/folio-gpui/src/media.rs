@@ -10,18 +10,25 @@ use std::{
 };
 
 #[derive(Default, Debug, Clone)]
-pub struct Effects(pub bool, pub bool, pub Option<String>, pub Option<String>);
+pub struct Effects {
+    flip_x: bool,
+    flip_y: bool,
+    grayscale: bool,
+    pub(crate) crop: Option<String>,
+    grade: Option<String>,
+}
 impl Effects {
     pub fn from_item(item: &folio_core::models::BoardItem, global: bool) -> Self {
-        Self(
-            item.flip_x,
-            item.grayscale || global,
-            item.crop_json.clone(),
-            item.grade_json.clone(),
-        )
+        Self {
+            flip_x: item.flip_x,
+            flip_y: item.flip_y,
+            grayscale: item.grayscale || global,
+            crop: item.crop_json.clone(),
+            grade: item.grade_json.clone(),
+        }
     }
     pub(crate) fn geometry(&self, mut decoded: image::DynamicImage) -> image::DynamicImage {
-        if let Some(json) = &self.2 {
+        if let Some(json) = &self.crop {
             let [x, y, w, h] = super::board::crop(json);
             let (a, b) = (decoded.width(), decoded.height());
             let left = ((a as f64 * x) as u32).min(a.saturating_sub(1));
@@ -33,10 +40,16 @@ impl Effects {
                 ((b as f64 * h) as u32).max(1).min(b - top),
             );
         }
-        if self.0 { decoded.fliph() } else { decoded }
+        if self.flip_x {
+            decoded = decoded.fliph();
+        }
+        if self.flip_y {
+            decoded = decoded.flipv();
+        }
+        decoded
     }
     pub(crate) fn finish(&self, mut pixels: image::RgbaImage) -> image::RgbaImage {
-        super::grade::Grade::parse(self.3.as_deref()).apply(&mut pixels, self.1);
+        super::grade::Grade::parse(self.grade.as_deref()).apply(&mut pixels, self.grayscale);
         pixels
     }
     pub fn original(&self, path: &str) -> anyhow::Result<image::RgbaImage> {
@@ -171,6 +184,7 @@ fn canvas_drag_does_not_queue_decodes() {
     assert_eq!(decoder.pending.len(), 1);
 }
 pub struct Decoder {
+    pub(crate) scale_factor: f32,
     // During canvas gestures keep existing GPU textures, including lower tiers.
     pub(crate) cache_only: bool,
     // Only the active grading item retains ungraded pixels, initialized on the decode worker.
@@ -219,6 +233,7 @@ impl Decoder {
             })
             .collect();
         Self {
+            scale_factor: 1.,
             cache_only: false,
             previews: Default::default(),
             live: None,
@@ -324,7 +339,12 @@ impl Decoder {
             tier
         };
         let base = if active && !self.cache_only {
-            let geometry = Effects(fx.0, false, fx.2.clone(), None);
+            let geometry = Effects {
+                flip_x: fx.flip_x,
+                flip_y: fx.flip_y,
+                crop: fx.crop.clone(),
+                ..Default::default()
+            };
             let key = Self::key(a, Tier::High, &geometry);
             if self.base.as_ref().is_none_or(|(k, _)| k != &key) {
                 let slot = SharedBase::default();
@@ -452,7 +472,7 @@ fn grading_cache_stays_sharp() {
     assert_eq!(tier, Tier::Medium);
     let slot = &decoder.base.as_ref().unwrap().1;
     std::fs::remove_file(path).unwrap();
-    fx.3 = Some(r#"{"exposure":1}"#.into());
+    fx.grade = Some(r#"{"exposure":1}"#.into());
     let pixels = GradeBase::pixels(slot, &asset, &fx, tier).unwrap();
     assert_eq!(pixels.width(), 1600);
     assert_eq!(fx.finish(pixels.clone())[(0, 0)][0], 60);
@@ -471,26 +491,38 @@ fn physical_tiers() {
 }
 
 #[core::prelude::v1::test]
+fn vertical_geometry() {
+    let src = image::RgbaImage::from_fn(2, 3, |x, y| image::Rgba([x as u8, y as u8, 0, 255]));
+    let fx = Effects {
+        flip_y: true,
+        ..Default::default()
+    };
+    let result = fx.geometry(src.clone().into()).into_rgba8();
+    assert_eq!(result, image::imageops::flip_vertical(&src));
+}
+#[core::prelude::v1::test]
 fn full_resolution_copy() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("original.png");
-    let input =
-        image::RgbaImage::from_fn(6400, 3, |x, _| image::Rgba([(x % 100) as u8, 20, 40, 142]));
+    let input = image::RgbaImage::from_fn(6400, 3, |x, y| {
+        image::Rgba([(x % 100) as u8, 20, 40, 142 + y as u8])
+    });
     input.save(&path).unwrap();
     let bytes = std::fs::read(&path).unwrap();
-    let mut fx = Effects(
-        true,
-        false,
-        Some(r#"{"x":0.5,"y":0,"w":0.5,"h":1}"#.into()),
-        Some(r#"{"exposure":1}"#.into()),
-    );
+    let mut fx = Effects {
+        flip_x: true,
+        flip_y: true,
+        grayscale: false,
+        crop: Some(r#"{"x":0.5,"y":0,"w":0.5,"h":1}"#.into()),
+        grade: Some(r#"{"exposure":1}"#.into()),
+    };
     let out = fx.original(path.to_str().unwrap()).unwrap();
     assert_eq!(out.dimensions(), (3200, 3));
-    assert_eq!(out.get_pixel(0, 0).0, [198, 40, 80, 142]);
+    assert_eq!(out.get_pixel(0, 0).0, [198, 40, 80, 144]);
     assert_eq!(out.get_pixel(3199, 2).0, [0, 40, 80, 142]);
-    fx.1 = true;
+    fx.grayscale = true;
     let gray = fx.original(path.to_str().unwrap()).unwrap();
-    assert_eq!(gray.get_pixel(0, 0).0, [76, 76, 76, 142]);
+    assert_eq!(gray.get_pixel(0, 0).0, [76, 76, 76, 144]);
     assert_eq!(std::fs::read(path).unwrap(), bytes);
 }
 

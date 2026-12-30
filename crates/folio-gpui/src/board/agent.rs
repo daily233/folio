@@ -16,15 +16,15 @@ impl Output {
         b.recipes.push(recipe.clone());
         for source in &self.refs {
             let item_id = if let Some(existing) = b.items.iter().find(|i| {
-                i.id == source.id
-                    || (i.kind == "image"
-                        && i.note_text == source.note_text
-                        && i.asset_id == source.asset_id
-                        && i.flip_x == source.flip_x
-                        && i.grayscale == source.grayscale
-                        && i.crop_json == source.crop_json
-                        && i.grade_json == source.grade_json
-                        && i.depth_json == source.depth_json)
+                i.kind == "image"
+                    && (i.id == source.id
+                        || (i.note_text == source.note_text && i.asset_id == source.asset_id))
+                    && i.flip_x == source.flip_x
+                    && i.flip_y == source.flip_y
+                    && i.grayscale == source.grayscale
+                    && i.crop_json == source.crop_json
+                    && i.grade_json == source.grade_json
+                    && i.depth_json == source.depth_json
             }) {
                 existing.id.clone()
             } else {
@@ -73,6 +73,14 @@ struct Reference {
     asset: Arc<Asset>,
     item: BoardItem,
     gray: bool,
+}
+impl Reference {
+    fn effects(&self) -> media::Effects {
+        media::Effects::from_item(&self.item, self.gray)
+    }
+    fn preview(&self) -> mentions::Preview {
+        (self.asset.clone(), self.effects())
+    }
 }
 struct Progress {
     done: u8,
@@ -622,12 +630,15 @@ impl Studio {
         {
             if let Some(asset) = external::resolve(i, &self.library) {
                 found = true;
-                if !refs.iter().any(|r| r.item.id == i.id) {
-                    refs.push(Reference {
-                        asset,
-                        item: i.clone(),
-                        gray: b.global_grayscale,
-                    })
+                let reference = Reference {
+                    asset,
+                    item: i.clone(),
+                    gray: b.global_grayscale,
+                };
+                if let Some(old) = refs.iter_mut().find(|r| r.item.id == i.id) {
+                    *old = reference;
+                } else {
+                    refs.push(reference)
                 }
             }
         }
@@ -966,7 +977,7 @@ impl Studio {
                         div().relative().size(px(42.)).child(mentions::preview(
                             j,
                             &r.asset,
-                            self.decoder.get(&r.asset, false),
+                            mentions::thumbnail(&mut self.decoder, &r.asset, &r.effects()),
                         ))
                     },
                 )))
@@ -1074,7 +1085,14 @@ impl Studio {
                         .relative()
                         .flex_shrink_0()
                         .size(px(mentions::COMPACT))
-                        .child(mentions::tile(None, j, &r.asset, &mut self.decoder, cx))
+                        .child(mentions::tile(
+                            None,
+                            j,
+                            &r.asset,
+                            &r.effects(),
+                            &mut self.decoder,
+                            cx,
+                        ))
                         .child(
                             button(("remove-ref", j), "×", cx, move |s, _, _| {
                                 s.agent.chats[s.agent.current].refs.remove(j);
@@ -1098,13 +1116,9 @@ impl Studio {
                 refs.child(mentions::plus(None, cx)),
             ))
         }
-        let assets = chat
-            .refs
-            .iter()
-            .map(|r| r.asset.clone())
-            .collect::<Vec<_>>();
+        let assets = chat.refs.iter().map(Reference::preview).collect::<Vec<_>>();
         composer = composer.child(mentions::wrap(
-            mentions::input_frame(false, p.mentions.focused, cx)
+            mentions::input_frame(false, p.mentions.focused, &p.field, cx)
                 .capture_action(cx.listener(|s, _: &gpui_component::input::Enter, w, cx| {
                     cx.stop_propagation();
                     s.agent_send(w, cx)
@@ -1661,13 +1675,13 @@ impl Panel {
     }
 }
 impl Panel {
-    pub(super) fn prompt_data(&self) -> (Entity<InputState>, Vec<Arc<Asset>>) {
+    pub(super) fn prompt_data(&self) -> (Entity<InputState>, Vec<mentions::Preview>) {
         (
             self.field.clone(),
             self.chats[self.current]
                 .refs
                 .iter()
-                .map(|r| r.asset.clone())
+                .map(Reference::preview)
                 .collect(),
         )
     }
@@ -1725,6 +1739,8 @@ fn staged_output_recipe_and_history() {
     b.items.push(item.clone());
     let mut source = external::item("image", String::new(), 360., 360.);
     source.asset_id = Some("ref".into());
+    b.items.push(source.clone());
+    source.flip_y = true;
     let output = Output {
         item: item.clone(),
         recipe: BoardNode {
@@ -1735,6 +1751,8 @@ fn staged_output_recipe_and_history() {
     };
     output.place(&mut b, &item);
     assert_eq!(b.recipes[0].id, item.id);
+    assert_eq!(b.items.len(), 3);
+    assert!(b.items[2].flip_y);
     assert_eq!(b.edges.len(), 1);
     let mut a = media::local_record(
         std::path::Path::new("old.png"),

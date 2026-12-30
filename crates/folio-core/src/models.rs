@@ -164,6 +164,8 @@ pub struct BoardItem {
     pub height: f64,
     pub z_index: i64,
     pub flip_x: bool,
+    #[serde(default)]
+    pub flip_y: bool,
     pub grayscale: bool,
     pub crop_json: Option<String>,
     #[serde(default)]

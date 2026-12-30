@@ -203,7 +203,7 @@ impl<C: Cleanup> Database<C> {
             board.groups = graph.groups;
             board.defaults = graph.defaults;
         }
-        let mut s=self.conn.prepare("SELECT id,kind,asset_id,x,y,width,height,z_index,flip_x,grayscale,crop_json,note_text,grade_json,depth_json FROM board_items WHERE board_id=? ORDER BY z_index,rowid")?;
+        let mut s=self.conn.prepare("SELECT id,kind,asset_id,x,y,width,height,z_index,flip_x,grayscale,crop_json,note_text,grade_json,depth_json,flip_y FROM board_items WHERE board_id=? ORDER BY z_index,rowid")?;
         board.items = s
             .query_map([id], |r| {
                 Ok(BoardItem {
@@ -221,6 +221,7 @@ impl<C: Cleanup> Database<C> {
                     note_text: r.get(11)?,
                     grade_json: r.get(12)?,
                     depth_json: r.get(13)?,
+                    flip_y: r.get(14)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -228,7 +229,7 @@ impl<C: Cleanup> Database<C> {
     }
     fn insert_items(&self, id: &str, items: Vec<BoardItem>) -> rusqlite::Result<()> {
         // A scan may have removed an asset while the editor was open.
-        let mut s=self.conn.prepare("INSERT INTO board_items(board_id,id,kind,asset_id,x,y,width,height,z_index,flip_x,grayscale,crop_json,note_text,grade_json,depth_json) SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15 WHERE ?4 IS NULL OR EXISTS(SELECT 1 FROM assets WHERE id=?4)")?;
+        let mut s=self.conn.prepare("INSERT INTO board_items(board_id,id,kind,asset_id,x,y,width,height,z_index,flip_x,grayscale,crop_json,note_text,grade_json,depth_json,flip_y) SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16 WHERE ?4 IS NULL OR EXISTS(SELECT 1 FROM assets WHERE id=?4)")?;
         for i in items {
             s.execute(params![
                 id,
@@ -245,7 +246,8 @@ impl<C: Cleanup> Database<C> {
                 i.crop_json,
                 i.note_text,
                 i.grade_json,
-                i.depth_json
+                i.depth_json,
+                i.flip_y
             ])?;
         }
         Ok(())

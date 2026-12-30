@@ -254,7 +254,7 @@ fn stroke(i: &BoardItem, w: u32, h: u32, k: f64) -> Result<RgbaImage> {
 fn export_geometry_effects_and_safety() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("original.png");
-    let src = RgbaImage::from_fn(8, 2, |x, _| {
+    let src = RgbaImage::from_fn(8, 2, |x, y| {
         Rgba([
             if x < 2 {
                 30
@@ -264,7 +264,7 @@ fn export_geometry_effects_and_safety() {
                 240
             },
             10,
-            0,
+            (y * 100) as u8,
             255,
         ])
     });
@@ -284,6 +284,7 @@ fn export_geometry_effects_and_safety() {
         height: 20.,
         z_index: 1,
         flip_x: true,
+        flip_y: true,
         grayscale: false,
         crop_json: Some(r#"{"x":0,"y":0,"w":0.5,"h":1}"#.into()),
         grade_json: Some(r#"{"exposure":1}"#.into()),
@@ -368,6 +369,7 @@ fn export_geometry_effects_and_safety() {
     assert_eq!(opaque.dimensions(), (1920, 610));
     assert_eq!(opaque[(0, 0)].0, [22, 22, 26, 255]);
     assert!(opaque[(210, 120)][0].abs_diff(180) <= 3);
+    assert!(opaque[(210, 120)][2] > opaque[(210, 350)][2]);
     assert!(opaque[(1320, 120)][0].abs_diff(60) <= 3);
     assert_eq!(opaque[(1300, 300)].0, [0, 255, 0, 255]);
     let clear = compose(
@@ -410,6 +412,7 @@ fn annotations_use_world_coordinates_and_note_alpha() {
         height: 100.,
         z_index: 0,
         flip_x: false,
+        flip_y: false,
         grayscale: false,
         crop_json: Some(r#"{"bg_color":0}"#.into()),
         grade_json: None,

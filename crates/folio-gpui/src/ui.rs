@@ -344,27 +344,32 @@ impl Studio {
             .when(self.left, |d| d.w(px(228.)))
             .child(icons::logo());
         header = header.child(title);
-        for (id, label, forward, enabled) in [
-            ("back", "←", false, !self.nav_back.is_empty()),
-            ("forward", "→", true, !self.nav_forward.is_empty()),
+        for (id, glyph, label, forward, enabled) in [
+            ("back", "nav-back", "后退", false, !self.nav_back.is_empty()),
+            (
+                "forward",
+                "nav-forward",
+                "前进",
+                true,
+                !self.nav_forward.is_empty(),
+            ),
         ] {
-            header = if enabled {
-                header.child(
-                    button(id, label, cx, move |s, w, cx| s.navigate(forward, w, cx))
-                        .occlude()
-                        .w(px(32.))
-                        .justify_center(),
-                )
+            let nav = if enabled {
+                button(id, "", cx, move |s, w, cx| s.navigate(forward, w, cx)).child(icon(glyph))
             } else {
-                header.child(
-                    bar()
-                        .occlude()
-                        .w(px(32.))
-                        .justify_center()
-                        .text_color(rgb(0x595962))
-                        .child(label),
-                )
+                bar()
+                    .id(id)
+                    .h(px(30.))
+                    .child(icon(glyph).text_color(rgb(0x595962)))
             };
+            header = header.child(
+                nav.occlude()
+                    .w(px(32.))
+                    .justify_center()
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(label).build(w, cx)
+                    }),
+            );
         }
         header = header.child(div().flex_1());
         if self.board.active.is_none() && !self.cg.open && !self.preview && !self.player.compare {
@@ -1271,6 +1276,7 @@ impl Render for Studio {
                 body = body.child(self.agent_panel(cx))
             }
         }
+        self.decoder.scale_factor = w.scale_factor();
         self.decoder.cache_only = false;
         if !cx.has_active_drag() {
             self.external = None;

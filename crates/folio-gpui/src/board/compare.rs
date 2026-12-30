@@ -197,13 +197,29 @@ fn curtain_and_side_by_side() {
         ))
     };
     let mut st = CanvasState::default();
-    st.graph.compare = Some(Compare::new(asset("first"), asset("second")));
+    let mut board: Board = serde_json::from_value(
+        json!({"id":"b","name":"test","viewport_json":"{}","global_grayscale":false,"items":[]}),
+    )
+    .unwrap();
+    let mut item = external::item("image", String::new(), 10., 20.);
+    item.flip_y = true;
+    board.items.push(item);
+    st.graph.compare = Some(
+        Compare::new(asset("first"), asset("second"))
+            .edits(&board, [Some(board.items[0].id.as_str()), None]),
+    );
     let view = st.graph.compare.as_mut().unwrap();
     assert!(!view.side);
     assert_eq!(view.split, 0.5);
     view.swap();
     view.toggle();
     assert_eq!(view.pics[0].name, "second");
+    let src = image::RgbaImage::from_fn(1, 2, |_, y| image::Rgba([y as u8, 0, 0, 255]));
+    assert_eq!(
+        view.fx[0].geometry(src.clone().into()).into_rgba8()[(0, 0)][0],
+        0
+    );
+    assert_eq!(view.fx[1].geometry(src.into()).into_rgba8()[(0, 0)][0], 1);
     assert!(view.side);
     assert!(!st.close_compare("left"));
     assert!(st.close_compare("escape"));

@@ -113,6 +113,7 @@ pub(super) fn item(kind: &str, text: String, width: f64, height: f64) -> BoardIt
         height,
         z_index: 0,
         flip_x: false,
+        flip_y: false,
         grayscale: false,
         crop_json: None,
         grade_json: None,
@@ -514,6 +515,7 @@ fn staged_media_roundtrip_and_import() {
     i.x = -5.;
     i.y = 7.;
     i.flip_x = true;
+    i.flip_y = true;
     i.grayscale = true;
     i.crop_json = Some(r#"{"x":0,"y":0,"w":0.5,"h":1}"#.into());
     i.grade_json = Some(r#"{"exposure":1}"#.into());

@@ -547,8 +547,6 @@ impl Studio {
                 "重置 100%" | "重置视图" => "重置",
                 "全局黑白灰度" | "全局黑白灰度  ✓" => "全灰",
                 "重命名画布" => "重命名",
-                "置于顶层" => "置顶",
-                "置于底层" => "置底",
                 "水平翻转" => "翻转",
                 "黑白灰度" => "灰度",
                 "从画布移除" => "移除",
@@ -659,6 +657,9 @@ impl Studio {
             .left(m.pos.x.min(size.width - px(270.)).max(px(0.)))
             .top(m.pos.y.min(size.height - px(100.)).max(px(0.)))
             .w(px(265.))
+            .min_w_0()
+            .overflow_hidden()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .p_2()
             .rounded_lg()
             .shadow_lg()
@@ -685,14 +686,24 @@ impl Studio {
         }
         let q = self.find.read(cx).value().to_lowercase();
         let matches = |label: &str| Index::new(label, "", &[]).matches(&q);
-        let quick = m.kind == "画布项" && !self.board.selected.ids.is_empty();
-        if quick {
+        let selected: Vec<_> = self
+            .board
+            .active
+            .iter()
+            .filter(|_| m.kind == "画布项")
+            .flat_map(|b| &b.items)
+            .filter(|i| self.board.selected.ids.contains(&i.id))
+            .collect();
+        let quick = board_quick(&selected, !self.board.graph.selected.is_empty());
+        let show_quick = !quick.is_empty() && q.is_empty();
+        if show_quick {
             let mut actions = bar().w_full();
-            for (name, label) in [
-                ("聚焦选中项", "聚焦"),
-                ("置于顶层", "置于顶层"),
-                ("置于底层", "置于底层"),
-            ] {
+            for &(name, active) in &quick {
+                let label = if name == "聚焦选中项" {
+                    "聚焦"
+                } else {
+                    name
+                };
                 let old = m.clone();
                 actions = actions.child(
                     button(name, "", cx, move |s, w, cx| {
@@ -700,7 +711,8 @@ impl Studio {
                     })
                     .flex_1()
                     .justify_center()
-                    .child(icon(board_symbol(name).1))
+                    .when(active, |d| d.bg(rgb(0x22445c)))
+                    .child(icon(board_symbol(name).1).when(active, |d| d.text_color(rgb(0x7dd3fc))))
                     .tooltip(move |w, cx| {
                         gpui_component::tooltip::Tooltip::new(label).build(w, cx)
                     }),
@@ -708,10 +720,14 @@ impl Studio {
             }
             menu = menu.child(actions);
         }
-        let base = if quick { 90. } else { 60. };
+        let base = if show_quick { 90. } else { 60. };
         let mut height: f32 = base;
         let max_rows = (f32::from(size.height) - base - 20.).max(32.);
-        let mut rows = stack().id("rows").max_h(px(max_rows));
+        let mut rows = stack()
+            .id("rows")
+            .min_w_0()
+            .overflow_hidden()
+            .max_h(px(max_rows));
         if matches!(m.kind, "对比图片…" | "对比视频…")
             && let Some(a) = &m.asset
         {
@@ -899,13 +915,6 @@ impl Studio {
             }
             let board_menu = matches!(m.kind, "画布" | "画布项" | "画布管理");
             if board_menu {
-                let selected: Vec<_> = self
-                    .board
-                    .active
-                    .iter()
-                    .flat_map(|b| &b.items)
-                    .filter(|i| self.board.selected.ids.contains(&i.id))
-                    .collect();
                 entries = board_entries(
                     m.kind,
                     &selected,
@@ -942,6 +951,9 @@ impl Studio {
                 if self.board.selected.ids.len() + self.board.graph.selected.len() >= 2 {
                     entries.push("打组")
                 }
+                if !q.is_empty() {
+                    entries.extend(quick.iter().map(|&(name, _)| name));
+                }
                 entries = alignment_entries(entries, &q)
             }
             let mut previous = "";
@@ -977,7 +989,6 @@ impl Studio {
                         || matches!(
                             label,
                             "在默认应用打开"
-                                | "置于顶层"
                                 | "适应全部"
                                 | "重命名画布"
                                 | "添加至文件夹"
@@ -1005,7 +1016,7 @@ impl Studio {
                         "复制原图" | "水平翻转" | "黑白灰度" => "image",
                         "添加素材" | "新建便签" | "导入文件" => "add",
                         "在资源管理器定位" => "locate",
-                        "置顶" | "置于顶层" => "pin",
+                        "置顶" => "pin",
                         "打开设置" => "settings",
                         "预览" | "对比图片…" => "image",
                         "对比视频…" => "video",
@@ -1439,6 +1450,33 @@ fn alignment_entries(mut entries: Vec<&'static str>, query: &str) -> Vec<&'stati
     }
     entries
 }
+fn board_quick(
+    selected: &[&folio_core::models::BoardItem],
+    has_nodes: bool,
+) -> Vec<(&'static str, bool)> {
+    if selected.is_empty() {
+        return vec![];
+    }
+    let mut actions = vec![("聚焦选中项", false)];
+    let single =
+        !has_nodes && selected.len() == 1 && matches!(selected[0].kind.as_str(), "image" | "video");
+    if single {
+        let cropped = selected[0].crop_json.is_some();
+        actions.push((if cropped { "还原裁切" } else { "裁切" }, cropped));
+    }
+    let targets: Vec<_> = selected
+        .iter()
+        .filter(|i| single || i.kind == "image")
+        .collect();
+    if !targets.is_empty() {
+        actions.extend([
+            ("水平翻转", targets.iter().all(|i| i.flip_x)),
+            ("垂直翻转", targets.iter().all(|i| i.flip_y)),
+            ("黑白灰度", targets.iter().all(|i| i.grayscale)),
+        ]);
+    }
+    actions
+}
 fn board_entries(
     kind: &str,
     selected: &[&folio_core::models::BoardItem],
@@ -1478,7 +1516,7 @@ fn board_entries(
     if selected.iter().any(|i| board::external::external(i)) {
         entries.push("导入到素材库");
     }
-    if image || selected.len() >= 2 {
+    if selected.len() >= 2 {
         entries.push("导出拼图 PNG…")
     }
     if image {
@@ -1492,25 +1530,12 @@ fn board_entries(
     }
     if let [i] = selected {
         match i.kind.as_str() {
-            "image" | "video" => entries.extend([
-                "调色盘…",
-                "深度贴图…",
-                if i.crop_json.is_some() {
-                    "还原裁切"
-                } else {
-                    "裁切"
-                },
-            ]),
+            "image" | "video" => entries.extend(["调色盘…", "深度贴图…"]),
             "note" => entries.push("编辑便签"),
             _ => (),
         }
     }
-    if image || matches!(selected,[i] if i.kind=="video") {
-        entries.extend(["水平翻转", "黑白灰度"]);
-    }
-    if selected.len() == 1 {
-        entries.push(brush)
-    } else if selected.len() > 1 {
+    if selected.len() > 1 {
         entries.push(ALIGN_MENU)
     }
     if selected.len() == 1 && asset {
@@ -1530,6 +1555,7 @@ fn board_symbol(label: &str) -> (&'static str, &'static str) {
         "裁切" => ("调色与编辑", "crop"),
         "还原裁切" => ("调色与编辑", "crop"),
         "水平翻转" => ("调色与编辑", "flip"),
+        "垂直翻转" => ("调色与编辑", "flip-v"),
         "黑白灰度" => ("调色与编辑", "grayscale"),
         "编辑便签" => ("调色与编辑", "note"),
         "画笔标注 (B)" => ("调色与编辑", "brush"),
@@ -1546,8 +1572,6 @@ fn board_symbol(label: &str) -> (&'static str, &'static str) {
         "顶对齐" => ("排列与对齐", "align-top"),
         "垂直居中" => ("排列与对齐", "align-center-v"),
         "底对齐" => ("排列与对齐", "align-bottom"),
-        "置于顶层" => ("图层与定位", "layer-top"),
-        "置于底层" => ("图层与定位", "layer-bottom"),
         "在资源管理器定位" => ("图层与定位", "locate"),
         "从画布移除" => ("移除", "delete"),
         "添加素材" => ("创建与标注", "add"),
@@ -1596,10 +1620,31 @@ fn board_menu_groups() {
         assert!(board::layout::ACTIONS.iter().all(|a| labels.contains(a)));
     }
     let single = board_entries("画布项", &[&photo], true, Some(&photo), true, false);
-    assert_eq!(&single[..3], ["导出拼图 PNG…", "复制原图", "复制文件"]);
+    assert_eq!(&single[..2], ["复制原图", "复制文件"]);
+    assert!(!single.contains(&"导出拼图 PNG…"));
+    let quick = board_quick(&[&photo], false);
+    assert_eq!(
+        quick,
+        vec![
+            ("聚焦选中项", false),
+            ("裁切", false),
+            ("水平翻转", false),
+            ("垂直翻转", false),
+            ("黑白灰度", false)
+        ]
+    );
+    assert!(quick.iter().all(|(name, _)| !single.contains(name)));
+    let mut video = photo.clone();
+    video.kind = "video".into();
+    video.flip_y = true;
+    video.crop_json = Some("{}".into());
+    let video_actions = board_quick(&[&video], false);
+    assert!(video_actions.contains(&("还原裁切", true)));
+    assert!(video_actions.contains(&("垂直翻转", true)));
+    assert_eq!(board_quick(&[&photo, &video], false).len(), 4);
     assert!(!single.contains(&"适应全部") && !single.contains(&"重置视图"));
     assert!(!single.contains(&"选区紧密排布"));
-    assert!(single.contains(&"退出画笔 (Esc)"));
+    assert!(!single.contains(&"退出画笔 (Esc)"));
     let blank = board_entries("画布", &[], false, None, false, false);
     assert!(blank.contains(&"画笔标注 (B)"));
     assert!(blank.contains(&"适应全部") && blank.contains(&"重置视图"));
@@ -1609,6 +1654,7 @@ fn board_menu_groups() {
     for label in blank
         .into_iter()
         .chain(single)
+        .chain(quick.into_iter().map(|(name, _)| name))
         .chain(board::layout::ACTIONS)
         .chain([
             "导出拼图 PNG…",

@@ -427,6 +427,11 @@ fn stream_id(a: &Asset, item: &BoardItem, params: DepthParams, frame: bool, live
         item.flip_x,
     ])
     .to_string();
+    let legacy = if item.flip_y {
+        format!("{legacy}:flip-y")
+    } else {
+        legacy
+    };
     if frame {
         format!("{}:{legacy}", a.abs_path)
     } else {
@@ -556,6 +561,7 @@ pub fn preview(
             || !(global
                 || i.grayscale
                 || i.flip_x
+                || i.flip_y
                 || i.crop_json.is_some()
                 || i.grade_json.is_some()))
     {
@@ -587,8 +593,7 @@ pub fn preview(
         .is_none_or(|(_, wanted, _)| wanted != &key)
     {
         let stream = job.stream_key();
-        if i.kind != "video"
-            && q.wanted.get(&i.id).is_none_or(|(old, _, _)| *old != stream)
+        if q.wanted.get(&i.id).is_none_or(|(old, _, _)| *old != stream)
             && let Some(pic) = q.ready.remove(&i.id)
         {
             q.retired.push(pic);
@@ -1280,6 +1285,7 @@ mod tests {
             height: 10.,
             z_index: 1,
             flip_x: true,
+            flip_y: false,
             grayscale: false,
             crop_json: Some(r#"{"x":0,"y":0,"w":0.5,"h":1}"#.into()),
             grade_json: None,
@@ -1360,6 +1366,9 @@ mod tests {
         assert_ne!(key, job.key());
         let key = job.key();
         Arc::make_mut(&mut job.a).size_bytes += 1;
+        assert_ne!(key, job.key());
+        let key = job.key();
+        job.item.flip_y = true;
         assert_ne!(key, job.key());
         let key = job.key();
         job.item.flip_x = false;

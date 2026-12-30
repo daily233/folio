@@ -158,13 +158,14 @@ fn trim(i: &mut BoardItem) {
         i.width /= w;
         i.height /= h;
         i.x -= i.width * if i.flip_x { 1. - x - w } else { x };
-        i.y -= i.height * y;
+        i.y -= i.height * if i.flip_y { 1. - y - h } else { y };
     }
 }
 fn apply_crop(i: &mut BoardItem, [l, t, r, b]: [f64; 4]) {
     let [x, y, w, h] = crop(i.crop_json.as_deref().unwrap_or(""));
     let start = if i.flip_x { 1. - r } else { l };
-    i.crop_json = Some(json!({"x":x+w*start,"y":y+h*t,"w":w*(r-l),"h":h*(b-t)}).to_string());
+    let top = if i.flip_y { 1. - b } else { t };
+    i.crop_json = Some(json!({"x":x+w*start,"y":y+h*top,"w":w*(r-l),"h":h*(b-t)}).to_string());
     i.x += i.width * l;
     i.y += i.height * t;
     i.width *= r - l;
@@ -829,6 +830,7 @@ impl Studio {
             height,
             z_index: b.items.last().map_or(0, |v| v.z_index + 1),
             flip_x: false,
+            flip_y: false,
             grayscale: false,
             crop_json: None,
             depth_json: None,
@@ -1014,22 +1016,22 @@ impl Studio {
                 return;
             }
             _ => {
-                if matches!(op, "置顶" | "置底") {
-                    b.nodes
-                        .sort_by_key(|n| state.graph.selected.contains(&n.id) == (op == "置顶"))
-                }
-                let top = b.items.last().map_or(0, |i| i.z_index + 1);
-                let bottom = b.items.first().map_or(0, |i| i.z_index - 1);
+                let single = state.selected.ids.len() == 1 && state.graph.selected.is_empty();
                 for i in b
                     .items
                     .iter_mut()
                     .filter(|i| state.selected.ids.contains(&i.id))
                 {
                     match op {
-                        "置顶" => i.z_index = top,
-                        "置底" => i.z_index = bottom,
-                        "翻转" => i.flip_x ^= true,
-                        "灰度" => i.grayscale ^= true,
+                        "翻转" | "垂直翻转" | "灰度"
+                            if i.kind == "image" || single && i.kind == "video" =>
+                        {
+                            match op {
+                                "翻转" => i.flip_x ^= true,
+                                "垂直翻转" => i.flip_y ^= true,
+                                _ => i.grayscale ^= true,
+                            }
+                        }
                         "还原裁切" if matches!(i.kind.as_str(), "image" | "video") => {
                             state.draft = None;
                             trim(i)
@@ -1432,15 +1434,6 @@ impl Studio {
                 .w(coord(w))
                 .h(coord(h))
                 .overflow_hidden()
-                .border_1()
-                .when(external::external(i) || chosen, |d| d.border_2())
-                .border_color(rgb(if chosen {
-                    0x38bdf8
-                } else if external::external(i) {
-                    0xf59e0b
-                } else {
-                    0x303038
-                }))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |s, e: &MouseDownEvent, w, cx| {
@@ -1488,26 +1481,44 @@ impl Studio {
                 card = notes::card(card, i, editing.then_some(&self.note_input), v.k);
             } else if let Some(a) = asset.as_ref() {
                 let movie = state.movie.as_ref().filter(|m| m.item == i.id);
-                if let Some(pic) = depth::preview(
+                let processed = depth::preview(
                     a,
                     i,
                     movie.and_then(|m| m.frame()),
                     b.global_grayscale,
                     movie.is_some_and(|m| !m.paused),
                     playback::ahead(movie),
-                ) {
-                    card = card.child(img(pic).size_full().object_fit(ObjectFit::Fill))
-                } else if movie.is_some()
+                );
+                let waiting = processed.is_none()
+                    && movie.is_some()
                     && i.depth_json.as_deref().is_some_and(|json| {
                         let params = depth::DepthParams::parse(Some(json));
                         params.enabled && params.view != depth::DepthViewMode::Original
-                    })
+                    });
+                if let Some(pic) = processed {
+                    card = card.child(img(pic).size_full().object_fit(ObjectFit::Fill))
+                } else if !i.flip_x
+                    && !i.flip_y
+                    && let Some(pic) = movie
+                        .filter(|m| !waiting || !m.paused)
+                        .and_then(|m| m.pic())
                 {
+                    // Direct playback while ORT initializes. Mirrored clips use their processed poster until the first frame is ready.
+                    card = card.child(img(pic).size_full().object_fit(ObjectFit::Contain))
+                } else if let Some(media::Media::Picture(pic)) = self.decoder.board_effects(
+                    &i.id,
+                    state.grading.as_ref() == Some(&i.id) && !state.depth_mode,
+                    state.grading.as_ref() == Some(&i.id) && state.grade_drag.is_some(),
+                    a,
+                    media::Tier::screen(w.max(h) * scale as f64),
+                    media::Effects::from_item(i, b.global_grayscale),
+                ) {
+                    card = card.child(img(pic).size_full().object_fit(ObjectFit::Fill));
+                } else {
+                    card = card.child(a.name.clone());
+                }
+                if waiting {
                     let status = depth::status();
-                    if let Some(pic) = movie.filter(|m| !m.paused).and_then(|m| m.pic()) {
-                        // Keep playback visible while ORT verifies and initializes the first session.
-                        card = card.child(img(pic).size_full().object_fit(ObjectFit::Contain));
-                    }
                     card = card.child(
                         div()
                             .absolute()
@@ -1525,21 +1536,22 @@ impl Studio {
                                 status.text
                             }),
                     );
-                } else if let Some(pic) = movie.and_then(|m| m.pic()) {
-                    card = card.child(img(pic).size_full().object_fit(ObjectFit::Contain))
-                } else if let Some(media::Media::Picture(pic)) = self.decoder.board_effects(
-                    &i.id,
-                    state.grading.as_ref() == Some(&i.id) && !state.depth_mode,
-                    state.grading.as_ref() == Some(&i.id) && state.grade_drag.is_some(),
-                    a,
-                    media::Tier::screen(w.max(h) * scale as f64),
-                    media::Effects::from_item(i, b.global_grayscale),
-                ) {
-                    card = card.child(img(pic).size_full().object_fit(ObjectFit::Fill));
-                } else {
-                    card = card.child(a.name.clone());
                 }
             }
+            card = card.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .border_1()
+                    .when(external::external(i) || chosen, |d| d.border_2())
+                    .border_color(rgb(if chosen {
+                        0x38bdf8
+                    } else if external::external(i) {
+                        0xf59e0b
+                    } else {
+                        0x303038
+                    })),
+            );
             if chosen
                 && state.selected.ids.len() == 1
                 && i.kind == "image"
@@ -1548,18 +1560,13 @@ impl Studio {
                 && !state.moving()
                 && let Some(a) = external::resolve(i, &self.library)
             {
+                let fx = media::Effects::from_item(i, b.global_grayscale);
                 card = card.child(generation::expand(cx, move |s| {
-                    s.preview_outputs(vec![a.clone()], 0)
+                    s.preview_outputs(vec![a.clone()], 0);
+                    if let Some(view) = s.lightbox.as_mut() {
+                        view.effects = fx.clone();
+                    }
                 }))
-            }
-            if external::external(i) && chosen {
-                card = card.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .border_1()
-                        .border_color(rgba(0xf59e0b80)),
-                )
             }
             if external::external(i) && w >= 64. && h >= 44. {
                 card = card.child(
@@ -2119,6 +2126,7 @@ fn crop_roundtrip() {
         height: 120.,
         z_index: 0,
         flip_x: true,
+        flip_y: true,
         grayscale: false,
         crop_json: None,
         depth_json: None,
@@ -2126,12 +2134,13 @@ fn crop_roundtrip() {
         note_text: String::new(),
     };
     let before = item.clone();
-    apply_crop(&mut item, [0.125, 0.25, 0.875, 0.75]);
+    apply_crop(&mut item, [0.125, 0.125, 0.875, 0.625]);
     assert_eq!(
         crop(item.crop_json.as_deref().unwrap()),
-        [0.125, 0.25, 0.75, 0.5]
+        [0.125, 0.375, 0.75, 0.5]
     );
     trim(&mut item);
+    assert_eq!(item.y, before.y);
     assert!((item.x - before.x).abs() < 1e-8);
     assert_eq!(item.width, before.width);
     assert_eq!(item.height, before.height);
@@ -2190,6 +2199,7 @@ fn marquee_in_world_space_preserves_additive_selection() {
         height: 20.,
         z_index: 0,
         flip_x: false,
+        flip_y: false,
         grayscale: false,
         crop_json: None,
         depth_json: None,

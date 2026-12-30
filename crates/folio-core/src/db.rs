@@ -86,7 +86,7 @@ impl<C: Cleanup> Database<C> {
                 CREATE TABLE IF NOT EXISTS tag_colors(tag TEXT PRIMARY KEY,color_key INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS boards (id TEXT PRIMARY KEY,name TEXT NOT NULL,viewport_json TEXT NOT NULL,global_grayscale INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS board_graphs (board_id TEXT PRIMARY KEY REFERENCES boards(id) ON DELETE CASCADE, graph TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS board_items (id TEXT PRIMARY KEY,board_id TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,kind TEXT NOT NULL,asset_id TEXT REFERENCES assets(id) ON DELETE CASCADE,x REAL NOT NULL,y REAL NOT NULL,width REAL NOT NULL,height REAL NOT NULL,z_index INTEGER NOT NULL,flip_x INTEGER NOT NULL DEFAULT 0,grayscale INTEGER NOT NULL DEFAULT 0,crop_json TEXT,grade_json TEXT,depth_json TEXT,note_text TEXT NOT NULL DEFAULT '');
+                CREATE TABLE IF NOT EXISTS board_items (id TEXT PRIMARY KEY,board_id TEXT NOT NULL REFERENCES boards(id) ON DELETE CASCADE,kind TEXT NOT NULL,asset_id TEXT REFERENCES assets(id) ON DELETE CASCADE,x REAL NOT NULL,y REAL NOT NULL,width REAL NOT NULL,height REAL NOT NULL,z_index INTEGER NOT NULL,flip_x INTEGER NOT NULL DEFAULT 0,flip_y INTEGER NOT NULL DEFAULT 0,grayscale INTEGER NOT NULL DEFAULT 0,crop_json TEXT,grade_json TEXT,depth_json TEXT,note_text TEXT NOT NULL DEFAULT '');
                 CREATE INDEX IF NOT EXISTS by_board ON board_items(board_id);
                 CREATE INDEX IF NOT EXISTS by_asset ON board_items(asset_id);
 
@@ -149,7 +149,11 @@ impl<C: Cleanup> Database<C> {
                 ",
             )
             .map_err(|e| format!("init schema: {e}"))?;
-        for column in ["grade_json", "depth_json"] {
+        for (column, ty) in [
+            ("grade_json", "TEXT"),
+            ("depth_json", "TEXT"),
+            ("flip_y", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
             let exists: bool = self
                 .conn
                 .query_row(
@@ -161,7 +165,7 @@ impl<C: Cleanup> Database<C> {
             if !exists {
                 self.conn
                     .execute(
-                        &format!("ALTER TABLE board_items ADD COLUMN {column} TEXT"),
+                        &format!("ALTER TABLE board_items ADD COLUMN {column} {ty}"),
                         [],
                     )
                     .map_err(|e| e.to_string())?;
@@ -957,6 +961,7 @@ mod tests {
             height: 20.,
             z_index: 2,
             flip_x: true,
+            flip_y: false,
             grayscale: true,
             depth_json: Some(r#"{"enabled":true}"#.into()),
             grade_json: Some(r#"{"exposure":0.5}"#.into()),
@@ -1213,7 +1218,7 @@ fn tag_color_persists() {
 }
 
 #[test]
-fn migrate_legacy_board_grading_and_depth() {
+fn migrate_legacy_board_grading_depth_and_flip() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("legacy.db");
     let db = Database::<()>::open(&path).unwrap();
@@ -1224,6 +1229,9 @@ fn migrate_legacy_board_grading_and_depth() {
     db.conn
         .execute("ALTER TABLE board_items DROP COLUMN grade_json", [])
         .unwrap();
+    db.conn
+        .execute("ALTER TABLE board_items DROP COLUMN flip_y", [])
+        .unwrap();
     db.conn.execute("INSERT INTO board_items(id,board_id,kind,x,y,width,height,z_index,note_text) VALUES ('note',?1,'note',1,2,3,4,5,'原文')",[&id]).unwrap();
     drop(db);
     let db = Database::<()>::open(&path).unwrap();
@@ -1232,6 +1240,8 @@ fn migrate_legacy_board_grading_and_depth() {
     assert!(item.depth_json.is_none());
     assert!(item.grade_json.is_none());
     let mut json = serde_json::to_value(&item).unwrap();
+    assert!(!item.flip_y);
+    json.as_object_mut().unwrap().remove("flip_y");
     json.as_object_mut().unwrap().remove("depth_json");
     json.as_object_mut().unwrap().remove("grade_json");
     assert_eq!(
@@ -1264,6 +1274,7 @@ fn migrate_v043_preserves_grading_and_depth_on_reopen() {
         Some(r#"{"exposure":1}"#)
     );
     assert!(board.items[0].depth_json.is_none());
+    board.items[0].flip_y = true;
     board.items[0].depth_json = Some(r#"{"enabled":true,"gamma":2}"#.into());
     db.save_board_state(board.clone()).unwrap();
     drop(db);

@@ -749,8 +749,7 @@ impl Studio {
         let key = self
             .keys
             .action(&e.keystroke)
-            .or_else(|| (e.keystroke.unparse() == "backspace").then_some("delete"))
-            .or_else(|| (board && e.keystroke.unparse() == "ctrl-c").then_some("copy"));
+            .or_else(|| (e.keystroke.unparse() == "backspace").then_some("delete"));
         if board && self.board.draft.is_some() && key != Some("crop") {
             return;
         }
