@@ -113,6 +113,9 @@ pub(super) fn model(m: DepthModel) -> Result<PathBuf> {
     let (name, rev, _) = m.pin();
     Ok(root()?.join(format!("{name}-{rev}.onnx")))
 }
+pub(super) fn verified_model(m: DepthModel) -> bool {
+    model(m).and_then(|path| verify(&path, m.hash())).is_ok()
+}
 pub(crate) fn inspect_cache(m: DepthModel) {
     std::thread::spawn(move || {
         if model(m).is_ok_and(|p| p.is_file()) {

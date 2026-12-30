@@ -140,7 +140,13 @@ pub fn folder(key: &str) -> Svg {
 use folio_core::ai::{ApiProviderConfig as Provider, ProviderKind};
 pub fn friendly_model_name(p: &Provider) -> String {
     if p.kind == ProviderKind::ComfyUi {
-        return "ComfyUI".into();
+        return match (p.name.trim(), p.model.trim()) {
+            ("" | "ComfyUi" | "ComfyUI" | "ComfyUI (本机)", model) if !model.is_empty() => {
+                model.into()
+            }
+            ("", _) => "ComfyUI".into(),
+            (name, _) => name.into(),
+        };
     }
     let raw = p.model.trim().rsplit('/').next().unwrap_or_default();
     if raw.is_empty() {

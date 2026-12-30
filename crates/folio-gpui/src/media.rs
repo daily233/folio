@@ -27,18 +27,28 @@ impl Effects {
             grade: item.grade_json.clone(),
         }
     }
+    fn crop_rect(&self, a: u32, b: u32) -> (u32, u32, u32, u32) {
+        let Some(json) = &self.crop else {
+            return (0, 0, a, b);
+        };
+        let [x, y, w, h] = super::board::crop(json);
+        let left = ((a as f64 * x) as u32).min(a.saturating_sub(1));
+        let top = ((b as f64 * y) as u32).min(b.saturating_sub(1));
+        (
+            left,
+            top,
+            ((a as f64 * w) as u32).max(1).min(a - left),
+            ((b as f64 * h) as u32).max(1).min(b - top),
+        )
+    }
+    pub(crate) fn dimensions(&self, a: &Asset) -> Option<(u32, u32)> {
+        let (_, _, w, h) = self.crop_rect(a.width?, a.height?);
+        (w > 0 && h > 0).then_some((w, h))
+    }
     pub(crate) fn geometry(&self, mut decoded: image::DynamicImage) -> image::DynamicImage {
-        if let Some(json) = &self.crop {
-            let [x, y, w, h] = super::board::crop(json);
-            let (a, b) = (decoded.width(), decoded.height());
-            let left = ((a as f64 * x) as u32).min(a.saturating_sub(1));
-            let top = ((b as f64 * y) as u32).min(b.saturating_sub(1));
-            decoded = decoded.crop_imm(
-                left,
-                top,
-                ((a as f64 * w) as u32).max(1).min(a - left),
-                ((b as f64 * h) as u32).max(1).min(b - top),
-            );
+        if self.crop.is_some() {
+            let (x, y, w, h) = self.crop_rect(decoded.width(), decoded.height());
+            decoded = decoded.crop_imm(x, y, w, h);
         }
         if self.flip_x {
             decoded = decoded.fliph();

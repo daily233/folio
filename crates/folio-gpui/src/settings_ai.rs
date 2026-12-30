@@ -73,6 +73,7 @@ pub struct Panel {
     search: Search,
     generation: u64,
     pub providers: Vec<Config>,
+    upscalers: HashMap<String, ai::ComfyUpscaleKind>,
     pub running: HashMap<String, generation::Job>,
     draft: Config,
     fields: Vec<Entity<InputState>>,
@@ -104,24 +105,34 @@ fn values(c: &Config) -> [&str; 9] {
         &c.workflow_json,
     ]
 }
+fn upscalers(list: &[Config]) -> HashMap<String, ai::ComfyUpscaleKind> {
+    list.iter()
+        .filter_map(|c| Some((c.id.clone(), c.upscale_only()?)))
+        .collect()
+}
 impl Panel {
+    pub(crate) fn upscale_kind(&self, c: &Config) -> Option<ai::ComfyUpscaleKind> {
+        self.upscalers.get(&c.id).copied()
+    }
     pub fn new(done: Sender<Completion>, w: &mut Window, cx: &mut Context<Studio>) -> Self {
         let (writer, rx) = std::sync::mpsc::channel::<Vec<Config>>();
         std::thread::spawn(move || {
-            let result = ai::load_providers();
+            let result = ai::load_providers().map(|list| (upscalers(&list), list));
             let _ = done.send(Box::new(move |s, _| match result {
-                Ok(list) => {
+                Ok((kinds, list)) => {
+                    s.ai.upscalers = kinds;
                     s.ai.providers = list;
                     s.ai.ready = true
                 }
                 Err(e) => s.error(e),
             }));
             for list in rx {
-                let result = ai::save_providers(&list);
+                let result = ai::save_providers(&list).map(|_| upscalers(&list));
                 let _ = done.send(Box::new(move |s, _| {
                     s.ai.saving = false;
                     match result {
-                        Ok(()) => {
+                        Ok(kinds) => {
+                            s.ai.upscalers = kinds;
                             s.ai.status.remove(&s.ai.draft.id);
                             s.ai.providers = list;
                             s.ai.close()
@@ -138,7 +149,7 @@ impl Panel {
                         2 => "编辑时留空保留原 Key",
                         5 => "Codex 留空自动探测",
                         7 => "minimal / none / low / medium / high / xhigh / max / ultra",
-                        8 => "API 格式，支持 {{prompt}} 与 {{model}}",
+                        8 => "API 或含 widgets_values_named 的网页 JSON，支持 {{prompt}}、{{model}}、{{scale}}、{{longer_size}}",
                         _ => "",
                     });
                     match i {
@@ -165,6 +176,7 @@ impl Panel {
             catalog_scroll: Default::default(),
             saving: false,
             providers: vec![],
+            upscalers: Default::default(),
             search: Default::default(),
             generation: 0,
             running: Default::default(),

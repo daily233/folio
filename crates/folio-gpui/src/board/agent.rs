@@ -51,6 +51,7 @@ use folio_core::ai::{self, ApiProviderConfig as Provider};
 use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Clone)]
 struct Options {
+    upscale: ai::ComfyUpscaleOptions,
     quality: String,
     resolution: String,
     ratio: String,
@@ -60,6 +61,7 @@ struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            upscale: Default::default(),
             quality: "medium".into(),
             resolution: "2K".into(),
             ratio: "auto".into(),
@@ -247,10 +249,14 @@ fn execute(
         if !controller.kind.image() {
             chain.push_str(&format!(" → {}", icons::friendly_model_name(tool)))
         }
-        chain.push_str(&format!(
-            " · {} · {} · {} 张",
-            settings.resolution, settings.ratio, settings.count
-        ));
+        if let Some(kind) = tool.upscale_only() {
+            chain.push_str(&format!(" · {}", upscale_label(settings.upscale, kind)));
+        } else {
+            chain.push_str(&format!(
+                " · {} · {} · {} 张",
+                settings.resolution, settings.ratio, settings.count
+            ));
+        }
         if cancelled() {
             break;
         }
@@ -307,6 +313,9 @@ impl Chat {
         self.turns.first().map_or_else(
             || "新对话".into(),
             |t| {
+                if t.prompt.is_empty() {
+                    return t.meta.clone();
+                }
                 let mut title = t
                     .prompt
                     .lines()
@@ -536,6 +545,144 @@ pub(super) fn quality(q: &str) -> &'static str {
         _ => "中",
     }
 }
+use ai::{ComfyUpscaleKind as Kind, ComfyUpscaleOptions as Upscale, UpscaleMode};
+
+fn normalized_scale(mut opts: Upscale, kind: Kind) -> f32 {
+    opts.mode = UpscaleMode::Scale;
+    opts.effective_scale(kind)
+}
+pub(super) fn record_upscale(
+    recipe: &mut BoardNode,
+    c: &Provider,
+    refs: &[Vec<u8>],
+) -> Option<Upscale> {
+    let kind = c.upscale_only()?;
+    recipe.upscale_model = Some(icons::friendly_model_name(c));
+    recipe.upscale.src_dims = refs.first().and_then(|r| ai::reference_dims(r));
+    recipe.upscale.scale = normalized_scale(recipe.upscale, kind);
+    recipe.prompt.clear();
+    recipe.count = 1;
+    Some(recipe.upscale)
+}
+const TARGETS: [(u32, &str); 4] = [(1920, "1080p"), (2560, "2K"), (3840, "4K"), (7680, "8K")];
+pub(super) fn upscale_label(opts: Upscale, kind: Kind) -> String {
+    match opts.mode {
+        UpscaleMode::Scale => format!("按倍数 · {}×", normalized_scale(opts, kind)),
+        UpscaleMode::Resolution => format!(
+            "按分辨率 · {}",
+            TARGETS
+                .iter()
+                .find(|t| t.0 == opts.target_long)
+                .map_or("自定义", |t| t.1)
+        ),
+    }
+}
+pub(super) fn dimension_label(
+    opts: Upscale,
+    kind: Kind,
+    actual: Option<(u32, u32)>,
+) -> Option<String> {
+    let (w, h) = opts.src_dims?;
+    let (x, y) = actual.unwrap_or_else(|| ai::estimate_output_dims((w, h), kind, opts));
+    let suffix = if kind == Kind::IntegerScale && opts.mode == UpscaleMode::Resolution {
+        format!(" · {}×", opts.effective_scale(kind))
+    } else {
+        String::new()
+    };
+    Some(format!("{w}×{h} → {x}×{y}{suffix}"))
+}
+pub(super) fn upscale_controls(
+    node: Option<String>,
+    kind: Kind,
+    mut opts: Upscale,
+    cx: &Context<Studio>,
+) -> Div {
+    opts.scale = normalized_scale(opts, kind);
+    let compact = node.is_none();
+    let choice = |index: usize, label: &'static str, value: Upscale| {
+        let id = node.clone();
+        button(
+            (
+                if compact {
+                    "agent-upscale"
+                } else {
+                    "node-upscale"
+                },
+                index,
+            ),
+            label,
+            cx,
+            move |s, _, _| {
+                let setting = Upscale {
+                    src_dims: None,
+                    ..value
+                };
+                if let Some(id) = &id {
+                    s.change_node(id, |n| n.upscale = setting)
+                } else {
+                    s.agent.options.upscale = setting
+                }
+            },
+        )
+        .justify_center()
+        .px_1()
+        .h(px(26.))
+        .rounded_md()
+        .flex_1()
+        .when(value == opts, |d| {
+            d.bg(rgb(0x28445d)).text_color(rgb(0x93d7ff))
+        })
+    };
+    let modes = bar()
+        .child(choice(
+            0,
+            "按倍数",
+            Upscale {
+                mode: UpscaleMode::Scale,
+                ..opts
+            },
+        ))
+        .child(choice(
+            1,
+            "按分辨率",
+            Upscale {
+                mode: UpscaleMode::Resolution,
+                ..opts
+            },
+        ));
+    let mut values = bar();
+    if opts.mode == UpscaleMode::Resolution {
+        for (j, (target_long, label)) in TARGETS.into_iter().enumerate() {
+            values = values.child(choice(
+                j + 2,
+                label,
+                Upscale {
+                    target_long,
+                    ..opts
+                },
+            ))
+        }
+    } else {
+        for (j, (scale, label)) in [(1.5, "1.5×"), (2., "2×"), (3., "3×"), (4., "4×")]
+            .into_iter()
+            .enumerate()
+        {
+            if kind == Kind::IntegerScale && scale < 2. {
+                continue;
+            }
+            values = values.child(choice(j + 2, label, Upscale { scale, ..opts }))
+        }
+    }
+    if compact {
+        stack().gap_1().child(modes).child(values.w_full())
+    } else {
+        bar()
+            .gap_2()
+            .child(modes.w(px(150.)))
+            .child(values.flex_1())
+    }
+}
+
 pub(super) fn params(
     q: &str,
     res: &str,
@@ -649,7 +796,15 @@ impl Studio {
         self.right = true;
         self.board.grading = None;
         self.agent.menu = Menu::Closed;
-        self.agent.field.update(cx, |f, cx| f.focus(w, cx));
+        if self
+            .agent
+            .models
+            .selected(&self.ai.providers)
+            .and_then(|c| self.ai.upscale_kind(c))
+            .is_none()
+        {
+            self.agent.field.update(cx, |f, cx| f.focus(w, cx));
+        }
         cx.notify()
     }
     fn preview_turn(&mut self, turn: usize, image: usize) {
@@ -717,12 +872,23 @@ impl Studio {
             self.settings_tab(5, w, cx);
             return;
         };
-        let prompt = p.field.read(cx).value().trim().to_string();
-        if prompt.is_empty() {
+        let mut opts = p.options.clone();
+        let upscale = c.upscale_only();
+        let prompt = if let Some(kind) = upscale {
+            if p.chat().refs.is_empty() {
+                self.error("请添加待放大的原图");
+                return;
+            }
+            opts.count = 1;
+            opts.upscale.scale = normalized_scale(opts.upscale, kind);
+            String::new()
+        } else {
+            p.field.read(cx).value().trim().to_string()
+        };
+        if upscale.is_none() && prompt.is_empty() {
             self.error("请输入你的设计需求");
             return;
         }
-        let opts = p.options.clone();
         let meta = icons::friendly_model_name(&c);
         let input = if c.kind.image() {
             prompt.clone()
@@ -750,7 +916,9 @@ impl Studio {
             busy: true,
         });
         p.menu = Menu::Closed;
-        p.write(String::new(), w, cx);
+        if upscale.is_none() {
+            p.write(String::new(), w, cx);
+        }
         p.scroll.scroll_to_bottom();
         cx.notify();
         let models = p.models.clone();
@@ -785,7 +953,7 @@ impl Studio {
                     &opts,
                     &stop,
                     |p, text, refs, o| {
-                        ai::run_with_options(
+                        ai::run_with_upscale(
                             p,
                             text,
                             refs,
@@ -793,6 +961,7 @@ impl Studio {
                             &o.quality,
                             &o.resolution,
                             &stop,
+                            p.upscale_only().map(|_| o.upscale),
                         )
                     },
                     |progress| {
@@ -815,7 +984,8 @@ impl Studio {
                     |prompt, bytes, tool, settings, call| {
                         let item = external::generated(&root, &bytes)?;
                         let asset = external::cached_asset(&item).ok_or("暂存成图不可用")?;
-                        let recipe = BoardNode {
+                        let mut recipe = BoardNode {
+                            upscale: settings.upscale,
                             prompt: prompt.into(),
                             provider_id: Some(tool.id.clone()),
                             aspect_ratio: settings.ratio.clone(),
@@ -824,6 +994,10 @@ impl Studio {
                             count: settings.count,
                             ..Default::default()
                         };
+                        if tool.upscale_only().is_some() {
+                            let selected = select_refs(&prepared, call)?;
+                            let _ = record_upscale(&mut recipe, tool, selected.as_ref());
+                        }
                         let refs = select_refs(&refs, call)?
                             .iter()
                             .map(|r| {
@@ -880,16 +1054,17 @@ impl Studio {
             t.options.clone(),
             t.provider.clone(),
         );
-        if let Some(original) = self.ai.providers.iter().find(|c| c.enabled && c.id == id) {
-            p.models.choose(original)
-        } else {
+        let Some(original) = self.ai.providers.iter().find(|c| c.enabled && c.id == id) else {
             self.error("原接口已停用或删除");
             return;
-        }
+        };
+        p.models.choose(original);
 
         p.options = options;
         p.chats[p.current].refs = refs;
-        p.write(prompt, w, cx);
+        if self.ai.upscale_kind(original).is_none() {
+            p.write(prompt, w, cx);
+        }
         if send {
             self.agent_send(w, cx)
         }
@@ -914,6 +1089,7 @@ impl Studio {
         let p = &self.agent;
         let chat = p.chat();
         let provider = p.models.selected(&self.ai.providers);
+        let upscale = provider.and_then(|c| self.ai.upscale_kind(c));
         let mode = p.models.mode;
         let image = mode == Mode::Image;
         let tip = format!(
@@ -983,7 +1159,9 @@ impl Studio {
                 )))
             }
             turn = turn
-                .child(user.child(div().whitespace_normal().text_sm().child(t.prompt.clone())))
+                .child(user.when(!t.prompt.is_empty(), |d| {
+                    d.child(div().whitespace_normal().text_sm().child(t.prompt.clone()))
+                }))
                 .child(
                     bar()
                         .text_color(rgb(0x9aa1b2))
@@ -1085,14 +1263,15 @@ impl Studio {
                         .relative()
                         .flex_shrink_0()
                         .size(px(mentions::COMPACT))
-                        .child(mentions::tile(
-                            None,
-                            j,
-                            &r.asset,
-                            &r.effects(),
-                            &mut self.decoder,
-                            cx,
-                        ))
+                        .child(if upscale.is_some() {
+                            mentions::preview(
+                                j,
+                                &r.asset,
+                                mentions::thumbnail(&mut self.decoder, &r.asset, &r.effects()),
+                            )
+                        } else {
+                            mentions::tile(None, j, &r.asset, &r.effects(), &mut self.decoder, cx)
+                        })
                         .child(
                             button(("remove-ref", j), "×", cx, move |s, _, _| {
                                 s.agent.chats[s.agent.current].refs.remove(j);
@@ -1116,51 +1295,65 @@ impl Studio {
                 refs.child(mentions::plus(None, cx)),
             ))
         }
-        let assets = chat.refs.iter().map(Reference::preview).collect::<Vec<_>>();
-        composer = composer.child(mentions::wrap(
-            mentions::input_frame(false, p.mentions.focused, &p.field, cx)
-                .capture_action(cx.listener(|s, _: &gpui_component::input::Enter, w, cx| {
-                    cx.stop_propagation();
-                    s.agent_send(w, cx)
-                }))
-                .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
-                    if e.keystroke.key == "enter" && ime::owns("enter", ime::marked(w, cx)) {
+        if let Some(kind) = upscale {
+            let mut opts = p.options.upscale;
+            opts.src_dims = chat
+                .refs
+                .first()
+                .and_then(|r| r.effects().dimensions(&r.asset));
+            if let Some(dims) = dimension_label(opts, kind, None) {
+                composer = composer.child(div().text_color(rgb(0x93d7ff)).child(dims))
+            }
+            composer = composer.child(upscale_controls(None, kind, opts, cx));
+        } else {
+            let assets = chat.refs.iter().map(Reference::preview).collect::<Vec<_>>();
+            composer = composer.child(mentions::wrap(
+                mentions::input_frame(false, p.mentions.focused, &p.field, cx)
+                    .capture_action(cx.listener(|s, _: &gpui_component::input::Enter, w, cx| {
                         cx.stop_propagation();
-                        return;
-                    }
-                    if e.keystroke.key == "enter" {
-                        cx.stop_propagation();
-                        w.prevent_default();
-                        if e.keystroke.modifiers.shift {
-                            s.agent.field.update(cx, |f, cx| f.insert("\n", w, cx))
-                        } else if !e.is_held {
-                            s.agent_send(w, cx)
+                        s.agent_send(w, cx)
+                    }))
+                    .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                        if e.keystroke.key == "enter" && ime::owns("enter", ime::marked(w, cx)) {
+                            cx.stop_propagation();
+                            return;
                         }
-                    }
-                }))
-                .when(self.board.graph.expanded != Some(false), |d| {
-                    d.child(Input::new(&p.field).appearance(false).h_full())
-                }),
-            &p.mentions,
-            false,
-            &assets,
-            &mut self.decoder,
-            cx,
-        ));
+                        if e.keystroke.key == "enter" {
+                            cx.stop_propagation();
+                            w.prevent_default();
+                            if e.keystroke.modifiers.shift {
+                                s.agent.field.update(cx, |f, cx| f.insert("\n", w, cx))
+                            } else if !e.is_held {
+                                s.agent_send(w, cx)
+                            }
+                        }
+                    }))
+                    .when(self.board.graph.expanded != Some(false), |d| {
+                        d.child(Input::new(&p.field).appearance(false).h_full())
+                    }),
+                &p.mentions,
+                false,
+                &assets,
+                &mut self.decoder,
+                cx,
+            ));
+        }
         let trigger = Region::default();
         let toolbar = bar()
             .gap_0p5()
             .child(tool("attach", "add", cx, Self::attach_images))
-            .child(
-                tool(
-                    "presets",
-                    if image { "filter" } else { "book" },
-                    cx,
-                    |s, _, _| s.agent.toggle(Menu::Options),
+            .when(upscale.is_none(), |d| {
+                d.child(
+                    tool(
+                        "presets",
+                        if image { "filter" } else { "book" },
+                        cx,
+                        |s, _, _| s.agent.toggle(Menu::Options),
+                    )
+                    .relative()
+                    .child(measure(trigger.clone())),
                 )
-                .relative()
-                .child(measure(trigger.clone())),
-            )
+            })
             .child(
                 button("switch-agent", "", cx, |s, _, _| {
                     s.agent.toggle(Menu::Modes)
@@ -1179,7 +1372,7 @@ impl Studio {
                     let msg = if s.agent.options.place {
                         "生成后自动放到画布"
                     } else {
-                        "仅入库，手动放到画布"
+                        "仅暂存，手动放到画布"
                     };
                     s.toast = Some((msg.into(), std::time::Instant::now()))
                 })
@@ -1200,7 +1393,13 @@ impl Studio {
             .child(
                 button(
                     "send-agent",
-                    if busy { "■" } else { "↑" },
+                    if busy {
+                        "■"
+                    } else if upscale.is_some() {
+                        "开始放大"
+                    } else {
+                        "↑"
+                    },
                     cx,
                     |s, w, cx| {
                         if s.agent.chat().busy() {
@@ -1215,6 +1414,7 @@ impl Studio {
                 .px_0()
                 .justify_center()
                 .text_lg()
+                .when(upscale.is_some() && !busy, |d| d.w(px(68.)).text_xs())
                 .bg(rgb(0xe2f2ff))
                 .text_color(rgb(0x15161a)),
             );
@@ -1354,6 +1554,11 @@ impl Studio {
                 .rounded_xl()
                 .p_2()
                 .bg(rgb(0x292c36))
+                .overflow_hidden()
+                .min_h_0()
+                .min_w_0()
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .occlude()
                 .on_mouse_down_out(cx.listener(move |s, e: &MouseDownEvent, _, cx| {
                     if trigger.get().contains(&e.position) {
@@ -1446,6 +1651,50 @@ fn ime_confirm_is_not_send() {
     assert!(ime::owns("enter", true));
     assert!(!ime::owns("enter", false));
     assert!(!ime::owns("backspace", false));
+}
+#[core::prelude::v1::test]
+fn direct_upscale_with_empty_prompt() {
+    let mut tool = Provider::new(ai::ProviderKind::ComfyUi);
+    tool.workflow_json = r#"{"1":{"class_type":"VOSR2Upscale","inputs":{"upscale":2}}}"#.into();
+    let opts = Options {
+        upscale: Upscale {
+            mode: UpscaleMode::Resolution,
+            src_dims: Some((1024, 512)),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(
+        dimension_label(opts.upscale, Kind::IntegerScale, None).as_deref(),
+        Some("1024×512 → 4096×2048 · 4×")
+    );
+    let mut saved = false;
+    execute(
+        &tool,
+        &[],
+        &Models::default(),
+        "",
+        &[vec![1]],
+        &opts,
+        &AtomicBool::new(false),
+        |_, prompt, images, o| {
+            assert!(prompt.is_empty());
+            assert_eq!(images.len(), 1);
+            assert_eq!(o.upscale, opts.upscale);
+            Ok(ai::Output {
+                text: String::new(),
+                images: vec![vec![2]],
+            })
+        },
+        |_| {},
+        |_, bytes, _, _, _| {
+            assert_eq!(bytes, vec![2]);
+            saved = true;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(saved);
 }
 #[core::prelude::v1::test]
 fn controller_and_image_turn() {
