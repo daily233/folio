@@ -1262,26 +1262,6 @@ impl Studio {
                         );
                     }
                 }
-                if !st.moving() {
-                    preview = preview.child(
-                        chip(n, "remove", "×", 1., cx, |s, id, _, _| s.remove_node(id))
-                            .absolute()
-                            .top_2()
-                            .right_2()
-                            .size(px(30.))
-                            .px_0()
-                            .justify_center()
-                            .rounded_full()
-                            .bg(rgba(0x101018cc))
-                            .when(!st.graph.selected.contains(&n.id), |d| {
-                                d.invisible().group_hover("node-frame", |d| d.visible())
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .tooltip(|w, cx| {
-                                gpui_component::tooltip::Tooltip::new("删除节点").build(w, cx)
-                            }),
-                    );
-                }
                 area = area.child(card.cursor(CursorStyle::OpenHand).child(preview));
 
                 continue;
