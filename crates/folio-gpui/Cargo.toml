@@ -1,6 +1,6 @@
 [package]
 name = "folio-gpui"
-version = "0.5.3"
+version = "0.5.4"
 edition = "2024"
 
 [[bin]]
@@ -12,8 +12,10 @@ default = ["desktop"]
 desktop = ["dep:cosmic-text", "dep:serde", "dep:rodio", "dep:gpui", "dep:gpui-component", "dep:rfd", "dep:open", "dep:arboard", "dep:semver", "dep:roxmltree", "dep:html-escape"]
 
 [dependencies]
+half={version="2",default-features=false}
+rayon="1"
 cosmic-text = { version = "0.14", optional = true }
-ort={version="=2.0.0-rc.10",default-features=false,features=["std","load-dynamic"]}
+ort={version="=2.0.0-rc.10",default-features=false,features=["std","load-dynamic","half"]}
 zip={version="4",default-features=false,features=["deflate"]}
 rodio={version="0.20",default-features=false,optional=true}
 semver={version="1",optional=true}

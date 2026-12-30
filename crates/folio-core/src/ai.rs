@@ -372,6 +372,104 @@ fn stderr_tail(mut stream: impl Read) -> String {
     }
     String::from_utf8_lossy(tail.make_contiguous()).into_owned()
 }
+fn cli_failure(stderr: &str, stdout: &str, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    let text = format!("{stderr}\n{stdout}").to_lowercase();
+    let has = |patterns: &[&str]| patterns.iter().any(|p| text.contains(p));
+    let code = |n: &str| {
+        text.split(|ch: char| !ch.is_ascii_alphanumeric())
+            .any(|p| p == n)
+    };
+    if has(&["usage limit", "rate limit", "quota", "too many requests"]) || code("429") {
+        if let Some(rest) = text.split_once("try again at ").map(|(_, s)| s) {
+            let mut tokens = rest.split_whitespace();
+            let stamp = format!(
+                "{} {}",
+                tokens.next().unwrap_or_default(),
+                tokens
+                    .next()
+                    .unwrap_or_default()
+                    .trim_end_matches(|c: char| !c.is_ascii_alphabetic())
+            );
+            if let Ok(time) = chrono::NaiveTime::parse_from_str(&stamp, "%I:%M %p") {
+                let mut target = now.date_naive().and_time(time).and_utc();
+                if target < now {
+                    target += chrono::Duration::days(1)
+                }
+                return Some(format!(
+                    "Codex 额度已用尽，预计 {} 恢复",
+                    target.with_timezone(&chrono::Local).format("%H:%M")
+                ));
+            }
+        }
+        let mut msg = "CLI 额度已用尽或触发频率限制，请等待额度恢复后再试".to_string();
+        if let Some((_, rest)) = text.split_once("try again in ") {
+            let countdown = rest
+                .split_whitespace()
+                .take(8)
+                .map(|v| v.trim_end_matches(['.', ',']))
+                .take_while(|v| {
+                    let unit = v.trim_start_matches(|c: char| c.is_ascii_digit());
+                    matches!(
+                        unit,
+                        "d" | "h"
+                            | "m"
+                            | "s"
+                            | "day"
+                            | "days"
+                            | "hour"
+                            | "hours"
+                            | "minute"
+                            | "minutes"
+                            | "second"
+                            | "seconds"
+                            | "min"
+                            | "sec"
+                            | "and"
+                    ) || (!v.is_empty() && unit.is_empty() && v.len() <= 4)
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !countdown.is_empty() {
+                msg.push_str(&format!("（约 {countdown} 后）"))
+            }
+        }
+        return Some(msg);
+    }
+    if has(&["unauthorized", "not logged in", "login", "token expired"]) || code("401") {
+        return Some("CLI 未登录或登录态已过期，请先在终端重新登录".into());
+    }
+    if has(&["unknown model", "unsupported model"])
+        || text.lines().any(|l| {
+            l.split_once("model")
+                .is_some_and(|(_, s)| s.contains("not found"))
+        })
+    {
+        return Some("CLI 模型不可用，请在设置中重新识别选择模型".into());
+    }
+    if has(&["timed out", "connection refused", "dns", "proxy"]) {
+        return Some("CLI 网络连接失败或超时，请检查本机代理与网络".into());
+    }
+    None
+}
+#[test]
+fn classify_cli_failure() {
+    let now = chrono::DateTime::parse_from_rfc3339("2026-03-10T01:00:00Z")
+        .unwrap()
+        .to_utc();
+    let failure = |s| cli_failure("", s, now).unwrap();
+    assert!(
+        failure("ERROR: You’ve hit your usage limit. try again at 7:04 AM.").contains(
+            &((now + chrono::Duration::minutes(364))
+                .with_timezone(&chrono::Local)
+                .format("%H:%M")
+                .to_string())
+        )
+    );
+    assert!(failure("429 try again in 3 hours").contains("3 hours"));
+    assert!(failure("unauthorized 401").contains("登录"));
+    assert!(failure("model x not found").contains("模型不可用"));
+    assert!(failure("proxy timed out").contains("网络"));
+}
 fn diagnostic(stderr: &str) -> String {
     for line in stderr.lines().rev().map(str::trim) {
         let lower = line.to_ascii_lowercase();
@@ -572,6 +670,15 @@ fn cli_task(
         let tail = rx
             .recv_timeout(Duration::from_millis(500))
             .unwrap_or_default();
+        let output = rx_output
+            .recv_timeout(Duration::from_millis(500))
+            .ok()
+            .and_then(|v| v.ok())
+            .unwrap_or_default();
+        if let Some(msg) = cli_failure(&tail, &String::from_utf8_lossy(&output), chrono::Utc::now())
+        {
+            return Err(msg);
+        }
         return Err(format!("CLI 执行失败（{status}），{}", diagnostic(&tail)));
     }
     // Descendants of a CLI can inherit its pipes after the parent exits.

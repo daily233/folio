@@ -407,7 +407,9 @@ impl<C: Cleanup> Database<C> {
             .map_err(|e| e.to_string())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| e.to_string())?;
-        self.remove_thumbnails(&ids.iter().map(String::as_str).collect::<Vec<_>>())?;
+        let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
+        self.remove_thumbnails(&ids)?;
+        self.prune_asset_edges(&ids)?;
         self.conn
             .execute(
                 "DELETE FROM assets WHERE instr(relative_path, ?1) = 1",
@@ -713,7 +715,9 @@ impl<C: Cleanup> Database<C> {
     }
 
     pub fn delete_rows(&self, removed: &[Asset]) -> Result<(), String> {
-        self.remove_thumbnails(&removed.iter().map(|a| a.id.as_str()).collect::<Vec<_>>())?;
+        let ids = removed.iter().map(|a| a.id.as_str()).collect::<Vec<_>>();
+        self.remove_thumbnails(&ids)?;
+        self.prune_asset_edges(&ids)?;
         let mut stmt = self
             .conn
             .prepare("DELETE FROM assets WHERE id = ?1")
@@ -981,13 +985,43 @@ mod tests {
             db.get_board_detail(id.clone()).unwrap().items,
             [reference.clone()]
         );
+        let ids = vec![asset.id.clone()];
+        assert_eq!(db.boards_using_assets(&ids).unwrap(), 1);
+        assert!(db
+            .detach_board_items_for_assets(&ids, |_, _| Err("复制失败".into()))
+            .is_err());
+        assert_eq!(db.boards_using_assets(&ids).unwrap(), 1);
+        db.detach_board_items_for_assets(&ids, |_, _| Ok("cache".into()))
+            .unwrap();
+        let mut detached = reference.clone();
+        detached.asset_id = None;
+        detached.note_text = "cache".into();
+        assert_eq!(db.get_board_detail(id.clone()).unwrap().items, [detached]);
+        assert_eq!(db.boards_using_assets(&ids).unwrap(), 0);
         db.delete_board(id.clone()).unwrap();
         assert!(db.get_board_detail(id).is_err());
         assert!(db.get_asset("old").unwrap().is_some());
         let id = db.create_board("C".into()).unwrap();
         db.add_assets_to_board(id.clone(), vec![reference.clone(), note.clone()])
             .unwrap();
+        let other = db.create_board("Other".into()).unwrap();
+        let mut second = reference.clone();
+        second.id = "second".into();
+        db.add_assets_to_board(other.clone(), vec![second]).unwrap();
+        assert_eq!(db.boards_using_assets(&ids).unwrap(), 2);
+        let mut linked = db.get_board_detail(id.clone()).unwrap();
+        linked.edges.push(crate::models::BoardEdge {
+            id: "wire".into(),
+            from: crate::models::NodeEndpoint::ItemOutput {
+                item_id: reference.id.clone(),
+            },
+            to: crate::models::NodeEndpoint::NodeRefImageIn {
+                node_id: "receiver".into(),
+            },
+        });
+        db.save_board_state(linked).unwrap();
         db.delete_rows(std::slice::from_ref(&asset)).unwrap();
+        assert!(db.get_board_detail(id.clone()).unwrap().edges.is_empty());
         assert_eq!(
             db.get_board_detail(id.clone()).unwrap().items,
             [note.clone()]

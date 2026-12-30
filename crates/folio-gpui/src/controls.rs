@@ -82,6 +82,7 @@ use search::Index;
 use std::path::Path;
 #[derive(Clone)]
 pub struct Menu {
+    align_y: Option<Pixels>,
     pub kind: &'static str,
     asset: Option<Arc<Asset>>,
     path: String,
@@ -470,6 +471,7 @@ impl Studio {
             .filter(|_| kind == "预览素材")
             .and_then(|a| self.player.frame(&a.id));
         self.popup = Some(Menu {
+            align_y: None,
             ids: Arc::new(ids),
             frame,
             kind,
@@ -512,6 +514,14 @@ impl Studio {
     }
     fn execute(&mut self, m: Menu, action: &'static str, w: &mut Window, cx: &mut Context<Self>) {
         self.popup = None;
+        if m.kind == "连线" {
+            if let Some(b) = &mut self.board.active {
+                b.edges.retain(|e| !self.board.graph.edges.contains(&e.id));
+                self.board.graph.edges.clear();
+                self.save_board()
+            }
+            return;
+        }
         if m.kind == "画布管理" {
             if self.board.active.as_ref().is_none_or(|b| b.id != m.path) {
                 self.open_board(m.path.clone())
@@ -569,8 +579,9 @@ impl Studio {
                     sub.ids = m.ids
                 }
             }
-            "删除文件夹" | "重命名" => self.menu(action, asset, path, pos, w, cx),
-            "确认移至回收站" => self.send(Command::RemoveFolder(path)),
+            "删除文件夹" => self.request_delete(HashSet::new(), Some(path)),
+            "重命名" => self.menu(action, asset, path, pos, w, cx),
+
             "刷新素材库" => {
                 self.boards();
                 self.send(Command::Scan)
@@ -610,8 +621,8 @@ impl Studio {
                         "置顶" | "取消置顶" => {
                             self.send(Command::Pin(a.id.clone(), !a.pinned))
                         }
-                        "删除到回收站" => {
-                            self.send(Command::Delete((*m.ids).clone(), LocalDeleteMode::Trash))
+                        "删除到回收站" | "彻底删除" => {
+                            self.request_delete((*m.ids).clone(), None)
                         }
                         "从画布移除" => self.action("移除", w, cx),
                         _ => {}
@@ -622,6 +633,27 @@ impl Studio {
     }
     pub fn context_menu(&mut self, m: &Menu, w: &Window, cx: &Context<Self>) -> Div {
         let size = w.viewport_size();
+        let origin = m.pos.x.min(size.width - px(270.)).max(px(0.));
+        let sub_height = px(288.).min(size.height - px(12.));
+        let sub = m
+            .align_y
+            .filter(|_| self.find.read(cx).value().is_empty())
+            .map(|y| {
+                let x = if origin + px(450.) > size.width {
+                    (origin - px(184.)).max(px(0.))
+                } else {
+                    origin + px(264.)
+                };
+                Bounds::new(
+                    point(
+                        x,
+                        (y - px(20.))
+                            .min(size.height - sub_height - px(6.))
+                            .max(px(2.)),
+                    ),
+                    gpui::size(px(185.), sub_height),
+                )
+            });
         let mut menu = stack()
             .absolute()
             .left(m.pos.x.min(size.width - px(270.)).max(px(0.)))
@@ -636,7 +668,10 @@ impl Studio {
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down_out(cx.listener(|s, _, w, cx| {
+            .on_mouse_down_out(cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                if sub.is_some_and(|b| b.contains(&e.position)) {
+                    return;
+                }
                 cx.stop_propagation();
                 w.focus(&s.focus);
                 s.popup = None;
@@ -650,8 +685,32 @@ impl Studio {
         }
         let q = self.find.read(cx).value().to_lowercase();
         let matches = |label: &str| Index::new(label, "", &[]).matches(&q);
-        let mut height: f32 = 60.;
-        let max_rows = (f32::from(size.height) - 80.).max(32.);
+        let quick = m.kind == "画布项" && !self.board.selected.ids.is_empty();
+        if quick {
+            let mut actions = bar().w_full();
+            for (name, label) in [
+                ("聚焦选中项", "聚焦"),
+                ("置于顶层", "置于顶层"),
+                ("置于底层", "置于底层"),
+            ] {
+                let old = m.clone();
+                actions = actions.child(
+                    button(name, "", cx, move |s, w, cx| {
+                        s.execute(old.clone(), name, w, cx)
+                    })
+                    .flex_1()
+                    .justify_center()
+                    .child(icon(board_symbol(name).1))
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(label).build(w, cx)
+                    }),
+                )
+            }
+            menu = menu.child(actions);
+        }
+        let base = if quick { 90. } else { 60. };
+        let mut height: f32 = base;
+        let max_rows = (f32::from(size.height) - base - 20.).max(32.);
         let mut rows = stack().id("rows").max_h(px(max_rows));
         if matches!(m.kind, "对比图片…" | "对比视频…")
             && let Some(a) = &m.asset
@@ -776,6 +835,7 @@ impl Studio {
             let mut entries = match m.kind {
                 "画布管理" => vec!["重命名画布", "删除画布"],
                 "分类区" => vec!["新建分类文件夹"],
+                "连线" => vec!["删除连线"],
                 "文件夹" => vec![
                     "修改图标与颜色",
                     "重命名",
@@ -785,15 +845,6 @@ impl Studio {
                     "打开当前目录",
                     "删除文件夹",
                 ],
-                "删除文件夹" => {
-                    height += 24.;
-                    menu = menu.child(
-                        div()
-                            .truncate()
-                            .child(format!("删除 {} 及全部内容？", m.path)),
-                    );
-                    vec!["确认移至回收站"]
-                }
                 _ => vec![
                     "导入文件",
                     "新建文件夹",
@@ -838,7 +889,11 @@ impl Studio {
                     if self.board.active.is_some() {
                         "从画布移除"
                     } else {
-                        "删除到回收站"
+                        if self.modes.1 == LocalDeleteMode::Permanent {
+                            "彻底删除"
+                        } else {
+                            "删除到回收站"
+                        }
                     },
                 ]);
             }
@@ -862,6 +917,32 @@ impl Studio {
                         .as_ref()
                         .is_some_and(|b| b.global_grayscale),
                 );
+            }
+            if m.kind == "画布项" {
+                if self.board.graph.selected.is_empty()
+                    && self.board.active.as_ref().is_some_and(|b| {
+                        b.items
+                            .iter()
+                            .filter(|i| {
+                                i.kind == "image" && self.board.selected.ids.contains(&i.id)
+                            })
+                            .count()
+                            == self.board.selected.ids.len()
+                    })
+                {
+                    match self.board.selected.ids.len() {
+                        1 => entries.push("卷帘对比…"),
+                        2 => entries.push("卷帘对比"),
+                        _ => (),
+                    }
+                }
+                if self.board.grouped() {
+                    entries.push("取消打组")
+                }
+                if self.board.selected.ids.len() + self.board.graph.selected.len() >= 2 {
+                    entries.push("打组")
+                }
+                entries = alignment_entries(entries, &q)
             }
             let mut previous = "";
             let mut any = false;
@@ -954,8 +1035,26 @@ impl Studio {
                 let menu = m.clone();
                 rows = rows.child(
                     button(("entry", n), "", cx, move |s, w, cx| {
-                        s.execute(menu.clone(), label, w, cx)
+                        if label == ALIGN_MENU {
+                            if let Some(m) = &mut s.popup {
+                                m.align_y = Some(w.mouse_position().y)
+                            }
+                        } else {
+                            s.execute(menu.clone(), label, w, cx)
+                        }
                     })
+                    .on_hover(cx.listener(move |s, hover: &bool, w, cx| {
+                        if *hover
+                            && let Some(m) = &mut s.popup
+                            && m.kind == "画布项"
+                        {
+                            let next = (label == ALIGN_MENU).then(|| w.mouse_position().y);
+                            if next != m.align_y {
+                                m.align_y = next;
+                                cx.notify()
+                            }
+                        }
+                    }))
                     .h(px(32.))
                     .gap_2()
                     .child(
@@ -979,21 +1078,54 @@ impl Studio {
                 );
             }
         }
-        if height == 60. {
+        if height == base {
             rows = rows.child(div().p_2().child(ui::heading("无匹配操作")));
             height += 36.
         }
-        menu.top(
-            m.pos
-                .y
-                .min(size.height - px(height.min(max_rows + 60.) + 6.))
-                .max(px(0.)),
-        )
-        .child(ui::vertical(
-            stack().max_h(px(max_rows)),
-            &self.bars.menu,
-            rows,
-        ))
+        let menu = menu
+            .top(
+                m.pos
+                    .y
+                    .min(size.height - px(height.min(max_rows + base) + 6.))
+                    .max(px(0.)),
+            )
+            .child(ui::vertical(
+                stack().max_h(px(max_rows)),
+                &self.bars.menu,
+                rows,
+            ));
+        if let Some(bounds) = sub {
+            let mut actions = stack().id("alignment-list").size_full();
+            for label in board::layout::ACTIONS {
+                let old = m.clone();
+                actions = actions.child(
+                    button(label, "", cx, move |s, w, cx| {
+                        s.execute(old.clone(), label, w, cx)
+                    })
+                    .child(icon(board_symbol(label).1))
+                    .child(label),
+                )
+            }
+            let side = stack()
+                .absolute()
+                .left(bounds.origin.x)
+                .top(bounds.origin.y)
+                .w(bounds.size.width)
+                .h(bounds.size.height)
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .bg(rgb(0x23232a))
+                .border_1()
+                .border_color(rgba(0xffffff20))
+                .rounded_lg()
+                .shadow_lg()
+                .p_1()
+                .child(ui::vertical(ui::fill(), &self.bars.alignment, actions));
+            div().absolute().inset_0().child(menu).child(side)
+        } else {
+            menu
+        }
     }
     pub fn filter_bar(&self, cx: &Context<Self>) -> Div {
         let mut d = bar()
@@ -1298,11 +1430,20 @@ fn filter_threshold_and_toggle() {
     assert!(!filters.active() && filters.accepts(&a));
 }
 
+const ALIGN_MENU: &str = "排列与对齐 ▸";
+fn alignment_entries(mut entries: Vec<&'static str>, query: &str) -> Vec<&'static str> {
+    if !query.is_empty()
+        && let Some(at) = entries.iter().position(|s| *s == ALIGN_MENU)
+    {
+        entries.splice(at..=at, board::layout::ACTIONS);
+    }
+    entries
+}
 fn board_entries(
     kind: &str,
     selected: &[&folio_core::models::BoardItem],
     asset: bool,
-    current: Option<&folio_core::models::BoardItem>,
+    _current: Option<&folio_core::models::BoardItem>,
     drawing: bool,
     gray: bool,
 ) -> Vec<&'static str> {
@@ -1321,7 +1462,7 @@ fn board_entries(
             "添加 AI 生图节点",
             brush,
             "适应全部",
-            "重置 100%",
+            "重置视图",
             "紧密排布",
             if gray {
                 "全局黑白灰度  ✓"
@@ -1334,17 +1475,20 @@ fn board_entries(
     }
     let mut entries = vec![];
     let image = !selected.is_empty() && selected.iter().all(|i| i.kind == "image");
-    if current.is_some_and(board::external::external) {
+    if selected.iter().any(|i| board::external::external(i)) {
         entries.push("导入到素材库");
     }
-    if selected.len() >= 2 {
-        entries.push("导出拼图 PNG…");
+    if image || selected.len() >= 2 {
+        entries.push("导出拼图 PNG…")
     }
     if image {
-        entries.extend(["作为参考图发到 AI 生图节点", "发给右侧 Agent", "复制原图"])
+        entries.push("复制原图")
     }
     if asset {
         entries.push("复制文件")
+    }
+    if image {
+        entries.extend(["作为参考图发到 AI 生图节点", "发给右侧 Agent"])
     }
     if let [i] = selected {
         match i.kind.as_str() {
@@ -1364,11 +1508,11 @@ fn board_entries(
     if image || matches!(selected,[i] if i.kind=="video") {
         entries.extend(["水平翻转", "黑白灰度"]);
     }
-    entries.push(brush);
-    if selected.len() >= 2 {
-        entries.extend(board::layout::ACTIONS)
+    if selected.len() == 1 {
+        entries.push(brush)
+    } else if selected.len() > 1 {
+        entries.push(ALIGN_MENU)
     }
-    entries.extend(["聚焦选中项", "适应全部", "重置视图", "置于顶层", "置于底层"]);
     if selected.len() == 1 && asset {
         entries.push("在资源管理器定位")
     }
@@ -1390,6 +1534,9 @@ fn board_symbol(label: &str) -> (&'static str, &'static str) {
         "编辑便签" => ("调色与编辑", "note"),
         "画笔标注 (B)" => ("调色与编辑", "brush"),
         "退出画笔 (Esc)" => ("调色与编辑", "brush"),
+        "卷帘对比" | "卷帘对比…" => ("图像", "image"),
+        "打组" | "取消打组" => ("分组", "compact"),
+        ALIGN_MENU => ("布局", "compact"),
         "选区紧密排布" => ("排列与对齐", "compact"),
         "横向排成一行" => ("排列与对齐", "arrange-row"),
         "竖向排成一列" => ("排列与对齐", "arrange-col"),
@@ -1435,16 +1582,27 @@ fn board_menu_groups() {
             false,
             false,
         );
-        assert_eq!(labels.contains(&"导入到素材库"), item.asset_id.is_none());
-        assert!(labels.contains(&"画笔标注 (B)"));
+        assert!(labels.contains(&"导入到素材库"));
+        assert!(!labels.contains(&"画笔标注 (B)"));
+        assert_eq!(
+            &labels[..4],
+            ["导入到素材库", "导出拼图 PNG…", "复制原图", "复制文件"]
+        );
+        assert!(!labels.contains(&"适应全部") && !labels.contains(&"重置视图"));
+        assert!(labels.contains(&ALIGN_MENU));
+        assert!(!labels.contains(&"左对齐"));
+        let labels = alignment_entries(labels, "左对齐");
         assert!(labels.contains(&"导出拼图 PNG…"));
         assert!(board::layout::ACTIONS.iter().all(|a| labels.contains(a)));
     }
     let single = board_entries("画布项", &[&photo], true, Some(&photo), true, false);
+    assert_eq!(&single[..3], ["导出拼图 PNG…", "复制原图", "复制文件"]);
+    assert!(!single.contains(&"适应全部") && !single.contains(&"重置视图"));
     assert!(!single.contains(&"选区紧密排布"));
     assert!(single.contains(&"退出画笔 (Esc)"));
     let blank = board_entries("画布", &[], false, None, false, false);
     assert!(blank.contains(&"画笔标注 (B)"));
+    assert!(blank.contains(&"适应全部") && blank.contains(&"重置视图"));
     assert!(!blank.contains(&"添加 Agent 节点"));
     assert!(blank.contains(&"添加 AI 生图节点"));
     assert!(single.contains(&"发给右侧 Agent"));

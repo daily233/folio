@@ -415,6 +415,9 @@ fn stroke_world_roundtrip() {
         active: Some(Board {
             nodes: vec![],
             edges: vec![],
+            groups: vec![],
+            recipes: vec![],
+            defaults: Default::default(),
             id: "b".into(),
             name: "demo".into(),
             viewport_json: "{}".into(),

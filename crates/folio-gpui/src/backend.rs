@@ -190,19 +190,43 @@ impl FolderChange {
         Ok(())
     }
 }
+pub enum BoardPolicy {
+    Check,
+    Remove,
+    Keep(fn(&Path, &Asset, &str) -> Result<String, String>),
+}
+impl BoardPolicy {
+    fn prepare(self, root: &Path, db: &VaultDb, items: &[Asset]) -> Result<(), String> {
+        let ids: Vec<_> = items.iter().map(|a| a.id.clone()).collect();
+        if db.boards_using_assets(&ids)? == 0 {
+            return Ok(());
+        }
+        match self {
+            Self::Check => Err("素材已被画布引用，请重新确认删除".into()),
+            Self::Remove => Ok(()),
+            Self::Keep(copy) => db.detach_board_items_for_assets(&ids, |id, note| {
+                copy(
+                    root,
+                    items.iter().find(|a| a.id == id).ok_or("素材已变化")?,
+                    note,
+                )
+            }),
+        }
+    }
+}
 pub enum Command {
     Refresh,
     Move(Vec<String>, String),
     Changed(PathBuf, folio_core::watcher::Changes),
     Switch(PathBuf),
     Cloud(bool),
-    RemoveFolder(String),
+    RemoveFolder(String, LocalDeleteMode, BoardPolicy),
     Meta(String, Option<Vec<String>>, Option<String>, Option<u8>),
     Relocate(String, Option<String>, Option<String>),
     Scan,
     BoardImport(String, Vec<(String, PathBuf, String)>),
     Import(String, Vec<String>, ImportMode),
-    Delete(HashSet<String>, LocalDeleteMode),
+    Delete(HashSet<String>, LocalDeleteMode, BoardPolicy),
     Pin(String, bool),
     Folder(FolderChange),
     FolderCover(String, String),
@@ -336,7 +360,10 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
         // If a batch partially succeeds, reconcile disk and index before reporting the failure.
         let reconcile = matches!(
             cmd,
-            Command::Import(..) | Command::BoardImport(..) | Command::Delete(..)
+            Command::Import(..)
+                | Command::BoardImport(..)
+                | Command::Delete(..)
+                | Command::RemoveFolder(..)
         );
         let mut mirror = folio_core::drive::Mirror::default();
         let sync = matches!(
@@ -374,7 +401,7 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
                     rating,
                     None,
                 )?,
-                Command::RemoveFolder(rel) => {
+                Command::RemoveFolder(rel, mode, policy) => {
                     validate_relative(&rel)?;
                     let dir = root.join(&rel);
                     if rel.is_empty()
@@ -399,7 +426,14 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
                     if let Some(id) = remote(db.list_folder_tree()?, &rel) {
                         mirror.removed.push(id);
                     }
-                    delete::delete_all(&[dir], LocalDeleteMode::Trash)?;
+                    let items: Vec<_> = db
+                        .list_assets()?
+                        .into_iter()
+                        .filter(|a| Path::new(&a.relative_path).starts_with(&rel))
+                        .collect();
+                    checked_paths(&root, &items).map_err(|e| e.to_string())?;
+                    policy.prepare(&root, &db, &items)?;
+                    delete::delete_all(&[dir], mode)?;
                     scanner::scan_vault(&root, &db)?;
                 }
                 Command::Move(ids, folder) => {
@@ -448,13 +482,14 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
                 Command::Pin(id, pin) => {
                     db.update_asset_meta(&id, None, None, None, None, None, None, Some(pin))?
                 }
-                Command::Delete(ids, mode) => {
+                Command::Delete(ids, mode, policy) => {
                     let items = db
                         .list_assets()?
                         .into_iter()
                         .filter(|a| ids.contains(&a.id))
                         .collect::<Vec<_>>();
                     let paths = checked_paths(&root, &items).map_err(|e| e.to_string())?;
+                    policy.prepare(&root, &db, &items)?;
                     let _ = out.send(Event::Progress("删除".into(), 0, paths.len()));
                     delete::delete_with_progress(&paths, mode, |done| {
                         let _ = out.send(Event::Progress("删除".into(), done, paths.len()));
@@ -696,6 +731,7 @@ mod tests {
         tx.send(Command::Delete(
             HashSet::from([a.id.clone()]),
             LocalDeleteMode::Permanent,
+            BoardPolicy::Check,
         ))
         .unwrap();
         assert!(receive().assets.is_empty());

@@ -14,7 +14,11 @@ fn supported(p: &Path) -> bool {
     })
 }
 pub(crate) fn external(i: &BoardItem) -> bool {
-    i.asset_id.is_none() && matches!(i.kind.as_str(), "image" | "video")
+    i.asset_id.is_none()
+        && matches!(
+            i.kind.as_str(),
+            "image" | "video" | "doc" | "audio" | "model3d" | "project"
+        )
 }
 fn directory() -> Option<PathBuf> {
     media::cache_child("board-external")
@@ -37,7 +41,11 @@ impl Source {
         let id = uuid::Uuid::parse_str(p.file_stem()?.to_str()?).ok()?;
         let ext = p.extension()?.to_str()?;
         let (ty, format) = folio_core::scanner::classify_extension(ext);
-        if ty != kind || self.file != format!("{id}.{ext}") || !supported(Path::new(&self.name)) {
+        if ty != kind
+            || self.file != format!("{id}.{ext}")
+            || Path::new(&self.name).file_name()?.to_str()? != self.name
+            || self.name.contains(['/', '\\', ':'])
+        {
             return None;
         }
         let mut a = media::local_record(&dir.join(p), self.name, kind, format, self.bytes);
@@ -203,11 +211,63 @@ fn prepare(input: Input, dir: Option<&Path>, root: &Path) -> Result<(Vec<BoardIt
         Input::Text(_) => unreachable!(),
     }
 }
+pub(crate) fn preserve(root: &Path, asset: &Asset, note: &str) -> Result<String, String> {
+    let dir = directory().ok_or("找不到画布缓存目录")?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    if dir
+        .canonicalize()
+        .map_err(|e| e.to_string())?
+        .starts_with(root.canonicalize().map_err(|e| e.to_string())?)
+    {
+        return Err("画布缓存不能放在待删除的素材库内".into());
+    }
+    preserve_in(&dir, asset, note).map_err(|e| format!("无法保留画布副本，未执行删除：{e}"))
+}
+fn preserve_in(dir: &Path, asset: &Asset, note: &str) -> Result<String> {
+    fs::create_dir_all(dir)?;
+    if let Some(a) = serde_json::from_str::<Source>(note)
+        .ok()
+        .and_then(|s| s.asset(dir, &asset.file_type))
+    {
+        let path = Path::new(&a.abs_path);
+        if !path.is_symlink() && path.is_file() && path.metadata()?.len() == a.size_bytes {
+            return Ok(note.into());
+        }
+    }
+    // Preserve library media without re-decoding it. External drag-in remains image/video only.
+    let path = Path::new(&asset.abs_path);
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("bin");
+    let file = format!("{}.{}", uuid::Uuid::new_v4(), ext);
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    let mut input = fs::File::open(path)?;
+    let bytes = input.metadata()?.len();
+    ensure!(
+        std::io::copy(&mut input, &mut tmp)? == bytes,
+        "文件复制不完整"
+    );
+    tmp.as_file().sync_all()?;
+    let source = Source {
+        file: file.clone(),
+        name: asset.name.clone(),
+        width: asset.width,
+        height: asset.height,
+        bytes,
+        duration: asset.duration_sec,
+        fps: asset.fps.clone(),
+        codec: asset.codec.clone(),
+    };
+    let note = serde_json::to_string(&source)?;
+    ensure!(
+        source.asset(dir, &asset.file_type).is_some(),
+        "画布副本格式无效"
+    );
+    tmp.persist_noclobber(dir.join(file))?;
+    Ok(note)
+}
 fn upgrade(b: &mut Board, links: &[(String, String)]) {
     for (id, asset) in links {
         if let Some(i) = b.items.iter_mut().find(|i| i.id == *id && external(i)) {
             i.asset_id = Some(asset.clone());
-            i.note_text.clear();
         }
     }
 }
@@ -401,9 +461,33 @@ fn staged_media_roundtrip_and_import() {
     upgrade(&mut b, &links);
     for (i, (_, asset)) in items.iter_mut().zip(&links) {
         i.asset_id = Some(asset.clone());
-        i.note_text.clear();
     }
     db.save_board_state(b).unwrap();
+    assert_eq!(db.get_board_detail(id.clone()).unwrap().items, items);
+    let ids: Vec<_> = links.iter().map(|p| p.1.clone()).collect();
+    assert_eq!(db.boards_using_assets(&ids).unwrap(), 1);
+    let a = db.get_asset(&ids[0]).unwrap().unwrap();
+    let mut missing = a.clone();
+    missing.abs_path = tmp.path().join("gone.png").display().to_string();
+    assert!(preserve_in(&dir, &missing, "").is_err());
+    assert_eq!(
+        preserve_in(&dir, &missing, &items[0].note_text).unwrap(),
+        items[0].note_text
+    );
+    let copied = preserve_in(&dir, &a, "").unwrap();
+    assert_ne!(copied, items[0].note_text);
+    let cached = serde_json::from_str::<Source>(&copied)
+        .unwrap()
+        .asset(&dir, "image")
+        .unwrap();
+    assert_eq!(fs::read(&cached.abs_path).unwrap(), fs::read(&src).unwrap());
+    db.detach_board_items_for_assets(&ids, |id, note| {
+        preserve_in(&dir, &db.get_asset(id)?.unwrap(), note).map_err(|e| e.to_string())
+    })
+    .unwrap();
+    for i in &mut items {
+        i.asset_id = None;
+    }
     assert_eq!(db.get_board_detail(id).unwrap().items, items);
     assert_eq!(fs::read(root.join("original.png")).unwrap(), b"keep");
     assert_eq!(
@@ -411,4 +495,30 @@ fn staged_media_roundtrip_and_import() {
         fs::read(src).unwrap()
     );
     assert_eq!(db.list_assets().unwrap().len(), 2);
+}
+
+pub(super) fn generated(root: &Path, bytes: &[u8]) -> Result<BoardItem, String> {
+    let dir = directory().ok_or("画布缓存目录不可用")?;
+    stage_generated(&dir, root, bytes).map_err(|e| format!("暂存成图失败：{e}"))
+}
+pub(super) fn stage_generated(dir: &Path, root: &Path, bytes: &[u8]) -> Result<BoardItem> {
+    use std::io::Write;
+    fs::create_dir_all(dir)?;
+    ensure!(
+        !dir.canonicalize()?.starts_with(root.canonicalize()?),
+        "画布缓存不能位于素材库内"
+    );
+    let format = image::guess_format(bytes)?;
+    let ext = format.extensions_str().first().context("图片格式未知")?;
+    let name = format!(
+        "Folio-{}-{}.{}",
+        chrono::Local::now().format("%Y%m%d-%H%M%S"),
+        &uuid::Uuid::new_v4().to_string()[..6],
+        ext
+    );
+    stage(dir, name, |out| {
+        out.write_all(bytes)?;
+        out.sync_all()?;
+        Ok(())
+    })
 }

@@ -2194,7 +2194,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "folio-core"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2228,7 +2228,7 @@ dependencies = [
 
 [[package]]
 name = "folio-gpui"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2240,6 +2240,7 @@ dependencies = [
  "folio-core",
  "gpui",
  "gpui-component",
+ "half",
  "html-escape",
  "image",
  "libloading",
@@ -2247,6 +2248,7 @@ dependencies = [
  "ort",
  "pinyin",
  "raw-window-handle",
+ "rayon",
  "reqwest",
  "rfd",
  "ring",
@@ -5028,6 +5030,7 @@ version = "2.0.0-rc.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fa7e49bd669d32d7bc2a15ec540a527e7764aec722a45467814005725bcd721"
 dependencies = [
+ "half",
  "libloading",
  "ndarray",
  "ort-sys",

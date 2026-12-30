@@ -339,6 +339,9 @@ fn toolbar_styles_and_dismissal() {
     st.active = Some(Board {
         nodes: vec![],
         edges: vec![],
+        groups: vec![],
+        recipes: vec![],
+        defaults: Default::default(),
         id: "board".into(),
         name: "".into(),
         viewport_json: "".into(),

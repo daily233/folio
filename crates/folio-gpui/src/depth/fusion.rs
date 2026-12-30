@@ -14,9 +14,10 @@ fn aligned(n: u32) -> u32 {
 }
 
 // Replicate boundary pixels instead of stretching the content to a patch grid.
-fn pass(
+fn resample(
     src: &RgbaImage,
     size: (u32, u32),
+    filter: imageops::FilterType,
     infer: &impl Fn(&RgbaImage) -> Result<DepthField>,
 ) -> Result<Plane> {
     let (w, h) = size;
@@ -26,17 +27,75 @@ fn pass(
         (w as f64 * scale).round().max(1.) as u32,
         (h as f64 * scale).round().max(1.) as u32,
     );
-    let img = imageops::resize(src, iw, ih, CatmullRom);
-    let padded = RgbaImage::from_fn(pw, ph, |x, y| *img.get_pixel(x.min(iw - 1), y.min(ih - 1)));
+    let img = imageops::resize(src, iw, ih, filter);
+    let padded = if (pw, ph) == (iw, ih) {
+        img
+    } else {
+        use rayon::prelude::*;
+        let mut padded = RgbaImage::new(pw, ph);
+        padded
+            .as_flat_samples_mut()
+            .samples
+            .par_chunks_exact_mut(4 * pw as usize)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let start = y.min(ih as usize - 1) * iw as usize * 4;
+                let end = start + iw as usize * 4;
+                let (content, tail) = row.split_at_mut(iw as usize * 4);
+                content.copy_from_slice(&img.as_raw()[start..end]);
+                for pixel in tail.chunks_exact_mut(4) {
+                    pixel.copy_from_slice(&img.as_raw()[end - 4..end])
+                }
+            });
+        padded
+    };
     let d = infer(&padded)?;
     let raw = Plane::from_raw(d.width, d.height, d.values).unwrap();
-    let full = imageops::resize(&raw, pw, ph, CatmullRom);
+    let full = if raw.dimensions() == (pw, ph) {
+        raw
+    } else {
+        imageops::resize(&raw, pw, ph, filter)
+    };
+    if size == (pw, ph) {
+        return Ok(full);
+    }
     let content = imageops::crop_imm(&full, 0, 0, iw, ih).to_image();
     if (iw, ih) == size {
         Ok(content)
     } else {
-        Ok(imageops::resize(&content, w, h, CatmullRom))
+        Ok(imageops::resize(&content, w, h, filter))
     }
+}
+fn pass(
+    src: &RgbaImage,
+    size: (u32, u32),
+    infer: &impl Fn(&RgbaImage) -> Result<DepthField>,
+) -> Result<Plane> {
+    resample(src, size, CatmullRom, infer)
+}
+pub(super) fn video(
+    src: &RgbaImage,
+    quality: DepthQuality,
+    infer: impl Fn(&RgbaImage) -> Result<DepthField>,
+) -> Result<DepthField> {
+    let short = match quality {
+        DepthQuality::Fast => 518,
+        DepthQuality::Hd1k => 756,
+        DepthQuality::Fine1080 => return estimate(src, quality, infer),
+    };
+    single(src, fit(src.dimensions(), 1568, short, true), infer)
+}
+fn single(
+    src: &RgbaImage,
+    size: (u32, u32),
+    infer: impl Fn(&RgbaImage) -> Result<DepthField>,
+) -> Result<DepthField> {
+    let map = resample(src, size, imageops::FilterType::Triangle, &infer)?;
+    Ok(DepthField {
+        width: size.0,
+        height: size.1,
+        values: map.into_raw(),
+    })
 }
 // Keep the fast path to one pass even on ultrawide video. Bound the
 // long edge for extreme crops and pad to the model's patch grid.
@@ -45,12 +104,7 @@ pub(super) fn playback(
     infer: impl Fn(&RgbaImage) -> Result<DepthField>,
 ) -> Result<DepthField> {
     let size = fit(src.dimensions(), 1568, 392, true);
-    let map = pass(src, size, &infer)?;
-    Ok(DepthField {
-        width: size.0,
-        height: size.1,
-        values: map.into_raw(),
-    })
+    single(src, size, infer)
 }
 pub(super) fn estimate(
     src: &RgbaImage,
@@ -226,4 +280,29 @@ fn playback_is_one_aligned_pass() {
     .unwrap();
     assert_eq!(calls.get(), 1);
     assert_eq!((field.width, field.height), (392, 697));
+}
+
+#[test]
+fn single_video_pass_and_stable_shapes() {
+    for quality in [DepthQuality::Fast, DepthQuality::Hd1k] {
+        let mut previous = None;
+        for (w, h) in [(640, 360), (1920, 1080)] {
+            let shape = std::cell::Cell::new(None);
+            video(&RgbaImage::new(w, h), quality, |src| {
+                assert!(shape.replace(Some(src.dimensions())).is_none());
+                assert_eq!((src.width() % 14, src.height() % 14), (0, 0));
+                Ok(DepthField {
+                    width: 1,
+                    height: 1,
+                    values: vec![0.5],
+                })
+            })
+            .unwrap();
+            if previous.is_some() {
+                assert_eq!(previous, shape.get())
+            }
+            previous = shape.get();
+            assert!(previous.is_some())
+        }
+    }
 }

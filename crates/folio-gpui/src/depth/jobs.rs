@@ -20,7 +20,7 @@ use std::{
 type Picture = Arc<RenderImage>;
 #[derive(Default, Clone)]
 pub struct Status {
-    providers: [&'static str; 2],
+    providers: [&'static str; 3],
     selected: Option<DepthModel>,
     pub busy: bool,
     pub text: String,
@@ -37,7 +37,11 @@ impl Status {
         self.selected = Some(m);
         self.preview_result(m, String::new());
     }
-    fn preferred(&self) -> DepthModel {
+    fn preferred(&self, video: bool) -> DepthModel {
+        if video && (self.providers[2] != "未下载" || self.providers.iter().all(|p| *p == "未下载"))
+        {
+            return DepthModel::SmallFp16;
+        }
         if self.providers[0] == "未下载" && self.providers[1] != "未下载" {
             DepthModel::Large
         } else {
@@ -53,8 +57,11 @@ pub(super) fn preview_result(m: DepthModel, message: String) {
     STATUS.lock().unwrap().preview_result(m, message);
     DIRTY.store(true, Relaxed);
 }
-pub(crate) fn default_model() -> DepthModel {
-    for m in [DepthModel::Base, DepthModel::Large] {
+pub(crate) fn default_model(video: bool) -> DepthModel {
+    for m in [DepthModel::Base, DepthModel::Large, DepthModel::SmallFp16] {
+        if !video && m == DepthModel::SmallFp16 {
+            continue;
+        }
         if provider(m) == "未下载" && engine::model(m).is_ok_and(|path| path.is_file()) {
             let mut s = STATUS.lock().unwrap();
             if s.providers[m as usize] == "未下载" {
@@ -62,18 +69,27 @@ pub(crate) fn default_model() -> DepthModel {
             }
         }
     }
-    status().preferred()
+    status().preferred(video)
 }
 #[test]
 fn preview_status_and_selection() {
     use DepthModel::*;
     let mut s = Status {
-        providers: ["未下载", "CPU"],
+        providers: ["未下载", "CPU", "已下载"],
         text: "missing".into(),
         fraction: 0.75,
         ..Default::default()
     };
-    assert_eq!(s.preferred(), Large);
+    assert_eq!(s.preferred(false), Large);
+    assert_eq!(s.preferred(true), SmallFp16);
+    assert_eq!(
+        DepthParams::initial(true, SmallFp16).quality,
+        DepthQuality::Fast
+    );
+    assert_eq!(
+        DepthParams::initial(false, Base).quality,
+        DepthQuality::Fine1080
+    );
     s.select(Large);
     assert!(s.text.is_empty() && s.fraction == 0.);
     s.preview_result(Base, "late error".into());
@@ -88,11 +104,16 @@ fn preview_status_and_selection() {
     s.preview_result(Base, String::new());
     assert_eq!((s.text.as_str(), s.fraction), ("export", 0.5));
     s.providers[0] = "CPU";
-    assert_eq!(s.preferred(), Base);
+    assert_eq!(s.preferred(false), Base);
+    s.providers = ["未下载"; 3];
+    assert_eq!(s.preferred(false), Base);
+    assert_eq!(s.preferred(true), SmallFp16);
+    s.providers[0] = "CPU";
+    assert_eq!(s.preferred(true), Base);
 }
 static STATUS: LazyLock<Mutex<Status>> = LazyLock::new(|| {
     Mutex::new(Status {
-        providers: ["未下载"; 2],
+        providers: ["未下载"; 3],
         ..Default::default()
     })
 });
@@ -109,6 +130,9 @@ pub fn changed(cx: &mut gpui::App, board: Option<&folio_core::models::Board>) ->
             })
         };
         q.wanted.retain(|id, _| active(id));
+        if q.ahead.as_ref().is_some_and(|j| !active(&j.item.id)) {
+            q.ahead = None
+        }
         q.pending.retain(|(_, j)| active(&j.item.id));
         let mut retired = std::mem::take(&mut q.retired);
         q.ready.retain(|id, pic| {
@@ -189,6 +213,7 @@ enum Output {
     Matte,
     Collage(media::Effects),
 }
+#[derive(Clone)]
 struct Job {
     playing: bool,
     epoch: u64,
@@ -214,10 +239,35 @@ impl Job {
             self.playing,
         )
     }
+    fn prefetch(&self, estimator: &impl Estimator) -> Result<()> {
+        let Some(frame) = &self.frame else {
+            return Ok(());
+        };
+        let stream = self.stream_key();
+        let index = Some(frame.index());
+        if cache::has_live_frame(&stream, index) {
+            return Ok(());
+        }
+        let src = self.source()?;
+        let preview = fusion::fit(src.dimensions(), 640, 640, false);
+        let map = estimator.playback(&src)?;
+        cache::save_frame(
+            self.epoch,
+            &self.a,
+            stream,
+            index,
+            Some(preview),
+            Arc::new(map),
+        );
+        Ok(())
+    }
     fn source(&self) -> Result<RgbaImage> {
+        self.source_at(self.playing)
+    }
+    fn source_at(&self, preview: bool) -> Result<RgbaImage> {
         let img = if let Some(f) = &self.frame {
             let native;
-            let f = if self.playing {
+            let f = if preview {
                 f
             } else {
                 native = f.native(self.a.clone()).map_err(anyhow::Error::msg)?;
@@ -281,7 +331,10 @@ impl Job {
         } else {
             cached.map(|v| v.0)
         };
-        let src = self.source()?;
+        // Keep the same decoder geometry (including crop rounding) across pause/resume.
+        let realtime =
+            live || (video && matches!(output, Output::Preview) && p.quality == DepthQuality::Fast);
+        let src = self.source_at(realtime)?;
         let small = if matches!(output, Output::Preview) || !video {
             let edge = if live { 640 } else { 1280 };
             let (w, h) = fusion::fit(src.dimensions(), edge, edge, false);
@@ -289,7 +342,7 @@ impl Job {
                 &src,
                 w,
                 h,
-                if live {
+                if video {
                     imageops::FilterType::Triangle
                 } else {
                     imageops::FilterType::CatmullRom
@@ -308,15 +361,19 @@ impl Job {
             } else {
                 None
             };
-            let map = if live {
-                estimator.playback(small.as_ref().unwrap())?
+            let map = if realtime {
+                estimator.playback(&src)?
             } else if let Some(map) = dir
                 .as_ref()
                 .and_then(|d| disk::read(d, &self.a, &key, epoch).ok())
             {
                 map
             } else {
-                let map = estimator.infer(&src)?;
+                let map = if video {
+                    estimator.video(&src)?
+                } else {
+                    estimator.infer(&src)?
+                };
                 if let Some(dir) = dir {
                     let _ = disk::write(&dir, &self.a, &key, &map, epoch);
                 }
@@ -345,7 +402,7 @@ impl Job {
             );
         }
         match output {
-            Output::Preview => Ok(map.render_mode(small.as_ref().unwrap(), p, live)),
+            Output::Preview => Ok(map.composite(small.as_ref().unwrap(), p, live, video)),
             Output::Collage(fx) => Ok(map.render(&fx.finish(src), p)),
             Output::Matte => Ok(map.render(&src, p)),
         }
@@ -390,6 +447,9 @@ pub(crate) fn purge(p: Purge) {
     }
     if let Some((queue, _)) = LazyLock::get(&QUEUE) {
         let mut q = queue.lock().unwrap();
+        if q.ahead.as_ref().is_some_and(|j| p.matches(&j.a)) {
+            q.ahead = None
+        }
         q.pending.retain(|(_, j)| !p.matches(&j.a));
         let removed: Vec<_> = q
             .wanted
@@ -422,6 +482,7 @@ pub(crate) fn purge(p: Purge) {
 }
 #[derive(Default)]
 struct Queue {
+    ahead: Option<Job>,
     pending: VecDeque<(String, Job)>,
     wanted: HashMap<String, (String, String, Arc<Asset>)>,
     ready: HashMap<String, Picture>,
@@ -435,10 +496,18 @@ fn worker() {
     loop {
         let (key, job) = {
             let mut q = QUEUE.0.lock().unwrap();
-            while q.pending.is_empty() {
+            while q.pending.is_empty() && q.ahead.is_none() {
                 q = QUEUE.1.wait(q).unwrap();
             }
-            q.pending.pop_front().unwrap()
+            if let Some(entry) = q.pending.pop_front() {
+                entry
+            } else {
+                let job = q.ahead.take().unwrap();
+                drop(q);
+                // Warm only the rolling depth cache. Never display a future frame early.
+                let _ = job.prefetch(&Onnx(job.params));
+                continue;
+            }
         };
         let result = if job.params.enabled && job.params.view != DepthViewMode::Original {
             job.render(Output::Preview, &Onnx(job.params))
@@ -479,6 +548,7 @@ pub fn preview(
     frame: Option<video::Frame>,
     global: bool,
     playing: bool,
+    next: Option<video::Frame>,
 ) -> Option<Picture> {
     let params = DepthParams::parse(i.depth_json.as_deref());
     if (!params.enabled || params.view == DepthViewMode::Original)
@@ -526,6 +596,14 @@ pub fn preview(
         q.pending.retain(|(_, j)| j.item.id != i.id);
         q.wanted
             .insert(i.id.clone(), (stream, key.clone(), a.clone()));
+        if playing && params.enabled && params.view != DepthViewMode::Original {
+            q.ahead = next.map(|f| Job {
+                frame: Some(f),
+                ..job.clone()
+            })
+        } else if q.ahead.as_ref().is_some_and(|j| j.item.id == i.id) {
+            q.ahead = None
+        }
         q.pending.push_back((key, job));
         QUEUE.1.notify_one();
     }
@@ -743,6 +821,182 @@ impl Drop for Process {
         let _ = self.0.wait();
     }
 }
+
+// The pipe owner may be blocked in read_exact/write_all. Keep the child
+// separately accessible so a failed peer or cancellation can interrupt I/O.
+type Managed = Arc<Mutex<Process>>;
+#[derive(Default)]
+struct Pipeline {
+    children: Mutex<Vec<std::sync::Weak<Mutex<Process>>>>,
+    failure: Mutex<Option<anyhow::Error>>,
+    stopped: AtomicBool,
+}
+impl Pipeline {
+    fn track(&self, process: Process) -> Managed {
+        let child = Arc::new(Mutex::new(process));
+        let mut children = self.children.lock().unwrap();
+        children.push(Arc::downgrade(&child));
+        if self.stopped.load(Relaxed) {
+            let _ = child.lock().unwrap().0.kill();
+        }
+        child
+    }
+    fn fail(&self, e: anyhow::Error) {
+        self.failure.lock().unwrap().get_or_insert(e);
+        self.stopped.store(true, Relaxed);
+        for child in self
+            .children
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c.upgrade())
+        {
+            let _ = child.lock().unwrap().0.kill();
+        }
+    }
+    fn active(&self) -> Result<()> {
+        check()?;
+        ensure!(!self.stopped.load(Relaxed), "流水线已停止");
+        Ok(())
+    }
+    fn stage(&self, run: impl FnOnce() -> Result<()>) {
+        if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("视频处理线程异常")))
+        {
+            self.fail(e)
+        }
+    }
+    fn run<T: Send, U: Send>(
+        &self,
+        decode: impl FnOnce(&mut dyn FnMut(T) -> Result<()>) -> Result<()> + Send,
+        mut infer: impl FnMut(T) -> Result<U>,
+        mut output: impl FnMut(U) -> Result<()> + Send,
+    ) -> Result<()> {
+        use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+        let (tx, rx) = sync_channel(2);
+        let (out, frames) = sync_channel(2);
+        std::thread::scope(|scope| {
+            let (finish, watch) = sync_channel::<()>(1);
+            scope.spawn(move || {
+                while let Err(RecvTimeoutError::Timeout) =
+                    watch.recv_timeout(std::time::Duration::from_millis(40))
+                {
+                    if let Err(e) = check() {
+                        self.fail(e);
+                        break;
+                    }
+                }
+            });
+            let reader = scope.spawn(move || {
+                self.stage(|| {
+                    decode(&mut |frame| {
+                        self.active()?;
+                        tx.send(frame)
+                            .map_err(|_| anyhow::anyhow!("推理队列已关闭"))
+                    })
+                })
+            });
+            let writer = scope.spawn(move || {
+                self.stage(|| {
+                    while let Ok(frame) = frames.recv() {
+                        self.active()?;
+                        output(frame)?
+                    }
+                    Ok(())
+                })
+            });
+            self.stage(|| {
+                while let Ok(frame) = rx.recv() {
+                    self.active()?;
+                    let result = infer(frame)?;
+                    out.send(result)
+                        .map_err(|_| anyhow::anyhow!("编码队列已关闭"))?;
+                }
+                Ok(())
+            });
+            drop(rx);
+            drop(out);
+            reader.join().unwrap();
+            writer.join().unwrap();
+            drop(finish);
+        });
+        check()?;
+        if let Some(e) = self.failure.lock().unwrap().take() {
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+fn wait_child(p: &Managed) -> Result<bool> {
+    loop {
+        check()?;
+        if let Some(status) = p.lock().unwrap().0.try_wait()? {
+            return Ok(status.success());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10))
+    }
+}
+const SOFTWARE: &str = "libx264";
+const GUIDANCE: &str = "无法使用 FFmpeg H.264 编码，请导出 PNG 序列";
+fn codec_args(codec: &str) -> Vec<&str> {
+    let mut args = vec!["-c:v", codec];
+    if codec == SOFTWARE {
+        args.extend(["-preset", "veryfast", "-crf", "18"])
+    }
+    args
+}
+fn choose_codec(mut probe: impl FnMut(&'static str) -> bool) -> &'static str {
+    ["h264_nvenc", "h264_amf", "h264_qsv"]
+        .into_iter()
+        .find(|c| probe(c))
+        .unwrap_or(SOFTWARE)
+}
+fn cached_codec(binary: &Path) -> Result<&'static str> {
+    static CACHE: Mutex<Option<(std::path::PathBuf, &'static str)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((path, c)) = &*cache
+        && path == binary
+    {
+        return Ok(*c);
+    }
+    let codec = choose_codec(|codec| {
+        if check().is_err() {
+            return false;
+        }
+        let Ok(child) = video::command(binary)
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=640x480:rate=30",
+                "-frames:v",
+                "1",
+            ])
+            .args(codec_args(codec))
+            .args(["-pix_fmt", "yuv420p", "-f", "null", "-"])
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        let mut child = Process(child);
+        let start = std::time::Instant::now();
+        while start.elapsed().as_secs() < 4 && check().is_ok() {
+            match child.0.try_wait() {
+                Ok(Some(s)) => return s.success(),
+                Err(_) => return false,
+                _ => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        }
+        false
+    });
+    check()?;
+    *cache = Some((binary.to_owned(), codec));
+    Ok(codec)
+}
 fn encoder_path() -> Result<std::path::PathBuf> {
     video::find_ffmpeg()
         .or_else(|| {
@@ -771,7 +1025,11 @@ fn probe(a: &Asset) -> Result<(u32, u32, String)> {
     );
     Ok((w, h, video::fps(a).to_string()))
 }
-fn frames(a: &Asset, mut emit: impl FnMut(RgbaImage) -> Result<()>) -> Result<()> {
+fn frames(
+    pipe_state: &Pipeline,
+    a: &Asset,
+    mut emit: impl FnMut(RgbaImage) -> Result<()>,
+) -> Result<()> {
     #[cfg(windows)]
     if video::find_ffmpeg().is_none()
         || !video::probe(&a.abs_path).is_some_and(|i| i.alpha || i.rotated)
@@ -819,6 +1077,7 @@ fn frames(a: &Asset, mut emit: impl FnMut(RgbaImage) -> Result<()>) -> Result<()
             .spawn()?,
     );
     let mut pipe = decoder.0.stdout.take().unwrap();
+    let decoder = pipe_state.track(decoder);
     loop {
         check()?;
         let mut frame = RgbaImage::new(w, h);
@@ -828,7 +1087,7 @@ fn frames(a: &Asset, mut emit: impl FnMut(RgbaImage) -> Result<()>) -> Result<()
         pipe.read_exact(&mut frame.as_flat_samples_mut().samples[1..])?;
         emit(frame)?;
     }
-    ensure!(decoder.0.wait()?.success(), "视频解码失败");
+    ensure!(wait_child(&decoder)?, "视频解码失败");
     Ok(())
 }
 fn export(
@@ -841,9 +1100,33 @@ fn export(
     stem: &str,
     est: &impl Estimator,
 ) -> Result<()> {
-    export_frames(a, item, p, path, movie, policy, stem, est, |emit| {
-        frames(a, emit)
-    })
+    let codec = if movie {
+        cached_codec(&encoder_path()?)?
+    } else {
+        SOFTWARE
+    };
+    let attempt = |codec| {
+        export_frames(
+            a,
+            item,
+            p,
+            path,
+            movie,
+            policy,
+            stem,
+            est,
+            codec,
+            |pipeline, emit| frames(pipeline, a, emit),
+        )
+    };
+    match attempt(codec) {
+        Err(e) if codec != SOFTWARE && e.to_string() == GUIDANCE => {
+            check()?;
+            progress("硬件编码失败，改用 CPU…".into(), 0.);
+            attempt(SOFTWARE)
+        }
+        result => result,
+    }
 }
 fn export_frames(
     a: &Asset,
@@ -854,13 +1137,19 @@ fn export_frames(
     policy: ConflictPolicy,
     stem: &str,
     est: &impl Estimator,
-    decode: impl FnOnce(&mut dyn FnMut(RgbaImage) -> Result<()>) -> Result<()>,
+    codec: &str,
+    decode: impl FnOnce(&Pipeline, &mut dyn FnMut(RgbaImage) -> Result<()>) -> Result<()> + Send,
 ) -> Result<()> {
     p.view = DepthViewMode::PureDepth;
     let fx = media::Effects::from_item(item, false);
     let mut count = 0;
-    let mut encoder: Option<(Process, tempfile::NamedTempFile, (u32, u32))> = None;
-    let guidance = "无法使用 FFmpeg H.264 编码，请导出 PNG 序列";
+    let mut encoder: Option<(
+        Managed,
+        std::process::ChildStdin,
+        tempfile::NamedTempFile,
+        (u32, u32),
+    )> = None;
+    let guidance = GUIDANCE;
     let binary = movie.then(encoder_path).transpose()?;
     progress("正在读取视频…".into(), 0.);
     let info = video::probe(&a.abs_path);
@@ -878,77 +1167,81 @@ fn export_frames(
             .and_then(video::Info::fps)
             .unwrap_or_else(|| video::fps(a));
 
-    decode(&mut |frame| {
-        check()?;
-        let src = fx.geometry(frame.into()).into_rgba8();
-        let depth = est.infer(&src)?.render(&src, p);
-        check()?;
-        count += 1;
-        if movie {
-            let (w, h) = depth.dimensions();
-            if encoder.is_none() {
-                let tmp = tempfile::Builder::new()
-                    .suffix(".mp4")
-                    .tempfile_in(path.parent().unwrap())?;
-                let fmt = if w % 2 == 0 && h % 2 == 0 {
-                    "yuv420p"
-                } else {
-                    "yuv444p"
-                };
-                let child = video::command(binary.as_deref().context(guidance)?)
-                    .args([
-                        "-y",
-                        "-v",
-                        "error",
-                        "-f",
-                        "rawvideo",
-                        "-pix_fmt",
-                        "rgba",
-                        "-s",
-                        &format!("{w}x{h}"),
-                        "-framerate",
-                        &rate,
-                        "-i",
-                        "pipe:0",
-                        "-an",
-                        "-c:v",
-                        "libx264",
-                        "-pix_fmt",
-                        fmt,
-                    ])
-                    .arg(tmp.path())
-                    .stdin(Stdio::piped())
-                    .spawn()
-                    .context(guidance)?;
-                encoder = Some((Process(child), tmp, (w, h)));
+    let pipeline = Pipeline::default();
+    let start = std::time::Instant::now();
+    pipeline.run(
+        |emit| decode(&pipeline, emit),
+        |frame| {
+            let src = fx.geometry(frame.into()).into_rgba8();
+            let map = est.video(&src)?;
+            Ok((src, map))
+        },
+        |(src, map)| {
+            let depth = map.composite(&src, p, false, true);
+            check()?;
+            count += 1;
+            if movie {
+                let (w, h) = depth.dimensions();
+                if encoder.is_none() {
+                    let tmp = tempfile::Builder::new()
+                        .suffix(".mp4")
+                        .tempfile_in(path.parent().unwrap())?;
+                    let fmt = if w % 2 == 0 && h % 2 == 0 {
+                        "yuv420p"
+                    } else {
+                        "yuv444p"
+                    };
+                    let mut child = video::command(binary.as_deref().context(guidance)?)
+                        .args([
+                            "-y",
+                            "-v",
+                            "error",
+                            "-f",
+                            "rawvideo",
+                            "-pix_fmt",
+                            "rgba",
+                            "-s",
+                            &format!("{w}x{h}"),
+                            "-framerate",
+                            &rate,
+                            "-i",
+                            "pipe:0",
+                            "-an",
+                        ])
+                        .args(codec_args(if fmt == "yuv420p" { codec } else { SOFTWARE }))
+                        .args(["-pix_fmt", fmt])
+                        .arg(tmp.path())
+                        .stdin(Stdio::piped())
+                        .spawn()
+                        .context(guidance)?;
+                    let stdin = child.stdin.take().unwrap();
+                    encoder = Some((pipeline.track(Process(child)), stdin, tmp, (w, h)));
+                }
+                let (_, stdin, _, dims) = encoder.as_mut().unwrap();
+                ensure!(*dims == (w, h), "帧尺寸变化");
+                stdin.write_all(depth.as_raw()).context(guidance)?;
+            } else {
+                save(
+                    &depth,
+                    &path.join(format!("{stem}_{count:06}.png")),
+                    policy,
+                    &[&a.abs_path],
+                )?;
             }
-            let (child, _, dims) = encoder.as_mut().unwrap();
-            ensure!(*dims == (w, h), "帧尺寸变化");
-            child
-                .0
-                .stdin
-                .as_mut()
-                .unwrap()
-                .write_all(depth.as_raw())
-                .context(guidance)?;
-        } else {
-            save(
-                &depth,
-                &path.join(format!("{stem}_{count:06}.png")),
-                policy,
-                &[&a.abs_path],
-            )?;
-        }
-        progress(
-            format!("已导出 {count} 帧"),
-            count as f32 / expected.max(count as f64) as f32,
-        );
-        Ok(())
-    })?;
+            progress(
+                format!(
+                    "已导出 {count} 帧 · {:.1} fps",
+                    count as f64 / start.elapsed().as_secs_f64().max(0.001)
+                ),
+                count as f32 / expected.max(count as f64) as f32,
+            );
+            Ok(())
+        },
+    )?;
     ensure!(count > 0, "没有可用画面");
-    if let Some((mut child, tmp, _)) = encoder {
-        drop(child.0.stdin.take());
-        ensure!(child.0.wait()?.success(), guidance);
+    if let Some((child, stdin, tmp, _)) = encoder {
+        drop(stdin);
+        ensure!(wait_child(&child)?, guidance);
         check()?;
         policy.commit(tmp, path, &[&a.abs_path])?;
     }
@@ -1175,6 +1468,121 @@ mod tests {
         }
     }
     #[test]
+    fn next_frame_is_inferred_once() {
+        let mut j = fixture(Path::new("ahead-clip.mp4"));
+        Arc::make_mut(&mut j.a).file_type = "video".into();
+        j.frame = Some(video::Frame::test_frame(0.04));
+        j.playing = true;
+        let est = Fake::default();
+        j.prefetch(&est).unwrap();
+        j.prefetch(&est).unwrap();
+        j.render(Output::Preview, &est).unwrap();
+        assert_eq!(est.0.get(), 1);
+    }
+    #[test]
+    fn cancel_reaps_child() {
+        let Some(bin) = video::find_ffmpeg() else {
+            return;
+        };
+        let pipeline = Pipeline::default();
+        let process = pipeline.track(Process(
+            video::command(&bin)
+                .args([
+                    "-v",
+                    "error",
+                    "-re",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=size=64x64",
+                    "-t",
+                    "30",
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .spawn()
+                .unwrap(),
+        ));
+        pipeline.fail(anyhow::anyhow!("已取消"));
+        assert!(!wait_child(&process).unwrap());
+        assert!(process.lock().unwrap().0.try_wait().unwrap().is_some());
+    }
+    #[test]
+    fn codec_selection_and_fallback() {
+        let mut probes = vec![];
+        assert_eq!(
+            choose_codec(|c| {
+                probes.push(c);
+                c == "h264_qsv"
+            }),
+            "h264_qsv"
+        );
+        assert_eq!(probes, ["h264_nvenc", "h264_amf", "h264_qsv"]);
+        assert_eq!(choose_codec(|_| true), "h264_nvenc");
+        assert_eq!(
+            codec_args(choose_codec(|_| false)),
+            ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]
+        );
+        for c in probes {
+            assert_eq!(codec_args(c), ["-c:v", c])
+        }
+    }
+    #[test]
+    fn concurrent_pipeline_order() {
+        let main = std::thread::current().id();
+        let mut ids = vec![];
+        Pipeline::default()
+            .run(
+                |send| {
+                    for i in 0..48 {
+                        send((i, std::thread::current().id()))?
+                    }
+                    Ok(())
+                },
+                |(i, reader)| {
+                    assert_ne!(reader, main);
+                    assert_eq!(main, std::thread::current().id());
+                    Ok((i, reader))
+                },
+                |(i, reader)| {
+                    assert_ne!(reader, std::thread::current().id());
+                    assert_ne!(main, std::thread::current().id());
+                    ids.push(i);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(ids, (0..48).collect::<Vec<_>>())
+    }
+    #[test]
+    fn pipeline_stops_on_cancel_and_stage_errors() {
+        for failure in ["decode", "infer", "write", "已取消"] {
+            let pipeline = Pipeline::default();
+            let result = pipeline.run(
+                |send| {
+                    for i in 0..10000 {
+                        ensure!(i != 7 || failure != "decode", "decode");
+                        send(i)?
+                    }
+                    Ok(())
+                },
+                |i| {
+                    ensure!(i != 7 || failure != "infer", "infer");
+                    Ok(i)
+                },
+                |i| {
+                    if i == 7 && failure == "已取消" {
+                        pipeline.fail(anyhow::anyhow!("已取消"))
+                    }
+                    ensure!(i != 7 || failure != "write", "write");
+                    Ok(())
+                },
+            );
+            assert_eq!(result.unwrap_err().to_string(), failure);
+        }
+    }
+    #[test]
     fn sequence_without_media_tools() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source.mp4");
@@ -1192,7 +1600,8 @@ mod tests {
             ConflictPolicy::Increment,
             "shot01_depth",
             &fake,
-            |emit| {
+            SOFTWARE,
+            |_, emit| {
                 for v in [10, 250, 50] {
                     emit(RgbaImage::from_pixel(30, 11, Rgba([v, 0, 0, 255])))?;
                 }
@@ -1271,7 +1680,7 @@ mod tests {
         let output = fixture(&mp4);
         assert_eq!(probe(&output.a).unwrap(), (24, 32, "5/1".into()));
         let mut frames_out = vec![];
-        frames(&output.a, |img| {
+        frames(&Pipeline::default(), &output.a, |img| {
             frames_out.push(img[(0, 0)][0]);
             Ok(())
         })

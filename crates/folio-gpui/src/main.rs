@@ -44,6 +44,12 @@ use std::{
     time::Duration,
 };
 
+struct PendingDelete {
+    ids: HashSet<String>,
+    folder: Option<String>,
+    mode: LocalDeleteMode,
+    boards: usize,
+}
 struct Studio {
     lightbox: Option<generation::Lightbox>,
     nav_back: Vec<NavSnapshot>,
@@ -103,7 +109,7 @@ struct Studio {
     right: bool,
     view: ViewMode,
     preview: bool,
-    confirm: bool,
+    confirm: Option<PendingDelete>,
     input: Entity<InputState>,
     focus: FocusHandle,
     query: String,
@@ -140,6 +146,11 @@ impl Studio {
         .detach();
         let field = cx.new(|cx| InputState::new(w, cx).placeholder("输入关键词"));
         cx.subscribe(&field, |s, _, e: &InputEvent, cx| {
+            if s.board.naming.is_some()
+                && matches!(e, InputEvent::PressEnter { .. } | InputEvent::Blur)
+            {
+                s.finish_group_name(cx);
+            }
             if matches!(e, InputEvent::Change) && matches!(s.board.panel, "搜索" | "参考图") {
                 s.bars.picker = Default::default();
             }
@@ -384,6 +395,9 @@ impl Studio {
                                         {
                                             s.board.movie = None;
                                         }
+                                        if let Some(db) = &s.db {
+                                            s.board.refresh_deleted(db, &lib);
+                                        }
                                         depth::purge(removed);
                                     }
                                     s.library = lib;
@@ -472,7 +486,7 @@ impl Studio {
             right: true,
             view: ViewMode::LargeGrid,
             preview: false,
-            confirm: false,
+            confirm: None,
             input,
             focus,
             query: String::new(),
@@ -576,7 +590,7 @@ impl Studio {
             self.selection.current = self.selection.ids.iter().next().cloned();
             self.preview = false;
         }
-        self.confirm = false;
+        self.confirm = None;
     }
     fn current(&self) -> Option<usize> {
         let id = self.selection.current.as_ref()?;
@@ -606,17 +620,61 @@ impl Studio {
         ));
     }
     fn delete(&mut self) {
-        if self.selection.ids.is_empty() {
+        self.request_delete(self.selection.ids.clone(), None)
+    }
+    fn request_delete(&mut self, mut ids: HashSet<String>, folder: Option<String>) {
+        if let Some(rel) = &folder {
+            ids = self
+                .library
+                .assets
+                .iter()
+                .filter(|a| std::path::Path::new(&a.relative_path).starts_with(rel))
+                .map(|a| a.id.clone())
+                .collect()
+        } else if ids.is_empty() {
             return;
         }
-        if self.modes.1 == LocalDeleteMode::Permanent && !self.confirm {
-            self.confirm = true;
+        let Some(db) = &self.db else {
+            self.error("资产库不可用");
             return;
+        };
+        let boards = match db.boards_using_assets(&ids.iter().cloned().collect::<Vec<_>>()) {
+            Ok(n) => n,
+            Err(e) => {
+                self.error(e);
+                return;
+            }
+        };
+        let immediate = boards == 0 && self.modes.1 == LocalDeleteMode::Trash && folder.is_none();
+        self.confirm = Some(PendingDelete {
+            ids,
+            folder,
+            mode: self.modes.1,
+            boards,
+        });
+        if immediate {
+            self.finish_delete(false)
         }
-        self.confirm = false;
-        self.send(Command::Delete(self.selection.ids.clone(), self.modes.1));
+    }
+    fn finish_delete(&mut self, keep: bool) {
+        let Some(p) = self.confirm.take() else { return };
+        let policy = if p.boards == 0 {
+            BoardPolicy::Check
+        } else if keep {
+            BoardPolicy::Keep(board::external::preserve)
+        } else {
+            BoardPolicy::Remove
+        };
+        self.send(if let Some(path) = p.folder {
+            Command::RemoveFolder(path, p.mode, policy)
+        } else {
+            Command::Delete(p.ids, p.mode, policy)
+        })
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.board.graph.expanded.is_some() || self.board.graph.compare.is_some() {
+            return;
+        }
         if e.keystroke.key == "escape" {
             if self.board.cancel_numeric() {
                 w.focus(&self.focus);
@@ -626,7 +684,7 @@ impl Studio {
             if self.popup.take().is_none()
                 && self.folder_edit.take().is_none()
                 && self.settings.take().is_none()
-                && !std::mem::take(&mut self.confirm)
+                && self.confirm.take().is_none()
             {
                 if self.board.editing.is_some() {
                     self.finish_note()
@@ -670,6 +728,14 @@ impl Studio {
             return;
         }
         let board = self.board.active.is_some();
+        if board && e.keystroke.modifiers.control && e.keystroke.key == "g" {
+            if !e.is_held {
+                self.group_action(e.keystroke.modifiers.shift)
+            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if board && !self.board.panel.is_empty() {
             return;
         }
@@ -683,7 +749,7 @@ impl Studio {
         let key = self
             .keys
             .action(&e.keystroke)
-            .or_else(|| (board && e.keystroke.unparse() == "backspace").then_some("delete"))
+            .or_else(|| (e.keystroke.unparse() == "backspace").then_some("delete"))
             .or_else(|| (board && e.keystroke.unparse() == "ctrl-c").then_some("copy"));
         if board && self.board.draft.is_some() && key != Some("crop") {
             return;
@@ -724,12 +790,14 @@ impl Studio {
                 }
                 "refresh" => self.send(Command::Scan),
                 "delete" if board => {
-                    if !self.board.graph.selected.is_empty() || !self.board.selected.ids.is_empty()
+                    if !self.board.graph.edges.is_empty()
+                        || !self.board.graph.selected.is_empty()
+                        || !self.board.selected.ids.is_empty()
                     {
                         self.action("移除", w, cx)
                     }
                 }
-                "delete" if !self.cg.open && !self.confirm => self.delete(),
+                "delete" if !self.cg.open && self.confirm.is_none() => self.delete(),
                 "pen" if board => self.drawing(board::Tool::Pen),
                 "erase" if board => self.drawing(board::Tool::Erase),
                 "undo" | "redo" if board => self.history(action == "redo"),
@@ -768,7 +836,7 @@ impl Studio {
                 };
                 self.selection
                     .select(self.library.assets[self.visible[i]].id.clone(), false);
-                self.confirm = false;
+                self.confirm = None;
             }
             _ => return,
         }

@@ -10,6 +10,17 @@ impl AssetSource for Icons {
             "lines-compact" => include_bytes!("../icons/lines-compact.svg"),
             "lines-hidden" => include_bytes!("../icons/lines-hidden.svg"),
             "expand-output" => include_bytes!("../icons/expand-output.svg"),
+            "brand-banana" => include_bytes!("../icons/brand-banana.svg"),
+            "brand-gemini" => include_bytes!("../icons/brand-gemini.svg"),
+            "brand-seedream" => include_bytes!("../icons/brand-seedream.svg"),
+            "brand-comfy" => include_bytes!("../icons/brand-comfy.svg"),
+            "brand-flux" => include_bytes!("../icons/brand-flux.svg"),
+            "brand-deepseek" => include_bytes!("../icons/brand-deepseek.svg"),
+            "brand-kimi" => include_bytes!("../icons/brand-kimi.svg"),
+            "brand-glm" => include_bytes!("../icons/brand-glm.svg"),
+            "brand-qwen" => include_bytes!("../icons/brand-qwen.svg"),
+            "brand-openai" => include_bytes!("../icons/brand-openai.svg"),
+            "brand-claude" => include_bytes!("../icons/brand-claude.svg"),
             "nodes" => include_bytes!("../icons/nodes.svg"),
             "collage" => include_bytes!("../icons/collage.svg"),
             "palette" => include_bytes!("../icons/palette.svg"),
@@ -123,4 +134,242 @@ pub fn folder(key: &str) -> Svg {
             .find(|k| *k == key)
             .unwrap_or("folder"),
     )
+}
+
+use folio_core::ai::{ApiProviderConfig as Provider, ProviderKind};
+pub fn friendly_model_name(p: &Provider) -> String {
+    if p.kind == ProviderKind::ComfyUi {
+        return "ComfyUI".into();
+    }
+    let raw = p.model.trim().rsplit('/').next().unwrap_or_default();
+    if raw.is_empty() {
+        return p.name.clone();
+    }
+    let mut parts: Vec<_> = raw.split(['-', '_']).collect();
+    while parts.last().is_some_and(|s| {
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            "preview" | "latest" | "t2i"
+        ) || ((6..=8).contains(&s.len()) && s.bytes().all(|v| v.is_ascii_digit()))
+    }) {
+        parts.pop();
+    }
+    let clean = parts.join("-");
+    let lower = clean.to_lowercase();
+    let tokens: Vec<_> = lower.split(['-', ' ', '.']).collect();
+    let has = |s: &str| tokens.contains(&s);
+    let mut nums = tokens
+        .iter()
+        .filter(|s| s.len() <= 3 && !s.is_empty() && s.bytes().all(|v| v.is_ascii_digit()));
+    let major = nums.next().copied().unwrap_or("");
+    let minor = nums.next().copied();
+    let label = |name: &str, decimal: bool, suffix: &str| {
+        let mut result = name.to_string();
+        if !major.is_empty() {
+            result.push(' ');
+            result.push_str(major);
+            if let Some(m) = minor.or(decimal.then_some("0")) {
+                result.push('.');
+                result.push_str(m)
+            }
+        }
+        if !suffix.is_empty() {
+            result.push(' ');
+            result.push_str(suffix)
+        }
+        result
+    };
+    let variant = if has("pro") {
+        "Pro"
+    } else if has("lite") {
+        "Lite"
+    } else if has("flash") {
+        "Flash"
+    } else {
+        ""
+    };
+    if lower.contains("banana") || (has("gemini") && has("image")) {
+        return label(
+            "Nano Banana",
+            has("gemini"),
+            if has("gemini") && variant == "Flash" {
+                ""
+            } else {
+                variant
+            },
+        );
+    }
+    if lower.contains("seedream") {
+        return label("Seedream", true, variant);
+    }
+    if has("imagen") {
+        return label("Imagen", false, "");
+    }
+    if has("gemini") {
+        return label("Gemini", false, variant);
+    }
+    if has("gpt") && has("image") {
+        return label("GPT Image", false, variant);
+    }
+    if has("dall") {
+        return label("DALL·E", false, "");
+    }
+    if has("gpt") && !major.is_empty() {
+        return label(
+            "GPT",
+            false,
+            if has("astra") {
+                "Astra"
+            } else if has("mini") {
+                "Mini"
+            } else {
+                variant
+            },
+        );
+    }
+    if has("flux") {
+        return label(
+            "FLUX",
+            true,
+            if has("schnell") {
+                "Schnell"
+            } else if has("dev") {
+                "Dev"
+            } else {
+                variant
+            },
+        );
+    }
+    if has("cogview") {
+        return label("CogView", false, "");
+    }
+    if has("claude") {
+        return label(
+            "Claude",
+            false,
+            if has("sonnet") {
+                "Sonnet"
+            } else if has("opus") {
+                "Opus"
+            } else if has("haiku") {
+                "Haiku"
+            } else {
+                variant
+            },
+        );
+    }
+    if has("deepseek") {
+        if has("reasoner") {
+            return "DeepSeek R1".into();
+        }
+        if let Some(s) = lower.strip_prefix("deepseek-") {
+            return format!("DeepSeek {}", s.to_uppercase());
+        }
+    }
+    if clean.is_empty() { raw.into() } else { clean }
+}
+fn brand_key(p: &Provider) -> (&'static str, u32) {
+    let text = format!("{} {}", p.model, p.name).to_lowercase();
+    let has = |keys: &[&str]| keys.iter().any(|s| text.contains(s));
+    if p.kind == ProviderKind::ComfyUi {
+        return ("brand-comfy", 0x84e4a6);
+    }
+    if has(&["seedream", "即梦", "jimeng"]) {
+        return ("brand-seedream", 0xca9dff);
+    }
+    if has(&["flux"]) {
+        return ("brand-flux", 0xf8f9ff);
+    }
+    if has(&["imagen"]) {
+        return ("brand-gemini", 0x83b6ff);
+    }
+    if has(&["banana", "gemini-3-pro-image"])
+        || p.kind == ProviderKind::GeminiImage
+        || has(&["gemini"]) && has(&["image"])
+    {
+        return ("brand-banana", 0xffd75a);
+    }
+    if has(&["gemini"]) {
+        return ("brand-gemini", 0x83b6ff);
+    }
+    if has(&["claude", "anthropic"]) {
+        return ("brand-claude", 0xff956c);
+    }
+    if has(&["deepseek"]) {
+        return ("brand-deepseek", 0x729aff);
+    }
+    if has(&["kimi", "moonshot"]) {
+        return ("brand-kimi", 0xb4d6ff);
+    }
+    if has(&["glm", "cogview", "智谱"]) {
+        return ("brand-glm", 0x88aaff);
+    }
+    if has(&["qwen", "通义", "百炼"]) {
+        return ("brand-qwen", 0xa695ff);
+    }
+    if p.kind == ProviderKind::CodexCli || has(&["openai", "gpt", "dall", "codex"]) {
+        return ("brand-openai", 0x9be4cb);
+    }
+    ("cube3d", 0xb3bfce)
+}
+pub fn brand(p: &Provider) -> Svg {
+    let (key, color) = brand_key(p);
+    icon(key).text_color(rgb(color))
+}
+pub fn full_model(p: &Provider) -> String {
+    if p.model.is_empty() {
+        p.name.clone()
+    } else {
+        format!("{} · {}", p.name, p.model)
+    }
+}
+pub fn model_row(row: Stateful<Div>, p: &Provider) -> Stateful<Div> {
+    let tip = full_model(p);
+    row.child(brand(p))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(friendly_model_name(p)),
+        )
+        .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+}
+#[core::prelude::v1::test]
+fn brand_versions() {
+    for (raw, label, key) in [
+        (
+            "models/gemini-3-pro-image-preview",
+            "Nano Banana 3.0 Pro",
+            "brand-banana",
+        ),
+        (
+            "gemini-3.1-flash-image-preview",
+            "Nano Banana 3.1",
+            "brand-banana",
+        ),
+        (
+            "doubao-seedream-5-5-251128",
+            "Seedream 5.5",
+            "brand-seedream",
+        ),
+        (
+            "doubao-seedream-5-0-pro",
+            "Seedream 5.0 Pro",
+            "brand-seedream",
+        ),
+        ("openai/gpt-image-1.5", "GPT Image 1.5", "brand-openai"),
+        ("claude-sonnet-4-6", "Claude 4.6 Sonnet", "brand-claude"),
+        ("vendor/Cosmos-7.1-20261231", "Cosmos-7.1", "cube3d"),
+        ("flux.1-schnell", "FLUX 1.0 Schnell", "brand-flux"),
+        ("deepseek-v3", "DeepSeek V3", "brand-deepseek"),
+        ("gpt-6.3-astra", "GPT 6.3 Astra", "brand-openai"),
+    ] {
+        let mut p = Provider::new(ProviderKind::OpenAiChat);
+        p.name.clear();
+        p.model = raw.into();
+        assert_eq!(friendly_model_name(&p), label);
+        assert_eq!(brand_key(&p).0, key);
+        assert!(Icons.load(key).unwrap().is_some());
+    }
 }

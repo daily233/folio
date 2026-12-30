@@ -912,7 +912,7 @@ impl Studio {
                 } else {
                     s.selection.select(id.clone(), multi)
                 }
-                s.confirm = false;
+                s.confirm = None;
                 cx.notify();
             }));
         let details = dimensions(&a);
@@ -1241,6 +1241,7 @@ impl Studio {
 }
 impl Render for Studio {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prepare_prompt(w, cx);
         self.track_navigation();
         let current = self.selected_asset();
         let mut body = div().flex().flex_1().min_h_0();
@@ -1309,6 +1310,24 @@ impl Render for Studio {
             .text_size(px(13.))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                if s.confirm.is_some() {
+                    if e.keystroke.key == "escape" {
+                        s.confirm = None;
+                        cx.notify()
+                    }
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    return;
+                }
+                if s.board.graph.compare.is_some() {
+                    if s.board.close_compare(&e.keystroke.key) {
+                        w.focus(&s.focus);
+                        cx.notify()
+                    }
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    return;
+                }
                 if let Some(view) = s.lightbox.as_mut() {
                     if view.key(&e.keystroke.key) {
                         s.lightbox = None;
@@ -1320,6 +1339,35 @@ impl Render for Studio {
                 }
                 if ime::owns(&e.keystroke.key, ime::marked(w, cx)) {
                     cx.stop_propagation();
+                    return;
+                }
+                if s.board.graph.expanded.is_some() {
+                    if e.keystroke.key == "escape" {
+                        s.close_prompt(w);
+                        cx.stop_propagation();
+                        w.prevent_default();
+                        cx.notify()
+                    }
+                    return;
+                }
+                if e.keystroke.key == "escape" && s.agent.dismiss_options() {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if e.keystroke.key == "escape"
+                    && ((s.settings == Some(5) && s.ai.dismiss_dropdown())
+                        || std::mem::take(&mut s.board.category_open))
+                {
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    cx.notify();
+                    return;
+                }
+                if e.keystroke.key == "escape" && s.board.graph.escape_menu() {
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    cx.notify();
                     return;
                 }
                 if !s.board.conflicts.is_empty() {
@@ -1441,7 +1489,10 @@ impl Render for Studio {
             )
             // Install before the overlay children, even before the first drag frame.
             .when(
-                self.board.active.is_some() && self.lightbox.is_none(),
+                self.board.active.is_some()
+                    && self.lightbox.is_none()
+                    && self.board.graph.compare.is_none()
+                    && self.board.graph.expanded.is_none(),
                 |root| {
                     let motion = cx.listener(Self::capture_board_motion);
                     let release = cx.listener(Self::capture_board_release);
@@ -1498,23 +1549,7 @@ impl Render for Studio {
             .border_1()
             .border_color(line())
             .shadow_lg();
-        if self.confirm {
-            root = root.child(
-                popup
-                    .child(format!(
-                        "永久删除 {} 项？操作无法撤销",
-                        self.selection.ids.len()
-                    ))
-                    .child(
-                        bar()
-                            .child(button("cancel", "取消", cx, |s, _, _| s.confirm = false))
-                            .child(
-                                button("confirm", "永久删除", cx, |s, _, _| s.delete())
-                                    .text_color(rgb(0xfb7185)),
-                            ),
-                    ),
-            );
-        } else if let Some((label, n, total)) = &self.status {
+        if let Some((label, n, total)) = &self.status {
             let mut panel = popup.child(
                 bar()
                     .child(
@@ -1570,6 +1605,15 @@ impl Render for Studio {
         if self.board_modal_open() {
             root = root.child(self.board_modal(cx));
         }
+        if self.board.panel == "参考图" && self.board.active.is_some() {
+            root = root.child(self.reference_picker(cx))
+        }
+        if self.board.graph.expanded.is_some() {
+            root = root.child(self.prompt_overlay(cx))
+        }
+        if self.board.graph.compare.is_some() {
+            root = root.child(self.compare_view(w, cx))
+        }
         if self.lightbox.is_some() {
             root = root.child(self.lightbox_view(w, cx))
         } else if let Some(board) = &self.board.active
@@ -1589,6 +1633,83 @@ impl Render for Studio {
         {
             w.request_animation_frame();
         }
+        if let Some(p) = &self.confirm {
+            let permanent = p.mode == LocalDeleteMode::Permanent;
+            let title = if p.boards > 0 {
+                format!("该素材正在 {} 个画布中使用", p.boards)
+            } else {
+                "确认删除？".into()
+            };
+            let target = p.folder.as_ref().map_or_else(
+                || format!("{} 个素材", p.ids.len()),
+                |path| format!("文件夹「{path}」及全部内容"),
+            );
+            let mut actions =
+                bar()
+                    .justify_end()
+                    .gap_2()
+                    .child(button("cancel", "取消", cx, |s, _, _| s.confirm = None));
+            actions = actions.child(
+                button(
+                    "remove",
+                    if p.boards > 0 {
+                        "同时从画布移除"
+                    } else if permanent {
+                        "永久删除"
+                    } else {
+                        "移至回收站"
+                    },
+                    cx,
+                    |s, _, _| s.finish_delete(false),
+                )
+                .text_color(rgb(0xfda4af)),
+            );
+            if p.boards > 0 {
+                actions = actions.child(primary(button(
+                    "preserve",
+                    "保留画布副本",
+                    cx,
+                    |s, _, _| s.finish_delete(true),
+                )))
+            }
+            root = root.child(
+                stack()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgba(0x000000a0))
+                    .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        stack()
+                            .w(px(468.))
+                            .bg(rgb(0x202026))
+                            .rounded_xl()
+                            .p_5()
+                            .gap_3()
+                            .shadow_lg()
+                            .child(div().text_lg().child(title))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .whitespace_normal()
+                                    .child(if permanent {
+                                        format!("将永久删除{target}，此操作无法撤销。")
+                                    } else {
+                                        format!("将把{target}移至回收站。")
+                                    })
+                                    .when(permanent, |d| d.text_color(rgb(0xfda4af))),
+                            )
+                            .when(p.boards > 0, |d| {
+                                d.child(heading(
+                                    "保留副本会将画布中的素材转为未入库状态，并保留编辑与连线。",
+                                ))
+                            })
+                            .child(actions),
+                    ),
+            )
+        }
         ime::guard(root, cx)
     }
 }
@@ -1601,6 +1722,7 @@ pub(crate) struct Scrolls {
     pub settings: ScrollHandle,
     pub folder: ScrollHandle,
     pub menu: ScrollHandle,
+    pub alignment: ScrollHandle,
     pub peers: UniformListScrollHandle,
     pub sites: ScrollHandle,
     pub themes: ScrollHandle,
@@ -1611,6 +1733,7 @@ pub(crate) struct Scrolls {
     pub depth: ScrollHandle,
     pub picker: UniformListScrollHandle,
     pub creation: ScrollHandle,
+    pub prompt: ScrollHandle,
     pub providers: ScrollHandle,
     pub nodes: std::cell::RefCell<HashMap<String, NodeScrolls>>,
 }
@@ -1624,8 +1747,17 @@ pub(crate) struct NodeScrolls {
 pub(crate) fn horizontal(frame: Div, h: &ScrollHandle, view: Stateful<Div>) -> Div {
     frame
         .relative()
+        .pb(px(8.))
         .child(view.track_scroll(h).overflow_x_scroll())
-        .child(Scrollbar::horizontal(h).scrollbar_show(ScrollbarShow::Always))
+        .child(
+            div().absolute().inset_0().overflow_hidden().child(
+                div()
+                    .absolute()
+                    .top(px(5.))
+                    .size_full()
+                    .child(Scrollbar::horizontal(h).scrollbar_show(ScrollbarShow::Scrolling)),
+            ),
+        )
 }
 pub(crate) fn fill() -> Div {
     stack().flex_1().min_h_0().min_w_0()
@@ -1637,10 +1769,15 @@ pub(crate) fn overlay(
     h: &(impl ScrollbarHandle + Clone),
     view: impl IntoElement,
 ) -> Div {
-    frame
-        .relative()
-        .child(view)
-        .child(Scrollbar::vertical(h).scrollbar_show(ScrollbarShow::Always))
+    frame.relative().child(view).child(
+        div().absolute().inset_0().overflow_hidden().child(
+            div()
+                .absolute()
+                .left(px(5.))
+                .size_full()
+                .child(Scrollbar::vertical(h).scrollbar_show(ScrollbarShow::Scrolling)),
+        ),
+    )
 }
 #[track_caller]
 pub(crate) fn vertical(frame: Div, h: &ScrollHandle, view: Stateful<Div>) -> Div {
@@ -1662,4 +1799,41 @@ fn overlay_preserves_independent_offsets() {
         assert_eq!(bars.settings.offset(), offset);
         assert_eq!(bars.menu.offset(), Point::default());
     }
+}
+
+/// Anchor in the row, but paint outside its scrolling viewport and above following fields.
+pub(crate) fn floating_list(
+    width: f32,
+    height: f32,
+    handle: &ScrollHandle,
+    list: Stateful<Div>,
+    cx: &Context<Studio>,
+    close: impl Fn(&mut Studio) + 'static,
+) -> Div {
+    div().absolute().top(relative(1.)).right_0().size_0().child(
+        deferred(
+            anchored()
+                .anchor(Corner::TopRight)
+                .snap_to_window_with_margin(px(6.))
+                .child(
+                    stack()
+                        .mt_1()
+                        .w(px(width))
+                        .p_1()
+                        .rounded_lg()
+                        .bg(rgb(0x22242c))
+                        .shadow_lg()
+                        .border_1()
+                        .border_color(rgba(0xffffff20))
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down_out(cx.listener(move |s, _, _, cx| {
+                            close(s);
+                            cx.notify()
+                        }))
+                        .child(vertical(stack().h(px(height)), handle, list)),
+                ),
+        )
+        .with_priority(2),
+    )
 }

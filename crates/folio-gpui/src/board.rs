@@ -1,8 +1,10 @@
 pub(crate) mod agent;
 mod collage;
+mod compare;
 mod depth_panel;
 pub(crate) mod external;
 mod grading;
+mod groups;
 mod hud;
 pub(crate) mod layout;
 mod mentions;
@@ -271,6 +273,7 @@ pub struct CanvasState {
     pending_save: bool,
     after_drag: Vec<Completion>,
     node_base: HashSet<String>,
+    pub(crate) naming: Option<String>,
     collapse: Option<(bool, String)>,
     note_bar: ScrollHandle,
     ink_bar: ScrollHandle,
@@ -307,6 +310,7 @@ pub struct CanvasState {
     drag: Option<(Gesture, Point<Pixels>)>,
     pub panel: &'static str,
     category: String,
+    pub(crate) category_open: bool,
     pub editing: Option<String>,
     font_menu: Option<String>,
 }
@@ -368,6 +372,9 @@ impl CanvasState {
             b.items = old.items;
             b.nodes = old.nodes;
             b.edges = old.edges;
+            b.groups = old.groups;
+            b.recipes = old.recipes;
+            b.defaults = old.defaults;
             self.graph = Default::default();
             self.checkpoint = Some(b.clone());
             self.selected = Default::default();
@@ -448,6 +455,55 @@ impl CanvasState {
         self.drag = None;
         self.right = None;
     }
+    pub(crate) fn refresh_deleted(&mut self, db: &VaultDb, lib: &Library) {
+        let Some(active) = &self.active else { return };
+        let ids: HashSet<_> = lib.assets.iter().map(|a| a.id.as_str()).collect();
+        if !active
+            .items
+            .iter()
+            .any(|i| i.asset_id.as_deref().is_some_and(|id| !ids.contains(id)))
+        {
+            return;
+        }
+        if let Ok(saved) = db.get_board_detail(active.id.clone()) {
+            for board in self
+                .active
+                .iter_mut()
+                .chain(self.undo.iter_mut())
+                .chain(self.redo.iter_mut())
+                .chain(self.checkpoint.iter_mut())
+            {
+                board.items.retain_mut(|item| {
+                    if item.asset_id.as_deref().is_none_or(|id| ids.contains(id)) {
+                        return true;
+                    }
+                    if let Some(copy) = saved
+                        .items
+                        .iter()
+                        .find(|i| i.id == item.id && external::external(i))
+                    {
+                        item.asset_id = None;
+                        item.note_text.clone_from(&copy.note_text);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                nodes::prune(board)
+            }
+            self.selected
+                .ids
+                .retain(|id| saved.items.iter().any(|i| i.id == *id));
+            if self
+                .selected
+                .current
+                .as_ref()
+                .is_some_and(|id| !self.selected.ids.contains(id))
+            {
+                self.selected.current = None
+            }
+        }
+    }
     pub(crate) fn workbench(&self) -> bool {
         self.graph.selected.is_empty()
             && self.selected.ids.len() == 1
@@ -460,6 +516,7 @@ impl CanvasState {
         let (u, v) = self.view.world(self.point);
         self.selected.ids.clone_from(&self.base);
         self.graph.selected.clone_from(&self.node_base);
+        self.edge_marquee((x, y), (u, v));
         if let Some(b) = &self.active {
             for n in &b.nodes {
                 if n.x <= x.max(u)
@@ -488,6 +545,7 @@ impl CanvasState {
                 .find(|i| self.selected.ids.contains(&i.id))
                 .map(|i| i.id.clone());
         }
+        self.expand_groups();
     }
     fn focus_item(&mut self, id: &str) {
         if self.grading.as_deref() != Some(id) {
@@ -540,7 +598,7 @@ impl Studio {
         self.cg.open = false;
         self.player.compare = false;
         self.preview = false;
-        self.confirm = false;
+        self.confirm = None;
     }
     pub fn open_board(&mut self, id: String) {
         self.flush_view();
@@ -593,11 +651,16 @@ impl Studio {
         if let Some((start, id)) = self.board.right.take() {
             let d = e.position - start;
             if f32::from(d.x).hypot(f32::from(d.y)) <= 4. {
-                self.board.graph.dismiss();
+                self.board.graph.close_menus();
                 self.board.point = self.board.local(e.position);
                 self.board.panel = "";
                 self.board.draft = None;
                 if let Some(id) = id {
+                    if !self.board.selected.ids.contains(&id) {
+                        self.board.graph.dismiss();
+                        self.board.focus_item(&id);
+                        self.board.expand_groups();
+                    }
                     self.board.focus_item(&id);
                     self.menu(
                         "画布项",
@@ -608,6 +671,7 @@ impl Studio {
                         cx,
                     )
                 } else {
+                    self.board.graph.dismiss();
                     self.board.selected = Default::default();
                     self.menu("画布", None, String::new(), e.position, w, cx)
                 }
@@ -631,6 +695,8 @@ impl Studio {
             b.items.sort_by_key(|i| i.z_index);
             if let Some(old) = self.board.checkpoint.replace(b.clone())
                 && (old.nodes != b.nodes
+                    || old.recipes != b.recipes
+                    || old.groups != b.groups
                     || old.edges != b.edges
                     || old.items != b.items
                     || old.global_grayscale != b.global_grayscale)
@@ -741,10 +807,19 @@ impl Studio {
         self.board.panel = "搜索";
         self.bars.categories = Default::default();
         self.bars.picker = Default::default();
+        self.board.category_open = false;
         self.board.category = "推荐".into();
         self.edit(String::new(), w, cx);
     }
     pub fn action(&mut self, op: &'static str, w: &mut Window, cx: &mut Context<Self>) {
+        if op.starts_with("卷帘对比") {
+            self.compare_selection(w, cx);
+            return;
+        }
+        if matches!(op, "打组" | "取消打组") {
+            self.group_action(op == "取消打组");
+            return;
+        }
         if op == "发给右侧 Agent" {
             self.attach_images(w, cx);
             return;
@@ -827,8 +902,9 @@ impl Studio {
                         depth::inspect_cache(model);
                     } else {
                         let id = item.id.clone();
+                        let video = item.kind == "video";
                         self.background(
-                            || Ok(depth::default_model()),
+                            move || Ok(depth::default_model(video)),
                             move |s, model, _| {
                                 if s.board.depth_mode
                                     && s.board.grading.as_ref() == Some(&id)
@@ -838,12 +914,8 @@ impl Studio {
                                 {
                                     depth::select_model(model);
                                     depth::inspect_cache(model);
-                                    item.depth_json = depth::DepthParams {
-                                        enabled: true,
-                                        model,
-                                        ..Default::default()
-                                    }
-                                    .encode();
+                                    item.depth_json =
+                                        depth::DepthParams::initial(video, model).encode();
                                     s.save_board();
                                 }
                             },
@@ -905,6 +977,10 @@ impl Studio {
                 return;
             }
             _ => {
+                if matches!(op, "置顶" | "置底") {
+                    b.nodes
+                        .sort_by_key(|n| state.graph.selected.contains(&n.id) == (op == "置顶"))
+                }
                 let top = b.items.last().map_or(0, |i| i.z_index + 1);
                 let bottom = b.items.first().map_or(0, |i| i.z_index - 1);
                 for i in b
@@ -1184,6 +1260,10 @@ impl Studio {
                         .rev()
                         .find(|i| paint::hit(i, pos, 4. / st.view.k))
                         .map(|i| i.id.clone());
+                    if hit.is_none() && s.board.click_edge(pos, false, true) {
+                        s.menu("连线", None, String::new(), e.position, w, cx);
+                        return;
+                    }
                     s.board.right = Some((e.position, hit));
                 }),
             )
@@ -1226,15 +1306,21 @@ impl Studio {
                             })
                             .map(|i| i.id.clone())
                         {
-                            st.pick_item(id, multi, e.position);
+                            st.pick_member(id, e);
+                            cx.notify();
+                            return;
+                        }
+                        if st.click_edge(st.view.world(st.point), multi, false) {
                             cx.notify();
                             return;
                         }
                         if !multi {
+                            st.graph.edges.clear();
                             st.graph.selected.clear();
                             st.selected = Default::default();
                             st.grading = None;
                         }
+                        st.graph.edge_base = st.graph.edges.clone();
                         st.node_base = st.graph.selected.clone();
                         st.base = st.selected.ids.clone();
                         st.anchor = st.point;
@@ -1263,6 +1349,7 @@ impl Studio {
                     st.hover_ports(w, cx)
                 }
             }));
+        area = self.group_frames(area, cx);
         area = nodes::lines(area, state);
         for i in &b.items {
             let id = i.id.clone();
@@ -1348,7 +1435,7 @@ impl Studio {
                             return;
                         }
                         let multi = e.modifiers.control || e.modifiers.shift;
-                        s.board.pick_item(id.clone(), multi, e.position);
+                        s.board.pick_member(id.clone(), e);
                         if focusable && !multi && e.click_count == 2 {
                             s.board.drag = None;
                             s.board.fit_view(true, Some(&id));
@@ -1370,6 +1457,7 @@ impl Studio {
                     movie.and_then(|m| m.frame()),
                     b.global_grayscale,
                     movie.is_some_and(|m| !m.paused),
+                    playback::ahead(movie),
                 ) {
                     card = card.child(img(pic).size_full().object_fit(ObjectFit::Fill))
                 } else if movie.is_some()
@@ -1379,11 +1467,27 @@ impl Studio {
                     })
                 {
                     let status = depth::status();
-                    card = card.child(if status.text.is_empty() {
-                        "正在生成深度…".to_owned()
-                    } else {
-                        status.text
-                    });
+                    if let Some(pic) = movie.filter(|m| !m.paused).and_then(|m| m.pic()) {
+                        // Keep playback visible while ORT verifies and initializes the first session.
+                        card = card.child(img(pic).size_full().object_fit(ObjectFit::Contain));
+                    }
+                    card = card.child(
+                        div()
+                            .absolute()
+                            .top_2()
+                            .left_2()
+                            .max_w_full()
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .rounded_md()
+                            .bg(rgba(0x111318cc))
+                            .child(if status.text.is_empty() {
+                                "正在生成深度…".to_owned()
+                            } else {
+                                status.text
+                            }),
+                    );
                 } else if let Some(pic) = movie.and_then(|m| m.pic()) {
                     card = card.child(img(pic).size_full().object_fit(ObjectFit::Contain))
                 } else if let Some(media::Media::Picture(pic)) = self.decoder.board_effects(
@@ -1398,6 +1502,18 @@ impl Studio {
                 } else {
                     card = card.child(a.name.clone());
                 }
+            }
+            if chosen
+                && state.selected.ids.len() == 1
+                && i.kind == "image"
+                && w >= 90.
+                && h >= 55.
+                && !state.moving()
+                && let Some(a) = external::resolve(i, &self.library)
+            {
+                card = card.child(generation::expand(cx, move |s| {
+                    s.preview_outputs(vec![a.clone()], 0)
+                }))
             }
             if external::external(i) && chosen {
                 card = card.child(
@@ -1543,34 +1659,67 @@ impl Studio {
             );
         }
         let mut panel = stack().flex_1().min_w_0().child(tools);
-        if state.panel == "参考图" {
-            area = area.child(self.reference_picker(cx));
-        }
+
         if state.panel == "搜索" {
             let size = state.region.get().size;
             let width = f32::from(size.width).clamp(240., 370.);
             let height = f32::from(size.height).clamp(160., 470.);
-            let mut tabs = bar().id("pick-types").w_full().flex_shrink_0();
-            let categories = ["推荐", "图片", "视频", "文档/3D", "全部"]
-                .into_iter()
-                .map(|s| (s.to_string(), s.to_string()))
-                .chain(
-                    self.paths()
-                        .into_iter()
-                        .skip(1)
-                        .map(|(p, _)| (format!("folder:{p}"), p)),
-                );
-            for (n, (key, label)) in categories.enumerate() {
-                let active = state.category == key;
-                tabs = tabs.child(
-                    button(("pick-tab", n), label, cx, move |s, _, _| {
-                        s.bars.picker = Default::default();
-                        s.board.category = key.clone()
+            let opened = state.category_open;
+            let mut picker = bar()
+                .relative()
+                .child(div().flex_1().min_w_0().child(Input::new(&self.field)))
+                .child(
+                    button("picker-category", "", cx, move |s, _, _| {
+                        s.board.category_open = !opened
                     })
-                    .text_xs()
-                    .rounded_full()
-                    .when(active, |v| v.bg(rgb(0x285070))),
+                    .max_w(px(122.))
+                    .bg(rgb(0x30333e))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(state.category.trim_start_matches("folder:").to_string()),
+                    )
+                    .child("▾"),
                 );
+            if opened {
+                let mut tabs = stack()
+                    .id("pick-types")
+                    .size_full()
+                    .child(ui::heading("类型"));
+                let categories = ["推荐", "图片", "视频", "文档/3D", "全部"]
+                    .into_iter()
+                    .map(|s| (s.to_string(), s.to_string()))
+                    .chain(
+                        self.paths()
+                            .into_iter()
+                            .skip(1)
+                            .map(|(p, _)| (format!("folder:{p}"), p)),
+                    );
+                for (n, (key, label)) in categories.enumerate() {
+                    if n == 5 {
+                        tabs = tabs.child(ui::heading("文件夹"))
+                    }
+                    let active = state.category == key;
+                    tabs = tabs.child(
+                        button(("pick-tab", n), "", cx, move |s, _, _| {
+                            s.bars.picker = Default::default();
+                            s.board.category_open = false;
+                            s.board.category = key.clone()
+                        })
+                        .child(div().flex_1().truncate().child(label))
+                        .text_xs()
+                        .when(active, |v| v.bg(rgb(0x285070))),
+                    );
+                }
+                picker = picker.child(ui::floating_list(
+                    218.,
+                    (height - 58.).min(248.),
+                    &self.bars.categories,
+                    tabs,
+                    cx,
+                    |s| s.board.category_open = false,
+                ));
             }
             let q = self.value(cx).to_lowercase();
             let (forced, term) = picker_query(&q);
@@ -1613,12 +1762,7 @@ impl Studio {
                 .p_3()
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(Input::new(&self.field))
-                .child(ui::horizontal(
-                    stack().flex_shrink_0().w_full(),
-                    &self.bars.categories,
-                    tabs,
-                ));
+                .child(picker);
             if hits.is_empty() {
                 edit = edit.child(ui::heading("没有匹配的素材"))
             } else {
@@ -1984,6 +2128,9 @@ fn marquee_in_world_space_preserves_additive_selection() {
         active: Some(Board {
             nodes: vec![],
             edges: vec![],
+            groups: vec![],
+            recipes: vec![],
+            defaults: Default::default(),
             id: "a".into(),
             name: "demo".into(),
             viewport_json: String::new(),
@@ -2076,6 +2223,9 @@ fn focus_and_restore() {
         active: Some(Board {
             nodes: vec![],
             edges: vec![],
+            groups: vec![],
+            recipes: vec![],
+            defaults: Default::default(),
             id: "b".into(),
             name: "".into(),
             viewport_json: String::new(),

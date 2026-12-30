@@ -1,5 +1,41 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-30] v0.5.4 三批汇总 — 画布工作流与视频深度预览、导出
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.5.4-canvas-workflow-and-polish) 保持 0.5.4。基线 origin/main c08e4f7。沿用第一批六份清单、四份锁文件版本，第三批仅更新 GPUI 依赖关系，复用已锁定的 half、rayon。未改冻结 src/，Tauri 兼容层不依赖 GPUI。
+
+- [第一批 ae4ef66](https://github.com/daily233/folio/commit/ae4ef66) 修复 Drive 长传输和中断重试，隔离单文件失败。CLI 识别限额、登录、网络和模型错误。删除素材前提示画布引用，可解绑保留副本。设置和选材改为悬浮下拉，统一模型简称和品牌图标，精简滚动条、右键分组和二级菜单。
+- [第二批 5f75b54](https://github.com/daily233/folio/commit/5f75b54) 节点成图保存在本机 board-external/，转为未入库画布图片，可编辑提示词并继承来源新建分支。三层创作面板、参数记忆、浮起编辑、拖线空地菜单、端口遮挡、连线选择删除、打组和卷帘对比已接入。前两批细节见下方记录。
+- 第三批 depth/engine.rs、board/depth_panel.rs、board.rs 为视频增加极速视频 Small FP16（约 47.3 MB）。固定 onnx-community/depth-anything-v2-small 的 4472b7362082ad9968fee890ca0f1e5aca36b93d 版 onnx/model_fp16.onnx，下载与离线导入都校验 SHA-256，不随安装包分发。ORT 分别判断输入、输出 FP16/FP32，DirectML 初始化或运行失败回退 CPU。静态图继续沿用原 Base/Large 文件与校验值。
+- 新视频默认极速，优先本地 Small FP16，只有已安装的大模型时沿用本地可用模型，均未安装时推荐 Small。已保存的模型与精度继续生效，包括旧的精细 1080p 配置。video.rs、board/playback.rs、depth/{cache,jobs,fusion}.rs 复用两帧解码队列，空闲时仅预推下一帧，按需滚动保留原有最多 360 帧压缩深度历史。无需全片预处理。首帧深度未就绪时播放解码画面。播放及默认暂停预览使用相同解码几何和短边目标 392、14 倍数对齐。
+- depth.rs、depth/{guided,fusion,engine,jobs}.rs 视频快速路径使用 Triangle 缩放，按通道并行归一化、引导滤波及并行着色。极速与高清导出短边目标分别为 518 和 756，长边上限 1568，单次推理加原尺寸边缘引导。精细 1080p 保留分块。解码、推理、合成写出之间各用容量 2 的有界队列，监控取消并终止回收 FFmpeg。MP4 按 NVENC、AMF、QSV 顺序单帧试编码并缓存，奇数尺寸走软件。硬编失败时丢弃临时输出并用 libx264 veryfast CRF 18 从头重试。面板显示帧数和平均 fps。
+- Linux 加载 /workspace/.folio-dev/env.sh 复用共享 target，仅清理旧 Folio 增量目录。三个 crate 的 cargo fmt --check、cargo check、cargo test 全通过，零错误零警告。Core 104、GPUI 14 + 131、Tauri 23，共 272 项。覆盖模型注册与旧配置、单次推理与对齐、超前帧复用、编码器顺序与参数、三段顺序、取消、子进程回收和错误传播。使用 FFmpeg 7.1.5 和模拟估算器验证 PNG、MP4 顺序和尺寸。剪藏回归、三份扩展 JS 语法、三份工作流 YAML 解析（无 actionlint）、git diff --check 均通过。
+- Windows CI、实机与发布待执行。复测前两批 Drive 断线、CLI、删除保留副本、画布与 IME 交互。第三批验证 Small 在线及离线安装、Base/Large 旧缓存、FP16/FP32 真模型、DirectML 与 CPU 回退，长片首帧、循环、拖动定位、暂停、内存上限，三类显卡及软编、4K/竖屏/奇数裁切、取消与源文件保护。用同机同片对比旧版与本版吞吐、延迟、显存和边缘质量。尚未实测真实模型与 Windows GPU，10–20 倍为目标，未作为测试结论。仅推送功能分支，未打包、合并或打标签。
+
+## [2026-12-30] v0.5.4 第二批 — 无限画布生图、连线、分组与卷帘对比
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.5.4-canvas-workflow-and-polish) 在第一批 ae4ef66 上继续，版本保持 0.5.4。冻结 src/、清单、锁文件及 src-tauri/ 未改动。
+
+- Core models.rs、db/boards.rs 扩展 board_graphs，兼容旧版节点与连线数组。新增生成记录、画布级生图偏好与混合分组，纳入保存、历史恢复及删除清理。
+- GPUI board/external.rs、nodes.rs 将节点成图暂存到库外 board-external/，生成后原地转换为未入库图片，多张横排，来源连线复制到各张，已有下游接首张。复用原生画布图片的编辑、全屏及 480/1600/4096 分级解码。满意后手动导入再走同步规则。右侧 Agent 延用原入库行为。
+- 单选成图可编辑提示词并新建继承参数和来源的分支。新空框宽 200，分辨率、比例、画质和接口按画布记忆。agent.rs、mentions.rs、ui.rs 统一参考槽、提示词内框、分组参数和浮起编辑，共用输入状态，支持缩略图悬停和 @图N。
+- 拖线到空地提供按方向新建节点、便签、选图或发给 Agent 的入口。连线可点选、加选、框选、批删与撤销。端口按叠放遮挡和悬停显示，直径 10 至 15 屏幕像素。board/groups.rs、board.rs、main.rs、controls.rs 支持 Ctrl+G 打组、Ctrl+Shift+G 解散、组名双击修改、Alt 或双击穿透。
+- board/compare.rs 支持单图选配对图、双图直开、卷帘与并排、同步缩放平移、交换和 Esc 退出。对比保留画布裁切、翻转、灰度和调色。
+- Linux 加载 /workspace/.folio-dev/env.sh 并复用共享 target。三个 crate 的 rustfmt --check、cargo check 和 cargo test 全通过，零错误零警告。Core 104、GPUI 14 + 125、Tauri 23，共 266 项。新增旧图结构、暂存与分支、解码档位、连线命中及历史、端口遮挡、分组和卷帘状态测试。剪藏回归、三份扩展 JS 语法、三份工作流 YAML 解析（环境无 actionlint）及 git diff --check 通过。
+- 尚未运行 Windows CI、实机、付费生图、真实云端同步或发布。下一步在 Windows 核验多 DPI 下输入法与浮层定位、拖线遮挡与空地落点、组内编辑和撤销、高清卷帘拖动、批量成图重开与导入前后 Drive 行为。未入库成图仅保存在本机外部缓存，请勿清理该目录。
+
+## [2026-12-30] v0.5.4 第一批 — Drive 传输、CLI 诊断、画布删除保护与界面整理
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.5.4-canvas-workflow-and-polish) 从 origin/main `c08e4f7` 切出。六份清单与四份锁文件同步 0.5.4，冻结 `src/` 无变化，Tauri 仅改版本与依赖锁，无 GPUI。
+
+- Drive 连接与空闲池超时各 15 秒，读取连续停滞 60 秒才超时。目录与下载 GET 在初次失败后最多退避重试三次，每次使用新临时文件，校验长度后无覆盖落盘。逐文件记录失败并继续，末尾汇总成功与失败。目录请求耗尽重试仍报错，避免把不完整目录当作成功。
+- CLI 从 stderr 和 stdout 识别限额、鉴权、模型与网络错误，UTC 恢复时刻按当地时区显示，倒计时仅取数字及时间单位，未知错误沿用脱敏摘要。
+- 右键、抽屉、文件夹及 Delete / Backspace 统一检查画布引用，永久删除风险合并确认。可取消、同时移除或保留画布副本。后台复查，复用已有 board-external 文件或先复制原件，全部准备成功后事务解绑，保留几何与效果。移除时清理引用边，刷新打开的画布与撤销历史。
+- 设置提供商、识别结果和画布添加素材的类型及文件夹均改为锚定浮层，支持外部点击及 Esc。保留推荐排序和 @ 全类型检索。新增 11 个品牌 SVG，节点、Agent 与设置使用模型简称及原 ID 提示。滚动条改为 Scrolling，利用裁切让常态滑块露出约 5px，横向留底部间隔。
+- 画布菜单统一导出与入库顺序，单图支持拼图导出，AI 独立分组，多选隐藏画笔。聚焦与图层操作移到图标栏，排列与对齐支持侧向展开和搜索直达，空白处保留全局视图命令。
+- Linux stable 加载预热环境并复用共享 target，仅清理旧 Folio 增量目录。三个 crate 的 cargo fmt --check、cargo check、cargo test 均通过，零错误、零警告。Core 103、GPUI 14 + 120、Tauri 23，共 260 项。覆盖 Drive 429/502、目录解码与下载中断、日志、CLI 分类与本地时间、跨画布解绑和边清理、缓存复用与复制失败、品牌简称及菜单分组和搜索。剪藏回归、三份扩展 JS 语法、三份工作流 YAML 解析（无 actionlint）、SVG 解析与 git diff --check 通过。
+- Windows CI 与实机待测：长于 60 秒的真实 Drive 大文件和代理断连、Codex 额度提示、回收站与永久删除场景的文件和多级目录副本恢复、撤销与重开、不同 DPI 下浮层定位及边缘子菜单、滚动条拖动与横向间距。未使用真实云端账号或执行发布。
+
 ## [2026-12-30] v0.5.3 — 画布节点点击与拖动、生图分辨率
 
 - **正式发布（已完成）**：合并提交 `7920ce3` · Tag `v0.5.3` · https://github.com/daily233/folio/releases/tag/v0.5.3 · 单次快速发布通道 `Folio GPUI Windows`（Run `52671644421`，总耗时 13 分 18 秒，含 `--release` 复用测试）与 `CI`（Run `52671629408`）全绿通过；已发布 `Folio_0.5.3_x64-setup.exe`（16.67 MB，`sha256:f77c7f8ba7e16430e0b741d6ce06f1183883aaa10cd601f686e0427ebb83b921`）与 `Folio-Clipper-Extension_0.5.3.zip`（`sha256:2c3d9a0d9a187d759cc9c1700ccd3713d74571b51e9398da059f365c79de876d`），已更新清爽中文 Release Notes。

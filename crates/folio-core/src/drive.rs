@@ -281,7 +281,8 @@ impl<'a> DriveClient<'a> {
         Ok(Self {
             http: Client::builder()
                 .connect_timeout(Duration::from_secs(15))
-                .timeout(Duration::from_secs(60))
+                .read_timeout(Duration::from_secs(60))
+                .pool_idle_timeout(Duration::from_secs(15))
                 .build()
                 .map_err(|e| format!("创建 Drive 客户端失败：{e}"))?,
             api_base: DRIVE_API_BASE.into(),
@@ -347,6 +348,31 @@ impl<'a> DriveClient<'a> {
         send(self.refresh_access_token(cfg).await?)
             .await
             .map_err(|e| e.to_string())
+    }
+    // Only retry idempotent reads. A new response and sink are used on every attempt.
+    async fn read_get<T, F: std::future::Future<Output = Result<T, String>>>(
+        &self,
+        cfg: &mut DriveConfig,
+        build: impl Fn() -> reqwest::RequestBuilder,
+        read: impl Fn(reqwest::Response) -> F,
+    ) -> Result<T, String> {
+        for attempt in 0..=3 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(200 << (attempt - 1))).await;
+            }
+            let result = match self.request(cfg, &build).await {
+                Ok(r) if r.status().is_success() => read(r).await,
+                Ok(r) if r.status().is_server_error() || r.status().as_u16() == 429 => {
+                    Err(format!("Drive 暂不可用（{}）", r.status()))
+                }
+                Ok(r) => return Err(format!("Drive 请求失败（{}）", r.status())),
+                Err(e) => Err(e),
+            };
+            if result.is_ok() || attempt == 3 {
+                return result;
+            }
+        }
+        unreachable!()
     }
     pub async fn exchange_auth_code(
         mut self,
@@ -442,13 +468,16 @@ impl<'a> DriveClient<'a> {
             urlencoding::encode(&q)
         );
         let list = self
-            .request(cfg, || self.http.get(&list_url))
-            .await?
-            .error_for_status()
-            .map_err(|e| e.to_string())?
-            .json::<DriveFileList>()
-            .await
-            .map_err(|e| e.to_string())?;
+            .read_get(
+                cfg,
+                || self.http.get(&list_url),
+                |r| async move {
+                    r.json::<DriveFileList>()
+                        .await
+                        .map_err(|_| "读取云端目录失败".to_string())
+                },
+            )
+            .await?;
         if let Some(found) = list.files.into_iter().next() {
             return Ok(found.id);
         }
@@ -1301,6 +1330,7 @@ async fn pull_from(root: &Path, client: DriveClient<'_>) -> Result<(), String> {
         .collect();
     let base = root.canonicalize().map_err(|e| e.to_string())?;
     let mut count = 0;
+    let mut failed = 0;
     while let Some((parent, dir)) = pending.pop() {
         if !seen.insert(parent.clone()) {
             continue;
@@ -1313,24 +1343,27 @@ async fn pull_from(root: &Path, client: DriveClient<'_>) -> Result<(), String> {
                 parent.replace('\'', "\\'")
             );
             let page = client
-                .request(&mut cfg, || {
-                    let req = client.http.get(&url).query(&[
-                        ("q", query.as_str()),
-                        ("fields", "nextPageToken,files(id,name,mimeType,size)"),
-                        ("pageSize", "100"),
-                    ]);
-                    if token.is_empty() {
-                        req
-                    } else {
-                        req.query(&[("pageToken", &token)])
-                    }
-                })
-                .await?
-                .error_for_status()
-                .map_err(|e| e.to_string())?
-                .json::<Page>()
-                .await
-                .map_err(|e| e.to_string())?;
+                .read_get(
+                    &mut cfg,
+                    || {
+                        let req = client.http.get(&url).query(&[
+                            ("q", query.as_str()),
+                            ("fields", "nextPageToken,files(id,name,mimeType,size)"),
+                            ("pageSize", "100"),
+                        ]);
+                        if token.is_empty() {
+                            req
+                        } else {
+                            req.query(&[("pageToken", &token)])
+                        }
+                    },
+                    |r| async move {
+                        r.json::<Page>()
+                            .await
+                            .map_err(|_| "云端目录读取中断".to_string())
+                    },
+                )
+                .await?;
             for entry in page.files {
                 if !valid_component(&entry.name) || seen.contains(&entry.id) {
                     continue;
@@ -1379,32 +1412,61 @@ async fn pull_from(root: &Path, client: DriveClient<'_>) -> Result<(), String> {
                     client.api_base,
                     urlencoding::encode(&entry.id)
                 );
-                let mut response = client
-                    .request(&mut cfg, || client.http.get(&url))
-                    .await?
-                    .error_for_status()
-                    .map_err(|e| e.to_string())?;
-                let mut tmp = tempfile::NamedTempFile::new_in(root.join(".folio"))
-                    .map_err(|e| e.to_string())?;
-                let mut remaining = size;
-                while let Some(buf) = response.chunk().await.map_err(|e| e.to_string())? {
-                    remaining = remaining
-                        .checked_sub(buf.len() as u64)
-                        .ok_or("云端文件大小已变化")?;
-                    tmp.write_all(&buf).map_err(|e| e.to_string())?;
-                }
-                if remaining != 0 {
-                    return Err("云端文件下载不完整".into());
-                }
-                if dest.parent().and_then(|p| p.canonicalize().ok()) != Some(base.join(&dir)) {
-                    continue;
-                }
-                tmp.persist_noclobber(dest).map_err(|e| e.to_string())?;
-                scan_import(root, &db, &paths)?;
-                if let Some(asset) = db.assets_at(&paths)?.first() {
+                let file_result = async {
+                    let tmp = client
+                        .read_get(
+                            &mut cfg,
+                            || client.http.get(&url),
+                            |mut response| async move {
+                                let mut tmp = tempfile::NamedTempFile::new_in(root.join(".folio"))
+                                    .map_err(|e| e.to_string())?;
+                                let mut remaining = size;
+                                while let Some(buf) =
+                                    response.chunk().await.map_err(|e| e.to_string())?
+                                {
+                                    remaining = remaining
+                                        .checked_sub(buf.len() as u64)
+                                        .ok_or("云端文件大小已变化")?;
+                                    tmp.write_all(&buf).map_err(|e| e.to_string())?;
+                                }
+                                if remaining != 0 {
+                                    return Err("云端文件下载不完整".into());
+                                }
+                                Ok(tmp)
+                            },
+                        )
+                        .await
+                        .map_err(|reason| {
+                            if reason.starts_with("Drive ") {
+                                reason
+                            } else {
+                                "网络中断或超时，可稍后重试".to_string()
+                            }
+                        })?;
+                    if dest.parent().and_then(|p| p.canonicalize().ok()) != Some(base.join(&dir)) {
+                        return Err("目录已变化".into());
+                    }
+                    tmp.persist_noclobber(dest).map_err(|e| e.to_string())?;
+                    scan_import(root, &db, &paths)?;
+                    let assets = db.assets_at(&paths)?;
+                    let asset = assets.first().ok_or("文件未能入库")?;
                     db.set_asset_drive_state(&asset.id, Some(&entry.id), "synced")?;
-                    seen.insert(entry.id);
-                    count += 1;
+                    Ok::<_, String>(())
+                }
+                .await;
+                match file_result {
+                    Ok(()) => {
+                        seen.insert(entry.id);
+                        count += 1;
+                    }
+                    Err(reason) => {
+                        failed += 1;
+                        db.append_sync_log(
+                            "pull",
+                            &format!("拉取失败：{}（{}）", entry.name, reason),
+                            "error",
+                        )?;
+                    }
                 }
             }
             let Some(next) = page.next_page_token else {
@@ -1413,7 +1475,18 @@ async fn pull_from(root: &Path, client: DriveClient<'_>) -> Result<(), String> {
             token = next;
         }
     }
-    db.append_sync_log("pull", &format!("拉取 {count} 个文件"), "ok")?;
+    db.append_sync_log(
+        "pull",
+        &format!(
+            "拉取成功 {count} 个文件，失败 {failed} 个{}",
+            if failed > 0 {
+                "，请查看失败记录并稍后重试"
+            } else {
+                ""
+            }
+        ),
+        if failed > 0 { "error" } else { "ok" },
+    )?;
     Ok(())
 }
 #[test]
@@ -1446,21 +1519,54 @@ async fn pull_preserves_local_and_indexes_new_files() {
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = DriveClient::new(&path).unwrap();
     client.api_base = format!("http://{}", socket.local_addr().unwrap());
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = attempts.clone();
+    let pages = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let page_counter = pages.clone();
     let app = Router::new()
         .route(
             "/files",
-            get(|| async {
-                json!({"files":[
-                    {"id":"a","name":"existing.txt","size":"3","mimeType":"text/plain"},
-                    {"id":"b","name":"new.txt","size":"3","mimeType":"text/plain"}
-                ]})
-                .to_string()
+            get(move || {
+                let page = page_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                async move {
+                    use axum::http::StatusCode;
+                    match page {
+                        0 => return (StatusCode::TOO_MANY_REQUESTS, String::new()),
+                        1 => return (StatusCode::BAD_GATEWAY, String::new()),
+                        2 => return (StatusCode::OK, "{".to_string()),
+                        _ => {}
+                    }
+                    (
+                        StatusCode::OK,
+                        json!({"files":[
+                            {"id":"a","name":"existing.txt","size":"3","mimeType":"text/plain"},
+                            {"id":"fail","name":"bad.txt","size":"3","mimeType":"text/plain"},
+                            {"id":"b","name":"new.txt","size":"3","mimeType":"text/plain"}
+                        ]})
+                        .to_string(),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/files/fail",
+            get(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                async { "x" }
             }),
         )
         .route("/files/b", get(|| async { "new" }));
     let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
     pull_from(root, client).await.unwrap();
     server.abort();
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 4);
+    assert!(!root.join("bad.txt").exists());
+    assert_eq!(pages.load(std::sync::atomic::Ordering::Relaxed), 4);
+    let logs = db.list_sync_logs().unwrap();
+    assert!(logs.iter().any(|l| l.detail.contains("拉取失败：bad.txt")));
+    assert!(logs
+        .iter()
+        .any(|l| l.detail.contains("成功 1 个文件，失败 1 个")));
     assert_eq!(
         std::fs::read_to_string(root.join("existing.txt")).unwrap(),
         "keep"
