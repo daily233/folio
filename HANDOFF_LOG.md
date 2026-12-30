@@ -2,6 +2,8 @@
 
 ## [2026-12-30] v0.5.3 — 画布节点点击与拖动、生图分辨率
 
+- **正式发布（已完成）**：合并提交 `7920ce3` · Tag `v0.5.3` · https://github.com/daily233/folio/releases/tag/v0.5.3 · 单次快速发布通道 `Folio GPUI Windows`（Run `52671644421`，总耗时 13 分 18 秒，含 `--release` 复用测试）与 `CI`（Run `52671629408`）全绿通过；已发布 `Folio_0.5.3_x64-setup.exe`（16.67 MB，`sha256:f77c7f8ba7e16430e0b741d6ce06f1183883aaa10cd601f686e0427ebb83b921`）与 `Folio-Clipper-Extension_0.5.3.zip`（`sha256:2c3d9a0d9a187d759cc9c1700ccd3713d74571b51e9398da059f365c79de876d`），已更新清爽中文 Release Notes。
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.5.3-node-drag-perf-resolution) 基于 origin/main `e936231`。六份清单和四份锁文件已同步 0.5.3。冻结的 `src/` 未动，Tauri 只同步版本与依赖锁，未引入 GPUI。
 
 **发版前打磨 · 接续 `2baa5b2`，保持 0.5.3**
