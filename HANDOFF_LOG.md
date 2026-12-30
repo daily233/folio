@@ -8,7 +8,7 @@
   - **可复用热线程 ID**：`6b345937-b59c-83ee-b814-0ce868ca0116`（已含 `v0.5.4` 预编译共享 `CARGO_TARGET_DIR`、ALSA、`xkbcommon-x11`、`half`、`rayon`、`ort`，直接 `codex exec resume --cloud --skip-git-repo-check 6b345937-b59c-83ee-b814-0ce868ca0116 -` 从 `origin/main` 切 `codex/v0.5.5-...` 分支开发，零冷编译）。
   - 发版遵循 `AGENTS.md`：同步 6 份清单 + 4 份锁文件至 `0.5.5`，保持 `src/` 冻结、`src-tauri/` 不依赖 GPUI 且编译测试通过；审核 diff 后合并 `main`、取消多余 `push: main` 自动触发，走单次 `workflow_dispatch`（`-f tag=v0.5.5`）出包并写纯文本中文 Release Notes（零 `#`/`**`/`` ` ``/`-`）。
 
-- **已与用户确认的 7 项 `v0.5.5` 改动（均已定位根因，可直接开工）**：
+- **已与用户确认的 8 项 `v0.5.5` 改动（均已定位根因，可直接开工）**：
   1. **生图输入框始终锚定在图正下方，不再跟随窗口/视口边缘移动**
      - 根因：`crates/folio-gpui/src/board/nodes.rs` 中 `fn creation(...)` 对输入框屏幕坐标做了 `.clamp(0., bounds.width - width)` 与 `.clamp(0., bounds.height - 300.)` 强行钳制，导致拖动画布或挪动/缩放窗口时输入框脱离图片、黏在窗口边缘。
      - 改动：移除 `creation(...)` 中的窗口边界 `clamp`，使输入框坐标纯粹绑定在对应节点/图片正下方的画布世界坐标 `((n.x + n.w / 2.) * v.k + v.x - width / 2., (n.y + n.h) * v.k + v.y + 10.)`，随画布平移缩放自然跟随与裁切（仅在刚新建或点击「重新生成」时按需调用 `reveal_creation()` 居中展示，日常拖动绝不粘窗边）。
@@ -45,6 +45,12 @@
   7. **收细右侧 Agent 栏参考图框架，减少对对话区域的遮挡**
      - 现状问题：右侧 336px Agent 栏（`crates/folio-gpui/src/board/agent.rs`、`board/mentions.rs`）当前复用了与 540px 画布生图节点相同的参考图托盘（`60×60` 缩略图 + `+` 方块 + `p_2` 内边距），在窄侧栏里垂直占比偏大、视觉发厚，遮挡上方对话内容。
      - 改动：为右侧 Agent 栏提供更紧凑精细的参考图条样式（缩小缩略图与 `+` 按钮至约 `40×40` / `44×44`、减薄外框 padding 与边框线条，紧凑排布；仍保留 `图1` 小角标、删除 `×` 和悬停大图预览），把更多垂直空间留给对话记录。
+  8. **「先传云盘再写本地」开关移出登录态限制，前置到 Google 登录卡片上方且默认关闭**
+     - 根因（已定位：`crates/folio-gpui/src/cloud.rs` L485–570）：
+       - 开关 `safety`（`公司防锁安全入库（先传云盘再写本地）`，对应配置 `cloudFirstIngest`）被包在 `.when(connected, |d| d.child(safety).child(sync))` 内；一旦用户此前开启过该选项随后退出登录或切换环境，未登录状态下**连开关本身都看不见**，导致无法关闭且所有网络收录被 `available(cloud, &cfg)` 拦截死锁。
+     - 改动：
+       - 将 `safety` 卡片提到 `account`（Google Drive 登录卡片）**之前**并脱离 `connected` 条件，无论是否登录都始终可见可切换；
+       - 确保默认关闭（`cloudFirstIngest` 未配置时为 `false`，仅用户主动开启时生效；退出登录时也建议或清晰提示，避免未登录时被静默拦截），若用户未登录但仍处于开启状态则在开关下方给出醒目提示。
 
 ## [2026-12-30] v0.5.4 三批汇总 — 画布工作流与视频深度预览、导出
 
