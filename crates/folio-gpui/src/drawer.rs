@@ -296,16 +296,48 @@ impl Studio {
         let mut palette = bar().gap_0().h(px(13.)).flex_shrink_0().overflow_hidden();
         for (i, hex) in a.palette.iter().enumerate() {
             if let Ok(code) = u32::from_str_radix(hex.trim_start_matches('#'), 16) {
+                let bright = code.to_be_bytes().map(|v| v.saturating_add(20));
                 let value = hex.clone();
                 palette = palette.child(
-                    button(("hex", i), "", cx, move |s, _, cx| {
-                        s.toast = Some(("已复制色值", std::time::Instant::now()));
-                        cx.write_to_clipboard(ClipboardItem::new_string(value.clone()))
+                    button(("hex", i), "", cx, move |s, w, cx| {
+                        s.leave();
+                        s.filter = Filter::All;
+                        s.title = "全部".into();
+                        s.query.clear();
+                        s.input.update(cx, |i, cx| i.set_value("", w, cx));
+                        s.filters = controls::Filters {
+                            open: true,
+                            color: Some(search::ColorFilter {
+                                rgb: code,
+                                tolerance: 36,
+                            }),
+                            ..Default::default()
+                        };
+                        s.scroll = Default::default();
+                        s.refresh()
+                    })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |s, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                            s.toast = Some(("已复制色值", std::time::Instant::now()));
+                            cx.notify();
+                        }),
+                    )
+                    .tooltip(|w, cx| {
+                        gpui_component::tooltip::Tooltip::new("点击搜索同色系素材 · 右键复制色值")
+                            .build(w, cx)
                     })
                     .flex_1()
                     .rounded_none()
                     .bg(rgb(code))
-                    .hover(|b| b.bg(rgb(code)).border_1().border_color(rgb(0xffffff))),
+                    .hover(|b| {
+                        b.flex_basis(px(9.))
+                            .bg(rgb(u32::from_be_bytes(bright) & 0xffffff))
+                            .border_1()
+                            .border_color(rgb(0xffffff))
+                    }),
                 );
             }
         }

@@ -119,3 +119,40 @@ fn search() {
         assert!(!index.matches(q));
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ColorFilter {
+    pub rgb: u32,
+    pub tolerance: u32,
+}
+impl ColorFilter {
+    pub fn score(self, palette: &[String]) -> Option<u32> {
+        palette
+            .iter()
+            .filter_map(|v| u32::from_str_radix(v.trim_start_matches('#'), 16).ok())
+            .map(|v| {
+                let [_, r, g, b] = v.to_be_bytes();
+                let [_, x, y, z] = self.rgb.to_be_bytes();
+                let sq = |a: u8, b: u8| u32::from(a.abs_diff(b)).pow(2);
+                3 * sq(r, x) + 6 * sq(g, y) + sq(b, z)
+            })
+            .min()
+            .filter(|d| *d <= 10 * self.tolerance.pow(2))
+    }
+}
+#[test]
+fn nearest_palette() {
+    let f = ColorFilter {
+        rgb: 0xff0000,
+        tolerance: 36,
+    };
+    let mut matches: Vec<_> = ["#f01000", "#0000ff", "#ff0004", "#ff0000"]
+        .into_iter()
+        .filter_map(|v| f.score(&["bad-value".into(), v.into()]).map(|d| (d, v)))
+        .collect();
+    matches.sort_by_key(|v| v.0);
+    assert_eq!(
+        matches,
+        [(0, "#ff0000"), (16, "#ff0004"), (2211, "#f01000")]
+    );
+}

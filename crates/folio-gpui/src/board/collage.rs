@@ -5,6 +5,7 @@ use image::{Rgba, RgbaImage, imageops};
 pub(super) const TITLE: &str = "导出画布拼图 PNG";
 #[derive(Clone, Copy, Default)]
 pub(super) struct Options {
+    panorama: bool,
     canvas: bool,
     large: bool,
     transparent: bool,
@@ -18,7 +19,13 @@ impl Options {
     fn layout<'a>(self, items: impl Iterator<Item = &'a BoardItem>) -> Option<Layout> {
         let items: Vec<_> = items.collect();
         let margin = if self.transparent { 0. } else { 24. };
-        let edge = if self.large { 2560. } else { 1920. };
+        let edge = if self.panorama {
+            8192.
+        } else if self.large {
+            2560.
+        } else {
+            1920.
+        };
         let inside = edge - 2. * margin;
         let (w, h, mut placements) = if !self.canvas {
             layout::compress_gaps(&items, 24., inside)?
@@ -199,7 +206,7 @@ impl Studio {
 }
 fn compose(mut layers: Vec<Layer>, opt: Options, gray: bool) -> Result<RgbaImage> {
     ensure!(!layers.is_empty(), "请至少选择一项");
-    layers.sort_by_key(|v| v.item.z_index);
+    layers.sort_by_key(|v| (v.item.kind != "frame", v.item.z_index));
     let l = opt
         .layout(layers.iter().map(|v| &v.item))
         .context("画布尺寸无效")?;
@@ -225,8 +232,32 @@ fn compose(mut layers: Vec<Layer>, opt: Options, gray: bool) -> Result<RgbaImage
         let w = ((x + i.width * k).round() - x.round()).clamp(1., l.w as f64) as u32;
         let h = ((y + i.height * k).round() - y.round()).clamp(1., l.h as f64) as u32;
         let pixels = match i.kind.as_str() {
+            "frame" => {
+                let mut frame = RgbaImage::from_fn(w, h, |x, y| {
+                    if x == 0 || y == 0 || x == w - 1 || y == h - 1 {
+                        Rgba([88, 100, 122, 255])
+                    } else {
+                        Rgba([36, 40, 49, 255])
+                    }
+                });
+                let title = notes::raster(
+                    &i,
+                    w,
+                    (40. * k).ceil().clamp(1., h as f64) as u32,
+                    k,
+                    &mut fonts,
+                );
+                imageops::overlay(&mut frame, &title, 0, 0);
+                frame
+            }
             "note" => notes::raster(&i, w, h, k, &mut fonts),
             "stroke" => stroke(&i, w, h, k)?,
+            kind if opt.panorama && !matches!(kind, "image" | "video") => {
+                let text = asset
+                    .as_ref()
+                    .map_or_else(|| i.note_text.clone(), |a| a.name.clone());
+                notes::raster(&label(text, true, 16), w, h, k, &mut fonts)
+            }
             _ => {
                 let src = depth::collage_pixels(asset.context("找不到源素材")?, i, frame, gray)?;
                 imageops::resize(&src, w, h, imageops::FilterType::CatmullRom)
@@ -377,6 +408,7 @@ fn export_geometry_effects_and_safety() {
         Options {
             canvas: true,
             large: true,
+            panorama: false,
             transparent: true,
         },
         true,
@@ -431,5 +463,442 @@ fn annotations_use_world_coordinates_and_note_alpha() {
         assert_eq!(img[(5, 5)][3], 0);
         assert!(img.pixels().any(|p| p[3] > 0 && p[3] < 255));
         assert_eq!(img[(100, 100)][3], if tool == "Rect" { 0 } else { 255 });
+    }
+}
+
+fn label(text: String, dark: bool, size: u8) -> BoardItem {
+    let mut i = external::item("note", text, 1., 1.);
+    i.crop_json = Some(
+        json!({"font_size":size,"font_family":"Microsoft YaHei","bold":dark,
+        "bg_color":if dark {0x222c3cffu32}else{0xf2f4f8ffu32},
+        "text_color":if dark {0xffffff}else{0x263348}})
+        .to_string(),
+    );
+    i
+}
+
+fn frames(b: &Board) -> Vec<Layer> {
+    b.groups
+        .iter()
+        .filter_map(|g| {
+            let (x, y, r, d) = b
+                .items
+                .iter()
+                .filter(|i| g.members.contains(&i.id))
+                .map(|i| (i.x, i.y, i.x + i.width, i.y + i.height))
+                .chain(
+                    b.nodes
+                        .iter()
+                        .filter(|i| g.members.contains(&i.id))
+                        .map(|i| (i.x, i.y, i.x + i.w, i.y + i.h)),
+                )
+                .reduce(|a, p| (a.0.min(p.0), a.1.min(p.1), a.2.max(p.2), a.3.max(p.3)))?;
+            let mut i = label(g.name.clone(), true, 15);
+            i.kind = "frame".into();
+            i.x = x - 16.;
+            i.y = y - 48.;
+            i.width = r - x + 32.;
+            i.height = d - y + 64.;
+            Some(Layer {
+                item: i,
+                asset: None,
+                frame: None,
+            })
+        })
+        .collect()
+}
+
+impl Studio {
+    pub(super) fn export_sheet(&self, snapshot: Option<Board>, panorama: bool, pdf: bool) {
+        let Some(b) = snapshot.as_ref().or(self.board.active.as_ref()) else {
+            return;
+        };
+        let all = panorama || snapshot.is_some();
+        let selected = &self.board.selected.ids;
+        let title = if all {
+            b.name.clone()
+        } else {
+            b.groups
+                .iter()
+                .find(|g| selected.iter().all(|id| g.members.contains(id)))
+                .map_or_else(|| b.name.clone(), |g| g.name.clone())
+        };
+        let mut layers = if panorama { frames(b) } else { vec![] };
+        layers.extend(
+            b.items
+                .iter()
+                .filter(|i| all || selected.contains(&i.id))
+                .map(|i| Layer {
+                    item: i.clone(),
+                    asset: external::resolve(i, &self.library),
+                    frame: self
+                        .board
+                        .movie
+                        .as_ref()
+                        .filter(|m| m.item == i.id)
+                        .and_then(|m| m.frame()),
+                }),
+        );
+        if panorama {
+            for n in &b.nodes {
+                let mut i = label(format!("{}\n{}", n.title, n.prompt), true, 15);
+                i.x = n.x;
+                i.y = n.y;
+                i.width = n.w;
+                i.height = n.h;
+                layers.push(Layer {
+                    item: i,
+                    asset: None,
+                    frame: None,
+                });
+            }
+        }
+        let gray = b.global_grayscale;
+        let done = self.done.clone();
+        self.background(
+            move || {
+                let ext = if pdf { "pdf" } else { "png" };
+                let suffix = if panorama { "全景" } else { "分镜" };
+                let name = title.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+                let Some(path) = rfd::FileDialog::new()
+                    .set_file_name(format!("{name}_{suffix}.{ext}"))
+                    .add_filter(ext, &[ext])
+                    .save_file()
+                else {
+                    return Ok(false);
+                };
+                (|| -> Result<()> {
+                    let paths: Vec<String> = layers
+                        .iter()
+                        .filter_map(|l| l.asset.as_ref())
+                        .flat_map(|a| {
+                            std::iter::once(a.abs_path.clone()).chain(a.cover_path.clone())
+                        })
+                        .collect();
+                    let sources: Vec<_> = paths.iter().map(String::as_str).collect();
+                    let (path, policy) = depth::destination(&done, &path, &sources)?;
+                    if panorama {
+                        let img = compose(
+                            layers,
+                            Options {
+                                canvas: true,
+                                panorama: true,
+                                ..Default::default()
+                            },
+                            gray,
+                        )?;
+                        return depth::save(&img, &path, policy, &sources);
+                    }
+                    let rows = pair(layers);
+                    ensure!(!rows.is_empty(), "未找到分镜便签");
+                    let mut fonts = None;
+                    let mut render = |start: usize, end: usize| {
+                        sheet(&title, &rows, start, end, gray, pdf, &mut fonts)
+                    };
+                    if pdf {
+                        let mut tmp =
+                            tempfile::NamedTempFile::new_in(path.parent().context("路径无效")?)?;
+                        write_pdf(&mut tmp, rows.len().div_ceil(3), |n| {
+                            render(n * 3, rows.len().min(n * 3 + 3))
+                        })?;
+                        policy.commit(tmp, &path, &sources)
+                    } else {
+                        let img = render(0, rows.len())?;
+                        depth::save(&img, &path, policy, &sources)
+                    }
+                })()
+                .map_err(|e| format!("导出失败 · {e:#}"))?;
+                Ok(true)
+            },
+            move |s, saved, _| {
+                if saved {
+                    s.toast = Some((
+                        if panorama {
+                            "画布全景图已导出"
+                        } else if pdf {
+                            "分镜 PDF 已导出"
+                        } else {
+                            "分镜长图已导出"
+                        },
+                        std::time::Instant::now(),
+                    ))
+                }
+            },
+        );
+    }
+}
+
+type Shot = (BoardItem, Option<Layer>);
+fn shot_number(n: &BoardItem) -> Option<usize> {
+    let text = n.note_text.trim_start().strip_prefix('镜')?;
+    let digits = text
+        .trim_start_matches('头')
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>();
+    digits.parse().ok()
+}
+fn pair(layers: Vec<Layer>) -> Vec<Shot> {
+    let mut notes = vec![];
+    let mut images = vec![];
+    for l in layers {
+        match l.item.kind.as_str() {
+            "note" => notes.push(l.item),
+            "image" | "video" => images.push(l),
+            _ => {}
+        }
+    }
+    notes.sort_by(|a, b| {
+        a.y.total_cmp(&b.y)
+            .then_with(|| shot_number(a).cmp(&shot_number(b)))
+            .then(a.x.total_cmp(&b.x))
+    });
+    let mut rows: Vec<Shot> = notes.into_iter().map(|n| (n, None)).collect();
+    // Agent IDs remain stable when a shot is moved or a gap is filled later.
+    images.sort_by_key(|l| !l.item.id.ends_with("-image"));
+    for image in images {
+        let i = &image.item;
+        let exact =
+            i.id.strip_suffix("-image")
+                .and_then(|id| rows.iter().position(|r| r.0.id == format!("{id}-note")));
+        let nearest = || {
+            rows.iter()
+                .enumerate()
+                .filter(|(_, r)| r.1.is_none() && i.x >= r.0.x)
+                .min_by(|(_, a), (_, b)| (a.0.y - i.y).abs().total_cmp(&(b.0.y - i.y).abs()))
+                .map(|(j, _)| j)
+        };
+        if let Some(j) = exact.or_else(nearest) {
+            rows[j].1 = Some(image)
+        }
+    }
+    rows
+}
+
+fn sheet(
+    title: &str,
+    rows: &[Shot],
+    start: usize,
+    end: usize,
+    gray: bool,
+    pdf: bool,
+    fonts: &mut Option<cosmic_text::FontSystem>,
+) -> Result<RgbaImage> {
+    let count = end - start;
+    ensure!(pdf || count <= 96, "长图超过安全像素上限，请改用分页 PDF");
+    let k = if pdf {
+        1.
+    } else {
+        (90_000_000. / (2400. * (300. + count as f64 * 1032.)))
+            .sqrt()
+            .min(1.)
+    };
+    let px = |n: u32| (n as f64 * k).round() as u32;
+    let mut out = RgbaImage::from_pixel(
+        px(2400),
+        if pdf {
+            3396
+        } else {
+            px(300 + count as u32 * 1032)
+        },
+        Rgba([255; 4]),
+    );
+    let header = label(
+        format!(
+            "{}\n{}    /    共 {} 镜    ·    {:02} – {:02}",
+            title,
+            chrono::Local::now().format("%Y.%m.%d"),
+            rows.len(),
+            start + 1,
+            end
+        ),
+        true,
+        22,
+    );
+    imageops::overlay(
+        &mut out,
+        &notes::raster(&header, px(2400), px(234), 3. * k, fonts),
+        0,
+        0,
+    );
+    for (j, (n, img)) in rows[start..end].iter().enumerate() {
+        let y = px(270 + j as u32 * 1032);
+        let (w, h) = (px(1360), px(990));
+        let head = label(
+            format!("镜号   {:02}", shot_number(n).unwrap_or(start + j + 1)),
+            true,
+            18,
+        );
+        imageops::overlay(
+            &mut out,
+            &notes::raster(&head, px(880), px(108), 3. * k, fonts),
+            px(60).into(),
+            y.into(),
+        );
+        let note = label(n.note_text.clone(), false, 17);
+        let lines: usize = n
+            .note_text
+            .lines()
+            .map(|l| l.chars().count().div_ceil(18).max(1))
+            .sum();
+        let scale = (13. / lines.max(1) as f64)
+            .sqrt()
+            .min(13. / n.note_text.lines().count().max(1) as f64)
+            .min(1.);
+        imageops::overlay(
+            &mut out,
+            &notes::raster(&note, px(880), px(882), 2.55 * k * scale, fonts),
+            px(60).into(),
+            (y + px(108)).into(),
+        );
+        let mut right = RgbaImage::from_pixel(w, h, Rgba([236, 239, 244, 255]));
+        if let Some(l) = img {
+            let src = depth::collage_pixels(
+                l.asset.clone().context("找不到分镜原图")?,
+                l.item.clone(),
+                l.frame.clone(),
+                gray,
+            )?;
+            let ratio = (w as f64 / src.width() as f64).min(h as f64 / src.height() as f64);
+            let picture = imageops::resize(
+                &src,
+                ((src.width() as f64 * ratio).round() as u32).clamp(1, w),
+                ((src.height() as f64 * ratio).round() as u32).clamp(1, h),
+                imageops::FilterType::CatmullRom,
+            );
+            imageops::overlay(
+                &mut right,
+                &picture,
+                ((w - picture.width()) / 2).into(),
+                ((h - picture.height()) / 2).into(),
+            );
+        } else {
+            let empty = label("暂无分镜图".into(), false, 16);
+            imageops::overlay(
+                &mut right,
+                &notes::raster(&empty, px(236), px(82), 2. * k, fonts),
+                px(562).into(),
+                px(454).into(),
+            );
+        }
+        imageops::overlay(&mut out, &right, px(980).into(), y.into());
+    }
+    Ok(out)
+}
+
+fn write_pdf(
+    mut out: impl std::io::Write + std::io::Seek,
+    pages: usize,
+    mut render: impl FnMut(usize) -> Result<RgbaImage>,
+) -> Result<()> {
+    out.write_all(b"%PDF-1.4\n%\xff\xff\xff\xff\n")?;
+    let mut offsets = vec![];
+    macro_rules! object {
+        () => {{
+            offsets.push(out.stream_position()?);
+            writeln!(out, "{} 0 obj", offsets.len())?;
+        }};
+    }
+    object!();
+    writeln!(out, "<< /Type /Catalog /Pages 2 0 R >>\nendobj")?;
+    object!();
+    write!(out, "<< /Type /Pages /Count {pages} /Kids [")?;
+    for n in 0..pages {
+        write!(out, "{} 0 R ", 3 + 3 * n)?;
+    }
+    writeln!(out, "] >>\nendobj")?;
+    for n in 0..pages {
+        let id = 3 + 3 * n;
+        object!();
+        writeln!(
+            out,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Im {} 0 R >> >> /Contents {} 0 R >>\nendobj",
+            id + 1,
+            id + 2
+        )?;
+        let img = image::DynamicImage::ImageRgba8(render(n)?).into_rgb8();
+        let mut jpg = vec![];
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 95).encode_image(&img)?;
+        object!();
+        writeln!(
+            out,
+            "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream",
+            img.width(),
+            img.height(),
+            jpg.len()
+        )?;
+        out.write_all(&jpg)?;
+        writeln!(out, "\nendstream\nendobj")?;
+        object!();
+        let ops = "q 595 0 0 842 0 0 cm /Im Do Q";
+        writeln!(
+            out,
+            "<< /Length {} >>\nstream\n{ops}\nendstream\nendobj",
+            ops.len()
+        )?;
+    }
+    let x = out.stream_position()?;
+    let size = offsets.len() + 1;
+    writeln!(out, "xref\n0 {size}\n0000000000 65535 f ")?;
+    for pos in offsets {
+        writeln!(out, "{pos:010} 00000 n ")?;
+    }
+    writeln!(
+        out,
+        "trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF"
+    )?;
+    Ok(())
+}
+
+#[core::prelude::v1::test]
+fn sheets_and_panorama() {
+    let layer = |kind: &str, y: f64| {
+        let mut item = external::item(kind, String::new(), 100., 90.);
+        item.y = y;
+        Layer {
+            item,
+            asset: None,
+            frame: None,
+        }
+    };
+    let mut first = layer("note", 20.);
+    first.item.note_text = "镜2 · 近景".into();
+    first.item.id = "story-a-note".into();
+    let mut second = layer("note", 20.);
+    second.item.note_text = "镜1 · 远景".into();
+    let mut moved = layer("image", -1000.);
+    moved.item.id = "story-a-image".into();
+    let numbered = pair(vec![first, second, moved]);
+    assert_eq!(shot_number(&numbered[0].0), Some(1));
+    assert!(numbered[1].1.is_some());
+    let rows = pair(vec![
+        layer("note", 300.),
+        layer("image", 299.),
+        layer("note", -400.),
+    ]);
+    assert!(rows[0].1.is_none() && rows[1].1.is_some());
+    let l = Options {
+        canvas: true,
+        panorama: true,
+        ..Default::default()
+    }
+    .layout(rows.iter().map(|r| &r.0))
+    .unwrap();
+    assert_eq!(l.h, 8192);
+    assert!(l.w < 8192 && l.placements[0].y >= 24.);
+    let mut pdf = std::io::Cursor::new(vec![]);
+    write_pdf(&mut pdf, 2, |_| Ok(RgbaImage::new(8, 8))).unwrap();
+    let bytes = pdf.into_inner();
+    assert!(bytes.starts_with(b"%PDF-1.4") && bytes.ends_with(b"%%EOF\n"));
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("/Count 2"));
+    assert_eq!(text.matches("/DCTDecode").count(), 2);
+    let start: usize = text.lines().rev().nth(1).unwrap().parse().unwrap();
+    let table = std::str::from_utf8(&bytes[start..]).unwrap();
+    assert!(table.starts_with("xref\n0 9\n"));
+    for (index, line) in table.lines().skip(3).take(8).enumerate() {
+        let offset: usize = line[..10].parse().unwrap();
+        assert!(bytes[offset..].starts_with(format!("{} 0 obj", index + 1).as_bytes()));
     }
 }

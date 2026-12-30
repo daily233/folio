@@ -7,7 +7,7 @@ mod grading;
 mod groups;
 mod hud;
 pub(crate) mod layout;
-mod mentions;
+pub(crate) mod mentions;
 mod nodes;
 mod notes;
 mod paint;
@@ -859,6 +859,12 @@ impl Studio {
         self.edit(String::new(), w, cx);
     }
     pub fn action(&mut self, op: &'static str, w: &mut Window, cx: &mut Context<Self>) {
+        match op {
+            "导出画布全景图 PNG…" => return self.export_sheet(None, true, false),
+            "导出故事板长图 PNG…" => return self.export_sheet(None, false, false),
+            "导出故事板 PDF…" => return self.export_sheet(None, false, true),
+            _ => {}
+        }
         if op == "对比画面" || op.starts_with("卷帘对比") {
             self.compare_selection(w, cx);
             return;

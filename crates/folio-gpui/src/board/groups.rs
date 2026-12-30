@@ -156,6 +156,11 @@ impl Studio {
             let (x, y, r, d) = rects.fold(first, |a, p| {
                 (a.0.min(p.0), a.1.min(p.1), a.2.max(p.2), a.3.max(p.3))
             });
+            let member = b
+                .items
+                .iter()
+                .find(|i| g.members.contains(&i.id))
+                .map(|i| i.id.clone());
             let key = g.id.clone();
             let name = g.name.clone();
             let label = if st.naming.as_ref() == Some(&key) {
@@ -170,6 +175,15 @@ impl Studio {
                         .px_2()
                         .text_xs()
                         .child(name.clone())
+                        .when_some(member, |label, id| {
+                            label.on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    s.board.right = Some((e.position, Some(id.clone())));
+                                }),
+                            )
+                        })
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |s, e: &MouseDownEvent, w, cx| {
