@@ -2,6 +2,8 @@
 
 ## [2026-12-30] v0.5.5 — 画布交互与生图入库（代码已提交，待 Rust 验证和推送）
 
+- **正式发布（已完成）**：合并提交 `18ec29e0` + 1 行测试类型修正 `5cc64542` · Tag `v0.5.5` · https://github.com/daily233/folio/releases/tag/v0.5.5 · 单次快速发布通道 `Folio GPUI Windows`（Run `52750394894`，总耗时 10 分 46 秒，含 `--release` 复用测试）与 `CI`（Run `52750395146`）全绿通过；已发布 `Folio_0.5.5_x64-setup.exe`（16.97 MB，`sha256:8f56a4372e1349d46a6a76e57b228d06cef5b0a8a1b9f16b897d973f4f4061bb`）与 `Folio-Clipper-Extension_0.5.5.zip`（`sha256:fd4977665d91f20f5794a0caa1a23416eea3c337e00d233024feb5412506d6b6`），已更新清爽中文 Release Notes。下一版请严格按 `AGENTS.md` 新开干净 Codex Cloud 线程，勿跨版本复用旧线程。
+
 本地评审分支 `codex/v0.5.5-canvas-polish-and-fixes` 基于 `origin/main` 的 `b2b4f8df`。[推送后查看分支](https://github.com/daily233/folio/tree/codex/v0.5.5-canvas-polish-and-fixes)。六份清单、四份锁文件及读取 CARGO_PKG_VERSION 的 UA 同步至 0.5.5。未修改冻结 src/，Tauri 仅同步版本与锁文件。
 
 - `board/nodes.rs` 的创作卡随节点平移和裁切。成图只读，预览和编辑均可复制。重新生成向右避让并继承配方和上游图文连接，聚焦后手动发送。旧节点预览按物理尺寸分级解码。
