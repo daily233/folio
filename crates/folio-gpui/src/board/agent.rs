@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Clone)]
 struct Options {
     quality: String,
+    resolution: String,
     ratio: String,
     count: u8,
     place: bool,
@@ -13,6 +14,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             quality: "medium".into(),
+            resolution: "2K".into(),
             ratio: "auto".into(),
             count: 1,
             place: true,
@@ -41,6 +43,7 @@ struct Chat {
     turns: Vec<Turn>,
     refs: Vec<Reference>,
     draft: String,
+    settings: Options,
 }
 impl Chat {
     fn title(&self) -> String {
@@ -143,6 +146,7 @@ impl Panel {
             c.stop()
         }
         self.chats = vec![Chat::default()];
+        self.options = Options::default();
         self.current = 0;
         self.menu = Menu::Closed;
         self.scroll = Default::default();
@@ -161,6 +165,8 @@ impl Panel {
         if index == self.chats.len() {
             self.chats.push(Chat::default())
         }
+        self.chats[self.current].settings = self.options.clone();
+        self.options = self.chats[index].settings.clone();
         self.current = index;
         self.menu = Menu::Closed;
         self.scroll = Default::default();
@@ -180,12 +186,15 @@ impl Panel {
     }
 }
 pub(super) fn picture(decoder: &mut Decoder, a: &Arc<Asset>) -> Div {
+    thumbnail(decoder.get(a, false))
+}
+pub(super) fn thumbnail(pic: Option<media::Media>) -> Div {
     let d = div()
         .size_full()
         .overflow_hidden()
         .rounded_lg()
         .bg(rgb(0x30323a));
-    match decoder.get(a, false) {
+    match pic {
         Some(media::Media::Picture(pic)) => {
             d.child(img(pic).size_full().object_fit(ObjectFit::Contain))
         }
@@ -208,16 +217,22 @@ pub(super) fn quality(q: &str) -> &'static str {
 }
 pub(super) fn params(
     q: &str,
+    res: &str,
     r: &str,
     count: u8,
+    node_menu: bool,
     cx: &Context<Studio>,
     select: impl Fn(&mut Studio, usize, &'static str) + Clone + 'static,
 ) -> Div {
     let mut panel = stack().gap_1();
     for (g, (name, values)) in [
         ("质量", &["low", "medium", "high"][..]),
-        ("画幅", &["auto", "1:1", "16:9", "9:16", "4:3", "3:2"][..]),
+        (
+            "画幅",
+            &["auto", "1:1", "16:9", "9:16", "4:3", "3:2", "21:9"][..],
+        ),
         ("张数", &["1", "2", "3", "4"][..]),
+        ("分辨率", &["1K", "2K", "4K"][..]),
     ]
     .into_iter()
     .enumerate()
@@ -230,11 +245,19 @@ pub(super) fn params(
             let active = match g {
                 0 => quality(q) == quality(value),
                 1 => r == value,
+                3 => ai::resolution(res) == value,
                 _ => i + 1 == count as usize,
             };
             row = row.child(
                 button(
-                    ("option", g * 10 + i),
+                    (
+                        if node_menu {
+                            "node-option"
+                        } else {
+                            "agent-option"
+                        },
+                        g * 10 + i,
+                    ),
                     if g == 0 { quality(value) } else { value },
                     cx,
                     move |s, _, _| action(s, g, value),
@@ -320,7 +343,7 @@ impl Studio {
         let input = if c.kind.image() {
             meta.push_str(&format!(
                 " · {} · {} · {} 张",
-                quality(&opts.quality),
+                ai::resolution(&opts.resolution),
                 opts.ratio,
                 opts.count
             ));
@@ -367,8 +390,15 @@ impl Studio {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    let out =
-                        ai::run_cancellable(&c, &input, &refs, &opts.ratio, &opts.quality, &stop)?;
+                    let out = ai::run_with_options(
+                        &c,
+                        &input,
+                        &refs,
+                        &opts.ratio,
+                        &opts.quality,
+                        &opts.resolution,
+                        &stop,
+                    )?;
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
@@ -766,6 +796,7 @@ impl Studio {
                             let p = &mut s.agent;
                             p.chats[p.current].stop();
                             p.chats[p.current] = Chat::default();
+                            p.options = Options::default();
                             p.menu = Menu::Closed;
                             p.write(String::new(), w, cx)
                         },
@@ -798,14 +829,17 @@ impl Studio {
                 Menu::Options if image => {
                     list = list.child(params(
                         &p.options.quality,
+                        &p.options.resolution,
                         &p.options.ratio,
                         p.options.count,
+                        false,
                         cx,
                         |s, g, v| {
                             let o = &mut s.agent.options;
                             match g {
                                 0 => o.quality = v.into(),
                                 1 => o.ratio = v.into(),
+                                3 => o.resolution = v.into(),
                                 _ => o.count = v.parse().unwrap_or(1),
                             }
                         },

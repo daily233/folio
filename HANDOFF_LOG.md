@@ -1,5 +1,14 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-30] v0.5.3 — 画布节点点击与拖动、生图分辨率
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.5.3-node-drag-perf-resolution) 基于 origin/main `e936231`。六份清单和四份锁文件已同步 0.5.3。冻结的 `src/` 未动，Tauri 只同步版本与依赖锁，未引入 GPUI。
+
+- `ui.rs` 在窗口捕获阶段接收画布手势的移动和松手，覆盖顶栏、浮层与侧栏。`board.rs`、`board/nodes.rs` 移除预览卡片的鼠标遮挡，单选在按下时即显示创作卡片。节点、素材、缩放手柄和平移超过 3 px 才启动，未移动不提交该手势，保留画笔点按及待保存的独立变更。移动时按帧合并重绘，`media.rs`、`lib.rs` 提供只读预览缓存。
+- `models.rs`、`ai.rs`、`board/agent.rs` 与 `board/nodes.rs` 支持 1K、2K、4K 和 21:9，旧节点缺失或空值按 2K 处理。参数保存在节点及内存会话，保留原调用入口。Gemini 使用 imageSize，Seedream 按档位与画幅选尺寸，ComfyUI 数值型 EmptyLatentImage 尺寸就近对齐 64。OpenAI 使用各模型允许的质量及尺寸，Imagen 4 非 Fast 的独立预测接口最多请求 2K。界面显示选定档位，实际输出由服务决定。
+- Linux stable 加载预热环境后复用共享构建目录。因磁盘不足清理旧版 Folio 自身增量缓存、测试和链接产物，保留依赖。最终三个 crate 均通过 cargo check 和 cargo test，Core 100、GPUI 14 + 111、Tauri 23，共 248 项，零错误、零警告。覆盖按下可见性、阈值与提交判定、缓存、旧 JSON、分辨率和各协议尺寸。剪藏回归、三个 JS 语法、三份工作流 YAML 解析（无 actionlint）、改动文件 rustfmt 和 git diff --check 通过。
+- 未打包、未打标签、未触发 Windows 发布流程。Windows 实机待测高回报率鼠标在卡片内拖动、跨侧栏及顶栏松手、拖线吸附、点击写盘与撤销、多 DPI 参数浮层、切换会话和重开旧库。未实测帧率或调用付费模型，需核验真实输出尺寸和服务限制。维护者审核后再合并发布。
+
 ## [2026-12-30] v0.5.2 — 即梦、CLI 与画布参考图交互
 
 - **正式发布（已完成）**：合并提交 `fbe9e2d` · Tag `v0.5.2` · https://github.com/daily233/folio/releases/tag/v0.5.2 · 单次快速发布通道 `Folio GPUI Windows`（Run `52664921556`，总耗时 11 分 5 秒，含 `--release` 复用测试）与 `CI`（Run `52664906941`）全绿通过；已发布 `Folio_0.5.2_x64-setup.exe`（16.62 MB，`sha256:d1d3f0f4475f9b290c1054082f4cca0a4d615da46fdd06844f7fb71efec7ec74`）与 `Folio-Clipper-Extension_0.5.2.zip`（`sha256:3d4d6add75830e815fb2aa4c942549f6ce6fc896384a49565268da41e8bb06da`），已更新清爽中文 Release Notes。

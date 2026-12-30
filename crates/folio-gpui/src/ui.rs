@@ -1393,7 +1393,6 @@ impl Render for Studio {
                 cx.listener(|s, e: &MouseUpEvent, _, cx| {
                     s.scrub_board(e.position.x, true, cx);
                     s.player.motion(e.position, true, cx);
-                    s.finish_wire(e.position);
                     s.end_drag();
                     cx.notify()
                 }),
@@ -1427,6 +1426,30 @@ impl Render for Studio {
                     cx.notify()
                 }),
             )
+            // Install before the overlay children, even before the first drag frame.
+            .when(self.board.active.is_some(), |root| {
+                let motion = cx.listener(Self::capture_board_motion);
+                let release = cx.listener(Self::capture_board_release);
+                root.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |_, _, w, _| {
+                            w.on_mouse_event(move |e: &MouseMoveEvent, phase, w, cx| {
+                                if phase.capture() {
+                                    motion(e, w, cx)
+                                }
+                            });
+                            w.on_mouse_event(move |e: &MouseUpEvent, phase, w, cx| {
+                                if phase.capture() {
+                                    release(e, w, cx)
+                                }
+                            });
+                        },
+                    )
+                    .absolute()
+                    .size_0(),
+                )
+            })
             .child(self.header(w, cx))
             .when(
                 self.filters.open

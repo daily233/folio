@@ -278,7 +278,7 @@ impl CanvasState {
         self.grading = None;
         self.collapse = None;
         if self.space {
-            self.drag = Some((Gesture::Pan, e.position));
+            self.begin_drag(Gesture::Pan, e.position, MouseButton::Left);
             return;
         }
         if e.modifiers.control || e.modifiers.shift {
@@ -292,7 +292,7 @@ impl CanvasState {
             self.selected = Default::default();
             self.graph.selected = HashSet::from([id]);
         }
-        self.drag = Some((Gesture::Node, e.position))
+        self.begin_drag(Gesture::Node, e.position, MouseButton::Left)
     }
 }
 impl Studio {
@@ -638,6 +638,7 @@ fn apply_output(b: &mut Board, id: &str, text: String, assets: Vec<Asset>, ratio
             "9:16" => 9. / 16.,
             "4:3" => 4. / 3.,
             "3:2" => 1.5,
+            "21:9" => 21. / 9.,
             _ => 1.,
         };
         let height = 220. / aspect;
@@ -718,6 +719,7 @@ impl Studio {
         let gray = b.global_grayscale;
         let board_id = b.id.clone();
         let quality = n.quality.clone();
+        let resolution = ai::resolution(&n.resolution);
         let ratio = n.aspect_ratio.clone();
         let count = if n.kind == ImageGen {
             n.count.clamp(1, 4)
@@ -739,7 +741,15 @@ impl Studio {
                     .map(|(a, i)| reference(a.ok_or("找不到参考图原文件")?, i, gray))
                     .collect::<Result<Vec<_>, String>>()?;
                 for _ in 0..count {
-                    let out = ai::run_with_quality(&c, &prompt, &refs, &ratio, &quality)?;
+                    let out = ai::run_with_options(
+                        &c,
+                        &prompt,
+                        &refs,
+                        &ratio,
+                        &quality,
+                        resolution,
+                        &std::sync::atomic::AtomicBool::new(false),
+                    )?;
                     text.push_str(&out.text);
                     if c.kind.image() {
                         let bytes = out.images.into_iter().next().ok_or("未返回图片")?;
@@ -849,7 +859,6 @@ impl Studio {
                 } else {
                     0x414450
                 }))
-                .occlude()
                 .overflow_hidden()
                 .text_size(coord(12. * v.k))
                 .line_height(coord(17. * v.k))
@@ -876,7 +885,7 @@ impl Studio {
                     .flex_shrink_0()
                     .child(icon("image"))
                     .child(div().flex_1().truncate().child(n.title.clone()));
-                if st.drag.is_none() {
+                if !st.moving() {
                     head = head.child(
                         chip(n, "remove", "×", k, cx, |s, id, _, _| s.remove_node(id))
                             .when(!st.graph.selected.contains(&n.id), |d| {
@@ -898,7 +907,11 @@ impl Studio {
                     .last()
                     .and_then(|id| library.assets.iter().find(|a| a.id == *id))
                 {
-                    preview = preview.child(agent::picture(decoder, asset))
+                    preview = preview.child(if st.moving() {
+                        agent::thumbnail(decoder.cached(asset))
+                    } else {
+                        agent::picture(decoder, asset)
+                    })
                 } else {
                     preview =
                         preview.child(icon("image").size(coord(44. * k)).text_color(rgb(0x505363)))
@@ -1302,8 +1315,14 @@ mod tests {
         assert!(!show_card(&st, &n));
         let mut e = MouseDownEvent::default();
         st.pick_node(id.clone(), &e);
+        assert!(show_card(&st, &n));
+        assert!(!st.advance_drag(point(px(3.), px(0.))));
+        assert!(st.take_commit().is_none());
+        st.pick_node(id.clone(), &e);
+        assert!(st.advance_drag(point(px(3.), px(1.))));
         assert!(!show_card(&st, &n));
-        st.drag = None;
+        assert!(matches!(st.take_commit(), Some(Gesture::Node)));
+        assert!(st.take_commit().is_none());
         assert!(show_card(&st, &n));
         st.pick_item("photo".into(), true, e.position);
         st.drag = None;
@@ -1790,7 +1809,7 @@ impl State {
 fn show_card(st: &CanvasState, n: &Node) -> bool {
     n.kind == ImageGen
         && st.graph.wire.is_none()
-        && st.drag.is_none()
+        && !st.moving()
         && st.selected.ids.is_empty()
         && st.graph.selected.len() == 1
         && st.graph.selected.contains(&n.id)
@@ -1840,6 +1859,7 @@ fn set_ratio(n: &mut Node, r: &str) {
                 "9:16" => 16. / 9.,
                 "4:3" => 0.75,
                 "3:2" => 2. / 3.,
+                "21:9" => 9. / 21.,
                 _ => 1.,
             };
 }
@@ -2066,13 +2086,17 @@ fn creation(
 ) -> Div {
     let v = st.view;
     let b = st.active.as_ref().unwrap();
-    let x = (n.x + n.w / 2.) * v.k + v.x - 201.;
-    let y = (n.y + n.h) * v.k + v.y + 10.;
+    let bounds = st.region.get().size;
+    let width = (f32::from(bounds.width) as f64).clamp(1., 402.);
+    let x = ((n.x + n.w / 2.) * v.k + v.x - width / 2.)
+        .clamp(0., (f32::from(bounds.width) as f64 - width).max(0.));
+    let y =
+        ((n.y + n.h) * v.k + v.y + 10.).clamp(0., (f32::from(bounds.height) as f64 - 218.).max(0.));
     let mut card = stack()
         .absolute()
         .left(coord(x))
         .top(coord(y))
-        .w(px(402.))
+        .w(coord(width))
         .p_3()
         .gap_2()
         .rounded_2xl()
@@ -2215,13 +2239,16 @@ fn creation(
         let id = n.id.clone();
         menu = Some(agent::params(
             &n.quality,
+            &n.resolution,
             &n.aspect_ratio,
             n.count,
+            true,
             cx,
             move |s, group, val| {
                 s.change_node(&id, |n| match group {
                     0 => n.quality = val.into(),
                     1 => set_ratio(n, val),
+                    3 => n.resolution = val.into(),
                     _ => n.count = val.parse().unwrap_or(1),
                 })
             },
@@ -2255,7 +2282,7 @@ fn creation(
                     "options",
                     format!(
                         "{} · {} · {} 张 ▾",
-                        agent::quality(&n.quality),
+                        ai::resolution(&n.resolution),
                         n.aspect_ratio,
                         n.count
                     ),

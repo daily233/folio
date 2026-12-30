@@ -703,7 +703,7 @@ fn body(
     refs: &[Vec<u8>],
     ratio: &str,
 ) -> Result<(String, Value)> {
-    image_body(c, prompt, refs, ratio, "medium")
+    image_body(c, prompt, refs, ratio, "medium", "2K")
 }
 fn seedream(c: &ApiProviderConfig) -> bool {
     let url = c.base_url.to_ascii_lowercase();
@@ -714,25 +714,46 @@ fn seedream(c: &ApiProviderConfig) -> bool {
             || m.contains("seedream")
             || m.contains("jimeng"))
 }
+pub fn resolution(raw: &str) -> &'static str {
+    match raw {
+        "1K" => "1K",
+        "4K" => "4K",
+        _ => "2K",
+    }
+}
+fn dimensions(ratio: &str, res: &str) -> (u32, u32) {
+    let sizes = match ratio {
+        "16:9" => [(1280, 720), (2560, 1440), (3840, 2160)],
+        "9:16" => [(720, 1280), (1440, 2560), (2160, 3840)],
+        "4:3" => [(1152, 864), (2304, 1728), (3456, 2592)],
+        "3:2" => [(1152, 768), (2496, 1664), (3648, 2432)],
+        "21:9" => [(1344, 576), (2688, 1152), (4032, 1728)],
+        _ => [(1024, 1024), (2048, 2048), (4096, 4096)],
+    };
+    sizes[match resolution(res) {
+        "1K" => 0,
+        "4K" => 2,
+        _ => 1,
+    }]
+}
 fn image_body(
     c: &ApiProviderConfig,
     prompt: &str,
     refs: &[Vec<u8>],
     ratio: &str,
     quality: &str,
+    res: &str,
 ) -> Result<(String, Value)> {
     let model = &c.model;
     let system = &c.system_prompt;
     if seedream(c) {
-        let sizes = match ratio {
-            "1:1" => ["1024x1024", "2048x2048"],
-            "16:9" => ["1280x720", "2560x1440"],
-            "9:16" => ["720x1280", "1440x2560"],
-            "4:3" => ["1152x864", "2304x1728"],
-            "3:2" => ["1152x768", "2496x1664"],
-            _ => ["1K", "2K"],
+        let (w, h) = dimensions(ratio, res);
+        let size = if ratio == "auto" {
+            resolution(res).to_owned()
+        } else {
+            format!("{w}x{h}")
         };
-        let mut v = json!({"model":model,"prompt":prompt,"size":sizes[usize::from(quality!="low")],"response_format":"url","watermark":false});
+        let mut v = json!({"model":model,"prompt":prompt,"size":size,"response_format":"url","watermark":false});
         let mut data = refs
             .iter()
             .map(|x| format!("data:image/png;base64,{}", B64.encode(x)));
@@ -745,14 +766,17 @@ fn image_body(
     }
     let dalle = model.starts_with("dall-e");
     let quality = match (dalle, quality) {
-        (true, "high") => "hd",
+        (true, "high") if !model.starts_with("dall-e-2") => "hd",
         (true, _) => "standard",
         (_, "high" | "low") => quality,
         _ => "medium",
     };
     let size = match ratio {
+        _ if model.starts_with("dall-e-2") => "1024x1024",
+        "16:9" | "21:9" | "3:2" | "4:3" if dalle => "1792x1024",
+        "9:16" if dalle => "1024x1792",
         "auto" if model.starts_with("gpt-image") => "auto",
-        "16:9" | "3:2" | "4:3" => "1536x1024",
+        "21:9" | "16:9" | "3:2" | "4:3" => "1536x1024",
         "9:16" => "1024x1536",
         _ => "1024x1024",
     };
@@ -782,6 +806,10 @@ fn image_body(
             }
             Ok((format!("models/{model}:predict"), {
                 let mut v = json!({"instances":[{"prompt":prompt}],"parameters":{"sampleCount":1}});
+                if model.starts_with("imagen-4") && !model.contains("fast") {
+                    v["parameters"]["sampleImageSize"] =
+                        json!(if resolution(res) == "1K" { "1K" } else { "2K" })
+                }
                 if ratio != "auto" {
                     v["parameters"]["aspectRatio"] = json!(ratio)
                 }
@@ -795,9 +823,9 @@ fn image_body(
             }
             let mut v = json!({"contents":[{"role":"user","parts":parts}]});
             if c.kind.image() {
-                v["generationConfig"] = json!({"responseModalities":["IMAGE","TEXT"]});
+                v["generationConfig"] = json!({"responseModalities":["IMAGE","TEXT"],"imageConfig":{"imageSize":resolution(res)}});
                 if ratio != "auto" {
-                    v["generationConfig"]["imageConfig"] = json!({"aspectRatio":ratio})
+                    v["generationConfig"]["imageConfig"]["aspectRatio"] = json!(ratio)
                 }
             } else if !system.is_empty() {
                 v["systemInstruction"] = json!({"parts":[{"text":system}]})
@@ -873,11 +901,26 @@ fn workflow(raw: &str, prompt: &str, model: &str) -> Result<Value> {
         .join(separator);
     serde_json::from_str(&expanded).map_err(|_| "工作流 JSON 格式错误".into())
 }
+fn set_latent(graph_nodes: &mut serde_json::Map<String, Value>, ratio: &str, res: &str) {
+    let (w, h) = dimensions(ratio, res);
+    let align = |n: u32| ((n + 32) / 64) * 64;
+    let (w, h) = (align(w), align(h));
+    for n in graph_nodes.values_mut() {
+        if n["class_type"] == "EmptyLatentImage"
+            && n["inputs"]["width"].is_number()
+            && n["inputs"]["height"].is_number()
+        {
+            n["inputs"]["width"] = json!(w);
+            n["inputs"]["height"] = json!(h);
+        }
+    }
+}
 fn comfy(
     client: &Client,
     c: &ApiProviderConfig,
     prompt: &str,
     ratio: &str,
+    res: &str,
     refs: &[Vec<u8>],
     stop: &AtomicBool,
 ) -> Result<Output> {
@@ -906,22 +949,7 @@ fn comfy(
             json!(uploaded["name"].as_str().ok_or("ComfyUI 参考图上传失败")?);
     }
     check_stop(stop)?;
-    let (w, h) = match ratio {
-        "16:9" => (1280, 720),
-        "9:16" => (720, 1280),
-        "4:3" => (1152, 864),
-        "3:2" => (1152, 768),
-        _ => (1024, 1024),
-    };
-    for n in graph_nodes.values_mut() {
-        if n["class_type"] == "EmptyLatentImage"
-            && n["inputs"]["width"].is_number()
-            && n["inputs"]["height"].is_number()
-        {
-            n["inputs"]["width"] = json!(w);
-            n["inputs"]["height"] = json!(h);
-        }
-    }
+    set_latent(graph_nodes, ratio, res);
     let v = request(
         client.post(c.url("prompt")).json(&json!({"prompt":graph})),
         false,
@@ -990,6 +1018,17 @@ pub fn run_cancellable(
     quality: &str,
     stop: &AtomicBool,
 ) -> Result<Output> {
+    run_with_options(c, prompt, refs, ratio, quality, "2K", stop)
+}
+pub fn run_with_options(
+    c: &ApiProviderConfig,
+    prompt: &str,
+    refs: &[Vec<u8>],
+    ratio: &str,
+    quality: &str,
+    res: &str,
+    stop: &AtomicBool,
+) -> Result<Output> {
     check_stop(stop)?;
     if !c.enabled {
         return Err("接口已停用".into());
@@ -1015,9 +1054,9 @@ pub fn run_cancellable(
     }
     let client = client()?;
     if c.kind == ComfyUi {
-        return comfy(&client, c, prompt, ratio, refs, stop);
+        return comfy(&client, c, prompt, ratio, res, refs, stop);
     }
-    let (path, v) = image_body(c, prompt, refs, ratio, quality)?;
+    let (path, v) = image_body(c, prompt, refs, ratio, quality, res)?;
     let edits = c.kind == OpenAiImage && !seedream(c) && !refs.is_empty();
     let r = if edits {
         let mut form = multipart::Form::new()
@@ -1075,24 +1114,28 @@ mod tests {
     #[test]
     fn ark_payload() {
         let c = CATALOG[2].config(0);
-        for (ratio, low, high) in [
-            ("auto", "1K", "2K"),
-            ("1:1", "1024x1024", "2048x2048"),
-            ("16:9", "1280x720", "2560x1440"),
-            ("9:16", "720x1280", "1440x2560"),
-            ("4:3", "1152x864", "2304x1728"),
-            ("3:2", "1152x768", "2496x1664"),
+        for (ratio, sizes) in [
+            ("auto", ["1K", "2K", "4K"]),
+            ("1:1", ["1024x1024", "2048x2048", "4096x4096"]),
+            ("16:9", ["1280x720", "2560x1440", "3840x2160"]),
+            ("9:16", ["720x1280", "1440x2560", "2160x3840"]),
+            ("4:3", ["1152x864", "2304x1728", "3456x2592"]),
+            ("3:2", ["1152x768", "2496x1664", "3648x2432"]),
+            ("21:9", ["1344x576", "2688x1152", "4032x1728"]),
         ] {
-            for (quality, size) in [("low", low), ("medium", high), ("high", high)] {
+            for (res, size) in ["1K", "2K", "4K"].into_iter().zip(sizes) {
                 let (path, v) =
-                    image_body(&c, "test", &[vec![1], vec![2]], ratio, quality).unwrap();
+                    image_body(&c, "test", &[vec![1], vec![2]], ratio, "low", res).unwrap();
                 assert_eq!(path, "images/generations");
                 assert_eq!(v["size"], size);
                 assert!(v.get("quality").is_none());
                 assert_eq!(v["image"][1], "data:image/png;base64,Ag==");
             }
         }
-        assert!(image_body(&c, "test", &[vec![1]], "auto", "low").unwrap().1["image"].is_string());
+        assert!(image_body(&c, "test", &[vec![1]], "auto", "low", "2K")
+            .unwrap()
+            .1["image"]
+            .is_string());
     }
     #[test]
     fn catalog_and_old_json() {
@@ -1423,7 +1466,7 @@ mod integration {
                 assert!(raw.starts_with("POST /prompt "));
                 assert!(raw.contains("input.png"));
                 assert!(raw.contains("tree"));
-                assert!(raw.contains(r#""width":1024"#) && raw.contains(r#""height":1024"#));
+                assert!(raw.contains(r#""width":2048"#) && raw.contains(r#""height":2048"#));
                 json!({"prompt_id":"job"}).to_string()
             }
             7 => {
@@ -1702,19 +1745,33 @@ fn image_options_and_legacy_nodes() {
     use crate::models::BoardNode;
     let old: BoardNode = serde_json::from_value(json!({"aspect_ratio":"1:1"})).unwrap();
     assert_eq!(old.quality, "medium");
+    assert_eq!(old.resolution, "2K");
+    assert_eq!(resolution(""), "2K");
     assert_eq!(old.aspect_ratio, "1:1");
     assert_eq!(BoardNode::default().aspect_ratio, "auto");
     let mut c = ApiProviderConfig::new(OpenAiImage);
     for (model, size, q, expected) in [
         ("gpt-image-1", "auto", "low", "low"),
         ("gpt-image-1", "auto", "", "medium"),
+        ("dall-e-2", "1024x1024", "high", "standard"),
         ("dall-e-3", "1024x1024", "high", "hd"),
         ("dall-e-3", "1024x1024", "low", "standard"),
     ] {
         c.model = model.into();
-        let v = image_body(&c, "p", &[], "auto", q).unwrap().1;
+        let v = image_body(&c, "p", &[], "auto", q, "4K").unwrap().1;
         assert_eq!(v["size"], size);
         assert_eq!(v["quality"], expected);
+    }
+    for (model, size) in [
+        ("dall-e-2", "1024x1024"),
+        ("dall-e-3", "1792x1024"),
+        ("gpt-image-1", "1536x1024"),
+    ] {
+        c.model = model.into();
+        assert_eq!(
+            image_body(&c, "p", &[], "21:9", "high", "4K").unwrap().1["size"],
+            size
+        )
     }
     c.kind = GeminiImage;
     for m in ["gemini-image", "imagen-4"] {
@@ -1750,4 +1807,35 @@ fn agent_stop_terminates_local_cli() {
     token.store(true, Ordering::Release);
     assert_eq!(t.join().unwrap().err().as_deref(), Some("已停止"));
     assert!(start.elapsed() < Duration::from_secs(3))
+}
+
+#[test]
+fn gemini_and_latent_resolution() {
+    let c = ApiProviderConfig::new(GeminiImage);
+    for (res, side) in [("1K", 1024), ("2K", 2048), ("4K", 4096)] {
+        for ratio in ["auto", "21:9", "16:9"] {
+            let v = image_body(&c, "test", &[], ratio, "high", res).unwrap().1;
+            let cfg = &v["generationConfig"]["imageConfig"];
+            assert_eq!(cfg["imageSize"], res);
+            assert_eq!(
+                cfg["aspectRatio"].as_str(),
+                (ratio != "auto").then_some(ratio)
+            );
+            let mut graph =
+                json!({"x":{"class_type":"EmptyLatentImage","inputs":{"width":1,"height":2}}});
+            set_latent(graph.as_object_mut().unwrap(), ratio, res);
+            let inputs = &graph["x"]["inputs"];
+            if ratio == "auto" {
+                assert_eq!(inputs["width"], side);
+                assert_eq!(inputs["height"], side)
+            }
+            for dim in ["width", "height"] {
+                assert_eq!(inputs[dim].as_u64().unwrap() % 64, 0)
+            }
+            if res == "4K" && ratio == "21:9" {
+                assert_eq!(inputs["width"], 4032);
+                assert_eq!(inputs["height"], 1728)
+            }
+        }
+    }
 }

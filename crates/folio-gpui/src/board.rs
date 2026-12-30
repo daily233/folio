@@ -264,6 +264,9 @@ enum Gesture {
 }
 #[derive(Default)]
 pub struct CanvasState {
+    drag_origin: Point<Pixels>,
+    drag_moved: bool,
+    drag_button: Option<MouseButton>,
     frame_pending: bool,
     pending_save: bool,
     after_drag: Vec<Completion>,
@@ -308,6 +311,45 @@ pub struct CanvasState {
     font_menu: Option<String>,
 }
 impl CanvasState {
+    fn begin_drag(&mut self, mode: Gesture, p: Point<Pixels>, button: MouseButton) {
+        self.drag = Some((mode, p));
+        self.drag_button = Some(button);
+        self.drag_origin = p;
+        self.drag_moved = false;
+    }
+    fn moving(&self) -> bool {
+        self.drag.is_some() && self.drag_moved
+    }
+    fn advance_drag(&mut self, p: Point<Pixels>) -> bool {
+        let Some((mode, _)) = self.drag else {
+            return false;
+        };
+        let delta = p - self.drag_origin;
+        if !self.drag_moved
+            && matches!(
+                mode,
+                Gesture::Node | Gesture::Move | Gesture::Resize(..) | Gesture::Pan
+            )
+            && f32::from(delta.x).hypot(f32::from(delta.y)) <= 3.
+        {
+            return false;
+        }
+        self.drag_moved = true;
+        true
+    }
+    // A click only changes selection. Ink dots must still commit without motion.
+    fn take_commit(&mut self) -> Option<Gesture> {
+        self.drag_button = None;
+        let moved = std::mem::take(&mut self.drag_moved);
+        let (mode, _) = self.drag.take()?;
+        match mode {
+            Gesture::Marquee | Gesture::Crop(..) => None,
+            Gesture::Draw => Some(mode),
+            _ if moved => Some(mode),
+            _ => None,
+        }
+    }
+
     fn step_history(&mut self, redo: bool, library: &Library) -> bool {
         let (src, dst) = if redo {
             (&mut self.redo, &mut self.undo)
@@ -1053,7 +1095,7 @@ impl Studio {
     }
     pub fn board_view(&mut self, scale: f32, cx: &Context<Self>) -> Div {
         let state = &self.board;
-        self.decoder.cache_only = state.drag.is_some();
+        self.decoder.cache_only = state.moving();
         if state.grading.is_none() || state.depth_mode {
             self.decoder.clear_grade_base();
         }
@@ -1146,7 +1188,8 @@ impl Studio {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(|s, e: &MouseDownEvent, _, _| {
-                    s.board.drag = Some((Gesture::Pan, e.position))
+                    s.board
+                        .begin_drag(Gesture::Pan, e.position, MouseButton::Middle)
                 }),
             )
             .on_mouse_down(
@@ -1162,9 +1205,9 @@ impl Studio {
                     let st = &mut s.board;
                     st.point = st.local(e.position);
                     if st.space {
-                        st.drag = Some((Gesture::Pan, e.position));
+                        st.begin_drag(Gesture::Pan, e.position, MouseButton::Left);
                     } else if st.ink.tool != Tool::Off {
-                        st.drag = Some((Gesture::Draw, e.position));
+                        st.begin_drag(Gesture::Draw, e.position, MouseButton::Left);
                         st.draw(true);
                         cx.notify()
                     } else if e.click_count == 2 {
@@ -1193,7 +1236,7 @@ impl Studio {
                         st.node_base = st.graph.selected.clone();
                         st.base = st.selected.ids.clone();
                         st.anchor = st.point;
-                        st.drag = Some((Gesture::Marquee, e.position));
+                        st.begin_drag(Gesture::Marquee, e.position, MouseButton::Left);
                     }
                     cx.notify();
                 }),
@@ -1209,77 +1252,13 @@ impl Studio {
             }))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, w, cx| {
                 let st = &mut s.board;
-                if st.panel.is_empty() && s.popup.is_none() {
+                if st.drag.is_none()
+                    && st.graph.wire.is_none()
+                    && st.panel.is_empty()
+                    && s.popup.is_none()
+                {
                     st.point = st.local(e.position);
-                    if st.drag.is_none() {
-                        st.hover_ports(w, cx)
-                    }
-                }
-                if let Some((start, _)) = &st.right {
-                    let d = e.position - *start;
-                    if e.pressed_button == Some(MouseButton::Right)
-                        && f32::from(d.x).hypot(f32::from(d.y)) > 4.
-                    {
-                        st.drag = Some((Gesture::Pan, *start));
-                        st.right = None
-                    } else if e.pressed_button.is_none() {
-                        st.right = None
-                    }
-                }
-                if let Some((mode, last)) = st.drag {
-                    if e.pressed_button.is_none() {
-                        s.end_drag();
-                        cx.notify();
-                        return;
-                    }
-                    let delta = e.position - last;
-                    st.drag = Some((mode, e.position));
-                    let (x, y) = (f32::from(delta.x) as f64, f32::from(delta.y) as f64);
-                    if x != 0. || y != 0. {
-                        st.collapse = None;
-                    }
-                    if matches!(mode, Gesture::Node | Gesture::Move) {
-                        st.move_node(x, y)
-                    } else if mode == Gesture::Draw {
-                        st.draw(false)
-                    } else if mode == Gesture::Marquee {
-                        st.marquee();
-                    } else if mode == Gesture::Pan {
-                        st.stop_focus();
-                        st.view.x += x;
-                        st.view.y += y;
-                    } else if let Some(b) = &mut st.active {
-                        for i in b
-                            .items
-                            .iter_mut()
-                            .filter(|i| st.selected.ids.contains(&i.id))
-                        {
-                            let (dx, dy) = (x / st.view.k, y / st.view.k);
-                            if i.kind == "stroke" {
-                                continue;
-                            }
-                            if let Gesture::Resize(x, y) = mode {
-                                resize(i, dx, dy, x, y)
-                            } else if let Gesture::Crop(x, y) = mode {
-                                if let Some([l, t, r, b]) = &mut st.draft {
-                                    if x < 0 {
-                                        *l = (*l + dx / i.width).clamp(0., *r - 0.02)
-                                    } else if x > 0 {
-                                        *r = (*r + dx / i.width).clamp(*l + 0.02, 1.)
-                                    }
-                                    if y < 0 {
-                                        *t = (*t + dy / i.height).clamp(0., *b - 0.02)
-                                    } else if y > 0 {
-                                        *b = (*b + dy / i.height).clamp(*t + 0.02, 1.)
-                                    }
-                                }
-                            } else {
-                                i.x += dx;
-                                i.y += dy;
-                            }
-                        }
-                    }
-                    st.schedule_frame(w, cx);
+                    st.hover_ports(w, cx)
                 }
             }));
         area = nodes::lines(area, state);
@@ -1359,7 +1338,8 @@ impl Studio {
                         w.focus(&s.focus);
                         s.board.panel = "";
                         if s.board.space {
-                            s.board.drag = Some((Gesture::Pan, e.position));
+                            s.board
+                                .begin_drag(Gesture::Pan, e.position, MouseButton::Left);
                             return;
                         }
                         if s.board.draft.is_some() {
@@ -1494,7 +1474,7 @@ impl Studio {
                         cx.listener(move |s, e: &MouseDownEvent, w, cx| {
                             cx.stop_propagation();
                             w.focus(&s.focus);
-                            s.board.drag = Some((
+                            s.board.begin_drag(
                                 if s.board.space {
                                     Gesture::Pan
                                 } else if cropping {
@@ -1503,7 +1483,8 @@ impl Studio {
                                     Gesture::Resize(x, y)
                                 },
                                 e.position,
-                            ))
+                                MouseButton::Left,
+                            )
                         }),
                     ));
                 }
@@ -1723,6 +1704,117 @@ impl Studio {
             task(self, cx)
         }
     }
+    pub(crate) fn capture_board_motion(
+        &mut self,
+        e: &MouseMoveEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let st = &mut self.board;
+        if st.active.is_none()
+            || (st.drag.is_none() && st.graph.wire.is_none() && st.right.is_none())
+        {
+            return;
+        }
+        st.point = st.local(e.position);
+        if st.graph.wire.is_some() {
+            if e.pressed_button.is_none() {
+                st.graph.close_menus();
+                cx.notify()
+            } else {
+                st.hover_ports(w, cx)
+            }
+            return;
+        }
+        if let Some((start, _)) = &st.right {
+            let d = e.position - *start;
+            if e.pressed_button == Some(MouseButton::Right)
+                && f32::from(d.x).hypot(f32::from(d.y)) > 4.
+            {
+                st.begin_drag(Gesture::Pan, *start, MouseButton::Right);
+                st.right = None
+            } else if e.pressed_button.is_none() {
+                st.right = None
+            }
+        }
+        if let Some((mode, last)) = st.drag {
+            if e.pressed_button.is_none() {
+                self.end_drag();
+                cx.notify();
+                return;
+            }
+            if !st.advance_drag(e.position) {
+                return;
+            }
+            let delta = e.position - last;
+            st.drag = Some((mode, e.position));
+            let (x, y) = (f32::from(delta.x) as f64, f32::from(delta.y) as f64);
+            if x != 0. || y != 0. {
+                st.collapse = None;
+            }
+            if matches!(mode, Gesture::Node | Gesture::Move) {
+                st.move_node(x, y)
+            } else if mode == Gesture::Draw {
+                st.draw(false)
+            } else if mode == Gesture::Marquee {
+                st.marquee();
+            } else if mode == Gesture::Pan {
+                st.stop_focus();
+                st.view.x += x;
+                st.view.y += y;
+            } else if let Some(b) = &mut st.active {
+                for i in b
+                    .items
+                    .iter_mut()
+                    .filter(|i| st.selected.ids.contains(&i.id))
+                {
+                    let (dx, dy) = (x / st.view.k, y / st.view.k);
+                    if i.kind == "stroke" {
+                        continue;
+                    }
+                    if let Gesture::Resize(x, y) = mode {
+                        resize(i, dx, dy, x, y)
+                    } else if let Gesture::Crop(x, y) = mode {
+                        if let Some([l, t, r, b]) = &mut st.draft {
+                            if x < 0 {
+                                *l = (*l + dx / i.width).clamp(0., *r - 0.02)
+                            } else if x > 0 {
+                                *r = (*r + dx / i.width).clamp(*l + 0.02, 1.)
+                            }
+                            if y < 0 {
+                                *t = (*t + dy / i.height).clamp(0., *b - 0.02)
+                            } else if y > 0 {
+                                *b = (*b + dy / i.height).clamp(*t + 0.02, 1.)
+                            }
+                        }
+                    } else {
+                        i.x += dx;
+                        i.y += dy;
+                    }
+                }
+            }
+            st.schedule_frame(w, cx);
+        }
+    }
+    pub(crate) fn capture_board_release(
+        &mut self,
+        e: &MouseUpEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.board.active.is_none() {
+            return;
+        }
+        if self.board.graph.wire.is_some() && e.button == MouseButton::Left {
+            self.finish_wire(e.position);
+        } else if self.board.drag.is_some() && self.board.drag_button == Some(e.button) {
+            self.end_drag();
+        } else {
+            return;
+        }
+        cx.stop_propagation();
+        cx.notify()
+    }
     pub fn end_drag(&mut self) {
         if let Some((node, id)) = self.board.collapse.take() {
             if node {
@@ -1737,9 +1829,7 @@ impl Studio {
         if self.board.grade_drag.take().is_some() || self.board.depth_drag.take().is_some() {
             self.save_board()
         }
-        if let Some((mode, _)) = self.board.drag.take()
-            && !matches!(mode, Gesture::Marquee | Gesture::Crop(..))
-        {
+        if let Some(mode) = self.board.take_commit() {
             if mode == Gesture::Draw {
                 self.board.commit_ink()
             }
@@ -1756,6 +1846,33 @@ impl Studio {
             let _ = self.done.send(task);
         }
     }
+}
+#[core::prelude::v1::test]
+fn click_and_drag_commit_policy() {
+    let origin = point(px(100.), px(25.));
+    let mut state = CanvasState::default();
+    for gesture in [
+        Gesture::Node,
+        Gesture::Move,
+        Gesture::Resize(1, 1),
+        Gesture::Pan,
+    ] {
+        state.begin_drag(gesture, origin, MouseButton::Left);
+        for offset in [0., 1., 2., 3.] {
+            assert!(!state.advance_drag(point(px(100. + offset), px(25.))))
+        }
+        assert!(!state.moving());
+        assert!(state.take_commit().is_none());
+        state.begin_drag(gesture, origin, MouseButton::Left);
+        assert!(state.advance_drag(point(px(98.), px(22.))));
+        assert!(state.moving());
+        assert!(state.advance_drag(origin));
+        assert!(state.take_commit() == Some(gesture));
+        assert!(!state.moving());
+        assert!(state.take_commit().is_none())
+    }
+    state.begin_drag(Gesture::Draw, origin, MouseButton::Left);
+    assert!(matches!(state.take_commit(), Some(Gesture::Draw)));
 }
 #[core::prelude::v1::test]
 fn viewport() {
@@ -2011,7 +2128,7 @@ impl CanvasState {
             }
             self.focus_item(&id)
         }
-        self.drag = Some((Gesture::Move, p))
+        self.begin_drag(Gesture::Move, p, MouseButton::Left)
     }
     fn schedule_frame(&mut self, w: &Window, cx: &Context<Studio>) {
         if self.frame_pending {
