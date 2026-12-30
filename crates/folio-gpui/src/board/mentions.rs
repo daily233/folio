@@ -246,6 +246,34 @@ fn completion_cursor_and_wrap() {
     assert!(m.active.is_none())
 }
 
+pub(super) fn picker_row(d: Stateful<Div>, a: &Asset, pic: Option<media::Media>) -> Stateful<Div> {
+    let info = a.width.zip(a.height).map_or_else(
+        || a.format.clone(),
+        |(w, h)| format!("{} {w}×{h}", a.format),
+    );
+    row_preview(
+        d.w_full()
+            .h(px(52.))
+            .pr_3()
+            .hover(|d| d.bg(rgb(0x333945)))
+            .child(
+                div()
+                    .w(px(48.))
+                    .h(px(42.))
+                    .flex_shrink_0()
+                    .child(agent::thumbnail(pic.clone())),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(a.name.clone()))
+            .child(div().text_xs().text_color(rgb(0xa5aaba)).child(info)),
+        a,
+        pic,
+    )
+}
+fn row_preview(d: Stateful<Div>, a: &Asset, pic: Option<media::Media>) -> Stateful<Div> {
+    let name = a.name.clone();
+    let ratio = a.width.unwrap_or(1).max(1) as f32 / a.height.unwrap_or(1).max(1) as f32;
+    d.tooltip(move |_, cx| cx.new(|_| Zoom(pic.clone(), name.clone(), ratio)).into())
+}
 struct Zoom(Option<media::Media>, String, f32);
 impl Render for Zoom {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -263,7 +291,7 @@ impl Render for Zoom {
                     .h(px(240. / self.2.max(1.)))
                     .child(agent::thumbnail(self.0.clone())),
             )
-            .child(div().text_xs().w_full().truncate().child(self.1.clone()))
+            .child(div().text_xs().w_full().child(self.1.clone()))
     }
 }
 pub(super) fn tray() -> Div {
@@ -275,9 +303,20 @@ pub(super) fn tray() -> Div {
         .border_1()
         .border_color(rgba(0xffffff0e))
 }
+pub(super) const COMPACT: f32 = 44.;
+fn tile_side(node: bool) -> f32 {
+    if node { 60. } else { COMPACT }
+}
+#[core::prelude::v1::test]
+fn reference_density() {
+    assert_eq!(tile_side(false), 44.);
+    assert_eq!(tile_side(true), 60.);
+}
+
 pub(super) fn plus(id: Option<String>, cx: &Context<Studio>) -> Stateful<Div> {
     let area = Region::default();
     let anchor = area.clone();
+    let side = tile_side(id.is_some());
     button(
         if id.is_some() {
             "node-add-ref"
@@ -301,7 +340,7 @@ pub(super) fn plus(id: Option<String>, cx: &Context<Studio>) -> Stateful<Div> {
             s.board.graph.picker_at = point(b.origin.x, top)
         },
     )
-    .size(px(60.))
+    .size(px(side))
     .relative()
     .child(measure(area))
     .justify_center()

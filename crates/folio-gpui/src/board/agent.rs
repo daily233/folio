@@ -1,5 +1,52 @@
 //! In-memory conversations, scoped to the current vault.
 use super::*;
+use folio_core::models::{BoardNode, NodeEndpoint};
+#[derive(Clone)]
+struct Output {
+    item: BoardItem,
+    recipe: BoardNode,
+    refs: Vec<BoardItem>,
+}
+impl Output {
+    fn place(&self, b: &mut Board, item: &BoardItem) {
+        let mut recipe = self.recipe.clone();
+        recipe.id = item.id.clone();
+        recipe.x = item.x;
+        recipe.y = item.y;
+        b.recipes.push(recipe.clone());
+        for source in &self.refs {
+            let item_id = if let Some(existing) = b.items.iter().find(|i| {
+                i.id == source.id
+                    || (i.kind == "image"
+                        && i.note_text == source.note_text
+                        && i.asset_id == source.asset_id
+                        && i.flip_x == source.flip_x
+                        && i.grayscale == source.grayscale
+                        && i.crop_json == source.crop_json
+                        && i.grade_json == source.grade_json
+                        && i.depth_json == source.depth_json)
+            }) {
+                existing.id.clone()
+            } else {
+                let mut reference = source.clone();
+                reference.id = uuid::Uuid::new_v4().to_string();
+                (reference.x, reference.y) =
+                    nodes::free_spot(b, &recipe, reference.width, reference.height);
+                let id = reference.id.clone();
+                b.items.push(reference);
+                id
+            };
+            nodes::connect(
+                b,
+                NodeEndpoint::ItemOutput { item_id },
+                NodeEndpoint::ItemInput {
+                    item_id: item.id.clone(),
+                },
+            );
+        }
+    }
+}
+
 use folio_core::ai::{self, ApiProviderConfig as Provider};
 use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Clone)]
@@ -74,10 +121,10 @@ impl Options {
         opts
     }
 }
-fn select_refs<'a>(
-    refs: &'a [Vec<u8>],
+fn select_refs<'a, T: Clone>(
+    refs: &'a [T],
     call: &ai::ImageToolCall,
-) -> Result<std::borrow::Cow<'a, [Vec<u8>]>, String> {
+) -> Result<std::borrow::Cow<'a, [T]>, String> {
     let Some(indices) = &call.use_refs else {
         return Ok(std::borrow::Cow::Borrowed(refs));
     };
@@ -132,7 +179,7 @@ fn execute(
     stop: &AtomicBool,
     mut run: impl FnMut(&Provider, &str, &[Vec<u8>], &Options) -> Result<ai::Output, String>,
     mut progress: impl FnMut(Progress),
-    mut save: impl FnMut(&str, Vec<u8>) -> Result<(), String>,
+    mut save: impl FnMut(&str, Vec<u8>, &Provider, &Options, &ai::ImageToolCall) -> Result<(), String>,
 ) -> Result<String, String> {
     let cancelled = || stop.load(Ordering::Acquire);
     if cancelled() {
@@ -220,7 +267,7 @@ fn execute(
                 break;
             }
             let bytes = result.images.into_iter().next().ok_or("未返回图片")?;
-            save(&prompt, bytes)?;
+            save(&prompt, bytes, tool, &settings, &call)?;
             done = done.saturating_add(1);
         }
     }
@@ -362,6 +409,8 @@ impl Models {
 }
 
 pub(crate) struct Panel {
+    outputs: HashMap<String, Output>,
+    pub(super) importing: HashSet<String>,
     chats: Vec<Chat>,
     current: usize,
     field: Entity<InputState>,
@@ -402,6 +451,8 @@ impl Panel {
         })
         .detach();
         Self {
+            outputs: Default::default(),
+            importing: Default::default(),
             chats: vec![Chat::default()],
             current: 0,
             field,
@@ -419,6 +470,8 @@ impl Panel {
         for c in &mut self.chats {
             c.stop()
         }
+        self.outputs.clear();
+        self.importing.clear();
         self.chats = vec![Chat::default()];
         self.options = Options::default();
         self.current = 0;
@@ -599,14 +652,40 @@ impl Studio {
         }
         let size = self.board.region.get().size;
         self.board.graph.dismiss();
-        self.board.point = (
-            (f32::from(size.width) * 0.5) as f64
-                - (120. * images.len() as f64 - 10.) * self.board.view.k,
-            (f32::from(size.height) * 0.4) as f64,
-        );
+        let center = self.board.view.world((
+            f32::from(size.width) as f64 / 2.,
+            f32::from(size.height) as f64 * 0.4,
+        ));
+        let mut left = row_start(center.0, images.iter().map(|a| initial_size(a).0));
+        let Some(b) = &mut self.board.active else {
+            return;
+        };
         for a in images {
-            self.add_item(Some(a));
-            self.board.point.0 += 240. * self.board.view.k;
+            let (width, height) = initial_size(a);
+            let output = self.agent.outputs.get(&a.id);
+            let mut item = if let Some(o) = output {
+                o.item.clone()
+            } else if let Some(source) = b.items.iter().find(|i| {
+                external::external(i) && external::cached_asset(i).is_some_and(|v| v.id == a.id)
+            }) {
+                source.clone()
+            } else {
+                let mut i = external::item("image", String::new(), width, height);
+                i.asset_id = Some(a.id.clone());
+                i
+            };
+            item.id = uuid::Uuid::new_v4().to_string();
+            item.width = width;
+            item.height = height;
+            item.x = left;
+            item.y = center.1 - height / 2.;
+            left += width + 24.;
+            item.z_index = b.items.last().map_or(0, |i| i.z_index + 1);
+            b.items.push(item.clone());
+            if let Some(o) = output {
+                o.place(b, &item);
+            }
+            self.board.selected.select(item.id, false);
         }
         self.save_board()
     }
@@ -671,15 +750,16 @@ impl Studio {
             .filter(|p| p.enabled && p.kind.image())
             .cloned()
             .collect::<Vec<_>>();
-        let queue = self.services.queue.clone();
+
         let root = self.library.root.clone();
         let board = self.board.active.as_ref().map(|b| b.id.clone());
         let done = self.done.clone();
         std::thread::spawn(move || {
+            let mut outputs = vec![];
             let mut images = vec![];
             let result = (|| -> Result<String, String> {
                 let mut prepared = vec![];
-                for r in refs {
+                for r in refs.iter().cloned() {
                     if stop.load(Ordering::Acquire) {
                         return Ok(String::new());
                     }
@@ -721,8 +801,28 @@ impl Studio {
                             }
                         }));
                     },
-                    |prompt, bytes| {
-                        images.push(Arc::new(queue.generated(root.clone(), prompt, bytes)?));
+                    |prompt, bytes, tool, settings, call| {
+                        let item = external::generated(&root, &bytes)?;
+                        let asset = external::cached_asset(&item).ok_or("暂存成图不可用")?;
+                        let recipe = BoardNode {
+                            prompt: prompt.into(),
+                            provider_id: Some(tool.id.clone()),
+                            aspect_ratio: settings.ratio.clone(),
+                            resolution: settings.resolution.clone(),
+                            quality: settings.quality.clone(),
+                            count: settings.count,
+                            ..Default::default()
+                        };
+                        let refs = select_refs(&refs, call)?
+                            .iter()
+                            .map(|r| {
+                                let mut i = r.item.clone();
+                                (i.width, i.height) = initial_size(&r.asset);
+                                i
+                            })
+                            .collect();
+                        outputs.push((asset.id.clone(), Output { item, recipe, refs }));
+                        images.push(asset);
                         Ok(())
                     },
                 )
@@ -741,6 +841,7 @@ impl Studio {
                     return;
                 };
                 t.finish(result, images.clone());
+                p.outputs.extend(outputs);
                 if p.current == index {
                     p.scroll.scroll_to_bottom()
                 }
@@ -898,6 +999,7 @@ impl Studio {
                 turn = turn.child(div().text_sm().whitespace_normal().child(t.text.clone()))
             }
             for (j, a) in t.images.iter().enumerate() {
+                let output = a.clone();
                 turn = turn.child(
                     div()
                         .id(("result-frame", j))
@@ -911,7 +1013,21 @@ impl Studio {
                                 .h(px(168.))
                                 .child(picture(&mut self.decoder, a)),
                         )
-                        .child(generation::expand(cx, move |s| s.preview_turn(i, j))),
+                        .child(generation::expand(cx, move |s| s.preview_turn(i, j)))
+                        .when(a.relative_path.is_empty(), |d| {
+                            d.child(
+                                button(
+                                    ("import-output", j),
+                                    "导入到素材库",
+                                    cx,
+                                    move |s, _, _| s.import_output(&output),
+                                )
+                                .absolute()
+                                .bottom_1()
+                                .right_1()
+                                .bg(rgb(0x252831)),
+                            )
+                        }),
                 )
             }
             if !t.busy {
@@ -951,13 +1067,13 @@ impl Studio {
             .gap_2()
             .flex_shrink_0();
         {
-            let mut refs = bar().id("pending-refs").h(px(60.)).w_full();
+            let mut refs = bar().id("pending-refs").h(px(mentions::COMPACT)).w_full();
             for (j, r) in chat.refs.iter().enumerate() {
                 refs = refs.child(
                     div()
                         .relative()
                         .flex_shrink_0()
-                        .size(px(60.))
+                        .size(px(mentions::COMPACT))
                         .child(mentions::tile(None, j, &r.asset, &mut self.decoder, cx))
                         .child(
                             button(("remove-ref", j), "×", cx, move |s, _, _| {
@@ -977,7 +1093,7 @@ impl Studio {
                 )
             }
             composer = composer.child(ui::horizontal(
-                mentions::tray(),
+                mentions::tray().p_1().border_0(),
                 &p.refs,
                 refs.child(mentions::plus(None, cx)),
             ))
@@ -1371,7 +1487,7 @@ fn controller_and_image_turn() {
             })
         },
         |p| turn.progress(&stop, p),
-        |_, data| {
+        |_, data, _, _, _| {
             saved.push(data);
             Ok(())
         },
@@ -1426,7 +1542,7 @@ fn tool_unavailable_and_stop() {
                 })
             },
             |_| stop.store(true, Ordering::Release),
-            |_, _| panic!("stopped before save"),
+            |_, _, _, _, _| panic!("stopped before save"),
         )
         .unwrap();
         if available {
@@ -1469,7 +1585,7 @@ fn plain_chat_and_multiple_image_steps() {
                 })
             },
             |p| steps.push((p.done, p.total)),
-            |prompt, _| {
+            |prompt, _, _, _, _| {
                 saved.push(prompt.to_owned());
                 Ok(())
             },
@@ -1562,4 +1678,73 @@ impl Panel {
         self.menu = Menu::Closed;
         true
     }
+}
+
+impl Panel {
+    pub(super) fn prompt_for(&self, id: &str) -> Option<String> {
+        self.outputs.get(id).map(|o| o.recipe.prompt.clone())
+    }
+    pub(super) fn imported(&mut self, id: &str, asset: &Arc<Asset>) {
+        for chat in &mut self.chats {
+            for t in &mut chat.turns {
+                replace_image(&mut t.images, id, asset);
+            }
+        }
+        if let Some(mut output) = self.outputs.remove(id) {
+            output.item.asset_id = Some(asset.id.clone());
+            self.outputs.insert(asset.id.clone(), output);
+        }
+    }
+}
+
+fn replace_image(images: &mut [Arc<Asset>], id: &str, asset: &Arc<Asset>) {
+    for a in images {
+        if a.id == id {
+            *a = asset.clone()
+        }
+    }
+}
+#[core::prelude::v1::test]
+fn staged_output_recipe_and_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("vault");
+    std::fs::create_dir(&vault).unwrap();
+    let mut bytes = std::io::Cursor::new(vec![]);
+    image::DynamicImage::new_rgba8(16, 9)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    let item =
+        external::stage_generated(&tmp.path().join("board-external"), &vault, bytes.get_ref())
+            .unwrap();
+    assert!(external::external(&item));
+    assert_eq!(std::fs::read_dir(&vault).unwrap().count(), 0);
+    let mut b: Board = serde_json::from_value(
+        json!({"id":"a","name":"test","viewport_json":"{}","global_grayscale":false,"items":[]}),
+    )
+    .unwrap();
+    b.items.push(item.clone());
+    let mut source = external::item("image", String::new(), 360., 360.);
+    source.asset_id = Some("ref".into());
+    let output = Output {
+        item: item.clone(),
+        recipe: BoardNode {
+            prompt: "test".into(),
+            ..Default::default()
+        },
+        refs: vec![source],
+    };
+    output.place(&mut b, &item);
+    assert_eq!(b.recipes[0].id, item.id);
+    assert_eq!(b.edges.len(), 1);
+    let mut a = media::local_record(
+        std::path::Path::new("old.png"),
+        "old.png".into(),
+        "image",
+        "png",
+        0,
+    );
+    let mut history = vec![Arc::new(a.clone())];
+    a.id = "new".into();
+    replace_image(&mut history, "old", &Arc::new(a));
+    assert_eq!(history[0].id, "new");
 }

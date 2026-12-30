@@ -64,6 +64,9 @@ pub(crate) fn resolve(i: &BoardItem, lib: &Library) -> Option<Arc<Asset>> {
     if !external(i) {
         return None;
     }
+    cached_asset(i)
+}
+pub(super) fn cached_asset(i: &BoardItem) -> Option<Arc<Asset>> {
     serde_json::from_str::<Source>(&i.note_text)
         .ok()?
         .asset(&directory()?, &i.kind)
@@ -147,7 +150,7 @@ fn stage(
         .tempfile_in(dir)?;
     write(tmp.as_file_mut())?;
     let a = media::local_asset(tmp.path(), name)?;
-    let height = 280. * a.height.unwrap_or(9) as f64 / a.width.unwrap_or(16).max(1) as f64;
+    let (width, height) = initial_size(&a);
     let meta = Source {
         file: file.clone(),
         name: a.name,
@@ -162,8 +165,8 @@ fn stage(
     Ok(item(
         &a.file_type,
         serde_json::to_string(&meta)?,
-        280.,
-        height.clamp(30., 1600.),
+        width,
+        height,
     ))
 }
 fn prepare(input: Input, dir: Option<&Path>, root: &Path) -> Result<(Vec<BoardItem>, usize)> {
@@ -264,6 +267,13 @@ fn preserve_in(dir: &Path, asset: &Asset, note: &str) -> Result<String> {
     tmp.persist_noclobber(dir.join(file))?;
     Ok(note)
 }
+fn output_links(b: &Board, id: &str, asset: &str) -> Vec<(String, String)> {
+    b.items
+        .iter()
+        .filter(|i| external(i) && cached_asset(i).is_some_and(|a| a.id == id))
+        .map(|i| (i.id.clone(), asset.to_owned()))
+        .collect()
+}
 fn upgrade(b: &mut Board, links: &[(String, String)]) {
     for (id, asset) in links {
         if let Some(i) = b.items.iter_mut().find(|i| i.id == *id && external(i)) {
@@ -313,9 +323,11 @@ impl Studio {
                 s.board.graph.dismiss();
                 s.board.selected = Default::default();
                 s.board.grading = None;
-                for (n, mut i) in items.into_iter().enumerate() {
-                    i.x = x - i.width / 2. + (n % 4) as f64 * 300.;
-                    i.y = y - i.height / 2. + (n / 4) as f64 * 260.;
+                let mut left = row_start(x, items.iter().map(|i| i.width));
+                for mut i in items {
+                    i.x = left;
+                    i.y = y - i.height / 2.;
+                    left += i.width + 24.;
                     i.z_index = b.items.last().map_or(0, |v| v.z_index + 1);
                     s.board.selected.ids.insert(i.id.clone());
                     s.board.selected.current = Some(i.id.clone());
@@ -325,18 +337,96 @@ impl Studio {
             },
         );
     }
+    pub(crate) fn output_prompt(&self, a: &Asset) -> Option<String> {
+        if !a.relative_path.is_empty() {
+            return None;
+        }
+        self.agent.prompt_for(&a.id).or_else(|| {
+            let b = self.board.active.as_ref()?;
+            b.items.iter().filter(|i| external(i)).find_map(|i| {
+                let recipe = b.recipes.iter().find(|r| r.id == i.id)?;
+                (cached_asset(i)?.id == a.id).then(|| recipe.prompt.clone())
+            })
+        })
+    }
+    pub(crate) fn import_output(&mut self, a: &Asset) {
+        let Some(prompt) = self.output_prompt(a) else {
+            return;
+        };
+        let id = a.id.clone();
+        if !self.agent.importing.insert(id.clone()) {
+            return;
+        }
+        let root = self.library.root.clone();
+
+        let path = a.abs_path.clone();
+        let queue = self.services.queue.clone();
+        let done = self.done.clone();
+        std::thread::spawn(move || {
+            let result = fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| queue.import_generated(root.clone(), &id, &prompt, bytes));
+            let result = result.and_then(|asset| {
+                let file = Path::new(&path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or("缓存名称无效")?;
+                VaultDb::open(&root.join(".folio/folio.db"))?.link_staged_image(file, &asset.id)?;
+                Ok(asset)
+            });
+            let task: Completion = Box::new(move |s, _| {
+                if s.library.root != root {
+                    return;
+                }
+                s.agent.importing.remove(&id);
+                let asset = match result {
+                    Ok(a) => Arc::new(a),
+                    Err(e) => {
+                        s.error(e);
+                        return;
+                    }
+                };
+                s.agent.imported(&id, &asset);
+                if let Some(view) = &mut s.lightbox {
+                    view.imported(&id, &asset);
+                }
+                if let Some(b) = &mut s.board.active {
+                    let links = output_links(b, &id, &asset.id);
+                    if !links.is_empty() {
+                        upgrade(b, &links);
+                        s.save_board();
+                    }
+                }
+                s.send(Command::Refresh);
+                s.toast = Some(("已导入素材库".into(), std::time::Instant::now()));
+            });
+            let _ = done.send(Box::new(move |s, cx| s.apply_when_idle(task, cx)));
+        });
+    }
     pub(super) fn import_external(&mut self) {
         let Some(b) = &self.board.active else { return };
-        let jobs = b
+        let board = b.id.clone();
+        let mut jobs = vec![];
+        let mut outputs = vec![];
+        for i in b
             .items
             .iter()
             .filter(|i| external(i) && self.board.selected.ids.contains(&i.id))
-            .filter_map(|i| {
-                let a = resolve(i, &self.library)?;
-                Some((i.id.clone(), PathBuf::from(&a.abs_path), a.name.clone()))
-            })
-            .collect();
-        self.send(Command::BoardImport(b.id.clone(), jobs));
+        {
+            if let Some(a) = resolve(i, &self.library) {
+                if self.output_prompt(&a).is_some() {
+                    outputs.push(a)
+                } else {
+                    jobs.push((i.id.clone(), PathBuf::from(&a.abs_path), a.name.clone()));
+                }
+            }
+        }
+        for a in outputs {
+            self.import_output(&a);
+        }
+        if !jobs.is_empty() {
+            self.send(Command::BoardImport(board, jobs));
+        }
     }
     pub(crate) fn imported_board(&mut self, id: String, links: Vec<(String, String)>) {
         if let Some(b) = self.board.active.as_mut().filter(|b| b.id == id) {
@@ -458,6 +548,17 @@ fn staged_media_roundtrip_and_import() {
         })
         .collect();
     let links = backend::import_board_files(&root, &db, jobs, |_| {}).unwrap();
+    let file = serde_json::from_str::<Source>(&items[0].note_text)
+        .unwrap()
+        .file;
+    assert_eq!(db.link_staged_image(&file, &links[0].1).unwrap(), 1);
+    assert_eq!(db.link_staged_image(&file, &links[0].1).unwrap(), 0);
+    assert_eq!(
+        db.get_board_detail(id.clone()).unwrap().items[0]
+            .asset_id
+            .as_ref(),
+        Some(&links[0].1)
+    );
     upgrade(&mut b, &links);
     for (i, (_, asset)) in items.iter_mut().zip(&links) {
         i.asset_id = Some(asset.clone());
