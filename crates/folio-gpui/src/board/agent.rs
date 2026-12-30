@@ -922,6 +922,7 @@ impl Studio {
         p.scroll.scroll_to_bottom();
         cx.notify();
         let models = p.models.clone();
+        let all_providers = self.ai.providers.clone();
         let providers = self
             .ai
             .providers
@@ -953,7 +954,7 @@ impl Studio {
                     &opts,
                     &stop,
                     |p, text, refs, o| {
-                        ai::run_with_upscale(
+                        ai::run_with_runtime(
                             p,
                             text,
                             refs,
@@ -962,6 +963,23 @@ impl Studio {
                             &o.resolution,
                             &stop,
                             p.upscale_only().map(|_| o.upscale),
+                            &all_providers,
+                            |stage| {
+                                let token = stop.clone();
+                                let _ = done.send(Box::new(move |s, cx| {
+                                    if let Some(job) = s
+                                        .agent
+                                        .chats
+                                        .get_mut(index)
+                                        .and_then(|c| c.turns.last_mut())
+                                        .and_then(|t| t.job.as_mut())
+                                        .filter(|j| Arc::ptr_eq(&j.stop, &token))
+                                    {
+                                        job.stage = stage;
+                                        cx.notify()
+                                    }
+                                }));
+                            },
                         )
                     },
                     |progress| {

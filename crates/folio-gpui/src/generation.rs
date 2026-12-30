@@ -6,6 +6,7 @@ use std::{
 
 pub struct Job {
     pub stop: Arc<AtomicBool>,
+    pub stage: Option<&'static str>,
     started_at: Instant,
     done: u8,
     total: u8,
@@ -14,6 +15,7 @@ impl Job {
     pub fn new(stop: Arc<AtomicBool>, done: u8, total: u8) -> Self {
         Self {
             stop,
+            stage: None,
             started_at: Instant::now(),
             done,
             total: total.max(1),
@@ -34,6 +36,8 @@ impl Job {
         let value = fraction(self.done, self.total, secs);
         let label = if self.cancelled() {
             "正在停止…".into()
+        } else if let Some(stage) = self.stage {
+            stage.into()
         } else {
             format!(
                 "生成中 {}/{} · {:.0}% · {}s",

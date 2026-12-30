@@ -1,4 +1,13 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
+## [2026-12-30] v0.5.8 — 本机 ComfyUI 按需静默启动与退出回收
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.5.8-comfyui-managed-runtime) 基于 origin/main `c6c67fb4`。六份清单、四份锁文件和按 CARGO_PKG_VERSION 生成的 UA 已同步至 0.5.8。冻结的 src/ 未改，src-tauri/ 仅同步版本及锁文件。
+
+- Core 的 ai.rs、ai/comfy_runtime.rs 和 ai/discovery.rs 统一 ComfyUI 地址与回环直连。旧配置默认开启按需自启，未填写目录时可共享同地址工作流的路径。支持父目录、ComfyUI 目录、main.py、整合包 Python 和虚拟环境。连接测试不启动服务，外部服务只复用。按地址登记 Folio 子进程，并发任务共用启动过程，取消启动会结束该进程并停止同次启动的等待任务。启动失败返回有限日志摘要。
+- GPUI 的 settings_ai.rs 复用目录选择、开关与后台操作。board/nodes.rs、board/agent.rs、generation.rs 覆盖画布生图与放大、Agent 直接生图与放大、对话工具调用的进度和取消。main.rs 在末窗口关闭和应用退出时禁止继续拉起进程，尝试中断、卸载模型并回收托管进程，Windows 使用隐藏窗口的 taskkill 清理进程树。
+- Linux 已通过三个 crate 的 cargo fmt --check 与锁定离线元数据检查、版本核对、剪藏回归、三个扩展 JS 语法、97 个 SVG 和 3 个工作流 YAML 解析（无 actionlint）及 diff 检查。已人工核对 Rust 类型、回调、Windows 分支和测试。环境无共享 CARGO_TARGET_DIR，缺少 ALSA 与 xkbcommon-x11 开发库，按本轮授权跳过冷编译，未运行 cargo check/test。新增路径与解释器优先级、地址限制、旧配置、目录共享、托管停止和取消回收测试，更新外部服务和放大 HTTP 模拟测试，均待执行。
+- 未打包、未打标签、未发布。推送本功能分支不会自动触发 gpui-windows.yml。待审核后按仓库流程运行 Windows 编译、全套测试和打包。实机需验证整合包与 venv 静默启动、双工作流并发及取消、外部进程保留、停止与退出后的进程树和显存释放。
+
 ## [2026-12-30] v0.5.7 — ComfyUI 超分放大与参考图深度回退
 
 - **正式发布（已完成）**：合并提交 `65b913c1`（含 ComfyUI 真取消中断 `b76bd788`） · Tag `v0.5.7` · https://github.com/daily233/folio/releases/tag/v0.5.7 · 单次快速发布通道 `Folio GPUI Windows`（Run `52760511456`，总耗时 13 分 53 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `52760511071`）全绿通过；已发布 `Folio_0.5.7_x64-setup.exe`（17.12 MB，`sha256:c3c2779fe8c1c8a057d6140345add3d1888557c02c1bba40e9775f28eb347b54`）与 `Folio-Clipper-Extension_0.5.7.zip`（`sha256:7a3c3dfa8f704037deccc5c5583d41bd7aefe97ca662a45de31141d1558c8d7f`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程。

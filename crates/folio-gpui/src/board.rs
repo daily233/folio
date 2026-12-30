@@ -851,7 +851,7 @@ impl Studio {
         self.edit(String::new(), w, cx);
     }
     pub fn action(&mut self, op: &'static str, w: &mut Window, cx: &mut Context<Self>) {
-        if op.starts_with("卷帘对比") {
+        if op == "对比画面" || op.starts_with("卷帘对比") {
             self.compare_selection(w, cx);
             return;
         }
