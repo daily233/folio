@@ -4,6 +4,13 @@
 
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.5.3-node-drag-perf-resolution) 基于 origin/main `e936231`。六份清单和四份锁文件已同步 0.5.3。冻结的 `src/` 未动，Tauri 只同步版本与依赖锁，未引入 GPUI。
 
+**最后一批 · 接续 `1145523`，保持 0.5.3**
+
+- 画布 Agent 左侧短胶囊切换 Agent 与图片生成，右侧蓝色立方体显示当前模型提示，点击仅列出本类已启用接口。浮层可滚动，底部固定模型管理入口，空分类引导配置。
+- 两类选择独立保存在面板内存中，失效时回落同类首项。历史重试恢复原接口与模式。发送时记录生图偏好，工具指令未指定接口时优先用已选生图模型，显式指定时沿用原匹配规则。
+- Linux 复验三个 crate 的 cargo check、cargo test、cargo fmt --check 均通过，零错误、零警告。Core 102、GPUI 14 + 117、Tauri 23，共 256 项，含分类、切换记忆、禁用回退和工具调度回归。剪藏、三个 JS 语法、三份工作流 YAML 解析（无 actionlint）和 git diff --check 通过。另单独提交 Core 三个文件已有的 rustfmt 差异。
+- 待 Windows CI 与实机确认高 DPI 工具栏、长列表滚动与固定入口、空分类跳转、切换模式与真实 Agent 调度。未调用付费模型，未发布。
+
 **追加批次 · 接续 `b19ebab`，保持 0.5.3**
 
 - 核查 Cargo 缓存的 GPUI 0.2.2 `platform/windows/events.rs` 与 gpui-component 0.5.1 `input/state.rs`。GPUI 在 marked range 存在时会翻译消息并跳过动作，但也会把 VK_PROCESSKEY 还原为实际键。若输入法已接管按键而组合范围尚不可见，动作仍可能进入应用。组件 Backspace 在无标记、空选区时向前选一个字符再删除。组合更新只通知重绘，未发出 Change，没有发现 Agent 的 Change 订阅主动清空组合范围。以上是源码识别的风险路径，未采集 Windows 实机消息轨迹。

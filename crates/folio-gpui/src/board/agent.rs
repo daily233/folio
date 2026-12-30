@@ -121,6 +121,7 @@ fn remap_prompt(call: &ai::ImageToolCall) -> String {
 fn execute(
     controller: &Provider,
     providers: &[Provider],
+    models: &Models,
     input: &str,
     refs: &[Vec<u8>],
     opts: &Options,
@@ -152,6 +153,9 @@ fn execute(
             &opts.ratio,
             opts.count,
         ));
+        agent.system_prompt.push_str(
+            "\n用户未指定生图接口时请省略 provider 字段，Folio 会使用用户选择的默认生图模型。",
+        );
         let attachments = if agent.kind == ai::ProviderKind::CustomCli {
             &[][..]
         } else {
@@ -171,7 +175,7 @@ fn execute(
         let tool = if controller.kind.image() {
             controller
         } else {
-            let Some(tool) = ai::match_image_provider(providers, &call.provider) else {
+            let Some(tool) = models.image_tool(providers, &call.provider) else {
                 return Ok(format!("{text}\n{}", ai::NO_IMAGE_TOOL).trim().to_owned());
             };
             tool
@@ -280,12 +284,72 @@ enum Menu {
     History,
     Options,
     Providers,
+    Modes,
 }
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum Mode {
+    #[default]
+    Agent,
+    Image,
+}
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Agent => "Agent",
+            Self::Image => "图片生成",
+        }
+    }
+    fn providers(self, list: &[Provider]) -> impl Iterator<Item = &Provider> {
+        list.iter()
+            .filter(move |p| p.enabled && p.kind.image() == (self == Self::Image))
+    }
+}
+#[derive(Default, Clone)]
+struct Models {
+    mode: Mode,
+    agent_provider: String,
+    image_provider: String,
+}
+impl Models {
+    fn selected<'a>(&self, list: &'a [Provider]) -> Option<&'a Provider> {
+        let id = match self.mode {
+            Mode::Agent => &self.agent_provider,
+            Mode::Image => &self.image_provider,
+        };
+        self.mode
+            .providers(list)
+            .find(|p| &p.id == id)
+            .or_else(|| self.mode.providers(list).next())
+    }
+    fn choose(&mut self, p: &Provider) {
+        if !p.enabled {
+            return;
+        }
+        self.mode = if p.kind.image() {
+            self.image_provider.clone_from(&p.id);
+            Mode::Image
+        } else {
+            self.agent_provider.clone_from(&p.id);
+            Mode::Agent
+        };
+    }
+    fn image_tool<'a>(&self, list: &'a [Provider], requested: &str) -> Option<&'a Provider> {
+        if requested.trim().is_empty() {
+            return Mode::Image
+                .providers(list)
+                .find(|p| p.id == self.image_provider)
+                .or_else(|| Mode::Image.providers(list).next());
+        }
+        ai::match_image_provider(list, requested)
+    }
+}
+
 pub(crate) struct Panel {
     chats: Vec<Chat>,
     current: usize,
     field: Entity<InputState>,
-    provider: String,
+    models: Models,
     options: Options,
     menu: Menu,
     scroll: ScrollHandle,
@@ -315,7 +379,7 @@ impl Panel {
             current: 0,
             field,
             mentions: Default::default(),
-            provider: String::new(),
+            models: Models::default(),
             options: Default::default(),
             menu: Menu::Closed,
             scroll: Default::default(),
@@ -359,13 +423,6 @@ impl Panel {
     fn toggle(&mut self, m: Menu) {
         self.choices = Default::default();
         self.menu = if self.menu == m { Menu::Closed } else { m }
-    }
-    fn selected<'a>(&self, list: &'a [Provider]) -> Option<&'a Provider> {
-        list.iter()
-            .filter(|c| c.enabled)
-            .find(|c| c.id == self.provider)
-            .or_else(|| list.iter().find(|p| p.enabled && !p.kind.image()))
-            .or_else(|| list.iter().find(|p| p.enabled))
     }
 }
 pub(super) fn picture(decoder: &mut Decoder, a: &Arc<Asset>) -> Div {
@@ -515,7 +572,7 @@ impl Studio {
         if p.chat().busy() {
             return;
         }
-        let Some(c) = p.selected(&self.ai.providers).cloned() else {
+        let Some(c) = p.models.selected(&self.ai.providers).cloned() else {
             self.settings_tab(5, w, cx);
             return;
         };
@@ -554,6 +611,7 @@ impl Studio {
         p.write(String::new(), w, cx);
         p.scroll.scroll_to_bottom();
         cx.notify();
+        let models = p.models.clone();
         let providers = self
             .ai
             .providers
@@ -578,6 +636,7 @@ impl Studio {
                 execute(
                     &c,
                     &providers,
+                    &models,
                     &input,
                     &prepared,
                     &opts,
@@ -657,11 +716,13 @@ impl Studio {
             t.options.clone(),
             t.provider.clone(),
         );
-        if !self.ai.providers.iter().any(|c| c.enabled && c.id == id) {
+        if let Some(original) = self.ai.providers.iter().find(|c| c.enabled && c.id == id) {
+            p.models.choose(original)
+        } else {
             self.error("原接口已停用或删除");
             return;
         }
-        p.provider = id;
+
         p.options = options;
         p.chats[p.current].refs = refs;
         p.write(prompt, w, cx);
@@ -688,8 +749,16 @@ impl Studio {
     pub(crate) fn agent_panel(&mut self, cx: &Context<Self>) -> Div {
         let p = &self.agent;
         let chat = p.chat();
-        let provider = p.selected(&self.ai.providers);
-        let image = provider.is_some_and(|c| c.kind.image());
+        let provider = p.models.selected(&self.ai.providers);
+        let mode = p.models.mode;
+        let image = mode == Mode::Image;
+        let tip = format!(
+            "当前{}：{}",
+            if image { "生图模型" } else { "Agent" },
+            provider
+                .map(provider_label)
+                .unwrap_or_else(|| "未配置".into())
+        );
         let busy = chat.busy();
         let header = bar()
             .h(px(42.))
@@ -905,28 +974,17 @@ impl Studio {
                 |s, _, _| s.agent.toggle(Menu::Options),
             ))
             .child(
-                button("switch-agent", "", cx, |s, w, cx| {
-                    if s.ai.providers.iter().any(|c| c.enabled) {
-                        s.agent.toggle(Menu::Providers)
-                    } else {
-                        s.settings_tab(5, w, cx)
-                    }
+                button("switch-agent", "", cx, |s, _, _| {
+                    s.agent.toggle(Menu::Modes)
                 })
-                .flex_1()
-                .min_w_0()
-                .px_1()
-                .gap_1()
                 .rounded_full()
                 .bg(rgb(0x30333e))
-                .child(icon("nodes").size(px(14.)))
-                .child(
-                    div()
-                        .flex_1()
-                        .truncate()
-                        .child(provider.map_or_else(|| "去配置接口".into(), |c| c.name.clone())),
-                )
+                .gap_1()
+                .child(icon(if image { "image" } else { "nodes" }).size(px(14.)))
+                .child(mode.label())
                 .child("▾"),
             )
+            .child(div().flex_1())
             .child(
                 tool("auto-place", "lamp", cx, move |s, _, _| {
                     s.agent.options.place ^= true;
@@ -942,10 +1000,14 @@ impl Studio {
                 }),
             )
             .child(
-                tool("agent-settings", "cube3d", cx, |s, w, cx| {
-                    s.settings_tab(5, w, cx)
+                tool("agent-models", "cube3d", cx, |s, _, _| {
+                    s.agent.toggle(Menu::Providers)
                 })
-                .bg(rgb(0x333743)),
+                .tooltip(move |w, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                })
+                .text_color(rgb(0x92d4ff))
+                .bg(rgb(0x264b6b)),
             )
             .child(
                 button(
@@ -1006,26 +1068,39 @@ impl Studio {
                         },
                     ))
                 }
+                Menu::Modes => {
+                    for (j, m) in [Mode::Agent, Mode::Image].into_iter().enumerate() {
+                        list = list.child(
+                            button(("agent-mode", j), m.label(), cx, move |s, _, _| {
+                                s.agent.models.mode = m;
+                                s.agent.menu = Menu::Closed
+                            })
+                            .child(div().flex_1())
+                            .child(div().text_color(rgb(0xacbac9)).child(if m == Mode::Agent {
+                                "对话 / CLI / 自动编排生图"
+                            } else {
+                                "直接生图"
+                            }))
+                            .when(mode == m, |d| d.bg(rgb(0x264b6b))),
+                        )
+                    }
+                }
                 Menu::Providers => {
-                    for (j, c) in self.ai.providers.iter().filter(|p| p.enabled).enumerate() {
+                    for (j, c) in mode.providers(&self.ai.providers).enumerate() {
                         let id = c.id.clone();
                         list = list.child(
-                            button(
-                                ("agent-provider", j),
-                                format!(
-                                    "{} · {}",
-                                    if c.kind.image() { "生图" } else { "对话" },
-                                    provider_label(c)
-                                ),
-                                cx,
-                                move |s, _, _| {
-                                    s.agent.provider = id.clone();
-                                    s.agent.menu = Menu::Closed
-                                },
-                            )
-                            .truncate()
+                            button(("agent-provider", j), "", cx, move |s, _, _| {
+                                if let Some(c) =
+                                    mode.providers(&s.ai.providers).find(|c| c.id == id)
+                                {
+                                    s.agent.models.choose(c)
+                                }
+                                s.agent.menu = Menu::Closed
+                            })
+                            .flex_shrink_0()
+                            .child(div().flex_1().min_w_0().truncate().child(provider_label(c)))
                             .when(provider.is_some_and(|p| p.id == c.id), |d| {
-                                d.bg(rgb(0x264b6b))
+                                d.bg(rgb(0x264b6b)).child("✓")
                             }),
                         )
                     }
@@ -1082,23 +1157,54 @@ impl Studio {
                 }
                 _ => (),
             }
-            panel = panel.child(
-                stack()
-                    .absolute()
-                    .left_2()
-                    .right_2()
-                    .when(p.menu == Menu::History, |d| d.top(px(42.)))
-                    .when(p.menu != Menu::History, |d| d.bottom(px(58.)))
-                    .rounded_xl()
-                    .p_2()
-                    .bg(rgb(0x292c36))
-                    .occlude()
-                    .on_mouse_down_out(cx.listener(|s, _, _, cx| {
-                        s.agent.menu = Menu::Closed;
-                        cx.notify()
-                    }))
-                    .child(ui::vertical(stack().max_h(px(224.)), &p.choices, list)),
-            )
+            let mut popup = stack()
+                .absolute()
+                .when(p.menu == Menu::Modes, |d| d.left(px(64.)).w(px(248.)))
+                .when(p.menu != Menu::Modes, |d| d.left_2().right_2())
+                .when(p.menu == Menu::History, |d| d.top(px(42.)))
+                .when(p.menu != Menu::History, |d| d.bottom(px(58.)))
+                .rounded_xl()
+                .p_2()
+                .bg(rgb(0x292c36))
+                .occlude()
+                .on_mouse_down_out(cx.listener(|s, _, _, cx| {
+                    s.agent.menu = Menu::Closed;
+                    cx.notify()
+                }));
+            let empty = p.menu == Menu::Providers && provider.is_none();
+            popup = if empty {
+                popup.child(
+                    div()
+                        .p_2()
+                        .text_color(rgb(0xacbac9))
+                        .child(format!("暂无已启用的{}模型", mode.label())),
+                )
+            } else if p.menu == Menu::Modes {
+                popup.child(list)
+            } else {
+                popup.child(ui::vertical(stack().max_h(px(224.)), &p.choices, list))
+            };
+            if p.menu == Menu::Providers {
+                popup = popup.child(
+                    button(
+                        "manage-models",
+                        if empty {
+                            "去配置模型"
+                        } else {
+                            "管理模型…"
+                        },
+                        cx,
+                        |s, w, cx| {
+                            s.agent.menu = Menu::Closed;
+                            s.settings_tab(5, w, cx)
+                        },
+                    )
+                    .mt_1()
+                    .flex_shrink_0()
+                    .text_color(rgb(0x92d4ff)),
+                )
+            }
+            panel = panel.child(popup)
         }
         panel
     }
@@ -1174,6 +1280,7 @@ fn controller_and_image_turn() {
     let result = execute(
         &controller,
         &[tool],
+        &Models::default(),
         "历史\n用户：重绘",
         &refs,
         &opts,
@@ -1237,6 +1344,7 @@ fn tool_unavailable_and_stop() {
         let out = execute(
             &controller,
             list,
+            &Models::default(),
             "生图",
             &[vec![1]],
             &Options::default(),
@@ -1274,6 +1382,7 @@ fn plain_chat_and_multiple_image_steps() {
         let result = execute(
             &controller,
             &tools,
+            &Models::default(),
             "hello",
             &[vec![1]],
             &Options::default(),
@@ -1309,4 +1418,46 @@ fn plain_chat_and_multiple_image_steps() {
             assert_eq!(saved, ["草地", "星空"])
         }
     }
+}
+
+#[core::prelude::v1::test]
+fn model_modes_filter_and_remember() {
+    use ai::ProviderKind::*;
+    let mut list = [
+        CodexCli,
+        CustomCli,
+        OpenAiChat,
+        GeminiChat,
+        OpenAiImage,
+        GeminiImage,
+        ComfyUi,
+    ]
+    .map(Provider::new);
+    for (i, p) in list.iter_mut().enumerate() {
+        p.id = i.to_string();
+        p.enabled = true;
+    }
+    let mut m = Models::default();
+    assert_eq!(m.mode, Mode::Agent);
+    assert_eq!(m.mode.providers(&list).count(), 4);
+    assert!(m.mode.providers(&list).all(|p| !p.kind.image()));
+    assert_eq!(Mode::Image.providers(&list).count(), 3);
+    assert!(Mode::Image.providers(&list).all(|p| p.kind.image()));
+    assert!(m.selected(&list[4..]).is_none());
+    m.choose(&list[2]);
+    m.choose(&list[5]);
+    assert_eq!(m.selected(&list).unwrap().id, "5");
+    m.mode = Mode::Agent;
+    assert_eq!(m.selected(&list).unwrap().id, "2");
+    assert_eq!(m.image_tool(&list, "").unwrap().id, "5");
+    assert_eq!(m.image_tool(&list, "6").unwrap().id, "6");
+    m.mode = Mode::Image;
+    assert_eq!(m.selected(&list).unwrap().id, "5");
+    assert!(m.selected(&list[..4]).is_none());
+    list[5].enabled = false;
+    list[2].enabled = false;
+    assert_eq!(m.image_tool(&list, " ").unwrap().id, "4");
+    assert_eq!(m.selected(&list).unwrap().id, "4");
+    m.mode = Mode::Agent;
+    assert_eq!(m.selected(&list).unwrap().id, "0");
 }
