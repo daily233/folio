@@ -2,6 +2,8 @@
 
 ## [2026-12-30] v0.5.4 三批汇总 — 画布工作流与视频深度预览、导出
 
+- **正式发布（已完成）**：合并提交 `b1188a4` · Tag `v0.5.4` · https://github.com/daily233/folio/releases/tag/v0.5.4 · 单次快速发布通道 `Folio GPUI Windows`（Run `52706368584`，总耗时 17 分 32 秒，含 `--release` 复用测试）与 `CI`（Run `52706354746`）全绿通过；已发布 `Folio_0.5.4_x64-setup.exe`（16.95 MB，`sha256:3b336166da567569d0106e75677e685f4e27afb29701e3043a8f67301ac713f3`）与 `Folio-Clipper-Extension_0.5.4.zip`（`sha256:f573eb473da93fba3a9e3495b7ad50e5f70f96851f941b519b18539bdb858205`），已更新清爽中文 Release Notes。
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.5.4-canvas-workflow-and-polish) 保持 0.5.4。基线 origin/main c08e4f7。沿用第一批六份清单、四份锁文件版本，第三批仅更新 GPUI 依赖关系，复用已锁定的 half、rayon。未改冻结 src/，Tauri 兼容层不依赖 GPUI。
 
 - [第一批 ae4ef66](https://github.com/daily233/folio/commit/ae4ef66) 修复 Drive 长传输和中断重试，隔离单文件失败。CLI 识别限额、登录、网络和模型错误。删除素材前提示画布引用，可解绑保留副本。设置和选材改为悬浮下拉，统一模型简称和品牌图标，精简滚动条、右键分组和二级菜单。
