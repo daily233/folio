@@ -54,6 +54,7 @@ fn task(id: &'static str, label: &'static str, op: Action, cx: &Context<Studio>)
     })
 }
 pub(super) fn panel(
+    scroll: &ScrollHandle,
     i: &BoardItem,
     numeric: Option<&studio_panel::Numeric>,
     movie: Option<&video::Reference>,
@@ -306,5 +307,5 @@ pub(super) fn panel(
         footer = footer.child(video::codecs::control(1, cx));
     }
     let footer = footer.child(buttons);
-    studio_panel::shell(header, body.child(root), footer, "depth-panel")
+    studio_panel::shell(scroll, header, body.child(root), footer, "depth-panel")
 }

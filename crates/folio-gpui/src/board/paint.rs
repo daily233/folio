@@ -364,22 +364,29 @@ pub(super) fn overlay(mut area: Div, st: &CanvasState, cx: &Context<Studio>) -> 
         ));
     }
     area.child(
-        hud::toolbar("ink")
+        stack()
+            .absolute()
             .left_2()
             .top_2()
-            .child(tools)
-            .child(hud::divider())
-            .child(colors)
-            .child(hud::divider())
-            .child(widths)
-            .child(hud::divider())
-            .child(
-                button("exit-ink", "", cx, |s, _, _| s.drawing(Tool::Off))
-                    .size(px(26.))
-                    .px_0()
-                    .justify_center()
-                    .child(icon("close")),
-            ),
+            .max_w_full()
+            .child(ui::horizontal(
+                stack().max_w_full(),
+                &st.ink_bar,
+                hud::toolbar("ink")
+                    .child(tools)
+                    .child(hud::divider())
+                    .child(colors)
+                    .child(hud::divider())
+                    .child(widths)
+                    .child(hud::divider())
+                    .child(
+                        button("exit-ink", "", cx, |s, _, _| s.drawing(Tool::Off))
+                            .size(px(26.))
+                            .px_0()
+                            .justify_center()
+                            .child(icon("close")),
+                    ),
+            )),
     )
 }
 #[core::prelude::v1::test]

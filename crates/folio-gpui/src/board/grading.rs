@@ -113,6 +113,7 @@ fn slider(n: usize, val: f32, cx: &Context<Studio>) -> Div {
     track(target(n, false, cx), (val - min) / (max - min), min < 0.)
 }
 pub(super) fn panel(
+    scroll: &ScrollHandle,
     i: &BoardItem,
     numeric: Option<&studio_panel::Numeric>,
     cx: &Context<Studio>,
@@ -287,6 +288,7 @@ pub(super) fn panel(
         )))
         .child(ui::heading("双击色轮或滑块单项复位"));
     shell(
+        scroll,
         header,
         stack()
             .child(card("三色轮 · 三级校色").child(wheels))

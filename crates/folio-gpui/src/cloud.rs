@@ -410,6 +410,7 @@ impl Studio {
     }
     pub fn settings_tab(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.keys.recording = None;
+        self.bars.settings = Default::default();
         self.settings = Some(i);
         if i == 0 {
             self.cache_action(folio_core::thumbnails::Action::Inspect)

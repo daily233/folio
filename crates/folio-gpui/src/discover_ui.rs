@@ -662,18 +662,19 @@ impl Studio {
                         controls
                     }),
             )
-            .child(
+            .child(ui::vertical(
+                stack().w(px(320.)).h_full().flex_shrink_0(),
+                &self.bars.detail,
                 stack()
                     .id(("detail", i))
                     .w(px(320.))
                     .h_full()
                     .flex_shrink_0()
-                    .overflow_y_scroll()
                     .p_2()
                     .gap_2()
                     .child(actions.flex_shrink_0())
                     .child(info.child(tags)),
-            )
+            ))
     }
     pub fn discover_view(&mut self, width: f32, scale: f32, cx: &mut Context<Self>) -> Div {
         if let Some(i) = self.cg.detail {
@@ -710,7 +711,7 @@ impl Studio {
                         s.cg.show_sites ^= true
                     })),
             );
-        let mut chips = bar().id("themes").flex_1().min_w_0().overflow_x_scroll();
+        let mut chips = bar().id("themes").w_full().min_w_0();
         for (label, q) in [
             ("推荐精选", ""),
             ("赛博朋克", "cyberpunk"),
@@ -743,8 +744,7 @@ impl Studio {
                 .p_2()
                 .bg(rgb(0x19191e))
                 .rounded_lg()
-                .max_h(px(145.))
-                .overflow_y_scroll();
+                .max_h(px(145.));
             for site in discover::curated_sites().into_iter().flat_map(|g| g.1) {
                 let name = site.name;
                 sites = sites.child(button(name, name, cx, move |s, _, cx| {
@@ -770,9 +770,17 @@ impl Studio {
                     );
                 }));
             }
-            panel = panel.child(sites);
+            panel = panel.child(ui::vertical(
+                stack().max_h(px(145.)).flex_shrink_0(),
+                &self.bars.sites,
+                sites,
+            ));
         }
-        let mut options = bar().w_full().child(chips);
+        let mut options = bar().w_full().child(ui::horizontal(
+            stack().flex_1().min_w_0(),
+            &self.bars.themes,
+            chips,
+        ));
         for (n, label) in [(0, "不限"), (1280, "1280+"), (1920, "1920+")] {
             options = options.child(
                 button(label, label, cx, move |s, _, cx| {
@@ -910,148 +918,146 @@ impl Studio {
             ));
         }
         let cols = columns(width);
-        panel.child(
-            uniform_list(
-                "results",
-                self.cg.items.len().div_ceil(cols),
-                cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
-                    range
-                        .map(|r| {
-                            let mut line = bar().w_full().gap_2().h(px(260.));
-                            for i in row(r, cols, s.cg.items.len()) {
-                                let item = &s.cg.items[i];
-                                let video = item.is_video;
-                                let clip = item.clip.clone();
-                                let busy = s.cg.pending.contains(&clip.image_url);
-                                let saved = item.saved;
-                                let label = if saved {
-                                    "已入库"
-                                } else if busy {
-                                    "收录中"
-                                } else {
-                                    "入库"
-                                };
-                                line = line.child(
-                                    stack()
-                                        .id(("result", i))
-                                        .cursor_pointer()
-                                        .rounded_lg()
-                                        .border_1()
-                                        .border_color(rgba(0xffffff10))
-                                        .hover(|h| h.border_color(rgb(0x38bdf8)))
-                                        .on_click(cx.listener(move |s, _, w, cx| {
-                                            w.focus(&s.focus);
-                                            s.cg.detail = Some(i);
-                                            cx.notify()
-                                        }))
-                                        .w(relative(1. / cols as f32))
-                                        .h(px(252.))
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .p_1()
-                                        .bg(rgb(0x222229))
-                                        .child(
-                                            div()
-                                                .relative()
-                                                .w_full()
-                                                .child(
-                                                    if video
-                                                        && discover::video_extension(&item.preview)
-                                                            .is_some()
-                                                    {
-                                                        bar()
-                                                            .h(px(210.))
-                                                            .w_full()
-                                                            .justify_center()
-                                                            .child(icon("video"))
-                                                    } else {
-                                                        s.thumbnail(item.preview.clone(), None, cx)
-                                                    },
-                                                )
-                                                .when(video, |d| {
-                                                    d.child(
-                                                        div()
-                                                            .absolute()
-                                                            .bottom_2()
-                                                            .left_2()
-                                                            .rounded_md()
-                                                            .bg(rgba(0x101018dd))
-                                                            .px_2()
-                                                            .text_xs()
-                                                            .child("▶ 视频"),
-                                                    )
-                                                })
-                                                .child(
+        let list = uniform_list(
+            "results",
+            self.cg.items.len().div_ceil(cols),
+            cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .map(|r| {
+                        let mut line = bar().w_full().gap_2().h(px(260.));
+                        for i in row(r, cols, s.cg.items.len()) {
+                            let item = &s.cg.items[i];
+                            let video = item.is_video;
+                            let clip = item.clip.clone();
+                            let busy = s.cg.pending.contains(&clip.image_url);
+                            let saved = item.saved;
+                            let label = if saved {
+                                "已入库"
+                            } else if busy {
+                                "收录中"
+                            } else {
+                                "入库"
+                            };
+                            line = line.child(
+                                stack()
+                                    .id(("result", i))
+                                    .cursor_pointer()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(rgba(0xffffff10))
+                                    .hover(|h| h.border_color(rgb(0x38bdf8)))
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        w.focus(&s.focus);
+                                        s.bars.detail = Default::default();
+                                        s.cg.detail = Some(i);
+                                        cx.notify()
+                                    }))
+                                    .w(relative(1. / cols as f32))
+                                    .h(px(252.))
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .p_1()
+                                    .bg(rgb(0x222229))
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w_full()
+                                            .child(
+                                                if video
+                                                    && discover::video_extension(&item.preview)
+                                                        .is_some()
+                                                {
                                                     bar()
+                                                        .h(px(210.))
+                                                        .w_full()
+                                                        .justify_center()
+                                                        .child(icon("video"))
+                                                } else {
+                                                    s.thumbnail(item.preview.clone(), None, cx)
+                                                },
+                                            )
+                                            .when(video, |d| {
+                                                d.child(
+                                                    div()
                                                         .absolute()
-                                                        .top_1()
-                                                        .left_1()
-                                                        .right_1()
-                                                        .justify_between()
-                                                        .child(
+                                                        .bottom_2()
+                                                        .left_2()
+                                                        .rounded_md()
+                                                        .bg(rgba(0x101018dd))
+                                                        .px_2()
+                                                        .text_xs()
+                                                        .child("▶ 视频"),
+                                                )
+                                            })
+                                            .child(
+                                                bar()
+                                                    .absolute()
+                                                    .top_1()
+                                                    .left_1()
+                                                    .right_1()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .rounded_md()
+                                                            .px_1()
+                                                            .text_xs()
+                                                            .bg(rgba(0x101018bb))
+                                                            .child(
+                                                                SOURCES
+                                                                    .iter()
+                                                                    .find(|(id, _)| {
+                                                                        *id == clip.source_site
+                                                                    })
+                                                                    .map_or("", |(_, name)| *name),
+                                                            ),
+                                                    )
+                                                    .when(clip.width > 0, |b| {
+                                                        b.child(
                                                             div()
                                                                 .rounded_md()
                                                                 .px_1()
-                                                                .text_xs()
                                                                 .bg(rgba(0x101018bb))
-                                                                .child(
-                                                                    SOURCES
-                                                                        .iter()
-                                                                        .find(|(id, _)| {
-                                                                            *id == clip.source_site
-                                                                        })
-                                                                        .map_or("", |(_, name)| {
-                                                                            *name
-                                                                        }),
-                                                                ),
+                                                                .text_xs()
+                                                                .child(format!(
+                                                                    "{} × {}",
+                                                                    clip.width, clip.height
+                                                                )),
                                                         )
-                                                        .when(clip.width > 0, |b| {
-                                                            b.child(
-                                                                div()
-                                                                    .rounded_md()
-                                                                    .px_1()
-                                                                    .bg(rgba(0x101018bb))
-                                                                    .text_xs()
-                                                                    .child(format!(
-                                                                        "{} × {}",
-                                                                        clip.width, clip.height
-                                                                    )),
-                                                            )
-                                                        }),
-                                                ),
-                                        )
-                                        .child(
-                                            bar()
-                                                .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .flex_1()
-                                                        .truncate()
-                                                        .px_1()
-                                                        .child(clip.title.clone()),
-                                                )
-                                                .child(button(
-                                                    ("save", i),
-                                                    label,
-                                                    cx,
-                                                    move |s, _, _| {
-                                                        if !saved && !busy {
-                                                            s.collect_clip(clip.clone())
-                                                        }
-                                                    },
-                                                )),
-                                        ),
-                                );
-                            }
-                            line
-                        })
-                        .collect::<Vec<_>>()
-                }),
-            )
-            .size_full()
-            .track_scroll(self.cg.scroll.clone())
-            .flex_1(),
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        bar()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .truncate()
+                                                    .px_1()
+                                                    .child(clip.title.clone()),
+                                            )
+                                            .child(button(
+                                                ("save", i),
+                                                label,
+                                                cx,
+                                                move |s, _, _| {
+                                                    if !saved && !busy {
+                                                        s.collect_clip(clip.clone())
+                                                    }
+                                                },
+                                            )),
+                                    ),
+                            );
+                        }
+                        line
+                    })
+                    .collect::<Vec<_>>()
+            }),
         )
+        .size_full()
+        .track_scroll(self.cg.scroll.clone())
+        .flex_1();
+        panel.child(ui::overlay(ui::fill(), &self.cg.scroll, list))
     }
 }
 #[core::prelude::v1::test]

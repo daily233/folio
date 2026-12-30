@@ -23,6 +23,8 @@ pub enum ProviderKind {
     ComfyUi,
 }
 use ProviderKind::*;
+mod discovery;
+pub use discovery::*;
 impl ProviderKind {
     pub fn image(self) -> bool {
         matches!(self, OpenAiImage | GeminiImage | ComfyUi)
@@ -127,7 +129,7 @@ pub fn mask_secret(key: &str) -> String {
 fn in_path(paths: &std::ffi::OsStr) -> Option<PathBuf> {
     env::split_paths(paths)
         .filter(|p| p.is_absolute())
-        .flat_map(|p| ["codex.exe", "codex"].map(|s| p.join(s)))
+        .flat_map(|p| ["codex.exe", "codex.cmd", "codex.bat", "codex"].map(|s| p.join(s)))
         .find(|p| p.is_file())
 }
 pub fn detect_codex() -> Option<PathBuf> {
@@ -185,11 +187,11 @@ fn codex_args(
     }
     match c.reasoning_effort.as_str() {
         "" => (),
-        "low" | "medium" | "high" => {
+        v if valid_effort(v) => {
             cmd.arg("-c")
                 .arg(format!("model_reasoning_effort={}", c.reasoning_effort));
         }
-        _ => return Err("推理强度仅支持 low / medium / high".into()),
+        _ => return Err("不支持此推理强度".into()),
     }
     for path in images {
         cmd.arg("-i").arg(path);
@@ -214,7 +216,7 @@ fn cli(c: &ApiProviderConfig, prompt: &str, refs: &[Vec<u8>]) -> Result<String> 
         if !refs.is_empty() {
             return Err("自定义 CLI 仅支持文本输入".into());
         }
-        cmd.args(c.extra_args.split_whitespace());
+        cmd.args(discovery::custom_args(c));
     }
     let mut child = cmd
         .stdin(Stdio::piped())
@@ -334,23 +336,17 @@ pub fn test_provider(c: &ApiProviderConfig) -> Result<String> {
         if !status.success() {
             return Err("CLI 版本检测失败".into());
         }
-    } else {
-        let path = if c.kind == ComfyUi {
-            "system_stats"
-        } else {
-            "models"
-        };
-        let r = client()?.get(c.url(path)).timeout(Duration::from_secs(15));
+    } else if c.kind == ComfyUi {
         request(
-            if c.kind.gemini() {
-                r.query(&[("key", &c.api_key)])
-            } else {
-                c.auth(r)
-            },
+            c.auth(
+                client()?
+                    .get(c.url("system_stats"))
+                    .timeout(Duration::from_secs(8)),
+            ),
             false,
         )?;
     }
-    Ok("连接成功".into())
+    discovery::probe(c)
 }
 #[derive(Default)]
 pub struct Output {
@@ -463,13 +459,23 @@ fn parse(client: &Client, c: &ApiProviderConfig, v: &Value) -> Result<Output> {
     }
     Ok(out)
 }
-fn workflow(raw: &str, prompt: &str) -> Result<Value> {
+fn workflow(raw: &str, prompt: &str, model: &str) -> Result<Value> {
     if raw.trim().is_empty() {
         return Err("请在设置中填写 ComfyUI API 格式工作流 JSON".into());
     }
     let escaped = json!(prompt).to_string();
-    serde_json::from_str(&raw.replace("{{prompt}}", &escaped[1..escaped.len() - 1]))
-        .map_err(|_| "工作流 JSON 格式错误".into())
+    let filename = json!(model).to_string();
+    let separator = if model.is_empty() {
+        "{{model}}"
+    } else {
+        &filename[1..filename.len() - 1]
+    };
+    let expanded = raw
+        .split("{{model}}")
+        .map(|part| part.replace("{{prompt}}", &escaped[1..escaped.len() - 1]))
+        .collect::<Vec<_>>()
+        .join(separator);
+    serde_json::from_str(&expanded).map_err(|_| "工作流 JSON 格式错误".into())
 }
 fn comfy(
     client: &Client,
@@ -478,7 +484,7 @@ fn comfy(
     ratio: &str,
     refs: &[Vec<u8>],
 ) -> Result<Output> {
-    let mut graph = workflow(&c.workflow_json, prompt)?;
+    let mut graph = workflow(&c.workflow_json, prompt, &c.model)?;
     // Only bind explicit LoadImage inputs in the user's API workflow.
     let graph_nodes = graph.as_object_mut().ok_or("需要 API 格式工作流")?;
     let slots = graph_nodes
@@ -711,7 +717,10 @@ mod tests {
     #[test]
     fn workflow_escape() {
         let p = "a\n\"\\中";
-        assert_eq!(workflow(r#"{"text":"{{prompt}}"}"#, p).unwrap()["text"], p)
+        assert_eq!(
+            workflow(r#"{"text":"{{prompt}}"}"#, p, "").unwrap()["text"],
+            p
+        )
     }
     #[test]
     fn codex() {
@@ -823,23 +832,27 @@ mod integration {
     }
     #[test]
     fn comfy_roundtrip() {
-        let (base, task) = server(5, |i, raw, _| match i {
+        let (base, task) = server(9, |i, raw, _| match i {
+            1..=4 => {
+                assert!(raw.starts_with("GET /object_info/"));
+                "{}".into()
+            }
             0 => {
                 assert!(raw.starts_with("GET /system_stats "));
                 "{}".into()
             }
-            1 => {
+            5 => {
                 assert!(raw.starts_with("POST /upload/image "));
                 assert!(raw.contains("image/png"));
                 json!({"name":"input.png"}).to_string()
             }
-            2 => {
+            6 => {
                 assert!(raw.starts_with("POST /prompt "));
                 assert!(raw.contains("input.png"));
                 assert!(raw.contains("tree"));
                 json!({"prompt_id":"job"}).to_string()
             }
-            3 => {
+            7 => {
                 assert!(raw.starts_with("GET /history/job "));
                 json!({"job":{"outputs":{"1":{"images":[{"filename":"out.png"}]}}}}).to_string()
             }
@@ -889,5 +902,152 @@ fi
         assert!(!Path::new(path.trim()).exists());
         c.kind = CustomCli;
         assert_eq!(cli(&c, "input", &[]).unwrap(), "system\n\ninput")
+    }
+
+    #[test]
+    fn openai_catalog_and_probe() {
+        let (base, t) = server(4, |i, raw, _| {
+            assert!(raw.starts_with("GET /models "));
+            assert!(!raw.to_lowercase().contains("authorization:"));
+            if i == 3 {
+                return "{}".into();
+            }
+            json!({"data":[{"id":"private"},{"id":"flux-xl"},{"id":"gpt-chat"}],"models":[{"name":"dall-e"},{"id":"private"}]}).to_string()
+        });
+        let mut c = ApiProviderConfig::new(OpenAiImage);
+        c.base_url = base;
+        let ids = |c: &ApiProviderConfig| {
+            discover_models(c)
+                .unwrap()
+                .models
+                .into_iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&c), ["flux-xl", "dall-e", "private", "gpt-chat"]);
+        c.kind = OpenAiChat;
+        assert_eq!(ids(&c)[0], "gpt-chat");
+        assert!(test_provider(&c).unwrap().contains("4 个模型"));
+        assert!(test_provider(&c).unwrap().contains("连接成功"));
+        t.join().unwrap()
+    }
+    #[test]
+    fn gemini_pages_and_header() {
+        let (base, t) = server(4, |i, raw, _| {
+            assert!(raw.starts_with("GET /models?pageSize=100"));
+            assert!(raw.to_lowercase().contains("x-goog-api-key: private"));
+            assert!(!raw.lines().next().unwrap().contains("private"));
+            if i % 2 == 0 {
+                json!({"models":[{"name":"models/embedding"},{"name":"models/imagen-4","supportedGenerationMethods":["predict"]}],"nextPageToken":"abc"}).to_string()
+            } else {
+                assert!(raw.contains("pageToken=abc"));
+                json!({"models":[{"name":"models/gemini-chat","supportedGenerationMethods":["generateContent"]}]}).to_string()
+            }
+        });
+        let mut c = ApiProviderConfig::new(GeminiImage);
+        c.api_key = "private".into();
+        c.base_url = base;
+        assert_eq!(discover_models(&c).unwrap().models[0].id, "imagen-4");
+        c.kind = GeminiChat;
+        let d = discover_models(&c).unwrap();
+        assert_eq!(d.models[0].id, "gemini-chat");
+        assert_eq!(d.models[2].id, "embedding");
+        t.join().unwrap()
+    }
+    #[test]
+    fn comfy_catalog_and_template() {
+        let (base, t) = server(4, |_, raw, _| {
+            assert!(raw.starts_with("GET /object_info/"));
+            json!({"CheckpointLoaderSimple":{"input":{"required":{"ckpt_name":[["a","b"]]}}},"UNETLoader":{"input":{"required":{"unet_name":[["b","c"]]}}}}).to_string()
+        });
+        let mut c = ApiProviderConfig::new(ComfyUi);
+        c.base_url = base;
+        assert_eq!(discover_models(&c).unwrap().models.len(), 3);
+        t.join().unwrap();
+        let raw = r#"["{{prompt}}","{{model}}"]"#;
+        let model = "a\\b\"{{prompt}}";
+        assert_eq!(
+            workflow(raw, "{{model}}", model).unwrap(),
+            json!(["{{model}}", model])
+        );
+        assert_eq!(workflow(raw, "p", "").unwrap(), json!(["p", "{{model}}"]));
+    }
+    #[test]
+    fn codex_home_cache() {
+        if env::var_os("FOLIO_MOCK_CODEX").is_none() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            fs::write(
+                dir.join("config.toml"),
+                "model='custom'\nmodel_reasoning_effort='xhigh'\n[profile]\nmodel='other'",
+            )
+            .unwrap();
+            fs::write(dir.join("models_cache.json"),r#"{"models":[{"slug":"hidden"},{"slug":"custom","display_name":"Local","default_reasoning_level":"high","supported_reasoning_levels":[{"effort":"xhigh"}]}]}"#).unwrap();
+            fs::write(
+                dir.join("models_cache.1.json"),
+                r#"{"models":[{"slug":"listed","visibility":"list"}]}"#,
+            )
+            .unwrap();
+            fs::write(dir.join("auth.json"), r#"{"models":[{"slug":"never"}]}"#).unwrap();
+            assert!(Command::new(env::current_exe().unwrap())
+                .arg("codex_home_cache")
+                .env("CODEX_HOME", dir)
+                .env("FOLIO_MOCK_CODEX", "1")
+                .status()
+                .unwrap()
+                .success());
+            return;
+        }
+        let mut c = ApiProviderConfig::new(CodexCli);
+        let d = discover_models(&c).unwrap();
+        assert_eq!(
+            d.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["custom", "listed", "hidden"]
+        );
+        assert_eq!(d.models[0].reasoning_efforts, ["xhigh"]);
+        assert_eq!(d.models[0].label, "Local");
+        c.reasoning_effort = d.default_reasoning_effort.unwrap();
+        let mut cmd = Command::new("codex");
+        codex_args(&mut cmd, &c, Path::new("out"), &[]).unwrap();
+        assert!(cmd.get_args().any(|s| s == "model_reasoning_effort=xhigh"));
+        c.kind = CustomCli;
+        c.cli_path = "CODEX.cmd".into();
+        assert_eq!(discover_models(&c).unwrap().models.len(), 3)
+    }
+
+    #[test]
+    fn gemini_cap_and_redacted_error() {
+        let (base, t) = server(6, |i, _, _| {
+            if i == 5 {
+                return json!({"error":{"message":"reflected-secret"}}).to_string();
+            }
+            json!({"models":[{"name":format!("models/item{i}")}],"nextPageToken":"repeat"})
+                .to_string()
+        });
+        let mut c = ApiProviderConfig::new(GeminiChat);
+        c.base_url = base;
+        c.api_key = "reflected-secret".into();
+        assert_eq!(discover_models(&c).unwrap().models.len(), 5);
+        assert!(!discover_models(&c).unwrap_err().contains(&c.api_key));
+        t.join().unwrap()
+    }
+    #[cfg(unix)]
+    #[test]
+    fn custom_cli_passes_model_as_one_argument() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local");
+        fs::write(&path, "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' \"$@\"\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut c = ApiProviderConfig::new(CustomCli);
+        c.cli_path = path.to_string_lossy().into_owned();
+        c.model = "my model".into();
+        c.extra_args = "ask".into();
+        assert_eq!(
+            cli(&c, "test", &[]).unwrap().trim(),
+            "ask\n--model\nmy model"
+        );
+        c.extra_args = "ask -m {{model}}".into();
+        assert_eq!(cli(&c, "test", &[]).unwrap().trim(), "ask\n-m\nmy model");
     }
 }

@@ -262,6 +262,8 @@ enum Gesture {
 }
 #[derive(Default)]
 pub struct CanvasState {
+    note_bar: ScrollHandle,
+    ink_bar: ScrollHandle,
     graph: nodes::State,
     line_mode: nodes::LineMode,
     ink: paint::Ink,
@@ -660,6 +662,8 @@ impl Studio {
     pub fn pick(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.board.ink.tool = Tool::Off;
         self.board.panel = "搜索";
+        self.bars.categories = Default::default();
+        self.bars.picker = Default::default();
         self.board.category = "推荐".into();
         self.edit(String::new(), w, cx);
     }
@@ -1461,11 +1465,7 @@ impl Studio {
             let size = state.region.get().size;
             let width = f32::from(size.width).clamp(240., 370.);
             let height = f32::from(size.height).clamp(160., 470.);
-            let mut tabs = bar()
-                .id("pick-types")
-                .w_full()
-                .flex_shrink_0()
-                .overflow_x_scroll();
+            let mut tabs = bar().id("pick-types").w_full().flex_shrink_0();
             let categories = ["推荐", "图片", "视频", "文档/3D", "全部"]
                 .into_iter()
                 .map(|s| (s.to_string(), s.to_string()))
@@ -1479,6 +1479,7 @@ impl Studio {
                 let active = state.category == key;
                 tabs = tabs.child(
                     button(("pick-tab", n), label, cx, move |s, _, _| {
+                        s.bars.picker = Default::default();
                         s.board.category = key.clone()
                     })
                     .text_xs()
@@ -1528,11 +1529,17 @@ impl Studio {
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(Input::new(&self.field))
-                .child(tabs);
+                .child(ui::horizontal(
+                    stack().flex_shrink_0().w_full(),
+                    &self.bars.categories,
+                    tabs,
+                ));
             if hits.is_empty() {
                 edit = edit.child(ui::heading("没有匹配的素材"))
             } else {
-                edit = edit.child(
+                edit = edit.child(ui::overlay(
+                    ui::fill(),
+                    &self.bars.picker,
                     uniform_list(
                         SharedString::from(format!("picker:{}:{q}", state.category)),
                         hits.len(),
@@ -1578,10 +1585,9 @@ impl Studio {
                                 .collect::<Vec<_>>()
                         }),
                     )
-                    .flex_1()
-                    .min_h_0()
-                    .w_full(),
-                );
+                    .track_scroll(self.bars.picker.clone())
+                    .size_full(),
+                ));
             }
             area = area.child(edit);
         }
@@ -1593,13 +1599,19 @@ impl Studio {
         }) {
             if state.depth_mode {
                 row = row.child(depth_panel::panel(
+                    &self.bars.depth,
                     i,
                     state.numeric.as_ref(),
                     state.movie.as_ref().filter(|m| m.item == i.id),
                     cx,
                 ))
             } else {
-                row = row.child(grading::panel(i, state.numeric.as_ref(), cx))
+                row = row.child(grading::panel(
+                    &self.bars.grade,
+                    i,
+                    state.numeric.as_ref(),
+                    cx,
+                ))
             }
         }
         panel = panel.child(row);

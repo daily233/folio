@@ -3,10 +3,8 @@ use super::*;
 pub(super) fn toolbar(id: &'static str) -> Stateful<Div> {
     bar()
         .id(id)
-        .absolute()
         .occlude()
         .max_w_full()
-        .overflow_x_scroll()
         .bg(rgb(0x1e1f27))
         .border_1()
         .border_color(rgba(0xffffff1a))

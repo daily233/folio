@@ -1,4 +1,12 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
+## [2026-12-30] v0.5.1 — 深色滚动条与接口模型识别
+
+[评审分支](https://github.com/daily233/folio/tree/codex/v0.5.1-scrollbars-model-discovery) 基于 origin/main `3fc453a`。六处清单与四份锁文件同步 0.5.1，UA 沿用包版本。冻结的 `src/` 未动，Tauri 只同步版本及依赖锁。
+
+- GPUI 的 `ui.rs`、`main.rs` 复用 gpui-component 0.5.1 常显滚动条，独立保存普通和虚拟列表句柄。覆盖素材、抽屉、探索、设置与模型选择、文件夹、长菜单和对比、画布工作台与节点、文档及更新日志。横向工具栏同步接入。保留 228/268 px 抽屉尺寸和原网格计算。
+- Core 的 `ai.rs`、`ai/discovery.rs` 与 GPUI 的 `settings_ai.rs` 接入七种接口的异步模型识别、选择和测试计数。Gemini 使用头部鉴权，最多五页。Codex 只查配置和模型缓存，支持 xhigh 等档位。自定义 CLI 支持本机候选、模型参数与占位符，ComfyUI 工作流支持可选 `{{model}}`。Claude 和 Gemini CLI 候选含常用别名或推荐值，实际可用性由本机登录与权限决定。
+- Linux stable 最终检查零错误、零警告。三个 crate 的 cargo check 和 cargo test 通过，Core 90 项、GPUI 14 + 99 项、Tauri 23 项。剪藏测试、三个扩展脚本语法、三份工作流 YAML 解析（无 actionlint）、本轮 Rust 格式、版本与 git diff --check 通过。环境补齐 ALSA 与 xkbcommon-x11 库，共用构建目录。HTTP 和 CLI 以本地模拟服务、临时程序与配置验证，未调用付费模型。
+- 未打包、未打标签、未触发 Windows 工作流。Windows 实机待测多 DPI 下滚动条拖动、轨道点击、嵌套滚轮与复位，顶栏拖动及抽屉对齐，菜单不穿透、双屏对比、画布缩放、节点拖线和文档划选。另测真实中转站、ComfyUI 模型路径、Codex 默认值与档位、多个 CLI 选择、Windows 无黑框启动与超时。由维护者审核后决定合并和发布。
 
 ## [2026-12-29] v0.5.0 — 画布节点与 API、Agent 管理
 

@@ -66,6 +66,7 @@ struct Studio {
     find: Entity<InputState>,
     filters: controls::Filters,
     cloud: bool,
+    bars: ui::Scrolls,
     scroll: UniformListScrollHandle,
     reveal: bool,
     toast: Option<(&'static str, std::time::Instant)>,
@@ -135,6 +136,9 @@ impl Studio {
         .detach();
         let field = cx.new(|cx| InputState::new(w, cx).placeholder("输入关键词"));
         cx.subscribe(&field, |s, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) && s.board.panel == "搜索" {
+                s.bars.picker = Default::default();
+            }
             if s.cg.open && matches!(e, InputEvent::PressEnter { .. }) {
                 s.explore(cx)
             }
@@ -156,6 +160,10 @@ impl Studio {
             .detach();
         let find = cx.new(|cx| InputState::new(w, cx).placeholder("搜索..."));
         cx.subscribe_in(&find, w, |s, _, e: &InputEvent, w, cx| {
+            if matches!(e, InputEvent::Change) {
+                s.bars.peers = Default::default();
+                s.bars.menu = Default::default();
+            }
             if matches!(e, InputEvent::PressEnter { .. }) {
                 s.submit_name(cx);
                 if s.popup.is_none() {
@@ -421,6 +429,7 @@ impl Studio {
             find,
             filters: Default::default(),
             cloud: false,
+            bars: Default::default(),
             scroll: Default::default(),
             reveal: false,
             toast: None,
@@ -763,6 +772,10 @@ fn main() {
     Application::new().with_assets(icons::Icons).run(|cx| {
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
+        let theme = Theme::global_mut(cx);
+        theme.colors.scrollbar = rgba(0x18181d80).into();
+        theme.colors.scrollbar_thumb = rgb(0x545460).into();
+        theme.colors.scrollbar_thumb_hover = rgb(0x9393a5).into();
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 // X11 still holds the client borrow during the native close event.

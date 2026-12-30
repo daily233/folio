@@ -605,6 +605,9 @@ impl Studio {
         let st = &self.board;
         let b = st.active.as_ref().unwrap();
         let v = st.view;
+        let mut handles = self.bars.nodes.borrow_mut();
+        let active: HashSet<_> = b.nodes.iter().map(|n| &n.id).collect();
+        handles.retain(|id, _| active.contains(id));
         for (index, n) in b.nodes.iter().enumerate() {
             let x = n.x * v.k + v.x;
             let y = n.y * v.k + v.y;
@@ -699,6 +702,7 @@ impl Studio {
                     if empty {
                         s.settings_tab(5, w, cx)
                     } else if s.board.graph.menu.take() != Some(id.clone()) {
+                        s.bars.providers = Default::default();
                         s.board.graph.menu = Some(id)
                     }
                 },
@@ -719,10 +723,10 @@ impl Studio {
                     })),
             );
             let mut content = stack().p(coord(12. * k)).gap(coord(7. * k)).flex_1();
+            let scrolls = handles.entry(n.id.clone()).or_default();
             for is_text in [true, false] {
                 let mut tags = bar()
                     .id(if is_text { "text-in" } else { "image-in" })
-                    .overflow_x_scroll()
                     .flex_shrink_0()
                     .h(coord(29. * k))
                     .text_color(rgb(if is_text { 0xa5b4fc } else { 0x7dd3fc }))
@@ -758,7 +762,13 @@ impl Studio {
                         .px(coord(5. * k)),
                     )
                 }
-                content = content.child(tags)
+                // Distinct call sites keep the scrollbar element IDs independent.
+                let frame = stack().flex_shrink_0();
+                content = content.child(if is_text {
+                    ui::horizontal(frame, &scrolls.text, tags)
+                } else {
+                    ui::horizontal(frame, &scrolls.images, tags)
+                })
             }
             let prompt = div()
                 .h(coord(80. * k))
@@ -862,11 +872,7 @@ impl Studio {
                         )),
                 )
             }
-            let mut result = stack()
-                .id("node-result")
-                .flex_1()
-                .overflow_y_scroll()
-                .gap_1();
+            let mut result = stack().id("node-result").flex_1().gap_1();
             if let Some(e) = st.graph.errors.get(&n.id) {
                 result = result.child(div().text_color(rgb(0xfda4af)).child(e.clone()))
             }
@@ -876,16 +882,12 @@ impl Studio {
             if n.kind == ImageGen && !n.output_asset_ids.is_empty() {
                 result = result.child(format!("已入库 {} 张", n.output_asset_ids.len()))
             }
-            card = card.child(content.child(result));
+            card = card.child(content.child(ui::vertical(ui::fill(), &scrolls.result, result)));
             if st.graph.menu.as_ref() == Some(&n.id) {
                 let mut list = stack()
                     .id("providers")
-                    .absolute()
-                    .top(coord(37. * k))
-                    .right(coord(20. * k))
-                    .w(coord(220. * k))
+                    .w_full()
                     .max_h(coord(210. * k))
-                    .overflow_y_scroll()
                     .occlude()
                     .bg(rgb(0x15161c))
                     .border_1()
@@ -907,7 +909,18 @@ impl Studio {
                         .truncate(),
                     )
                 }
-                card = card.child(list)
+                card = card.child(
+                    stack()
+                        .absolute()
+                        .top(coord(37. * k))
+                        .right(coord(20. * k))
+                        .w(coord(220. * k))
+                        .child(ui::vertical(
+                            stack().max_h(coord(210. * k)),
+                            &self.bars.providers,
+                            list,
+                        )),
+                )
             }
             area = area.child(card);
         }

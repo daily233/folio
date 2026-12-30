@@ -113,19 +113,21 @@ impl Studio {
             .flex_1()
             .p_3()
             .gap_3()
-            .overflow_y_scroll();
+            .min_h_0();
         let board = self.board.active.is_some();
         if let Some(a) = current
             && self.board.current().is_some_and(board::external::external)
         {
             return shell
-                .child(
+                .child(ui::vertical(
+                    ui::fill(),
+                    &self.bars.inspector,
                     panel
                         .child(ui::heading("外部 · 尚未入库"))
                         .child(a.name.clone())
                         .child(ui::spec(a))
                         .child("原件保存在画布缓存中。右键可导入素材库。"),
-                )
+                ))
                 .child(footer("从画布移除", cx, |s, w, cx| {
                     s.action("移除", w, cx)
                 }));
@@ -219,7 +221,11 @@ impl Studio {
                     )
                 }
                 return shell
-                    .child(panel.child(summary).child(actions))
+                    .child(ui::vertical(
+                        ui::fill(),
+                        &self.bars.inspector,
+                        panel.child(summary).child(actions),
+                    ))
                     .child(if board {
                         footer("从画布移除", cx, |s, w, cx| s.action("移除", w, cx))
                     } else {
@@ -589,7 +595,7 @@ impl Studio {
             .child(mirror.child(self.actions(a, "info", cx)));
         let id = a.id.clone();
         shell
-            .child(panel)
+            .child(ui::vertical(ui::fill(), &self.bars.inspector, panel))
             .child(footer("移至回收站", cx, move |s, _, _| {
                 s.send(Command::Delete(
                     HashSet::from([id.clone()]),

@@ -1,7 +1,17 @@
 use super::*;
 use folio_core::ai::{self, ApiProviderConfig as Config, ProviderKind::*};
 
+#[derive(Default)]
+struct Search {
+    busy: bool,
+    message: String,
+    tools: Vec<String>,
+    result: Option<ai::ModelDiscovery>,
+    scroll: ScrollHandle,
+}
 pub struct Panel {
+    search: Search,
+    generation: u64,
     pub providers: Vec<Config>,
     pub running: HashMap<String, String>,
     draft: Config,
@@ -52,14 +62,14 @@ impl Panel {
                 }
             }
         });
-        let fields = (0..9)
+        let fields: Vec<_> = (0..9)
             .map(|i| {
                 cx.new(|cx| {
                     let field = InputState::new(w, cx).placeholder(match i {
                         2 => "编辑时留空保留原 Key",
                         5 => "Codex 留空自动探测",
-                        7 => "low / medium / high",
-                        8 => "API 格式，支持 {{prompt}}",
+                        7 => "minimal / none / low / medium / high / xhigh / max / ultra",
+                        8 => "API 格式，支持 {{prompt}} 与 {{model}}",
                         _ => "",
                     });
                     match i {
@@ -70,8 +80,21 @@ impl Panel {
                 })
             })
             .collect();
+        for i in [1, 2, 3, 5, 7] {
+            cx.subscribe(&fields[i], move |s, _, e: &InputEvent, cx| {
+                if matches!(e, InputEvent::Change) {
+                    if matches!(i, 1 | 2 | 5) && !s.ai.search.busy && s.ai.search.result.is_some() {
+                        s.ai.search = Default::default();
+                    }
+                    cx.notify()
+                }
+            })
+            .detach();
+        }
         let mut this = Self {
             providers: vec![],
+            search: Default::default(),
+            generation: 0,
             running: Default::default(),
             draft: Config::default(),
             fields,
@@ -86,38 +109,172 @@ impl Panel {
         for (f, v) in self.fields.iter().zip(values(&c)) {
             f.update(cx, |i, cx| i.set_value(v.to_owned(), w, cx))
         }
+        self.generation += 1;
+        self.search = Default::default();
         self.draft = c
     }
     fn persist(&mut self) {
         let _ = self.writer.send(self.providers.clone());
     }
 }
+fn draft(mut c: Config, get: impl Fn(usize) -> String) -> Config {
+    c.name = get(0);
+    c.base_url = get(1);
+    c.model = get(3);
+    c.system_prompt = get(4);
+    c.cli_path = get(5);
+    c.extra_args = get(6);
+    c.reasoning_effort = get(7);
+    c.workflow_json = get(8);
+    let key = get(2);
+    if !key.is_empty() {
+        c.api_key = key
+    }
+    c
+}
+fn validate(c: &Config) -> Result<(), &'static str> {
+    if c.name.is_empty()
+        || (!c.kind.cli() && c.base_url.is_empty())
+        || (c.kind == CustomCli && c.cli_path.is_empty())
+        || (!c.kind.cli() && c.kind != ComfyUi && c.model.is_empty())
+    {
+        return Err("请补全名称、地址、模型或 CLI 路径");
+    }
+    if !ai::valid_effort(&c.reasoning_effort) {
+        return Err("请填写有效的 Codex 推理强度");
+    }
+    Ok(())
+}
+impl Panel {
+    fn read(&self, cx: &App) -> Config {
+        draft(self.draft.clone(), |i| {
+            self.fields[i].read(cx).value().trim().to_string()
+        })
+    }
+    fn set(&self, i: usize, v: String, w: &mut Window, cx: &mut Context<Studio>) {
+        self.fields[i].update(cx, |f, cx| f.set_value(v, w, cx));
+        cx.notify()
+    }
+    fn begin(&mut self) -> u64 {
+        self.generation += 1;
+        self.search = Search {
+            busy: true,
+            ..Default::default()
+        };
+        self.generation
+    }
+}
 impl Studio {
-    fn save_provider(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let p = &mut self.ai;
-        let get = |i: usize| p.fields[i].read(cx).value().trim().to_string();
-        let mut c = p.draft.clone();
-        c.name = get(0);
-        c.base_url = get(1);
-        c.model = get(3);
-        c.system_prompt = get(4);
-        c.cli_path = get(5);
-        c.extra_args = get(6);
-        c.reasoning_effort = get(7);
-        c.workflow_json = get(8);
-        if !get(2).is_empty() {
-            c.api_key = get(2)
-        }
-        if c.name.is_empty()
-            || (!c.kind.cli() && c.base_url.is_empty())
-            || (c.kind == CustomCli && c.cli_path.is_empty())
-            || (!c.kind.cli() && c.kind != ComfyUi && c.model.is_empty())
-        {
-            self.error("请补全名称、地址、模型或 CLI 路径");
+    fn choose_tool(&mut self, path: String, w: &mut Window, cx: &mut Context<Self>) {
+        self.ai.set(5, path, w, cx);
+        self.identify(w, cx)
+    }
+    fn find_tools(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let codex = self.ai.draft.kind == CodexCli;
+        let generation = self.ai.begin();
+        cx.spawn_in(w, async move |view, cx| {
+            let tools = cx
+                .background_executor()
+                .spawn(async move {
+                    let paths = if codex {
+                        ai::detect_codex().into_iter().collect()
+                    } else {
+                        ai::detect_cli_tools()
+                    };
+                    paths
+                        .into_iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = view.update_in(cx, |s, w, cx| {
+                if generation != s.ai.generation {
+                    return;
+                }
+                s.ai.search.busy = false;
+                match tools.as_slice() {
+                    [] => s.ai.search.message = "未检测到可用 CLI，请手动填写路径".into(),
+                    [path] => s.choose_tool(path.clone(), w, cx),
+                    _ => s.ai.search.tools = tools,
+                }
+                cx.notify()
+            });
+        })
+        .detach()
+    }
+    fn identify(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.ai.search.busy {
             return;
         }
-        if !matches!(c.reasoning_effort.as_str(), "" | "low" | "medium" | "high") {
-            self.error("推理强度仅支持 low / medium / high");
+        let config = self.ai.read(cx);
+        let generation = self.ai.begin();
+        cx.spawn_in(w, async move |view, cx| {
+            let (c, result) = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = ai::discover_models(&config);
+                    (config, result)
+                })
+                .await;
+            let _ = view.update_in(cx, |s, w, cx| {
+                let p = &mut s.ai;
+                if generation != p.generation {
+                    return;
+                }
+                p.search.busy = false;
+                cx.notify();
+                let current = p.read(cx);
+                if c.cli_path != current.cli_path
+                    || c.base_url != current.base_url
+                    || c.api_key != current.api_key
+                {
+                    p.search.message = "接口信息已更改，请重新识别".into();
+                    return;
+                }
+                match result {
+                    Err(e) => p.search.message = e,
+                    Ok(d) => {
+                        let mut model = current.model;
+                        if model.is_empty()
+                            && let Some(first) = d.models.first()
+                        {
+                            model = first.id.clone();
+                            p.set(3, model.clone(), w, cx)
+                        }
+                        if c.kind == CodexCli
+                            && current.reasoning_effort.is_empty()
+                            && let Some(level) = d.default_reasoning_effort.clone().or_else(|| {
+                                d.models
+                                    .iter()
+                                    .find(|m| m.id == model)?
+                                    .default_reasoning_level
+                                    .clone()
+                            })
+                        {
+                            p.set(7, level, w, cx)
+                        }
+                        p.search.message = format!(
+                            "{} · {} 个模型{}",
+                            d.source,
+                            d.models.len(),
+                            if d.models.is_empty() {
+                                "，请手动填写"
+                            } else {
+                                ""
+                            }
+                        );
+                        p.search.result = Some(d)
+                    }
+                }
+            });
+        })
+        .detach()
+    }
+    fn save_provider(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let p = &mut self.ai;
+        let mut c = p.read(cx);
+        if let Err(e) = validate(&c) {
+            self.error(e);
             return;
         }
         let kind = c.kind;
@@ -242,43 +399,107 @@ impl Studio {
             OpenAiImage | GeminiImage => &[0, 1, 2, 3],
             OpenAiChat | GeminiChat => &[0, 1, 2, 3, 4],
             CodexCli => &[0, 5, 3, 7, 4],
-            CustomCli => &[0, 5, 6, 4],
-            ComfyUi => &[0, 1, 8],
+            CustomCli => &[0, 5, 3, 6, 4],
+            ComfyUi => &[0, 1, 3, 8],
         };
         for &i in fields {
-            form = form.child(
-                bar()
-                    .child(div().w(px(88.)).child(LABELS[i]))
-                    .child(div().flex_1().min_w_0().child(Input::new(&p.fields[i]))),
-            )
+            let mut row = bar()
+                .child(div().w(px(88.)).child(LABELS[i]))
+                .child(div().flex_1().min_w_0().child(Input::new(&p.fields[i])));
+            if i == 3 {
+                row = row.child(button(
+                    "discover-models",
+                    if p.search.busy {
+                        "识别中…"
+                    } else {
+                        "识别模型"
+                    },
+                    cx,
+                    |s, w, cx| s.identify(w, cx),
+                ))
+            }
+            form = form.child(row);
+            if i == 5 {
+                form = form.child(button(
+                    "detect",
+                    if kind == CodexCli {
+                        "自动检测本机 Codex"
+                    } else {
+                        "自动检测本机 CLI"
+                    },
+                    cx,
+                    |s, w, cx| s.find_tools(w, cx),
+                ));
+                for (j, path) in p.search.tools.iter().cloned().enumerate() {
+                    form = form.child(
+                        button(("tool", j), path.clone(), cx, move |s, w, cx| {
+                            s.choose_tool(path.clone(), w, cx)
+                        })
+                        .truncate(),
+                    )
+                }
+            }
+            if i != 3 {
+                continue;
+            }
+            if !p.search.message.is_empty() {
+                form = form.child(
+                    div()
+                        .text_color(rgb(0xaac7df))
+                        .child(p.search.message.clone()),
+                )
+            }
+            if let Some(d) = &p.search.result
+                && !d.models.is_empty()
+            {
+                let selected = p.fields[3].read(cx).value();
+                let mut list = stack()
+                    .id("model-list")
+                    .size_full()
+                    .bg(rgb(0x18181d))
+                    .pr_3();
+                for (j, m) in d.models.iter().enumerate() {
+                    let id = m.id.clone();
+                    let title = if m.label == id {
+                        id.clone()
+                    } else {
+                        format!("{} · {}", m.label, id)
+                    };
+                    list = list.child(
+                        button(("model", j), "", cx, move |s, w, cx| {
+                            s.ai.set(3, id.clone(), w, cx)
+                        })
+                        .child(div().truncate().child(title))
+                        .when(selected.trim() == m.id, |b| b.bg(rgb(0x264b6b))),
+                    )
+                }
+                form = form.child(ui::vertical(
+                    stack()
+                        .h(px(30. * d.models.len().min(5) as f32))
+                        .flex_shrink_0(),
+                    &p.search.scroll,
+                    list,
+                ));
+                if kind == CodexCli
+                    && let Some(m) = d.models.iter().find(|m| m.id == selected.trim())
+                    && !m.reasoning_efforts.is_empty()
+                {
+                    let mut levels = bar().flex_wrap();
+                    for (j, level) in m.reasoning_efforts.iter().cloned().enumerate() {
+                        let active = p.fields[7].read(cx).value().trim() == level;
+                        levels = levels.child(
+                            button(("effort", j), level.clone(), cx, move |s, w, cx| {
+                                s.ai.set(7, level.clone(), w, cx)
+                            })
+                            .when(active, |b| b.bg(rgb(0x264b6b))),
+                        )
+                    }
+                    form = form.child(levels)
+                }
+            }
         }
         if kind == CodexCli {
-            form = form
-                .child("通过本机官方 Codex CLI 运行，自动复用你已登录的 Codex 态，不触碰账号凭证")
-                .child(button(
-                    "detect",
-                    "自动检测本机 Codex",
-                    cx,
-                    |s, w, cx| {
-                        let field = s.ai.fields[5].clone();
-                        cx.spawn_in(w, async move |view, cx| {
-                            let path = cx
-                                .background_executor()
-                                .spawn(async { ai::detect_codex() })
-                                .await;
-                            let _ = view.update_in(cx, |s, w, cx| {
-                                if let Some(path) = path {
-                                    field.update(cx, |f, cx| {
-                                        f.set_value(path.to_string_lossy().into_owned(), w, cx)
-                                    })
-                                } else {
-                                    s.error("未检测到 Codex，请填写路径")
-                                }
-                            });
-                        })
-                        .detach()
-                    },
-                ))
+            form = form.child("通过本机官方 Codex CLI 运行，识别仅使用配置与模型缓存。")
         }
         page.child(form.child(ui::primary(button(
             "save-api",
@@ -291,5 +512,44 @@ impl Studio {
             |s, w, cx| s.save_provider(w, cx),
         ))))
         .child("密钥仅保存在本机应用配置中。请仅使用可信的服务和可执行文件。")
+    }
+}
+
+#[core::prelude::v1::test]
+fn inherited_secret_and_model_requirements() {
+    for kind in [
+        OpenAiImage,
+        OpenAiChat,
+        GeminiImage,
+        GeminiChat,
+        ComfyUi,
+        CodexCli,
+        CustomCli,
+    ] {
+        let mut c = Config::new(kind);
+        c.api_key = "original".into();
+        c.cli_path = "tool".into();
+        let mut edited = draft(c.clone(), |i| values(&c)[i].into());
+        assert_eq!(edited.api_key, "original");
+        assert_eq!(
+            draft(c.clone(), |i| if i == 2 {
+                "new".into()
+            } else {
+                values(&c)[i].into()
+            })
+            .api_key,
+            "new"
+        );
+        edited.model.clear();
+        assert_eq!(
+            validate(&edited).is_ok(),
+            matches!(kind, ComfyUi | CodexCli | CustomCli)
+        );
+        if kind == CodexCli {
+            edited.reasoning_effort = "xhigh".into();
+            assert!(validate(&edited).is_ok());
+            edited.reasoning_effort = "high;".into();
+            assert!(validate(&edited).is_err())
+        }
     }
 }

@@ -239,8 +239,6 @@ pub(super) fn toolbar(area: Div, i: &BoardItem, st: &CanvasState, cx: &Context<S
         ));
     }
     let tools = hud::toolbar("note-toolbar")
-        .left(px(left))
-        .top(px(top))
         .max_w(px(width))
         .child(trigger)
         .child(hud::divider())
@@ -257,7 +255,18 @@ pub(super) fn toolbar(area: Div, i: &BoardItem, st: &CanvasState, cx: &Context<S
         .child(backgrounds)
         .child(hud::divider())
         .child(text);
-    let area = area.child(tools);
+    let area = area.child(
+        stack()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .max_w(px(width))
+            .child(ui::horizontal(
+                stack().max_w(px(width)),
+                &st.note_bar,
+                tools,
+            )),
+    );
     if st.font_menu.as_ref() != Some(&i.id) {
         return area;
     }
