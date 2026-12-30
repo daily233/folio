@@ -939,10 +939,14 @@ impl Studio {
                             == self.board.selected.ids.len()
                     })
                 {
-                    match self.board.selected.ids.len() {
-                        1 => entries.push("卷帘对比…"),
-                        2 => entries.push("卷帘对比"),
-                        _ => (),
+                    if matches!(self.board.selected.ids.len(), 1 | 2) {
+                        let pos = entries
+                            .iter()
+                            .position(|&e| e == "复制文件")
+                            .or_else(|| entries.iter().position(|&e| e == "复制原图"))
+                            .map(|p| p + 1)
+                            .unwrap_or(entries.len());
+                        entries.insert(pos, "对比画面");
                     }
                 }
                 if self.board.grouped() {
@@ -1507,8 +1511,6 @@ fn board_entries(
             } else {
                 "全局黑白灰度"
             },
-            "重命名画布",
-            "删除画布",
         ];
     }
     let mut entries = vec![];
@@ -1560,7 +1562,7 @@ fn board_symbol(label: &str) -> (&'static str, &'static str) {
         "编辑便签" => ("调色与编辑", "note"),
         "画笔标注 (B)" => ("调色与编辑", "brush"),
         "退出画笔 (Esc)" => ("调色与编辑", "brush"),
-        "卷帘对比" | "卷帘对比…" => ("图像", "image"),
+        "对比画面" => ("导出与入库", "image"),
         "打组" | "取消打组" => ("分组", "compact"),
         ALIGN_MENU => ("布局", "compact"),
         "选区紧密排布" => ("排列与对齐", "compact"),
@@ -1647,6 +1649,7 @@ fn board_menu_groups() {
     assert!(!single.contains(&"退出画笔 (Esc)"));
     let blank = board_entries("画布", &[], false, None, false, false);
     assert!(blank.contains(&"画笔标注 (B)"));
+    assert!(!blank.contains(&"重命名画布") && !blank.contains(&"删除画布"));
     assert!(blank.contains(&"适应全部") && blank.contains(&"重置视图"));
     assert!(!blank.contains(&"添加 Agent 节点"));
     assert!(blank.contains(&"添加 AI 生图节点"));
@@ -1662,6 +1665,7 @@ fn board_menu_groups() {
             "深度贴图…",
             "导入到素材库",
             "画笔标注 (B)",
+            "对比画面",
         ])
     {
         let (group, key) = board_symbol(label);
