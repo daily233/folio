@@ -8,7 +8,7 @@
   - **可复用热线程 ID**：`6b345937-b59c-83ee-b814-0ce868ca0116`（已含 `v0.5.4` 预编译共享 `CARGO_TARGET_DIR`、ALSA、`xkbcommon-x11`、`half`、`rayon`、`ort`，直接 `codex exec resume --cloud --skip-git-repo-check 6b345937-b59c-83ee-b814-0ce868ca0116 -` 从 `origin/main` 切 `codex/v0.5.5-...` 分支开发，零冷编译）。
   - 发版遵循 `AGENTS.md`：同步 6 份清单 + 4 份锁文件至 `0.5.5`，保持 `src/` 冻结、`src-tauri/` 不依赖 GPUI 且编译测试通过；审核 diff 后合并 `main`、取消多余 `push: main` 自动触发，走单次 `workflow_dispatch`（`-f tag=v0.5.5`）出包并写纯文本中文 Release Notes（零 `#`/`**`/`` ` ``/`-`）。
 
-- **已与用户确认的 5 项 `v0.5.5` 改动（均已定位根因，可直接开工）**：
+- **已与用户确认的 6 项 `v0.5.5` 改动（均已定位根因，可直接开工）**：
   1. **生图输入框始终锚定在图正下方，不再跟随窗口/视口边缘移动**
      - 根因：`crates/folio-gpui/src/board/nodes.rs` 中 `fn creation(...)` 对输入框屏幕坐标做了 `.clamp(0., bounds.width - width)` 与 `.clamp(0., bounds.height - 300.)` 强行钳制，导致拖动画布或挪动/缩放窗口时输入框脱离图片、黏在窗口边缘。
      - 改动：移除 `creation(...)` 中的窗口边界 `clamp`，使输入框坐标纯粹绑定在对应节点/图片正下方的画布世界坐标 `((n.x + n.w / 2.) * v.k + v.x - width / 2., (n.y + n.h) * v.k + v.y + 10.)`，随画布平移缩放自然跟随与裁切（仅在刚新建或点击「重新生成」时按需调用 `reveal_creation()` 居中展示，日常拖动绝不粘窗边）。
@@ -30,6 +30,16 @@
      - 手感与实现要点（`crates/folio-gpui/src/board.rs`、`board/nodes.rs`）：
        - 吸附阈值按屏幕视觉像素换算（如 `6.0 / v.k`），确保任意缩放倍率下吸附力度一致，超出阈值平滑脱离；支持按住 `Alt` 临时禁用吸附以便微调。
        - 仅在拖动期做纯内存坐标计算，零 SQLite 写入、不触发解码，保持高刷流畅拖动；松手一次落盘并进入 Undo 历史。
+  6. **修复「添加参考图」与「右键卷帘对比选图」共用弹窗的图片溢出框外问题并重做选图交互**
+     - 根因（已定位：`crates/folio-gpui/src/board/nodes.rs` L2545–2610 + `crates/folio-gpui/src/ui.rs` `ui::overlay`）：
+       - 「添加参考图」和「右键卷帘对比选另一张图」共用同一个 `panel`（`ui::inset().w(px(350.)).h(px(332.))`）。
+       - **溢出原因 1（垂直/整体溢出）**：`panel` 与 `ui::overlay(ui::fill(), ...)` 的列表容器均缺失 `.overflow_hidden()`（仅滚动条层加了裁切），导致 `uniform_list` 滚出可视区的图片直接绘制在弹窗外框之外。
+       - **溢出原因 2（横向撑爆）**：`uniform_list` 内每行 `row = bar().h(px(108.)).pr_3()` 带 `gap_2()` 且缺 `.w_full().min_w_0()`，行内放 3 个 `.w_1_3()` 卡片（无 `.flex_1().min_w_0().overflow_hidden()`），`3 × 1/3 + 2×gap + padding` 必然横向撑出弹窗右侧。
+       - **交互粗糙**：弹窗偏窄、「画布图片」页签缺搜索过滤、右键对比借用参考图弹窗导致空态/标题语义错位、卡片缺少悬浮高亮与选中反馈。
+     - 改动：
+       - `ui::overlay(...)` 外框及选图弹窗 `panel` 统一强制 `.overflow_hidden()` + `.min_h_0().min_w_0()`，彻底杜绝任何子元素画到框外；
+       - 选图网格每行使用 `.w_full().min_w_0().gap_2()`，列卡片改用等宽 `.flex_1().min_w_0().overflow_hidden()`（末尾不足 3 张用占位 spacer 对齐，不拉伸也不溢出）；
+       - 优化弹窗尺寸（如 `420 × 380`）与交互：区分标题（`选择参考图` / `选择对比图片`）、两个页签均支持实时搜索过滤、清晰卡片边框与 hover 高亮、`Esc` / 点击外部收起、滚轮事件阻断不透传画布缩放，并顺手排查右键画布搜索弹窗等所有共用 `ui::overlay` 的浮层确保无溢出。
 
 ## [2026-12-30] v0.5.4 三批汇总 — 画布工作流与视频深度预览、导出
 
