@@ -1309,6 +1309,10 @@ impl Render for Studio {
             .text_size(px(13.))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                if ime::owns(&e.keystroke.key, ime::marked(w, cx)) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if !s.board.conflicts.is_empty() {
                     if e.keystroke.key == "escape" && !e.is_held {
                         s.resolve_conflict(None);
@@ -1554,7 +1558,7 @@ impl Render for Studio {
         if self.board_modal_open() {
             root = root.child(self.board_modal(cx));
         }
-        root
+        ime::guard(root, cx)
     }
 }
 

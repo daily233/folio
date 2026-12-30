@@ -4,6 +4,16 @@
 
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.5.3-node-drag-perf-resolution) 基于 origin/main `e936231`。六份清单和四份锁文件已同步 0.5.3。冻结的 `src/` 未动，Tauri 只同步版本与依赖锁，未引入 GPUI。
 
+**追加批次 · 接续 `b19ebab`，保持 0.5.3**
+
+- 核查 Cargo 缓存的 GPUI 0.2.2 `platform/windows/events.rs` 与 gpui-component 0.5.1 `input/state.rs`。GPUI 在 marked range 存在时会翻译消息并跳过动作，但也会把 VK_PROCESSKEY 还原为实际键。若输入法已接管按键而组合范围尚不可见，动作仍可能进入应用。组件 Backspace 在无标记、空选区时向前选一个字符再删除。组合更新只通知重绘，未发出 Change，没有发现 Agent 的 Change 订阅主动清空组合范围。以上是源码识别的风险路径，未采集 Windows 实机消息轨迹。
+- 新增 `ime.rs`，由 `main.rs` 为 Folio 窗口安装子类回调。IME 接管的按键沿原始消息翻译，组合与提交消息继续交 GPUI 处理，失焦清除状态，窗口销毁时移除回调。`ui.rs` 在根视图按焦点输入框的组合范围保护退格、删除、回车、方向键、Esc 和 Tab，Agent 及 `board/mentions.rs` 额外保护发送、换行与补全。未修改 Cargo 缓存或引入 vendor 补丁。
+- Core `ai/image_tool.rs` 和 GPUI `board/agent.rs` 支持对话接口及 CLI 调度已启用生图接口。工具目录仅列 ID、名称和模型。保留原系统提示和最近六轮同接口上下文，处理多指令、别名回退、参数继承与参考图重排。自定义 CLI 只接收文本及附件编号说明，实际图片由 Folio 转给生图接口。按轮次显示清理后的回复、当前调用状态、链路和生成图。复用原入库队列与自动放置开关。停止会忽略迟到结果并阻止后续任务，不能撤回服务端已接收的请求、费用或已完成入库。
+- Linux stable 最终复验三个 crate 的 cargo check 与 cargo test 零错误、零警告。Core 102、GPUI 14 + 116、Tauri 23，共 255 项。新增 IME 按键判定、指令解析、别名匹配、普通对话、多阶段调度、参考图重排、结果应用、缺失接口和停止测试。剪藏回归、三个 JS 语法、三份工作流 YAML 解析（无 actionlint）、改动文件 rustfmt 与 git diff --check 通过。版本清单、锁文件、冻结的 `src/` 与 Tauri 均未改动。
+- 未打包、未打标签，未运行 Windows 构建或付费服务。待 Windows 实机用微软拼音等测试未上屏退格、回车确认、候选导航、普通退格和 Shift+Enter，覆盖 Agent、节点、设置与搜索。待以真实 Codex 和对话模型验证指令遵循、跨接口生图、云盘优先、阶段停止及画布放置。
+
+**首批 · `b19ebab`**
+
 - `ui.rs` 在窗口捕获阶段接收画布手势的移动和松手，覆盖顶栏、浮层与侧栏。`board.rs`、`board/nodes.rs` 移除预览卡片的鼠标遮挡，单选在按下时即显示创作卡片。节点、素材、缩放手柄和平移超过 3 px 才启动，未移动不提交该手势，保留画笔点按及待保存的独立变更。移动时按帧合并重绘，`media.rs`、`lib.rs` 提供只读预览缓存。
 - `models.rs`、`ai.rs`、`board/agent.rs` 与 `board/nodes.rs` 支持 1K、2K、4K 和 21:9，旧节点缺失或空值按 2K 处理。参数保存在节点及内存会话，保留原调用入口。Gemini 使用 imageSize，Seedream 按档位与画幅选尺寸，ComfyUI 数值型 EmptyLatentImage 尺寸就近对齐 64。OpenAI 使用各模型允许的质量及尺寸，Imagen 4 非 Fast 的独立预测接口最多请求 2K。界面显示选定档位，实际输出由服务决定。
 - Linux stable 加载预热环境后复用共享构建目录。因磁盘不足清理旧版 Folio 自身增量缓存、测试和链接产物，保留依赖。最终三个 crate 均通过 cargo check 和 cargo test，Core 100、GPUI 14 + 111、Tauri 23，共 248 项，零错误、零警告。覆盖按下可见性、阈值与提交判定、缓存、旧 JSON、分辨率和各协议尺寸。剪藏回归、三个 JS 语法、三份工作流 YAML 解析（无 actionlint）、改动文件 rustfmt 和 git diff --check 通过。

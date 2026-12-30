@@ -7,6 +7,7 @@ mod crop;
 mod drag_out;
 mod drawer;
 mod icons;
+mod ime;
 #[cfg(windows)]
 mod mf;
 mod updater;
@@ -808,6 +809,8 @@ fn main() {
                 ..Default::default()
             },
             |w, cx| {
+                #[cfg(windows)]
+                ime::install(w);
                 let view = cx.new(|cx| Studio::new(w, cx));
                 cx.new(|cx| Root::new(view, w, cx))
             },

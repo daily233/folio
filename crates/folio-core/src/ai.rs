@@ -25,7 +25,9 @@ pub enum ProviderKind {
 }
 use ProviderKind::*;
 mod discovery;
+mod image_tool;
 pub use discovery::*;
+pub use image_tool::*;
 impl ProviderKind {
     pub fn image(self) -> bool {
         matches!(self, OpenAiImage | GeminiImage | ComfyUi)
