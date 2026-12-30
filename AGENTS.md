@@ -56,7 +56,7 @@ git diff --check
 检查扩展 JavaScript 语法，使用 actionlint 检查工作流，不可用时至少解析 YAML。Windows 专属变更须区分 Linux 验证、Windows CI 和实机结果。
 
 - 按 SemVer 同步 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`crates/folio-core/Cargo.toml`、`crates/folio-gpui/Cargo.toml`、`extensions/folio-clipper/manifest.json` 及对应锁文件与 UA。
-- **Codex Cloud 线程与缓存规则（禁止跨版本复用热线程）**：每个新版本必须**新开一条干净的 Codex Cloud 线程**，**严禁**跨版本 `resume` 复用上一版本的旧线程（长历史上下文会按轮重复消耗大量模型额度，且容易受旧需求干扰）；仅在同一版本内做小幅修补或修复 CI 报错时，才允许临时 `resume` 当次线程。编译提速统一依靠 Codex 环境 Setup Script 的共享 `CARGO_TARGET_DIR` 与容器缓存；若缓存命中则正常跑增量验证保证一次过，若偶发缓存过期且仅为小改动，经维护者确认可直接跳过冷编、推分支交给带 `rust-cache` 的 GitHub Actions 编译验证。
+- **Codex Cloud 线程与缓存规则（严格禁止跨版本复用老线程）**：每个新版本（以及跨电脑/跨会话接手新版本时）**必须新开一条干净的 Codex Cloud 线程**，**严禁**为了省编译去 `resume` 上一版本的旧热线程（长历史上下文会按轮重复吞噬大量额度，且易受旧需求干扰）；**也严禁在 `HANDOFF_LOG.md` 中给下一版写「可复用热线程 ID」引导跨版本续聊**。仅在同一版本内做小幅追补或修复当次 CI 编译报错时，才允许临时 `resume` 当次线程。编译提速统一依靠 Codex 环境 Setup Script 的共享 `CARGO_TARGET_DIR`、预装 `libasound2-dev`/`libxkbcommon-x11-dev` 与容器缓存；缓存命中时正常跑增量验证保证一次绿，若偶发环境未刷新/缓存过期遇到冷编，经维护者确认可直接跳过冷编、推送分支交由带 `rust-cache` 的 GitHub Actions 编译验证。
 - **单次快速发布规则**：Codex 等代理仍默认只推送功能分支（禁止在代理内直接 push `main` 或打 tag）。维护者审核 diff 通过后，**直接将功能分支合并到 `main`**，取消多余的 `push: main` 自动构建，仅触发**单次** [gpui-windows.yml](.github/workflows/gpui-windows.yml) 的 `workflow_dispatch`（`-f tag=vX.Y.Z`）完成 `--release` 复用测试、OAuth 凭据注入、打包与发版，不再先开 PR 重复跑两轮 Windows 编译。
 - **打包与校验**：唯一主发布工作流为 [gpui-windows.yml](.github/workflows/gpui-windows.yml)（测试与构建共用 `--release` 产物）。版本标签或与提交匹配的手动 tag 才发布，手动无 tag 仅构建。仅打包 `Folio_X.Y.Z_x64-setup.exe` 和 `Folio-Clipper-Extension_X.Y.Z.zip`，不再打包便携版。发布后核对资产与安装包 SHA-256。
 - **Release Notes 格式**：GitHub Release 说明统一使用清爽纯中文段落，**不得包含 `#`、`**`、`` ` ``、`-` 等原始 Markdown 符号**，统一用 `一、二、三` 小标题与 `· ` 项目符号，确保应用内检查更新弹窗直接分段清晰展示。
