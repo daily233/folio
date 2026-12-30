@@ -940,6 +940,7 @@ impl Studio {
             1
         };
         let mut recipe = n.clone();
+        agent::snapshot(&mut recipe, &c);
         if recipe.kind == ImageGen {
             st.active.as_mut().unwrap().defaults = preferences(&recipe)
         }
@@ -1086,6 +1087,7 @@ fn chip(
 }
 impl Studio {
     pub(super) fn node_layer(
+        window: &mut Window,
         mut area: Div,
         scale: f32,
         st: &CanvasState,
@@ -1093,7 +1095,7 @@ impl Studio {
         bars: &ui::Scrolls,
         library: &Library,
         decoder: &mut Decoder,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Div {
         let b = st.active.as_ref().unwrap();
         let v = st.view;
@@ -1108,7 +1110,7 @@ impl Studio {
             let y = n.y * v.k + v.y;
             let size = st.region.get().size;
             if show_card(st, n) {
-                composer = Some(creation(st, n, ai, bars, library, decoder, cx));
+                composer = Some(creation(window, st, n, ai, bars, library, decoder, cx));
             }
             if x + n.w * v.k < 0.
                 || y + n.h * v.k < 0.
@@ -1294,34 +1296,35 @@ impl Studio {
                 .iter()
                 .filter(|p| p.enabled && p.kind.image() == (n.kind == ImageGen))
                 .collect::<Vec<_>>();
-            let label = providers
+            let selected = providers
                 .iter()
-                .find(|p| Some(&p.id) == n.provider_id.as_ref())
-                .map(|p| p.name.as_str())
-                .unwrap_or(if providers.is_empty() {
-                    "去设置添加接口"
-                } else {
-                    "选择接口"
-                });
+                .copied()
+                .find(|p| Some(&p.id) == n.provider_id.as_ref());
+            let label = if providers.is_empty() {
+                "去设置添加接口"
+            } else {
+                "选择接口"
+            };
             let empty = providers.is_empty();
-            let selector = chip(
-                n,
-                "provider",
-                format!("{label}  ▾"),
-                k,
-                cx,
-                move |s, id, w, cx| {
-                    if empty {
-                        s.settings_tab(5, w, cx)
-                    } else if s.board.graph.menu.take() != Some(id.clone()) {
-                        s.bars.providers = Default::default();
-                        s.board.graph.menu = Some(id)
-                    }
-                },
-            )
+            let selector = chip(n, "provider", "", k, cx, move |s, id, w, cx| {
+                if empty {
+                    s.settings_tab(5, w, cx)
+                } else if s.board.graph.menu.take() != Some(id.clone()) {
+                    s.bars.providers = Default::default();
+                    s.board.graph.menu = Some(id)
+                }
+            })
             .min_w_0()
             .flex_1()
             .truncate()
+            .map(|d| {
+                if let Some(p) = selected {
+                    icons::model_row(d, p)
+                } else {
+                    d.child(icon("cube3d")).child(label)
+                }
+            })
+            .child("▾")
             .bg(rgb(0x17181e));
             card = card.child(
                 bar()
@@ -1456,6 +1459,10 @@ impl Studio {
             if st.graph.menu.as_ref() == Some(&n.id) {
                 let mut list = stack()
                     .id("providers")
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                     .w_full()
                     .max_h(coord(210. * k))
                     .occlude()
@@ -1467,16 +1474,11 @@ impl Studio {
                     let id = n.id.clone();
                     let provider = p.id.clone();
                     list = list.child(
-                        button(
-                            ("provider-option", i),
-                            p.name.clone(),
-                            cx,
-                            move |s, _, _| {
-                                s.board.graph.menu = None;
-                                s.change_node(&id, |n| n.provider_id = Some(provider.clone()))
-                            },
-                        )
-                        .truncate(),
+                        button(("provider-option", i), "", cx, move |s, _, _| {
+                            s.board.graph.menu = None;
+                            s.change_node(&id, |n| n.provider_id = Some(provider.clone()))
+                        })
+                        .map(|d| icons::model_row(d, p)),
                     )
                 }
                 card = card.child(
@@ -1592,7 +1594,7 @@ impl Studio {
             n.y = item.y;
             n.w = item.width;
             n.h = item.height;
-            composer = Some(creation(st, &n, ai, bars, library, decoder, cx))
+            composer = Some(creation(window, st, &n, ai, bars, library, decoder, cx))
         }
         area.children(composer).children(wire_menu(st, cx))
     }
@@ -2803,14 +2805,36 @@ fn anchor(n: &Node, v: View, width: f64) -> XY {
         (n.y + n.h) * v.k + v.y + 10.,
     )
 }
+fn model_info(n: &Node, providers: &[ai::ApiProviderConfig]) -> (String, String) {
+    let p = providers
+        .iter()
+        .find(|p| Some(&p.id) == n.provider_id.as_ref());
+    let label = if !n.model_label.is_empty() {
+        n.model_label.clone()
+    } else {
+        n.upscale_model
+            .clone()
+            .or_else(|| p.map(icons::friendly_model_name))
+            .or_else(|| n.provider_id.clone())
+            .unwrap_or_else(|| "未知模型".into())
+    };
+    let key = if n.model_brand.is_empty() {
+        p.map(|p| icons::brand_key(p).to_string())
+            .unwrap_or_default()
+    } else {
+        n.model_brand.clone()
+    };
+    (label, key)
+}
 fn creation(
+    window: &mut Window,
     st: &CanvasState,
     n: &Node,
     ai: &settings_ai::Panel,
     bars: &ui::Scrolls,
     lib: &Library,
     decoder: &mut Decoder,
-    cx: &Context<Studio>,
+    cx: &mut Context<Studio>,
 ) -> Div {
     let v = st.view;
     let b = st.active.as_ref().unwrap();
@@ -2957,16 +2981,8 @@ fn creation(
         card = card.child(ui::horizontal(mentions::tray(), &bars.creation, refs));
     }
     if generated {
-        let summary = if let Some(kind) = upscale {
-            let name = n
-                .upscale_model
-                .clone()
-                .or_else(|| current.map(icons::friendly_model_name))
-                .unwrap_or_default();
-            div().truncate().text_color(rgb(0xb0b4bf)).child(format!(
-                "{name} · {}",
-                agent::upscale_label(n.upscale, kind)
-            ))
+        let summary = if upscale.is_some() {
+            div()
         } else {
             let prompt = copy_text(&n.prompt, true, None);
             div()
@@ -2988,7 +3004,12 @@ fn creation(
                         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                         .whitespace_normal()
                         .text_color(rgb(0xb0b4bf))
-                        .child(n.prompt.clone()),
+                        .child(selectable(
+                            format!("recipe-{}", n.id),
+                            &n.prompt,
+                            window,
+                            cx,
+                        )),
                 )
                 .child(
                     mentions::copy_button("recipe-copy", move |_| prompt.clone(), cx)
@@ -2997,34 +3018,48 @@ fn creation(
                         .right_1(),
                 )
         };
-        return card.bg(rgb(0x181a20)).child(summary).child(
-            bar().justify_end().child(
-                chip(
-                    n,
-                    "branch",
-                    if upscale.is_some() {
-                        "重新放大"
-                    } else {
-                        "重新生成"
-                    },
-                    1.,
-                    cx,
-                    |s, id, w, cx| {
-                        if let Some(next) = s.board.active.as_mut().and_then(|b| branch(b, &id)) {
-                            s.board.graph.dismiss();
-                            s.board.selected = Default::default();
-                            s.board.graph.selected = HashSet::from([next.clone()]);
-                            s.board.reveal_creation();
-                            s.edit_prompt(next, w, cx, true);
-                            s.save_board()
-                        }
-                    },
-                )
-                .rounded_full()
-                .bg(rgb(0xa6dfff))
-                .text_color(rgb(0x102030)),
-            ),
-        );
+        let (label, key) = model_info(n, &ai.providers);
+        let details = upscale
+            .map(|kind| agent::upscale_label(n.upscale, kind))
+            .unwrap_or_else(|| format!("{} · {}", n.resolution, n.aspect_ratio));
+        return card
+            .bg(rgb(0x181a20))
+            .when(upscale.is_none(), |d| d.child(summary))
+            .child(
+                bar()
+                    .min_w_0()
+                    .child(icons::saved_brand(&key))
+                    .child(div().min_w_0().flex_1().truncate().child(label))
+                    .child(div().text_color(rgb(0xb0b4bf)).child(details))
+                    .child(
+                        chip(
+                            n,
+                            "branch",
+                            if upscale.is_some() {
+                                "重新放大"
+                            } else {
+                                "重新生成"
+                            },
+                            1.,
+                            cx,
+                            |s, id, w, cx| {
+                                if let Some(next) =
+                                    s.board.active.as_mut().and_then(|b| branch(b, &id))
+                                {
+                                    s.board.graph.dismiss();
+                                    s.board.selected = Default::default();
+                                    s.board.graph.selected = HashSet::from([next.clone()]);
+                                    s.board.reveal_creation();
+                                    s.edit_prompt(next, w, cx, true);
+                                    s.save_board()
+                                }
+                            },
+                        )
+                        .rounded_full()
+                        .bg(rgb(0xa6dfff))
+                        .text_color(rgb(0x102030)),
+                    ),
+            );
     }
 
     if let Some(kind) = upscale {
@@ -3554,4 +3589,19 @@ impl Studio {
                     ),
             )
     }
+}
+
+#[core::prelude::v1::test]
+fn old_recipe_and_snapshot() {
+    let mut p = ai::ApiProviderConfig::new(ai::ProviderKind::OpenAiImage);
+    p.model = "gpt-image-1".into();
+    let mut n: Node = serde_json::from_value(json!({"provider_id":p.id})).unwrap();
+    assert!(n.model_label.is_empty() && n.model_brand.is_empty());
+    let old = model_info(&n, std::slice::from_ref(&p));
+    assert_eq!(old.0, icons::friendly_model_name(&p));
+    assert_eq!(old.1, "brand-openai");
+    agent::snapshot(&mut n, &p);
+    p.model = "flux".into();
+    assert_eq!(model_info(&n, &[p]), old);
+    assert_eq!(model_info(&n, &[]), old);
 }

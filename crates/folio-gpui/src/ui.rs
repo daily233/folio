@@ -1112,7 +1112,7 @@ impl Studio {
             self.player.clear(cx);
         }
         if self.board.active.is_some() {
-            return self.board_view(w.scale_factor(), cx);
+            return self.board_view(w, cx);
         }
         if self.cg.open {
             return self.discover_view(self.center_width(w), w.scale_factor(), cx);
@@ -1273,7 +1273,7 @@ impl Render for Studio {
             if self.board.active.is_none() {
                 body = body.child(self.inspector(current.as_ref(), w, cx))
             } else if !self.board.workbench() {
-                body = body.child(self.agent_panel(cx))
+                body = body.child(self.agent_panel(w, cx))
             }
         }
         self.decoder.scale_factor = w.scale_factor();

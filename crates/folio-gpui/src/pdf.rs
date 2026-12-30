@@ -69,7 +69,7 @@ fn raster(_: String, _: usize) -> anyhow::Result<(usize, Arc<RenderImage>)> {
     anyhow::bail!("当前平台仅支持正文")
 }
 // Only generated structural markup reaches TextView. Never render document links or embeds.
-fn escaped(text: &str) -> String {
+pub(crate) fn escaped(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

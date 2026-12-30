@@ -1210,7 +1210,8 @@ impl Studio {
         }
         self.board.panel = "";
     }
-    pub fn board_view(&mut self, scale: f32, cx: &Context<Self>) -> Div {
+    pub fn board_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let scale = window.scale_factor();
         let state = &self.board;
         self.decoder.cache_only = state.moving();
         if state.grading.is_none() || state.depth_mode {
@@ -1673,6 +1674,7 @@ impl Studio {
             area = area.child(card);
         }
         area = Self::node_layer(
+            window,
             area,
             scale,
             state,
@@ -2510,4 +2512,22 @@ impl CanvasState {
         }
         self.move_node(delta[0] * k, delta[1] * k);
     }
+}
+
+fn selectable(id: String, text: &str, w: &mut Window, cx: &mut Context<Studio>) -> Div {
+    div()
+        .min_w_0()
+        .whitespace_normal()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            gpui_component::text::TextView::html(
+                SharedString::from(id),
+                crate::pdf::escaped(text),
+                w,
+                cx,
+            )
+            .selectable(true)
+            .w_full()
+            .h_auto(),
+        )
 }

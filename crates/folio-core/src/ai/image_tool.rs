@@ -28,7 +28,7 @@ pub fn agent_image_tool_prompt(
         .collect();
     if tools.is_empty() {
         return format!(
-            "普通对话、图片分析直接回答。需要生图时说明：{NO_IMAGE_TOOL}。不要输出工具指令。"
+            "普通对话、图片分析直接回答。需要生图时说明：{NO_IMAGE_TOOL}。不要输出单独生图指令，故事板便签仍可用。"
         );
     }
     let example = json!({
@@ -48,11 +48,24 @@ pub fn agent_image_tool_prompt(
 }
 
 pub fn parse_image_tool_calls(raw: &str) -> (String, Vec<ImageToolCall>) {
+    let (text, mut calls) = blocks::<ImageToolCall>(raw, OPEN, CLOSE);
+    calls.retain_mut(|call| {
+        call.prompt = call.prompt.trim().into();
+        !call.prompt.is_empty()
+    });
+    (text, calls)
+}
+
+pub(super) fn blocks<T: serde::de::DeserializeOwned>(
+    raw: &str,
+    open: &str,
+    close: &str,
+) -> (String, Vec<T>) {
     let mut rest = raw;
     let mut text = String::new();
     let mut calls = vec![];
-    while let Some((before, after)) = rest.split_once(OPEN) {
-        let Some((block, tail)) = after.split_once(CLOSE) else {
+    while let Some((before, after)) = rest.split_once(open) {
+        let Some((block, tail)) = after.split_once(close) else {
             text.push_str(before);
             rest = "";
             break;
@@ -71,7 +84,7 @@ pub fn parse_image_tool_calls(raw: &str) -> (String, Vec<ImageToolCall>) {
             }
         }
         text.push_str(prefix);
-        let payload = block.rsplit(OPEN).next().unwrap_or_default().trim();
+        let payload = block.rsplit(open).next().unwrap_or_default().trim();
         let payload = payload
             .strip_prefix("```")
             .and_then(|s| s.strip_suffix("```"))
@@ -83,11 +96,8 @@ pub fn parse_image_tool_calls(raw: &str) -> (String, Vec<ImageToolCall>) {
                     .trim()
             })
             .unwrap_or(payload);
-        if let Ok(mut call) = serde_json::from_str::<ImageToolCall>(payload) {
-            call.prompt = call.prompt.trim().into();
-            if !call.prompt.is_empty() {
-                calls.push(call)
-            }
+        if let Ok(call) = serde_json::from_str(payload) {
+            calls.push(call)
         }
     }
     text.push_str(rest);

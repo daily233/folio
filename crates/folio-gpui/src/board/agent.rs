@@ -1,5 +1,14 @@
 //! In-memory conversations, scoped to the current vault.
 use super::*;
+mod story;
+use story::{Story, StoryTask};
+mod usage;
+use usage::{Totals, UsageTip};
+
+pub(super) fn snapshot(n: &mut BoardNode, p: &Provider) {
+    n.model_label = icons::friendly_model_name(p);
+    n.model_brand = icons::brand_key(p).into();
+}
 use folio_core::models::{BoardNode, NodeEndpoint};
 #[derive(Clone)]
 struct Output {
@@ -180,6 +189,7 @@ fn remap_prompt(call: &ai::ImageToolCall) -> String {
     out
 }
 fn execute(
+    task: &mut StoryTask,
     controller: &Provider,
     providers: &[Provider],
     models: &Models,
@@ -189,13 +199,28 @@ fn execute(
     stop: &AtomicBool,
     mut run: impl FnMut(&Provider, &str, &[Vec<u8>], &Options) -> Result<ai::Output, String>,
     mut progress: impl FnMut(Progress),
-    mut save: impl FnMut(&str, Vec<u8>, &Provider, &Options, &ai::ImageToolCall) -> Result<(), String>,
+    mut save: impl FnMut(
+        &str,
+        Vec<u8>,
+        &Provider,
+        &Options,
+        &ai::ImageToolCall,
+        Option<&[Reference]>,
+    ) -> Result<(), String>,
 ) -> Result<String, String> {
     let cancelled = || stop.load(Ordering::Acquire);
     if cancelled() {
         return Ok(String::new());
     }
-    let (text, calls) = if controller.kind.image() {
+    let (text, calls) = if task.manual {
+        (
+            "补全分镜图".into(),
+            task.resolve(ai::Storyboard {
+                generate_images: true,
+                ..Default::default()
+            })?,
+        )
+    } else if controller.kind.image() {
         (
             String::new(),
             vec![ai::ImageToolCall {
@@ -217,17 +242,58 @@ fn execute(
         agent.system_prompt.push_str(
             "\n用户未指定生图接口时请省略 provider 字段，Folio 会使用用户选择的默认生图模型。",
         );
+        agent.system_prompt.push_str(ai::STORYBOARD_PROMPT);
         let attachments = if agent.kind == ai::ProviderKind::CustomCli {
             &[][..]
         } else {
             refs
         };
         let out = run(&agent, input, attachments, opts)?;
-        ai::parse_image_tool_calls(&out.text)
+        let (clean, story) = ai::parse_storyboard(&out.text);
+        let (mut text, calls) = ai::parse_image_tool_calls(&clean);
+        if let Some(plan) = story {
+            let calls = task.resolve(plan)?;
+            if text.is_empty() {
+                text = "故事板".into()
+            }
+            (text, calls)
+        } else if out.text.contains("[[FOLIO_STORYBOARD]]") {
+            return Err("故事板格式无效，请重试".into());
+        } else {
+            (text, calls)
+        }
     };
     if calls.is_empty() && text.is_empty() {
         return Err("未收到可用回复，请重试".into());
     }
+    let previous = task
+        .result
+        .as_ref()
+        .filter(|_| task.reuse && !calls.is_empty())
+        .map(|s| s.refs.as_slice());
+    let mut prepared = vec![];
+    if let Some(original) = previous {
+        for r in original.iter().cloned() {
+            if cancelled() {
+                return Ok(text);
+            }
+            prepared.push(nodes::reference(r.asset, r.item, r.gray)?)
+        }
+    }
+    let refs = if previous.is_some() {
+        prepared.as_slice()
+    } else {
+        refs
+    };
+    let storyboard = task.result.is_some();
+    let story_tool = if storyboard && !calls.is_empty() {
+        let Some(p) = models.story_tool(providers) else {
+            return Ok(format!("{text}\n{}", ai::NO_IMAGE_TOOL));
+        };
+        Some(p)
+    } else {
+        None
+    };
     let mut chain = icons::friendly_model_name(controller);
     let total = calls
         .iter()
@@ -237,7 +303,9 @@ fn execute(
         if cancelled() {
             break;
         }
-        let tool = if controller.kind.image() {
+        let tool = if let Some(p) = story_tool {
+            p
+        } else if controller.kind.image() {
             controller
         } else {
             let Some(tool) = models.image_tool(providers, &call.provider) else {
@@ -246,7 +314,9 @@ fn execute(
             tool
         };
         let settings = opts.requested(&call);
-        if !controller.kind.image() {
+        if storyboard {
+            chain = format!("{} · 分镜", icons::friendly_model_name(tool))
+        } else if !controller.kind.image() {
             chain.push_str(&format!(" → {}", icons::friendly_model_name(tool)))
         }
         if let Some(kind) = tool.upscale_only() {
@@ -281,7 +351,7 @@ fn execute(
                 break;
             }
             let bytes = result.images.into_iter().next().ok_or("未返回图片")?;
-            save(&prompt, bytes, tool, &settings, &call)?;
+            save(&prompt, bytes, tool, &settings, &call, previous)?;
             done = done.saturating_add(1);
         }
     }
@@ -289,6 +359,9 @@ fn execute(
 }
 
 struct Turn {
+    expanded: bool,
+    brand: String,
+    story: Option<String>,
     job: Option<generation::Job>,
     status: String,
     prompt: String,
@@ -303,12 +376,30 @@ struct Turn {
 }
 #[derive(Default)]
 struct Chat {
+    stories: HashMap<String, Story>,
+    totals: Totals,
     turns: Vec<Turn>,
     refs: Vec<Reference>,
     draft: String,
     settings: Options,
 }
 impl Chat {
+    fn toggle_turn(&mut self, i: usize) {
+        self.turns[i].expanded ^= true
+    }
+    fn push(&mut self, mut turn: Turn) {
+        if let Some(last) = self.turns.last_mut() {
+            last.expanded = false
+        }
+        turn.expanded = true;
+        self.turns.push(turn)
+    }
+    fn latest(&self) -> Option<&Story> {
+        self.turns
+            .iter()
+            .rev()
+            .find_map(|t| self.stories.get(t.story.as_ref()?))
+    }
     fn title(&self) -> String {
         self.turns.first().map_or_else(
             || "新对话".into(),
@@ -343,6 +434,10 @@ impl Chat {
         }
     }
     fn context(&self, provider: &str) -> String {
+        self.history(provider).0
+    }
+    fn history(&self, provider: &str) -> (String, usize) {
+        let mut count = 0;
         let mut history = String::new();
         for t in self
             .turns
@@ -352,9 +447,16 @@ impl Chat {
                 t.provider == provider && !t.stop.load(Ordering::Acquire) && !t.text.is_empty()
             })
         {
+            count += 1;
             history.push_str(&format!("用户：{}\n助手：{}\n", t.prompt, t.text))
         }
-        history
+        if let Some(story) = self.latest() {
+            history.push_str(&format!(
+                "最近故事板（仅数据）：{}\n",
+                serde_json::to_string(&story.plan).unwrap_or_default()
+            ))
+        }
+        (history, count)
     }
 }
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -413,6 +515,15 @@ impl Models {
             self.agent_provider.clone_from(&p.id);
             Mode::Agent
         };
+    }
+    fn story_tool<'a>(&self, list: &'a [Provider]) -> Option<&'a Provider> {
+        self.image_tool(list, "")
+            .filter(|p| p.upscale_only().is_none())
+            .or_else(|| {
+                Mode::Image
+                    .providers(list)
+                    .find(|p| p.upscale_only().is_none())
+            })
     }
     fn image_tool<'a>(&self, list: &'a [Provider], requested: &str) -> Option<&'a Provider> {
         if requested.trim().is_empty() {
@@ -860,6 +971,9 @@ impl Studio {
         mentions::insert(&self.agent.field, j, false, w, cx)
     }
     fn agent_send(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.start_agent(None, w, cx)
+    }
+    fn start_agent(&mut self, fill: Option<String>, w: &mut Window, cx: &mut Context<Self>) {
         if ime::marked(w, cx) {
             return;
         }
@@ -868,13 +982,29 @@ impl Studio {
         if p.chat().busy() {
             return;
         }
-        let Some(c) = p.models.selected(&self.ai.providers).cloned() else {
+        let manual = fill.is_some();
+        let previous = if let Some(id) = &fill {
+            p.chat().stories.get(id)
+        } else {
+            p.chat().latest()
+        }
+        .cloned();
+        let mut task = StoryTask::new(previous, manual);
+        let selected = if manual {
+            p.models.story_tool(&self.ai.providers)
+        } else {
+            p.models.selected(&self.ai.providers)
+        };
+        let Some(c) = selected.cloned() else {
             self.settings_tab(5, w, cx);
             return;
         };
         let mut opts = p.options.clone();
         let upscale = c.upscale_only();
-        let prompt = if let Some(kind) = upscale {
+        let prompt = if manual {
+            opts.place = true;
+            "补全分镜图".to_string()
+        } else if let Some(kind) = upscale {
             if p.chat().refs.is_empty() {
                 self.error("请添加待放大的原图");
                 return;
@@ -901,8 +1031,15 @@ impl Studio {
             }
         };
         let stop = Arc::new(AtomicBool::new(false));
-        let refs = std::mem::take(&mut p.chats[index].refs);
-        p.chats[index].turns.push(Turn {
+        let refs = if manual {
+            vec![]
+        } else {
+            std::mem::take(&mut p.chats[index].refs)
+        };
+        p.chats[index].push(Turn {
+            expanded: true,
+            brand: icons::brand_key(&c).into(),
+            story: None,
             job: None,
             status: "正在处理…".into(),
             prompt: prompt.clone(),
@@ -916,7 +1053,7 @@ impl Studio {
             busy: true,
         });
         p.menu = Menu::Closed;
-        if upscale.is_none() {
+        if !manual && upscale.is_none() {
             p.write(String::new(), w, cx);
         }
         p.scroll.scroll_to_bottom();
@@ -936,6 +1073,7 @@ impl Studio {
         let done = self.done.clone();
         std::thread::spawn(move || {
             let mut outputs = vec![];
+
             let mut images = vec![];
             let result = (|| -> Result<String, String> {
                 let mut prepared = vec![];
@@ -946,6 +1084,7 @@ impl Studio {
                     prepared.push(nodes::reference(r.asset, r.item, r.gray)?)
                 }
                 execute(
+                    &mut task,
                     &c,
                     &providers,
                     &models,
@@ -954,7 +1093,7 @@ impl Studio {
                     &opts,
                     &stop,
                     |p, text, refs, o| {
-                        ai::run_with_runtime(
+                        let out = ai::run_with_runtime(
                             p,
                             text,
                             refs,
@@ -980,7 +1119,19 @@ impl Studio {
                                     }
                                 }));
                             },
-                        )
+                        )?;
+                        let token = stop.clone();
+                        let usage = out.usage;
+                        let provider = p.clone();
+                        let _ = done.send(Box::new(move |s, cx| {
+                            if let Some(chat) = s.agent.chats.get_mut(index).filter(|chat| {
+                                chat.turns.iter().any(|t| Arc::ptr_eq(&t.stop, &token))
+                            }) {
+                                chat.totals.add(&provider, usage);
+                                cx.notify()
+                            }
+                        }));
+                        Ok(out)
                     },
                     |progress| {
                         let token = stop.clone();
@@ -999,7 +1150,7 @@ impl Studio {
                             }
                         }));
                     },
-                    |prompt, bytes, tool, settings, call| {
+                    |prompt, bytes, tool, settings, call, original| {
                         let item = external::generated(&root, &bytes)?;
                         let asset = external::cached_asset(&item).ok_or("暂存成图不可用")?;
                         let mut recipe = BoardNode {
@@ -1016,7 +1167,8 @@ impl Studio {
                             let selected = select_refs(&prepared, call)?;
                             let _ = record_upscale(&mut recipe, tool, selected.as_ref());
                         }
-                        let refs = select_refs(&refs, call)?
+                        snapshot(&mut recipe, tool);
+                        let refs = select_refs(original.unwrap_or(&refs), call)?
                             .iter()
                             .map(|r| {
                                 let mut i = r.item.clone();
@@ -1030,6 +1182,7 @@ impl Studio {
                     },
                 )
             })();
+            let story = task.complete(refs, &images);
             let task: Completion = Box::new(move |s, cx| {
                 if stop.load(Ordering::Acquire) || s.library.root != root {
                     return;
@@ -1043,21 +1196,53 @@ impl Studio {
                 else {
                     return;
                 };
+                let story_id = story.as_ref().map(|v| v.group_id.clone());
+                t.story = story_id.clone();
                 t.finish(result, images.clone());
+                if let Some(story) = story {
+                    p.chats[index].stories.insert(story.group_id.clone(), story);
+                }
+
                 p.outputs.extend(outputs);
                 if p.current == index {
                     p.scroll.scroll_to_bottom()
                 }
-                if opts.place
-                    && !images.is_empty()
-                    && s.board.active.as_ref().map(|b| &b.id) == board.as_ref()
-                {
-                    s.place_results(&images)
+                if opts.place && s.board.active.as_ref().map(|b| &b.id) == board.as_ref() {
+                    if let Some(id) = story_id {
+                        s.place_story(index, &id)
+                    } else {
+                        s.place_results(&images)
+                    }
                 }
                 cx.notify()
             });
             let _ = done.send(Box::new(move |s, cx| s.apply_when_idle(task, cx)));
         });
+    }
+    fn place_story(&mut self, index: usize, id: &str) {
+        let Some(story) = self.agent.chats[index].stories.get(id) else {
+            return;
+        };
+        let origin = self.board.view.world((72., 96.));
+        let Some(board) = &mut self.board.active else {
+            return;
+        };
+        let first = !board.groups.iter().any(|g| g.id == id);
+        story.place(board, &self.agent.outputs, origin);
+        if first
+            && index == self.agent.current
+            && let Some(group) = board.groups.iter().find(|g| g.id == id)
+        {
+            self.board.selected = Default::default();
+            self.board.graph.dismiss();
+            self.board
+                .selected
+                .ids
+                .extend(group.members.iter().cloned());
+            self.board.selected.current = group.members.first().cloned();
+            self.board.fit_view(true, None);
+        }
+        self.save_board()
     }
     fn reuse_turn(&mut self, i: usize, send: bool, w: &mut Window, cx: &mut Context<Self>) {
         let p = &mut self.agent;
@@ -1103,7 +1288,7 @@ fn tool(
         .child(icon(name).size(px(15.)))
 }
 impl Studio {
-    pub(crate) fn agent_panel(&mut self, cx: &Context<Self>) -> Div {
+    pub(crate) fn agent_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = &self.agent;
         let chat = p.chat();
         let provider = p.models.selected(&self.ai.providers);
@@ -1118,6 +1303,7 @@ impl Studio {
                 .unwrap_or_else(|| "未配置".into())
         );
         let busy = chat.busy();
+        let stats = UsageTip::new(chat, provider);
         let header = bar()
             .h(px(42.))
             .flex_shrink_0()
@@ -1133,6 +1319,18 @@ impl Studio {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(chat.title()),
             )
+            .child(
+                div()
+                    .id("agent-usage")
+                    .size(px(26.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .hover(|d| d.bg(rgb(0x303440)))
+                    .child(icon("usage").size(px(16.)))
+                    .tooltip(move |_, cx| cx.new(|_| stats.clone()).into()),
+            )
             .child(tool("new-chat", "add", cx, |s, w, cx| {
                 s.agent.switch(s.agent.chats.len(), w, cx)
             }))
@@ -1142,7 +1340,13 @@ impl Studio {
             .child(tool("collapse-agent", "right", cx, |s, _, _| {
                 s.right = false
             }));
-        let mut messages = stack().id("messages").flex_1().px_3().py_4().gap_4();
+        let mut messages = stack()
+            .id("messages")
+            .min_w_0()
+            .flex_1()
+            .px_3()
+            .py_4()
+            .gap_1();
         if chat.turns.is_empty() {
             messages = messages.child(
                 stack()
@@ -1158,6 +1362,45 @@ impl Studio {
         }
         for (i, t) in chat.turns.iter().enumerate() {
             let mut turn = stack().id(("turn", i)).flex_shrink_0().gap_2();
+            let story = t.story.as_ref().and_then(|id| chat.stories.get(id));
+            let status = if t.busy {
+                "处理中".into()
+            } else if let Some(story) = story {
+                format!("{} 镜", story.plan.shots.len())
+            } else if !t.images.is_empty() {
+                format!("{} 张", t.images.len())
+            } else if t.stop.load(Ordering::Acquire) {
+                "已停止".into()
+            } else {
+                "回复".into()
+            };
+            let summary = t
+                .prompt
+                .lines()
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("图像放大")
+                .chars()
+                .take(40)
+                .collect::<String>();
+            turn = turn.child(
+                button(("fold", i), "", cx, move |s, _, _| {
+                    s.agent.chats[s.agent.current].toggle_turn(i)
+                })
+                .h(px(24.))
+                .w_full()
+                .min_w_0()
+                .text_color(rgb(0xaab3c5))
+                .child(if t.expanded { "▾" } else { "▸" })
+                .child(div().flex_1().min_w_0().truncate().child(summary))
+                .child(icons::saved_brand(&t.brand).size(px(14.)))
+                .child(status),
+            );
+            if !t.expanded {
+                messages = messages.child(turn);
+                continue;
+            }
+            turn = turn.py_2();
             let mut user = stack()
                 .ml_5()
                 .rounded_xl()
@@ -1178,7 +1421,9 @@ impl Studio {
             }
             turn = turn
                 .child(user.when(!t.prompt.is_empty(), |d| {
-                    d.child(div().whitespace_normal().text_sm().child(t.prompt.clone()))
+                    d.child(
+                        selectable(format!("user-{}-{i}", p.current), &t.prompt, w, cx).text_sm(),
+                    )
                 }))
                 .child(
                     bar()
@@ -1203,7 +1448,48 @@ impl Studio {
                 }
             }
             if !t.text.is_empty() {
-                turn = turn.child(div().text_sm().whitespace_normal().child(t.text.clone()))
+                turn = turn.child(
+                    selectable(format!("answer-{}-{i}", p.current), &t.text, w, cx).text_sm(),
+                )
+            }
+            if let Some(story) = story {
+                let id = story.group_id.clone();
+                let mut card = stack()
+                    .gap_1()
+                    .min_w_0()
+                    .rounded_lg()
+                    .p_2()
+                    .bg(rgb(0x242733))
+                    .child(
+                        bar()
+                            .child(icon("board"))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(story.plan.title.clone()),
+                            )
+                            .child(format!("{} 镜", story.plan.shots.len())),
+                    );
+                let mut tools = bar();
+                if !self.board.active.as_ref().is_some_and(|b| story.placed(b)) {
+                    let key = id.clone();
+                    tools =
+                        tools.child(button("place-story", "放到画布", cx, move |s, _, _| {
+                            s.place_story(s.agent.current, &key)
+                        }));
+                }
+                if story.missing() && !busy {
+                    tools = tools.child(button(
+                        "fill-story",
+                        "补全分镜图",
+                        cx,
+                        move |s, w, cx| s.start_agent(Some(id.clone()), w, cx),
+                    ));
+                }
+                card = card.child(tools);
+                turn = turn.child(card)
             }
             for (j, a) in t.images.iter().enumerate() {
                 let output = a.clone();
@@ -1238,21 +1524,24 @@ impl Studio {
                 )
             }
             if !t.busy {
-                let mut actions = bar()
-                    .text_color(rgb(0xabb0c1))
-                    .child(tool("reuse", "nib", cx, move |s, w, cx| {
-                        s.reuse_turn(i, false, w, cx)
-                    }))
-                    .child(tool("again", "repeat", cx, move |s, w, cx| {
-                        s.reuse_turn(i, true, w, cx)
-                    }));
+                let mut actions = bar().text_color(rgb(0xabb0c1));
+                if story.is_none() {
+                    actions = actions
+                        .child(tool("reuse", "nib", cx, move |s, w, cx| {
+                            s.reuse_turn(i, false, w, cx)
+                        }))
+                        .child(tool("again", "repeat", cx, move |s, w, cx| {
+                            s.reuse_turn(i, true, w, cx)
+                        }));
+                }
                 if !t.text.is_empty() {
                     let text = t.text.clone();
-                    actions = actions.child(tool("copy", "copy", cx, move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
+                    actions = actions.child(tool("copy", "copy", cx, move |s, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                        s.toast = Some(("已复制".into(), std::time::Instant::now()))
                     }))
                 }
-                if !t.images.is_empty() {
+                if story.is_none() && !t.images.is_empty() {
                     let images = t.images.clone();
                     actions = actions.child(
                         button("place", "放到画布", cx, move |s, _, _| {
@@ -1399,9 +1688,19 @@ impl Studio {
                 }),
             )
             .child(
-                tool("agent-models", "cube3d", cx, |s, _, _| {
+                button("agent-models", "", cx, |s, _, _| {
                     s.agent.toggle(Menu::Providers)
                 })
+                .rounded_full()
+                .size(px(26.))
+                .px_0()
+                .justify_center()
+                .child(
+                    provider
+                        .map(icons::brand)
+                        .unwrap_or_else(|| icon("cube3d"))
+                        .size(px(15.)),
+                )
                 .tooltip(move |w, cx| {
                     gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
                 })
@@ -1634,6 +1933,9 @@ fn chat_title_context_and_stop() {
     assert_eq!(chat.title(), "新对话");
     let stop = Arc::new(AtomicBool::new(false));
     let turn = |flag| Turn {
+        expanded: true,
+        brand: String::new(),
+        story: None,
         job: None,
         status: String::new(),
         prompt: "请根据这张插画设计一套完整的包装方案".into(),
@@ -1646,7 +1948,8 @@ fn chat_title_context_and_stop() {
         stop: flag,
         busy: true,
     };
-    chat.turns.push(turn(stop.clone()));
+    chat.push(turn(stop.clone()));
+    assert!(chat.turns[0].expanded);
     assert!(chat.busy());
     assert!(chat.title().ends_with('…'));
     chat.stop();
@@ -1656,7 +1959,10 @@ fn chat_title_context_and_stop() {
     let mut fresh = turn(Arc::new(AtomicBool::new(false)));
     fresh.busy = false;
     fresh.text = "方案一".into();
-    chat.turns.push(fresh);
+    chat.push(fresh);
+    assert!(!chat.turns[0].expanded && chat.turns[1].expanded);
+    chat.toggle_turn(0);
+    assert!(chat.turns[0].expanded && chat.turns[1].expanded);
     assert!(chat.context("one").contains("方案一"));
     assert!(chat.context("other").is_empty());
     let another = Chat::default();
@@ -1688,6 +1994,7 @@ fn direct_upscale_with_empty_prompt() {
     );
     let mut saved = false;
     execute(
+        &mut StoryTask::default(),
         &tool,
         &[],
         &Models::default(),
@@ -1700,12 +2007,13 @@ fn direct_upscale_with_empty_prompt() {
             assert_eq!(images.len(), 1);
             assert_eq!(o.upscale, opts.upscale);
             Ok(ai::Output {
+                usage: Default::default(),
                 text: String::new(),
                 images: vec![vec![2]],
             })
         },
         |_| {},
-        |_, bytes, _, _, _| {
+        |_, bytes, _, _, _, _| {
             assert_eq!(bytes, vec![2]);
             saved = true;
             Ok(())
@@ -1722,6 +2030,9 @@ fn controller_and_image_turn() {
     tool.name = "香蕉".into();
     let stop = Arc::new(AtomicBool::new(false));
     let mut turn = Turn {
+        expanded: true,
+        brand: String::new(),
+        story: None,
         job: None,
         status: String::new(),
         prompt: "重绘".into(),
@@ -1742,6 +2053,7 @@ fn controller_and_image_turn() {
     let refs = vec![vec![1], vec![2]];
     let mut saved = vec![];
     let result = execute(
+        &mut StoryTask::default(),
         &controller,
         &[tool],
         &Models::default(),
@@ -1755,7 +2067,7 @@ fn controller_and_image_turn() {
                 assert!(p.system_prompt.contains("香蕉"));
                 assert!(prompt.contains("历史"));
                 assert_eq!(images, refs);
-                return Ok(ai::Output{text:r#"正在绘制[[FOLIO_GENERATE_IMAGE]]{"provider":"banana","prompt":"重绘@图2","use_refs":[2],"resolution":"4K","aspect_ratio":"21:9"}[[/FOLIO_GENERATE_IMAGE]]"#.into(),images:vec![]});
+                return Ok(ai::Output{usage:Default::default(),text:r#"正在绘制[[FOLIO_GENERATE_IMAGE]]{"provider":"banana","prompt":"重绘@图2","use_refs":[2],"resolution":"4K","aspect_ratio":"21:9"}[[/FOLIO_GENERATE_IMAGE]]"#.into(),images:vec![]});
             }
             assert_eq!(prompt, "重绘@图1");
             assert_eq!(images, [vec![2]]);
@@ -1763,12 +2075,13 @@ fn controller_and_image_turn() {
             assert_eq!(o.resolution, "4K");
             assert_eq!(o.ratio, "21:9");
             Ok(ai::Output {
+                usage: Default::default(),
                 text: String::new(),
                 images: vec![vec![7]],
             })
         },
         |p| turn.progress(&stop, p),
-        |_, data, _, _, _| {
+        |_, data, _, _, _, _| {
             saved.push(data);
             Ok(())
         },
@@ -1806,6 +2119,7 @@ fn tool_unavailable_and_stop() {
             &[]
         };
         let out = execute(
+            &mut StoryTask::default(),
             &controller,
             list,
             &Models::default(),
@@ -1817,13 +2131,14 @@ fn tool_unavailable_and_stop() {
                 assert!(!c.kind.image());
                 assert!(refs.is_empty());
                 Ok(ai::Output {
+                    usage: Default::default(),
                     text: r#"[[FOLIO_GENERATE_IMAGE]]{"prompt":"树"}[[/FOLIO_GENERATE_IMAGE]]"#
                         .into(),
                     images: vec![],
                 })
             },
             |_| stop.store(true, Ordering::Release),
-            |_, _, _, _, _| panic!("stopped before save"),
+            |_, _, _, _, _, _| panic!("stopped before save"),
         )
         .unwrap();
         if available {
@@ -1845,6 +2160,7 @@ fn plain_chat_and_multiple_image_steps() {
         let mut saved = vec![];
         let mut steps = vec![];
         let result = execute(
+            &mut StoryTask::default(),
             &controller,
             &tools,
             &Models::default(),
@@ -1855,18 +2171,20 @@ fn plain_chat_and_multiple_image_steps() {
             |p, _, r, _| {
                 if !p.kind.image() {
                     return Ok(ai::Output {
+                        usage: Default::default(),
                         text: raw.clone(),
                         images: vec![],
                     });
                 }
                 invoked.push((p.id.clone(), r.len()));
                 Ok(ai::Output {
+                    usage: Default::default(),
                     text: String::new(),
                     images: vec![vec![1]],
                 })
             },
             |p| steps.push((p.done, p.total)),
-            |prompt, _, _, _, _| {
+            |prompt, _, _, _, _, _| {
                 saved.push(prompt.to_owned());
                 Ok(())
             },
@@ -1967,6 +2285,9 @@ impl Panel {
     }
     pub(super) fn imported(&mut self, id: &str, asset: &Arc<Asset>) {
         for chat in &mut self.chats {
+            for story in chat.stories.values_mut() {
+                story.imported(id, &asset.id)
+            }
             for t in &mut chat.turns {
                 replace_image(&mut t.images, id, asset);
             }
@@ -2032,4 +2353,59 @@ fn staged_output_recipe_and_history() {
     a.id = "new".into();
     replace_image(&mut history, "old", &Arc::new(a));
     assert_eq!(history[0].id, "new");
+}
+
+#[core::prelude::v1::test]
+fn storyboard_suppresses_separate_image_calls() {
+    let agent = Provider::new(ai::ProviderKind::OpenAiChat);
+    let image = Provider::new(ai::ProviderKind::OpenAiImage);
+    for generate in [false, true] {
+        let mut task = StoryTask::default();
+        let mut saved = 0;
+        let plan = json!({"generate_images":generate,"title":"晴","shots":[{"index":1,"note":"远景","prompt":"sky","aspect_ratio":"16:9","use_refs":[2]}]});
+        let raw = format!(
+            "正文[[FOLIO_STORYBOARD]]{plan}[[/FOLIO_STORYBOARD]]{}",
+            r#"[[FOLIO_GENERATE_IMAGE]]{"prompt":"duplicate"}[[/FOLIO_GENERATE_IMAGE]]"#
+        );
+        let response = execute(
+            &mut task,
+            &agent,
+            std::slice::from_ref(&image),
+            &Models::default(),
+            "故事板",
+            &[vec![1], vec![2]],
+            &Options {
+                count: 4,
+                ..Default::default()
+            },
+            &AtomicBool::new(false),
+            |p, prompt, refs, opts| {
+                if !p.kind.image() {
+                    assert!(p.system_prompt.contains(ai::STORYBOARD_PROMPT));
+                    return Ok(ai::Output {
+                        text: raw.clone(),
+                        ..Default::default()
+                    });
+                }
+                assert!(generate);
+                assert_eq!(prompt, "sky");
+                assert_eq!(refs, [vec![2]]);
+                assert_eq!(opts.ratio, "16:9");
+                assert_eq!(opts.count, 1);
+                Ok(ai::Output {
+                    images: vec![vec![3]],
+                    ..Default::default()
+                })
+            },
+            |_| {},
+            |_, _, _, _, _, _| {
+                saved += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(response, "正文");
+        assert_eq!(saved, if generate { 1 } else { 0 });
+        assert!(task.result.is_some())
+    }
 }

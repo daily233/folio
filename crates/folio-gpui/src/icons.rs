@@ -6,6 +6,7 @@ impl AssetSource for Icons {
     }
     fn load(&self, path: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
         let data: &'static [u8] = match path {
+            "usage" => include_bytes!("../icons/usage.svg"),
             "lines-all" => include_bytes!("../icons/lines-all.svg"),
             "lines-compact" => include_bytes!("../icons/lines-compact.svg"),
             "lines-hidden" => include_bytes!("../icons/lines-hidden.svg"),
@@ -275,53 +276,69 @@ pub fn friendly_model_name(p: &Provider) -> String {
     }
     if clean.is_empty() { raw.into() } else { clean }
 }
-fn brand_key(p: &Provider) -> (&'static str, u32) {
+pub fn brand_key(p: &Provider) -> &'static str {
     let text = format!("{} {}", p.model, p.name).to_lowercase();
     let has = |keys: &[&str]| keys.iter().any(|s| text.contains(s));
     if p.kind == ProviderKind::ComfyUi {
-        return ("brand-comfy", 0x84e4a6);
+        return "brand-comfy";
     }
     if has(&["seedream", "即梦", "jimeng"]) {
-        return ("brand-seedream", 0xca9dff);
+        return "brand-seedream";
     }
     if has(&["flux"]) {
-        return ("brand-flux", 0xf8f9ff);
+        return "brand-flux";
     }
     if has(&["imagen"]) {
-        return ("brand-gemini", 0x83b6ff);
+        return "brand-gemini";
     }
     if has(&["banana", "gemini-3-pro-image"])
         || p.kind == ProviderKind::GeminiImage
         || has(&["gemini"]) && has(&["image"])
     {
-        return ("brand-banana", 0xffd75a);
+        return "brand-banana";
     }
     if has(&["gemini"]) {
-        return ("brand-gemini", 0x83b6ff);
+        return "brand-gemini";
     }
     if has(&["claude", "anthropic"]) {
-        return ("brand-claude", 0xff956c);
+        return "brand-claude";
     }
     if has(&["deepseek"]) {
-        return ("brand-deepseek", 0x729aff);
+        return "brand-deepseek";
     }
     if has(&["kimi", "moonshot"]) {
-        return ("brand-kimi", 0xb4d6ff);
+        return "brand-kimi";
     }
     if has(&["glm", "cogview", "智谱"]) {
-        return ("brand-glm", 0x88aaff);
+        return "brand-glm";
     }
     if has(&["qwen", "通义", "百炼"]) {
-        return ("brand-qwen", 0xa695ff);
+        return "brand-qwen";
     }
     if p.kind == ProviderKind::CodexCli || has(&["openai", "gpt", "dall", "codex"]) {
-        return ("brand-openai", 0x9be4cb);
+        return "brand-openai";
     }
-    ("cube3d", 0xb3bfce)
+    "nodes"
+}
+pub fn saved_brand(key: &str) -> Svg {
+    let (key, color) = match key {
+        "brand-comfy" => ("brand-comfy", 0x84e4a6),
+        "brand-seedream" => ("brand-seedream", 0xca9dff),
+        "brand-flux" => ("brand-flux", 0xf8f9ff),
+        "brand-gemini" => ("brand-gemini", 0x83b6ff),
+        "brand-banana" => ("brand-banana", 0xffd75a),
+        "brand-claude" => ("brand-claude", 0xff956c),
+        "brand-deepseek" => ("brand-deepseek", 0x729aff),
+        "brand-kimi" => ("brand-kimi", 0xb4d6ff),
+        "brand-glm" => ("brand-glm", 0x88aaff),
+        "brand-qwen" => ("brand-qwen", 0xa695ff),
+        "brand-openai" => ("brand-openai", 0x9be4cb),
+        _ => ("nodes", 0xb3bfce),
+    };
+    icon(key).text_color(rgb(color))
 }
 pub fn brand(p: &Provider) -> Svg {
-    let (key, color) = brand_key(p);
-    icon(key).text_color(rgb(color))
+    saved_brand(brand_key(p))
 }
 pub fn full_model(p: &Provider) -> String {
     if p.model.is_empty() {
@@ -367,7 +384,7 @@ fn brand_versions() {
         ),
         ("openai/gpt-image-1.5", "GPT Image 1.5", "brand-openai"),
         ("claude-sonnet-4-6", "Claude 4.6 Sonnet", "brand-claude"),
-        ("vendor/Cosmos-7.1-20261231", "Cosmos-7.1", "cube3d"),
+        ("vendor/Cosmos-7.1-20261231", "Cosmos-7.1", "nodes"),
         ("flux.1-schnell", "FLUX 1.0 Schnell", "brand-flux"),
         ("deepseek-v3", "DeepSeek V3", "brand-deepseek"),
         ("gpt-6.3-astra", "GPT 6.3 Astra", "brand-openai"),
@@ -376,7 +393,7 @@ fn brand_versions() {
         p.name.clear();
         p.model = raw.into();
         assert_eq!(friendly_model_name(&p), label);
-        assert_eq!(brand_key(&p).0, key);
+        assert_eq!(brand_key(&p), key);
         assert!(Icons.load(key).unwrap().is_some());
     }
 }
