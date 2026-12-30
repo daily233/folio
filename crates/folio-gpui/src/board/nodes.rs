@@ -199,6 +199,10 @@ pub(super) fn prune(b: &mut Board) {
 fn preferences(n: &Node) -> folio_core::models::ImageDefaults {
     folio_core::models::ImageDefaults {
         provider_id: n.provider_id.clone(),
+        upscale: ai::ComfyUpscaleOptions {
+            src_dims: None,
+            ..n.upscale
+        },
         resolution: n.resolution.clone(),
         quality: n.quality.clone(),
         aspect_ratio: n.aspect_ratio.clone(),
@@ -217,6 +221,7 @@ fn add(b: &mut Board, kind: NodeKind, (x, y): XY) -> String {
         n.w = 200.;
         let d = &b.defaults;
         n.provider_id = d.provider_id.clone();
+        n.upscale = d.upscale;
         n.resolution = ai::resolution(&d.resolution).into();
         if !d.quality.is_empty() {
             n.quality.clone_from(&d.quality)
@@ -454,7 +459,7 @@ impl Studio {
         }
         self.save_board()
     }
-    fn change_node(&mut self, id: &str, f: impl FnOnce(&mut Node)) {
+    pub(super) fn change_node(&mut self, id: &str, f: impl FnOnce(&mut Node)) {
         if let Some(n) = self.board.active.as_mut().and_then(|b| node_mut(b, id)) {
             f(n);
             let defaults = preferences(n);
@@ -513,6 +518,15 @@ impl Studio {
         else {
             return;
         };
+        if n.kind == ImageGen
+            && self.ai.providers.iter().any(|p| {
+                Some(&p.id) == n.provider_id.as_ref()
+                    && p.enabled
+                    && self.ai.upscale_kind(p).is_some()
+            })
+        {
+            return;
+        }
         let field = cx.new(|cx| {
             InputState::new(w, cx)
                 .multi_line(true)
@@ -824,6 +838,8 @@ fn editable<'a>(b: &'a Board, id: &str) -> Option<&'a Node> {
 }
 fn branch(b: &mut Board, id: &str) -> Option<String> {
     let mut n = b.recipes.iter().find(|r| r.id == id)?.clone();
+    n.upscale_model = None;
+    n.upscale.src_dims = None;
     let item = b.items.iter().find(|i| i.id == id)?;
     n.x = item.x + item.width + 64.;
     n.y = item.y;
@@ -894,7 +910,15 @@ impl Studio {
                 .insert(id, "上游节点尚无可用图片，请先生成或断开连线".into());
             return;
         }
-        let (prompt, items) = inputs(b, n, &st.graph);
+        let (mut prompt, items) = inputs(b, n, &st.graph);
+        let upscale = c.upscale_only();
+        if upscale.is_some() {
+            prompt.clear();
+            if items.is_empty() {
+                st.graph.errors.insert(id, "请添加待放大的原图".into());
+                return;
+            }
+        }
         if items.is_empty() && prompt.is_empty() {
             st.graph
                 .errors
@@ -910,12 +934,12 @@ impl Studio {
         let quality = n.quality.clone();
         let resolution = ai::resolution(&n.resolution);
         let ratio = n.aspect_ratio.clone();
-        let count = if n.kind == ImageGen {
+        let count = if n.kind == ImageGen && upscale.is_none() {
             n.count.clamp(1, 4)
         } else {
             1
         };
-        let recipe = n.clone();
+        let mut recipe = n.clone();
         if recipe.kind == ImageGen {
             st.active.as_mut().unwrap().defaults = preferences(&recipe)
         }
@@ -934,9 +958,10 @@ impl Studio {
                     .into_iter()
                     .map(|(a, i)| reference(a.ok_or("找不到参考图原文件")?, i, gray))
                     .collect::<Result<Vec<_>, String>>()?;
+                let options = agent::record_upscale(&mut recipe, &c, &refs);
                 for _ in 0..count {
-                    let out = ai::run_with_options(
-                        &c, &prompt, &refs, &ratio, &quality, resolution, &token,
+                    let out = ai::run_with_upscale(
+                        &c, &prompt, &refs, &ratio, &quality, resolution, &token, options,
                     )?;
                     text.push_str(&out.text);
                     if c.kind.image() {
@@ -1819,6 +1844,9 @@ mod tests {
         recipe.quality = "high".into();
         recipe.provider_id = Some("model".into());
         recipe.count = 2;
+        recipe.upscale.mode = ai::UpscaleMode::Resolution;
+        recipe.upscale.target_long = 7680;
+        recipe.upscale.scale = 3.;
         let ids = apply_output(&mut b, &id, String::new(), images, &recipe);
         assert!(b.nodes.is_empty());
         assert_eq!(ids.len(), 2);
@@ -1841,11 +1869,14 @@ mod tests {
         );
         assert_eq!(node(&b, &next).unwrap().prompt, "修改");
         assert_eq!(b.nodes[0].count, 2);
+        assert_eq!(b.nodes[0].upscale, recipe.upscale);
+        assert_eq!(b.defaults.upscale, recipe.upscale);
         let new = add(&mut b, ImageGen, (0., 0.));
         let n = node(&b, &new).unwrap();
         assert_eq!(n.resolution, "4K");
         assert_eq!(n.aspect_ratio, "16:9");
         assert_eq!(n.provider_id, recipe.provider_id);
+        assert_eq!(n.upscale, recipe.upscale);
     }
     #[core::prelude::v1::test]
     fn groups_merge_move_and_drill_down() {
@@ -2784,6 +2815,9 @@ fn creation(
     let width = (f32::from(bounds.width) as f64).clamp(1., 540.);
     let (x, y) = anchor(n, v, width);
     let mut card = stack()
+        .min_h_0()
+        .min_w_0()
+        .overflow_hidden()
         .absolute()
         .left(coord(x))
         .top(coord(y))
@@ -2802,6 +2836,23 @@ fn creation(
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
     let mut refs = bar().id("creative-refs").h(px(60.)).w_full();
     let generated = b.recipes.iter().any(|r| r.id == n.id);
+    let providers = ai
+        .providers
+        .iter()
+        .filter(|c| c.enabled && c.kind.image())
+        .collect::<Vec<_>>();
+    let current = providers
+        .iter()
+        .copied()
+        .find(|c| Some(&c.id) == n.provider_id.as_ref());
+    let upscale = current.and_then(|p| ai.upscale_kind(p)).or_else(|| {
+        n.upscale_model
+            .as_ref()
+            .map(|_| ai::ComfyUpscaleKind::FloatScale)
+    });
+    if upscale.is_some() && !generated {
+        card = card.child(div().text_color(rgb(0x93d7ff)).child("ComfyUI 超分放大"));
+    }
     let mut assets = vec![];
     for (j, e) in b
         .edges
@@ -2819,7 +2870,7 @@ fn creation(
             .bg(rgb(0x313441));
         if let Some(item) = ref_item(b, &e.from, &st.graph) {
             if item.kind == "note" {
-                if generated {
+                if generated || upscale.is_some() {
                     continue;
                 }
                 tile = tile
@@ -2829,7 +2880,7 @@ fn creation(
                     .child(div().truncate().child(item.note_text.clone()))
             } else if let Some(a) = external::resolve(&item, lib) {
                 let fx = media::Effects::from_item(&item, b.global_grayscale);
-                tile = tile.child(if generated {
+                tile = tile.child(if generated || upscale.is_some() {
                     mentions::preview(assets.len(), &a, mentions::thumbnail(decoder, &a, &fx))
                 } else {
                     mentions::tile(Some(n.id.clone()), assets.len(), &a, &fx, decoder, cx)
@@ -2872,45 +2923,90 @@ fn creation(
     if !generated {
         refs = refs.child(mentions::plus(Some(n.id.clone()), cx));
     }
-    if !generated || !assets.is_empty() {
+    if let Some(kind) = upscale {
+        let mut opts = n.upscale;
+        opts.src_dims = opts
+            .src_dims
+            .or_else(|| assets.first().and_then(|(a, fx)| fx.dimensions(a)));
+        let actual = if generated {
+            b.items
+                .iter()
+                .find(|i| i.id == n.id)
+                .and_then(|i| external::resolve(i, lib))
+                .and_then(|a| a.width.zip(a.height))
+        } else {
+            None
+        };
+        if let Some(label) = agent::dimension_label(opts, kind, actual) {
+            refs = refs.child(
+                div()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(0x223346))
+                    .text_color(rgb(0xa6dfff))
+                    .child(label),
+            )
+        }
+    }
+    if !generated || !assets.is_empty() || n.upscale.src_dims.is_some() {
         card = card.child(ui::horizontal(mentions::tray(), &bars.creation, refs));
     }
     if generated {
-        return card
-            .bg(rgb(0x181a20))
-            .child({
-                let prompt = copy_text(&n.prompt, true, None);
-                div()
-                    .relative()
-                    .rounded_xl()
-                    .bg(rgb(0x12141a))
-                    .p_2()
-                    .pr(px(36.))
-                    .min_h(px(38.))
-                    .overflow_hidden()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .id("recipe-text")
-                            .max_h(px(112.))
-                            .min_h_0()
-                            .min_w_0()
-                            .overflow_y_scroll()
-                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                            .whitespace_normal()
-                            .text_color(rgb(0xb0b4bf))
-                            .child(n.prompt.clone()),
-                    )
-                    .child(
-                        mentions::copy_button("recipe-copy", move |_| prompt.clone(), cx)
-                            .absolute()
-                            .top_1()
-                            .right_1(),
-                    )
-            })
-            .child(
-                bar().justify_end().child(
-                    chip(n, "branch", "重新生成", 1., cx, |s, id, w, cx| {
+        let summary = if let Some(kind) = upscale {
+            let name = n
+                .upscale_model
+                .clone()
+                .or_else(|| current.map(icons::friendly_model_name))
+                .unwrap_or_default();
+            div().truncate().text_color(rgb(0xb0b4bf)).child(format!(
+                "{name} · {}",
+                agent::upscale_label(n.upscale, kind)
+            ))
+        } else {
+            let prompt = copy_text(&n.prompt, true, None);
+            div()
+                .relative()
+                .rounded_xl()
+                .bg(rgb(0x12141a))
+                .p_2()
+                .pr(px(36.))
+                .min_h(px(38.))
+                .overflow_hidden()
+                .min_w_0()
+                .child(
+                    div()
+                        .id("recipe-text")
+                        .max_h(px(112.))
+                        .min_h_0()
+                        .min_w_0()
+                        .overflow_y_scroll()
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        .whitespace_normal()
+                        .text_color(rgb(0xb0b4bf))
+                        .child(n.prompt.clone()),
+                )
+                .child(
+                    mentions::copy_button("recipe-copy", move |_| prompt.clone(), cx)
+                        .absolute()
+                        .top_1()
+                        .right_1(),
+                )
+        };
+        return card.bg(rgb(0x181a20)).child(summary).child(
+            bar().justify_end().child(
+                chip(
+                    n,
+                    "branch",
+                    if upscale.is_some() {
+                        "重新放大"
+                    } else {
+                        "重新生成"
+                    },
+                    1.,
+                    cx,
+                    |s, id, w, cx| {
                         if let Some(next) = s.board.active.as_mut().and_then(|b| branch(b, &id)) {
                             s.board.graph.dismiss();
                             s.board.selected = Default::default();
@@ -2919,15 +3015,23 @@ fn creation(
                             s.edit_prompt(next, w, cx, true);
                             s.save_board()
                         }
-                    })
-                    .rounded_full()
-                    .bg(rgb(0xa6dfff))
-                    .text_color(rgb(0x102030)),
-                ),
-            );
+                    },
+                )
+                .rounded_full()
+                .bg(rgb(0xa6dfff))
+                .text_color(rgb(0x102030)),
+            ),
+        );
     }
 
-    if let Some((_, field)) = st.graph.editor.as_ref().filter(|(id, _)| id == &n.id) {
+    if let Some(kind) = upscale {
+        card = card.child(agent::upscale_controls(
+            Some(n.id.clone()),
+            kind,
+            n.upscale,
+            cx,
+        ))
+    } else if let Some((_, field)) = st.graph.editor.as_ref().filter(|(id, _)| id == &n.id) {
         let frame = mentions::input_frame(true, st.graph.mentions.focused, field, cx)
             .when(st.graph.expanded != Some(true), |d| {
                 d.child(Input::new(field).appearance(false).h_full())
@@ -2944,15 +3048,6 @@ fn creation(
     if let Some(err) = st.graph.errors.get(&n.id) {
         card = card.child(div().text_color(rgb(0xfda4af)).child(err.clone()))
     }
-    let providers = ai
-        .providers
-        .iter()
-        .filter(|c| c.enabled && c.kind.image())
-        .collect::<Vec<_>>();
-    let current = providers
-        .iter()
-        .copied()
-        .find(|c| Some(&c.id) == n.provider_id.as_ref());
     let label = current.map(icons::friendly_model_name).unwrap_or_else(|| {
         if providers.is_empty() {
             "去配置接口".into()
@@ -2962,7 +3057,7 @@ fn creation(
     });
     let busy = ai.running.contains_key(&n.id);
     let mut menu = None;
-    if st.graph.params {
+    if st.graph.params && upscale.is_none() {
         let id = n.id.clone();
         menu = Some(agent::params(
             &n.quality,
@@ -2981,13 +3076,20 @@ fn creation(
             },
         ))
     } else if st.graph.menu.as_ref() == Some(&n.id) {
-        let mut list = stack().id("image-providers").max_h(px(155.));
+        let mut list = stack()
+            .id("image-providers")
+            .overflow_hidden()
+            .min_h_0()
+            .min_w_0()
+            .max_h(px(155.));
         for (j, p) in providers.iter().enumerate() {
             let provider = p.id.clone();
             let id = n.id.clone();
             list = list.child(
                 button(("image-provider", j), "", cx, move |s, _, _| {
                     s.board.graph.close_menus();
+                    s.board.graph.end_edit();
+                    s.board.graph.errors.remove(&id);
                     s.change_node(&id, |n| n.provider_id = Some(provider.clone()))
                 })
                 .map(|d| icons::model_row(d, p)),
@@ -2999,28 +3101,30 @@ fn creation(
     let empty = providers.is_empty();
     card = card.child(
         bar()
-            .child(
-                chip(
-                    n,
-                    "options",
-                    format!(
-                        "{} · {} · {} 张 ▾",
-                        ai::resolution(&n.resolution),
-                        n.aspect_ratio,
-                        n.count
-                    ),
-                    1.,
-                    cx,
-                    |s, _, _, _| {
-                        s.board.graph.menu = None;
-                        s.board.graph.params ^= true
-                    },
+            .when(upscale.is_none(), |d| {
+                d.child(
+                    chip(
+                        n,
+                        "options",
+                        format!(
+                            "{} · {} · {} 张 ▾",
+                            ai::resolution(&n.resolution),
+                            n.aspect_ratio,
+                            n.count
+                        ),
+                        1.,
+                        cx,
+                        |s, _, _, _| {
+                            s.board.graph.menu = None;
+                            s.board.graph.params ^= true
+                        },
+                    )
+                    .relative()
+                    .child(measure(trigger.clone()))
+                    .rounded_full()
+                    .bg(rgb(0x2d303a)),
                 )
-                .relative()
-                .child(measure(trigger.clone()))
-                .rounded_full()
-                .bg(rgb(0x2d303a)),
-            )
+            })
             .child(
                 chip(n, "model", "", 1., cx, move |s, id, w, cx| {
                     if empty {
@@ -3050,7 +3154,13 @@ fn creation(
                 chip(
                     n,
                     "create",
-                    if busy { "生成中…" } else { "生成" },
+                    if busy {
+                        "生成中…"
+                    } else if upscale.is_some() {
+                        "开始放大"
+                    } else {
+                        "生成"
+                    },
                     1.,
                     cx,
                     move |s, id, _, _| {
@@ -3072,6 +3182,11 @@ fn creation(
                     .child(
                         stack()
                             .w(px(328.))
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .p_3()
                             .rounded_xl()
                             .bg(rgb(0x242732))

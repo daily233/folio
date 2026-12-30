@@ -188,6 +188,15 @@ pub(crate) fn collage_pixels(
     frame: Option<video::Frame>,
     gray: bool,
 ) -> Result<RgbaImage> {
+    collage_with_model(a, item, frame, gray, engine::verified_model)
+}
+fn collage_with_model(
+    a: Arc<Asset>,
+    item: BoardItem,
+    frame: Option<video::Frame>,
+    gray: bool,
+    ready: impl FnOnce(DepthModel) -> bool,
+) -> Result<RgbaImage> {
     let params = DepthParams::parse(item.depth_json.as_deref());
     let frame = frame
         .map(|f| f.native(a.clone()))
@@ -202,7 +211,7 @@ pub(crate) fn collage_pixels(
         frame,
         params,
     };
-    if params.enabled && params.view != DepthViewMode::Original {
+    if params.enabled && params.view != DepthViewMode::Original && ready(params.model) {
         job.render(Output::Collage(fx), &Onnx(params))
     } else {
         Ok(fx.finish(job.source()?))
@@ -1320,6 +1329,32 @@ mod tests {
             assert!(dir.path().join(format!("original_{n}.png")).is_file());
         }
         assert_eq!(fs::read(path).unwrap(), b"protected");
+    }
+    #[test]
+    fn missing_model_preserves_original_effects() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.png");
+        RgbaImage::from_fn(40, 15, |x, y| Rgba([x as u8 * 4, y as u8 * 7, 20, 255]))
+            .save(&path)
+            .unwrap();
+        let mut job = fixture(&path);
+        job.params.enabled = true;
+        job.params.view = DepthViewMode::PureDepth;
+        job.item.depth_json = Some(serde_json::to_string(&job.params).unwrap());
+        job.item.flip_y = true;
+        job.item.grade_json = Some(r#"{"exposure":1}"#.into());
+        let expected = media::Effects::from_item(&job.item, true)
+            .original(&job.a.abs_path)
+            .unwrap();
+        let mut checked = false;
+        let out = collage_with_model(job.a, job.item, None, true, |_| {
+            checked = true;
+            false
+        })
+        .unwrap();
+        assert!(checked);
+        assert_eq!(out.dimensions(), (20, 15));
+        assert_eq!(out, expected);
     }
     #[test]
     fn original_resolution_and_reuse() {

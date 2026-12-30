@@ -11,6 +11,8 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+mod upscale;
+pub use upscale::*;
 type Result<T> = std::result::Result<T, String>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ProviderKind {
@@ -994,7 +996,7 @@ fn parse(client: &Client, c: &ApiProviderConfig, v: &Value) -> Result<Output> {
 }
 fn workflow(raw: &str, prompt: &str, model: &str) -> Result<Value> {
     if raw.trim().is_empty() {
-        return Err("请在设置中填写 ComfyUI API 格式工作流 JSON".into());
+        return Err("请在设置中填写 ComfyUI 工作流 JSON".into());
     }
     let escaped = json!(prompt).to_string();
     let filename = json!(model).to_string();
@@ -1008,7 +1010,7 @@ fn workflow(raw: &str, prompt: &str, model: &str) -> Result<Value> {
         .map(|part| part.replace("{{prompt}}", &escaped[1..escaped.len() - 1]))
         .collect::<Vec<_>>()
         .join(separator);
-    serde_json::from_str(&expanded).map_err(|_| "工作流 JSON 格式错误".into())
+    upscale::api_graph(serde_json::from_str(&expanded).map_err(|_| "工作流 JSON 格式错误")?)
 }
 fn set_latent(graph_nodes: &mut serde_json::Map<String, Value>, ratio: &str, res: &str) {
     let (w, h) = dimensions(ratio, res);
@@ -1032,8 +1034,9 @@ fn comfy(
     res: &str,
     refs: &[Vec<u8>],
     stop: &AtomicBool,
+    options: Option<ComfyUpscaleOptions>,
 ) -> Result<Output> {
-    let mut graph = workflow(&c.workflow_json, prompt, &c.model)?;
+    let mut graph = upscale::prepare(c, prompt, refs, options)?;
     // Only bind explicit LoadImage inputs in the user's API workflow.
     let graph_nodes = graph.as_object_mut().ok_or("需要 API 格式工作流")?;
     let slots = graph_nodes
@@ -1068,8 +1071,13 @@ fn comfy(
         .ok_or("工作流提交失败，请检查节点和模型")?;
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(300) {
-        std::thread::sleep(Duration::from_secs(1));
-        check_stop(stop)?;
+        for _ in 0..5 {
+            if let Err(err) = check_stop(stop) {
+                cancel_comfy(client, c, id);
+                return Err(err);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
         let v = request(
             client
                 .get(c.url(&format!("history/{id}")))
@@ -1105,7 +1113,20 @@ fn comfy(
             return Err("工作流未输出图片".into());
         }
     }
+    cancel_comfy(client, c, id);
     Err("ComfyUI 等待超时".into())
+}
+fn cancel_comfy(client: &Client, c: &ApiProviderConfig, id: &str) {
+    let _ = client
+        .post(c.url("queue"))
+        .timeout(Duration::from_secs(3))
+        .json(&json!({"delete": [id]}))
+        .send();
+    let _ = client
+        .post(c.url("interrupt"))
+        .timeout(Duration::from_secs(3))
+        .json(&json!({"prompt_id": id}))
+        .send();
 }
 pub fn run(c: &ApiProviderConfig, prompt: &str, refs: &[Vec<u8>], ratio: &str) -> Result<Output> {
     run_with_quality(c, prompt, refs, ratio, "medium")
@@ -1138,6 +1159,18 @@ pub fn run_with_options(
     res: &str,
     stop: &AtomicBool,
 ) -> Result<Output> {
+    run_with_upscale(c, prompt, refs, ratio, quality, res, stop, None)
+}
+pub fn run_with_upscale(
+    c: &ApiProviderConfig,
+    prompt: &str,
+    refs: &[Vec<u8>],
+    ratio: &str,
+    quality: &str,
+    res: &str,
+    stop: &AtomicBool,
+    options: Option<ComfyUpscaleOptions>,
+) -> Result<Output> {
     check_stop(stop)?;
     if !c.enabled {
         return Err("接口已停用".into());
@@ -1163,7 +1196,7 @@ pub fn run_with_options(
     }
     let client = client()?;
     if c.kind == ComfyUi {
-        return comfy(&client, c, prompt, ratio, res, refs, stop);
+        return comfy(&client, c, prompt, ratio, res, refs, stop, options);
     }
     let (path, v) = image_body(c, prompt, refs, ratio, quality, res)?;
     let edits = c.kind == OpenAiImage && !seedream(c) && !refs.is_empty();
@@ -1493,7 +1526,7 @@ mod integration {
                     assert_ne!(read, 0);
                     buffer.extend_from_slice(&b[..read]);
                     let raw = String::from_utf8_lossy(&buffer);
-                    if let Some((head, body)) = raw.split_once("\r\n\r\n") {
+                    if let Some((head, _)) = raw.split_once("\r\n\r\n") {
                         let length = head
                             .lines()
                             .find_map(|s| {
@@ -1502,7 +1535,7 @@ mod integration {
                                     .and_then(|v| v.parse::<usize>().ok())
                             })
                             .unwrap_or(0);
-                        if body.len() >= length {
+                        if buffer.len() >= head.len() + 4 + length {
                             break;
                         }
                     }
@@ -1554,6 +1587,60 @@ mod integration {
             b"image bytes"
         );
         task.join().unwrap();
+    }
+    #[test]
+    fn empty_prompt_web_upscale_roundtrip() {
+        let (base, task) = server(4, |i, raw, _| match i {
+            0 => {
+                assert!(raw.starts_with("POST /upload/image "));
+                json!({"name":"ref.png"}).to_string()
+            }
+            1 => {
+                assert!(raw.starts_with("POST /prompt "));
+                let body: Value =
+                    serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+                let graph = &body["prompt"];
+                assert_eq!(graph["1"]["inputs"]["image"], "ref.png");
+                assert_eq!(graph["2"]["inputs"]["upscale"], 3);
+                assert_eq!(graph["3"]["inputs"]["images"], json!(["2", 0]));
+                json!({"prompt_id":"job"}).to_string()
+            }
+            2 => {
+                json!({"job":{"outputs":{"3":{"images":[{"filename":"result.png"}]}}}}).to_string()
+            }
+            _ => {
+                assert!(raw.starts_with("GET /view?filename=result.png"));
+                "image".into()
+            }
+        });
+        let mut c = ApiProviderConfig::new(ComfyUi);
+        c.base_url = base;
+        c.workflow_json=json!({"nodes":[
+            {"id":1,"type":"LoadImage","widgets_values_named":{"image":"old.png"}},
+            {"id":2,"type":"VOSR2Upscale","inputs":[{"name":"image","link":5}],"widgets_values_named":{"upscale":2}},
+            {"id":3,"type":"SaveImage","inputs":[{"name":"images","link":6}]}
+        ],"links":[[5,1,0,2,0],[6,2,0,3,0]]}).to_string();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(1280, 720)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let opts = ComfyUpscaleOptions {
+            mode: UpscaleMode::Resolution,
+            ..Default::default()
+        };
+        let out = run_with_upscale(
+            &c,
+            "",
+            &[png.into_inner()],
+            "auto",
+            "medium",
+            "2K",
+            &AtomicBool::new(false),
+            Some(opts),
+        )
+        .unwrap();
+        assert_eq!(out.images[0], b"image");
+        task.join().unwrap()
     }
     #[test]
     fn comfy_roundtrip() {

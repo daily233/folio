@@ -148,6 +148,8 @@ pub struct BoardGroup {
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ImageDefaults {
+    #[serde(default)]
+    pub upscale: crate::ai::ComfyUpscaleOptions,
     pub provider_id: Option<String>,
     pub resolution: String,
     pub aspect_ratio: String,
@@ -253,6 +255,10 @@ pub enum NodeKind {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct BoardNode {
+    #[serde(default)]
+    pub upscale: crate::ai::ComfyUpscaleOptions,
+    #[serde(default)]
+    pub upscale_model: Option<String>,
     pub id: String,
     pub kind: NodeKind,
     pub x: f64,
@@ -274,6 +280,8 @@ impl Default for BoardNode {
         Self {
             id: String::new(),
             kind: NodeKind::ImageGen,
+            upscale: Default::default(),
+            upscale_model: None,
             x: 0.,
             y: 0.,
             w: 360.,

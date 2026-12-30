@@ -1,4 +1,13 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
+## [2026-12-30] v0.5.7 — ComfyUI 超分放大与参考图深度回退
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.5.7-comfyui-upscale-ui) 基于 origin/main `1cbec52d`。六份版本清单、四份锁文件和通过 CARGO_PKG_VERSION 生成的 UA 同步至 0.5.7。冻结的 src/ 未改，src-tauri/ 仅同步清单与锁文件。
+
+- Core 的 ai.rs、ai/upscale.rs 解析 API 和带 widgets_values_named 的网页工作流，恢复连线、过滤对比节点。缺少可靠的命名参数时提示导出 API JSON。按工作流识别浮点、整数或原生长边设置，执行时按第一张实际发送的参考图换算，清理互斥参数。
+- models.rs 在 BoardNode 和画布默认值 ImageDefaults 中保存放大设置。GPUI 的 settings_ai.rs 在后台加载和保存时识别能力，icons.rs 区分工作流名称。board/nodes.rs、board/agent.rs 共用模式、选项和尺寸预估，纯放大只需参考图。成图暂存 board-external/，画布保留连线与暗态摘要，重新放大继承原图和设置。
+- media.rs 复用裁切计算。depth/engine.rs、depth/jobs.rs 在深度模型缺失或校验失败时为拼图、节点与 Agent 参考图保留原分辨率、裁切、双轴翻转、调色与灰度。显式深度导出仍提示安装模型。
+- Linux 已通过三个 crate 的 cargo fmt --check、锁定离线元数据、版本核对、剪藏回归、三个扩展 JS 语法、97 个 SVG 和三个工作流 YAML 解析（无 actionlint）、git diff --check。已人工核对 Rust 类型、签名、分支与测试参数。容器缺少共享 CARGO_TARGET_DIR、ALSA 和 xkbcommon-x11 开发库，按本次授权跳过冷编译，未执行 cargo check/test。网页转换、能力与参数回写、尺寸、模拟 HTTP、旧画布和分支继承、Agent 空提示词及深度回退测试待运行。
+- 未打包、未打标签、未发布。推送功能分支不会自动触发 gpui-windows.yml。待维护者审核后按仓库发布流程运行 Windows 编译、全套测试与打包。实机待核对 SeedVR2 和 VOSR2 的实际输出、模型切换、取消、重开画布、卷帘对比和未下载深度模型时的参考图像素。
 
 ## [2026-12-30] v0.5.6 — 画布、提示词与快捷键交互完善
 
