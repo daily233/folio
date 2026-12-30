@@ -28,6 +28,8 @@ struct Reference {
     gray: bool,
 }
 struct Progress {
+    done: u8,
+    total: u8,
     text: String,
     meta: String,
     status: String,
@@ -35,6 +37,7 @@ struct Progress {
 impl Turn {
     fn finish(&mut self, result: Result<String, String>, images: Vec<Arc<Asset>>) {
         self.busy = false;
+        self.job = None;
         self.images = images;
         match result {
             Ok(text) => self.text = text,
@@ -51,6 +54,7 @@ impl Turn {
         if self.busy && Arc::ptr_eq(&self.stop, stop) && !stop.load(Ordering::Acquire) {
             self.text = p.text;
             self.meta = p.meta;
+            self.job = Some(generation::Job::new(stop.clone(), p.done, p.total));
             self.status = p.status;
         }
     }
@@ -168,6 +172,10 @@ fn execute(
         return Err("未收到可用回复，请重试".into());
     }
     let mut chain = provider_label(controller);
+    let total = calls
+        .iter()
+        .fold(0u8, |sum, c| sum.saturating_add(opts.requested(c).count));
+    let mut done = 0u8;
     for call in calls {
         if cancelled() {
             break;
@@ -188,11 +196,6 @@ fn execute(
             " · {} · {} · {} 张",
             settings.resolution, settings.ratio, settings.count
         ));
-        progress(Progress {
-            text: text.clone(),
-            meta: chain.clone(),
-            status: format!("正在调用 {} 生图…", tool.name),
-        });
         if cancelled() {
             break;
         }
@@ -202,18 +205,30 @@ fn execute(
             if cancelled() {
                 break;
             }
+            progress(Progress {
+                done,
+                total,
+                text: text.clone(),
+                meta: chain.clone(),
+                status: format!("正在调用 {} 生图…", tool.name),
+            });
+            if cancelled() {
+                break;
+            }
             let result = run(tool, &prompt, &selected, &settings)?;
             if cancelled() {
                 break;
             }
             let bytes = result.images.into_iter().next().ok_or("未返回图片")?;
             save(&prompt, bytes)?;
+            done = done.saturating_add(1);
         }
     }
     Ok(text)
 }
 
 struct Turn {
+    job: Option<generation::Job>,
     status: String,
     prompt: String,
     refs: Vec<Reference>,
@@ -259,6 +274,7 @@ impl Chat {
         if let Some(t) = self.turns.last_mut().filter(|t| t.busy) {
             t.stop.store(true, Ordering::Release);
             t.busy = false;
+            t.job = None;
             t.text = "已停止".into()
         }
     }
@@ -358,6 +374,13 @@ pub(crate) struct Panel {
     pub(super) mentions: mentions::Menu,
 }
 impl Panel {
+    pub(crate) fn generating(&self) -> bool {
+        self.chat()
+            .turns
+            .last()
+            .is_some_and(|t| t.busy && t.job.is_some())
+    }
+
     pub(crate) fn new(w: &mut Window, cx: &mut Context<Studio>) -> Self {
         let field = cx.new(|cx| {
             InputState::new(w, cx)
@@ -542,7 +565,12 @@ impl Studio {
         self.agent.field.update(cx, |f, cx| f.focus(w, cx));
         cx.notify()
     }
-    fn place_results(&mut self, images: &[Arc<Asset>]) {
+    fn preview_turn(&mut self, turn: usize, image: usize) {
+        if let Some(t) = self.agent.chat().turns.get(turn) {
+            self.preview_outputs(t.images.clone(), image)
+        }
+    }
+    pub(crate) fn place_results(&mut self, images: &[Arc<Asset>]) {
         if images.is_empty() {
             return;
         }
@@ -596,6 +624,7 @@ impl Studio {
         let stop = Arc::new(AtomicBool::new(false));
         let refs = std::mem::take(&mut p.chats[index].refs);
         p.chats[index].turns.push(Turn {
+            job: None,
             status: "正在处理…".into(),
             prompt: prompt.clone(),
             refs: refs.clone(),
@@ -827,38 +856,29 @@ impl Studio {
                         .child(div().flex_1().whitespace_normal().child(t.meta.clone())),
                 );
             if t.busy {
-                turn = turn.child(div().text_color(rgb(0x8ad5ff)).child(t.status.clone()))
+                turn = turn.child(div().text_color(rgb(0x8ad5ff)).child(t.status.clone()));
+                if let Some(job) = &t.job {
+                    turn = turn.child(job.view(cx, |s| s.agent.chats[s.agent.current].stop()))
+                }
             }
             if !t.text.is_empty() {
                 turn = turn.child(div().text_sm().whitespace_normal().child(t.text.clone()))
             }
             for (j, a) in t.images.iter().enumerate() {
-                let asset = a.clone();
                 turn = turn.child(
-                    button(("render", j), "", cx, move |s, _, _| {
-                        let existing = s
-                            .board
-                            .active
-                            .as_ref()
-                            .and_then(|b| {
-                                b.items
-                                    .iter()
-                                    .rev()
-                                    .find(|i| i.asset_id.as_ref() == Some(&asset.id))
-                            })
-                            .map(|i| i.id.clone());
-                        if let Some(id) = existing {
-                            s.board.graph.dismiss();
-                            s.board.selected.select(id, false);
-                            s.board.fit_view(true, None)
-                        } else {
-                            s.place_results(std::slice::from_ref(&asset))
-                        }
-                    })
-                    .w_full()
-                    .px_0()
-                    .h(px(168.))
-                    .child(picture(&mut self.decoder, a)),
+                    div()
+                        .id(("result-frame", j))
+                        .relative()
+                        .w_full()
+                        .flex_shrink_0()
+                        .child(
+                            button(("render", j), "", cx, move |s, _, _| s.preview_turn(i, j))
+                                .w_full()
+                                .px_0()
+                                .h(px(168.))
+                                .child(picture(&mut self.decoder, a)),
+                        )
+                        .child(generation::expand(cx, move |s| s.preview_turn(i, j))),
                 )
             }
             if !t.busy {
@@ -1216,6 +1236,7 @@ fn chat_title_context_and_stop() {
     assert_eq!(chat.title(), "新对话");
     let stop = Arc::new(AtomicBool::new(false));
     let turn = |flag| Turn {
+        job: None,
         status: String::new(),
         prompt: "请根据这张插画设计一套完整的包装方案".into(),
         refs: vec![],
@@ -1259,6 +1280,7 @@ fn controller_and_image_turn() {
     tool.name = "香蕉".into();
     let stop = Arc::new(AtomicBool::new(false));
     let mut turn = Turn {
+        job: None,
         status: String::new(),
         prompt: "重绘".into(),
         refs: vec![],
@@ -1379,6 +1401,7 @@ fn plain_chat_and_multiple_image_steps() {
     for raw in ["你好".to_string(), format!("你好{calls}")] {
         let mut invoked = vec![];
         let mut saved = vec![];
+        let mut steps = vec![];
         let result = execute(
             &controller,
             &tools,
@@ -1400,7 +1423,7 @@ fn plain_chat_and_multiple_image_steps() {
                     images: vec![vec![1]],
                 })
             },
-            |_| {},
+            |p| steps.push((p.done, p.total)),
             |prompt, _| {
                 saved.push(prompt.to_owned());
                 Ok(())
@@ -1408,6 +1431,14 @@ fn plain_chat_and_multiple_image_steps() {
         )
         .unwrap();
         assert_eq!(result, "你好");
+        assert_eq!(
+            steps,
+            if invoked.is_empty() {
+                vec![]
+            } else {
+                vec![(0, 2), (1, 2)]
+            }
+        );
         if raw == "你好" {
             assert!(invoked.is_empty() && saved.is_empty())
         } else {

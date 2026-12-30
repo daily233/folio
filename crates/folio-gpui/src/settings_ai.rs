@@ -72,7 +72,7 @@ pub struct Panel {
     search: Search,
     generation: u64,
     pub providers: Vec<Config>,
-    pub running: HashMap<String, String>,
+    pub running: HashMap<String, generation::Job>,
     draft: Config,
     fields: Vec<Entity<InputState>>,
     status: HashMap<String, (u32, String)>,

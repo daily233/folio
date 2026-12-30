@@ -893,7 +893,9 @@ impl Studio {
                     &self.library,
                 );
                 for id in &state.graph.selected {
-                    self.ai.running.remove(id);
+                    if let Some(job) = self.ai.running.remove(id) {
+                        job.cancel()
+                    }
                 }
                 state.delete_selection();
                 state.panel = "";

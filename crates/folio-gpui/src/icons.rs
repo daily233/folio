@@ -9,6 +9,7 @@ impl AssetSource for Icons {
             "lines-all" => include_bytes!("../icons/lines-all.svg"),
             "lines-compact" => include_bytes!("../icons/lines-compact.svg"),
             "lines-hidden" => include_bytes!("../icons/lines-hidden.svg"),
+            "expand-output" => include_bytes!("../icons/expand-output.svg"),
             "nodes" => include_bytes!("../icons/nodes.svg"),
             "collage" => include_bytes!("../icons/collage.svg"),
             "palette" => include_bytes!("../icons/palette.svg"),
