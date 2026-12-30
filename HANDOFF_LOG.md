@@ -1,5 +1,16 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-30] v0.5.2 — 即梦、CLI 与画布参考图交互
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.5.2-fixes-jimeng-cli) 基于 origin/main `9702811`。六份清单与四份锁文件同步 0.5.2。冻结的 `src/` 无变更，Tauri 只更新版本和依赖锁，未引入 GPUI。
+
+- `ui.rs`、`controls.rs` 与 `settings_ai.rs` 修复纵向滚动区、设置页和当前及最近资产库路径宽度。官方地址移入主表单，自定义 API 按协议预填地址。保留中转站提醒。
+- `ai.rs` 与 `ai/discovery.rs` 接入即梦（火山方舟 Seedream），支持文生图、单图及有序多图 JSON 请求、质量画幅映射和常用候选。404 或空列表提示可填 ep- 接入点，401/403 仍报错。Codex 缓存别名解析、非交互参数、CLI 并发读取与最近 64 KiB 错误摘要、Windows 子进程继承系统静态代理。已有进程代理优先，不处理 PAC 脚本。
+- `board.rs`、`board/nodes.rs`、`main.rs` 使用统一生图输入端口，兼容历史提示词边，支持便签文本融合、反向拖线、节点串联、卡片主体与 28 px 端口吸附，起线时计算兼容目标，松手复核环路与重复。串联使用上游最新输出对应的画布项，缺图时提示。双来源虚拟网格复用拼音、文件名与标签索引，库内图片自动放置避让并连线保存。
+- `board/mentions.rs` 与 `board/agent.rs` 共用编号、点击插入和 @ 补全，支持方向键、Enter、Tab 和 Esc。发送按附件顺序添加引用映射。
+- Linux stable 复用预热目标目录，三个 crate 的 cargo check 和 cargo test 零错误、零警告。Core 99、GPUI 14 + 110、Tauri 23，共 246 项。新增本地 HTTP 请求及鉴权、CLI 大量 stderr 与脱敏、代理解析、别名、地址、反向连线、吸附、避让、便签、上游图片和补全测试。剪藏回归、三个 JS 语法、三份工作流 YAML 解析（未安装 actionlint）、改动文件 rustfmt、版本与 git diff --check 通过。
+- 未运行 Windows CI、未打包或打标签。待 Windows 实机核验多 DPI 路径与滚动条、系统代理与真实 Codex 登录态、方舟接入点及多图生成、缩放下磁吸与旧库重开、便签和跨节点连线、参考图浮层与中文输入法、Agent 快捷键。未调用付费接口。维护者评审后再决定合并发布。
+
 ## [2026-12-30] v0.5.1 — 模型提供商管理、画布 Agent、节点交互、深色滚动条与接口模型识别
 
 - **正式发布（已完成）**：合并提交 `ebd8a88` · Tag `v0.5.1` · https://github.com/daily233/folio/releases/tag/v0.5.1 · 单次快速发布通道 `Folio GPUI Windows`（Run `52656686059`，总耗时 10 分 54 秒，含 `--release` 复用测试）与 `CI`（Run `52656671008`）全绿通过；已发布 `Folio_0.5.1_x64-setup.exe`（16.54 MB，`sha256:ea6c150cb6b2eb73a126bf9d613a1d4620855146a1aecd2165262327d411c390`）与 `Folio-Clipper-Extension_0.5.1.zip`（`sha256:d921af14897104d76ce55294671fefee20c5f8ea32a59c78245478ab0ba5deb7`），已更新清爽中文 Release Notes。

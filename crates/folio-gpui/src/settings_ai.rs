@@ -59,7 +59,7 @@ fn manual((kind, name): (ai::ProviderKind, &str)) -> Config {
     Config {
         official: Some(false),
         name: name.into(),
-        base_url: String::new(),
+
         model: String::new(),
         ..Config::new(kind)
     }
@@ -332,6 +332,13 @@ impl Studio {
                     Err(e) => p.search.message = e,
                     Ok(d) => {
                         let mut model = current.model;
+                        if c.kind == CodexCli && !model.is_empty() {
+                            let slug = ai::model_slug(&d.models, &model);
+                            if slug != model {
+                                model = slug;
+                                p.set(3, model.clone(), w, cx)
+                            }
+                        }
                         if model.is_empty()
                             && let Some(first) = d.models.first()
                         {
@@ -634,8 +641,8 @@ impl Studio {
             form = form.child(choices)
         }
         let fields: &[usize] = match mode {
-            Mode::Official(_) if kind == ComfyUi => &[3],
-            Mode::Official(_) => &[2, 3],
+            Mode::Official(_) if kind == ComfyUi => &[1, 3],
+            Mode::Official(_) => &[1, 2, 3],
             Mode::Custom if kind == ComfyUi => &[0, 1, 3],
             Mode::Custom => &[0, 1, 2, 3],
             Mode::Cli if kind == CodexCli => &[5, 3, 7],
@@ -737,7 +744,7 @@ impl Studio {
                     let title = if m.label == id {
                         id.clone()
                     } else {
-                        format!("{} · {}", m.label, id)
+                        format!("{} · {}", id, m.label)
                     };
                     list = list.child(
                         button(("model", j), "", cx, move |s, w, cx| {
@@ -773,7 +780,7 @@ impl Studio {
             }
         }
         let mut advanced = match mode {
-            Mode::Official(_) => vec![0, 1],
+            Mode::Official(_) => vec![0],
             Mode::Custom => vec![],
             Mode::Cli => vec![0],
         };
@@ -862,6 +869,9 @@ fn collapsed_editor_and_mode_recovery() {
             editor.open(&c);
             assert_eq!(editor.mode, Some(Mode::Official(i)));
         }
+    }
+    for &opt in CUSTOM {
+        assert_eq!(manual(opt).base_url, Config::new(opt.0).base_url);
     }
     for &option in CLI {
         editor.open(&manual(option));

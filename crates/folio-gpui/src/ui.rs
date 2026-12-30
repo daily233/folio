@@ -53,6 +53,8 @@ pub(crate) fn button(
 }
 pub fn inset() -> Div {
     stack()
+        .w_full()
+        .min_w_0()
         .flex_shrink_0()
         .bg(rgb(0x15151a))
         .rounded_lg()
@@ -1316,6 +1318,14 @@ impl Render for Studio {
                     w.prevent_default();
                     return;
                 }
+                if s.board.panel == "参考图" && e.keystroke.key == "escape" {
+                    s.board.panel = "";
+                    w.focus(&s.focus);
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    cx.notify();
+                    return;
+                }
                 if s.board_modal_open() {
                     match e.keystroke.key.as_str() {
                         "escape" => s.board.panel = "",
@@ -1576,7 +1586,11 @@ pub(crate) fn overlay(
 }
 #[track_caller]
 pub(crate) fn vertical(frame: Div, h: &ScrollHandle, view: Stateful<Div>) -> Div {
-    overlay(frame, h, view.track_scroll(h).overflow_y_scroll())
+    overlay(
+        frame,
+        h,
+        view.w_full().min_w_0().track_scroll(h).overflow_y_scroll(),
+    )
 }
 
 #[core::prelude::v1::test]
