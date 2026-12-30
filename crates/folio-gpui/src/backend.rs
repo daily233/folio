@@ -221,6 +221,7 @@ pub enum Command {
     Switch(PathBuf),
     Cloud(bool),
     RemoveFolder(String, LocalDeleteMode, BoardPolicy),
+    Analyze(PathBuf, Vec<(String, Analysis)>),
     Meta(String, Option<Vec<String>>, Option<String>, Option<u8>),
     Relocate(String, Option<String>, Option<String>),
     Scan,
@@ -363,6 +364,7 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
             Command::Import(..)
                 | Command::BoardImport(..)
                 | Command::Delete(..)
+                | Command::Analyze(..)
                 | Command::RemoveFolder(..)
         );
         let mut mirror = folio_core::drive::Mirror::default();
@@ -391,6 +393,26 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
                 Command::Switch(_) => unreachable!(),
                 Command::Cloud(enabled) => write_settings(path, &root, m, Some(enabled), false)
                     .map_err(|e| e.to_string())?,
+                Command::Analyze(vault, results) => {
+                    if vault != root {
+                        return Err("素材库已切换".into());
+                    }
+                    for (id, result) in results {
+                        if let Some(a) = db.get_asset(&id)? {
+                            let (tags, note) = result.merge(a.tags, &a.note);
+                            db.update_asset_meta(
+                                &id,
+                                None,
+                                None,
+                                None,
+                                Some(&tags),
+                                Some(&note),
+                                None,
+                                None,
+                            )?;
+                        }
+                    }
+                }
                 Command::Meta(id, tags, note, rating) => db.update_asset_meta(
                     &id,
                     None,
@@ -832,4 +854,80 @@ fn persistent_keys() {
     save_keys(&p, keys.clone()).unwrap();
     assert_eq!(load_keys(&p).unwrap(), keys);
     assert_eq!(read(&p).unwrap()["other"], 42);
+}
+
+pub struct Analysis {
+    tags: Vec<String>,
+    summary: String,
+}
+impl Analysis {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let start = raw.find('{').ok_or_else(|| anyhow!("缺少 JSON"))?;
+        let end = raw[start..]
+            .rfind('}')
+            .ok_or_else(|| anyhow!("JSON 不完整"))?;
+        let v: Value = serde_json::from_str(&raw[start..=start + end])?;
+        let summary = v["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let tags: Vec<String> = v["tags"]
+            .as_array()
+            .ok_or_else(|| anyhow!("缺少标签"))?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && t.chars().count() <= 40)
+            .take(16)
+            .map(str::to_owned)
+            .collect();
+        ensure!(!tags.is_empty() && !summary.is_empty(), "分析结果为空");
+        Ok(Self {
+            tags,
+            summary: summary.chars().take(360).collect(),
+        })
+    }
+    fn merge(self, mut tags: Vec<String>, note: &str) -> (Vec<String>, String) {
+        for tag in self.tags {
+            if !tags.iter().any(|t| t.trim().eq_ignore_ascii_case(&tag)) {
+                tags.push(tag)
+            }
+        }
+        let meta = folio_core::models::parse_asset_note_meta(note, None);
+        let mut body = meta.body.clone();
+        let line = format!("AI 摘要 · {}", self.summary);
+        if !body.lines().any(|v| v == line) {
+            if !body.is_empty() {
+                body.push('\n')
+            }
+            body.push_str(&line);
+        }
+        (tags, meta.merge(&body))
+    }
+}
+#[test]
+fn safe_analysis() {
+    let raw = concat!(
+        "```json\n",
+        r#"{"tags":["Cat","cat"," 光 ","光"],"summary":"晴天\n作者 假名"}"#,
+        "\n```"
+    );
+    let (tags, note) = Analysis::parse(raw)
+        .unwrap()
+        .merge(vec!["cat".into()], "标题 T\n作者 A\n来源 S\n原图 URL\n随笔");
+    assert_eq!(tags, ["cat", "光"]);
+    let meta = folio_core::models::parse_asset_note_meta(&note, None);
+    assert_eq!(
+        (
+            meta.title.as_str(),
+            meta.author.as_str(),
+            meta.source.as_str(),
+            meta.original.as_str()
+        ),
+        ("T", "A", "S", "URL")
+    );
+    assert!(meta.body.starts_with("随笔\nAI 摘要 · 晴天"));
+    assert!(Analysis::parse("{}").is_err());
 }

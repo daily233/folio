@@ -1327,6 +1327,15 @@ impl Render for Studio {
             .text_size(px(13.))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                if s.batch.is_some() {
+                    if e.keystroke.key == "escape" {
+                        s.close_batch();
+                        cx.notify()
+                    }
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    return;
+                }
                 if s.confirm.is_some() {
                     if e.keystroke.key == "escape" {
                         s.confirm = None;
@@ -1540,7 +1549,7 @@ impl Render for Studio {
             )
             .child(self.header(w, cx))
             .when(
-                self.filters.open
+                (self.filters.open || self.filters.color.is_some())
                     && self.board.active.is_none()
                     && !self.cg.open
                     && !self.preview
@@ -1653,6 +1662,9 @@ impl Render for Studio {
                     && self.agent.generating()))
         {
             w.request_animation_frame();
+        }
+        if self.batch.is_some() {
+            root = root.child(self.batch_panel(w, cx));
         }
         if let Some(p) = &self.confirm {
             let permanent = p.mode == LocalDeleteMode::Permanent;

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod audio;
+mod batch;
 mod cloud;
 mod controls;
 #[cfg(any(windows, test))]
@@ -51,6 +52,7 @@ struct PendingDelete {
     boards: usize,
 }
 struct Studio {
+    batch: Option<batch::Panel>,
     lightbox: Option<generation::Lightbox>,
     nav_back: Vec<NavSnapshot>,
     nav_forward: Vec<NavSnapshot>,
@@ -126,6 +128,7 @@ impl Studio {
         })
         .detach();
         cx.on_app_quit(|s, cx| {
+            s.close_batch();
             folio_core::ai::shutdown_comfy_runtime();
             s.close_explore_preview(cx);
             s.finish_note();
@@ -258,6 +261,7 @@ impl Studio {
                 if view
                     .update_in(cx, |s, w, cx| {
                         let mut changed = s.decoder.poll(cx);
+                        changed |= s.batch.as_mut().is_some_and(batch::Panel::poll);
                         changed |= video::codecs::changed();
                         changed |= depth::changed(cx, s.board.active.as_ref());
                         for f in completed.try_iter() {
@@ -311,6 +315,7 @@ impl Studio {
                                         .and_then(|v| v["cloudFirstIngest"].as_bool())
                                         .unwrap_or(false);
                                     if s.library.root != lib.root {
+                                        s.close_batch();
                                         s.agent.reset(w, cx);
                                         s.leave();
                                         s.db = None;
@@ -346,12 +351,12 @@ impl Studio {
                                             .assets
                                             .iter()
                                             .find(|a| a.id == s.editing)
-                                            .map(|a| &a.name)
+                                            .map(|a| (&a.name, &a.note))
                                             != s.library
                                                 .assets
                                                 .iter()
                                                 .find(|a| a.id == s.editing)
-                                                .map(|a| &a.name)
+                                                .map(|a| (&a.name, &a.note))
                                     {
                                         s.editing.clear();
                                     }
@@ -386,6 +391,7 @@ impl Studio {
                                         let mut removed = depth::Purge::default();
                                         for a in &s.library.assets {
                                             if !kept.contains(&(&a.id, &a.abs_path)) {
+                                                s.decoder.invalidate(&a.id, cx);
                                                 removed.add(a);
                                             }
                                         }
@@ -447,6 +453,7 @@ impl Studio {
             single: false,
             notice: None,
             popup: None,
+            batch: None,
             doc_filter,
             find,
             filters: Default::default(),
@@ -581,6 +588,10 @@ impl Studio {
                 }
             }
         }
+        if let Some(f) = self.filters.color {
+            self.visible
+                .sort_by_cached_key(|&i| f.score(&self.library.assets[i].palette));
+        }
         self.selection.ids = selected;
         if !self
             .selection
@@ -623,7 +634,15 @@ impl Studio {
     fn delete(&mut self) {
         self.request_delete(self.selection.ids.clone(), None)
     }
-    fn request_delete(&mut self, mut ids: HashSet<String>, folder: Option<String>) {
+    fn request_delete(&mut self, ids: HashSet<String>, folder: Option<String>) {
+        self.request_delete_mode(ids, folder, self.modes.1)
+    }
+    fn request_delete_mode(
+        &mut self,
+        mut ids: HashSet<String>,
+        folder: Option<String>,
+        mode: LocalDeleteMode,
+    ) {
         if let Some(rel) = &folder {
             ids = self
                 .library
@@ -646,11 +665,11 @@ impl Studio {
                 return;
             }
         };
-        let immediate = boards == 0 && self.modes.1 == LocalDeleteMode::Trash && folder.is_none();
+        let immediate = boards == 0 && mode == LocalDeleteMode::Trash && folder.is_none();
         self.confirm = Some(PendingDelete {
             ids,
             folder,
-            mode: self.modes.1,
+            mode,
             boards,
         });
         if immediate {

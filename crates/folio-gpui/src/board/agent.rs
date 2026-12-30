@@ -655,7 +655,7 @@ impl Panel {
 pub(super) fn picture(decoder: &mut Decoder, a: &Arc<Asset>) -> Div {
     thumbnail(decoder.get(a, false))
 }
-pub(super) fn thumbnail(pic: Option<media::Media>) -> Div {
+pub(crate) fn thumbnail(pic: Option<media::Media>) -> Div {
     let d = div()
         .size_full()
         .overflow_hidden()
@@ -1519,6 +1519,25 @@ impl Studio {
                             )
                             .child(format!("{} 镜", story.plan.shots.len())),
                     );
+                let mut exports = bar().min_w_0().min_h_0().overflow_hidden();
+                for (key, label, pdf) in [
+                    ("story-long", "导出长图", false),
+                    ("story-pdf", "导出 PDF", true),
+                ] {
+                    let id = id.clone();
+                    exports = exports.child(
+                        button(key, label, cx, move |s, _, _| {
+                            if let (Some(b), Some(story)) =
+                                (&s.board.active, s.agent.chat().stories.get(&id))
+                            {
+                                let snapshot = story.snapshot(b, &s.agent.outputs);
+                                s.export_sheet(Some(snapshot), false, pdf)
+                            }
+                        })
+                        .text_xs(),
+                    );
+                }
+                card = card.child(exports);
                 let mut tools = bar();
                 if !self.board.active.as_ref().is_some_and(|b| story.placed(b)) {
                     let key = id.clone();

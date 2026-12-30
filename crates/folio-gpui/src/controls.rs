@@ -92,6 +92,7 @@ pub struct Menu {
 }
 #[derive(Default, Clone)]
 pub struct Filters {
+    pub color: Option<search::ColorFilter>,
     pub open: bool,
     pub format: String,
     pub stars: u8,
@@ -113,10 +114,11 @@ fn menu_ids(kind: &str, selection: &Selection, asset: Option<&str>) -> HashSet<S
 }
 impl Filters {
     pub fn active(&self) -> bool {
-        self.stars > 0 || !self.format.is_empty() || !self.tag.is_empty()
+        self.color.is_some() || self.stars > 0 || !self.format.is_empty() || !self.tag.is_empty()
     }
     pub fn accepts(&self, a: &Asset) -> bool {
-        (self.format.is_empty() || a.format == self.format)
+        self.color.is_none_or(|f| f.score(&a.palette).is_some())
+            && (self.format.is_empty() || a.format == self.format)
             && (self.stars == 0 || a.rating >= self.stars)
             && (self.tag.is_empty() || a.tags.contains(&self.tag))
     }
@@ -577,6 +579,7 @@ impl Studio {
                     sub.ids = m.ids
                 }
             }
+            "AI 批量打标与摘要…" => self.open_analysis(&m.ids),
             "删除文件夹" => self.request_delete(HashSet::new(), Some(path)),
             "重命名" => self.menu(action, asset, path, pos, w, cx),
 
@@ -897,6 +900,9 @@ impl Studio {
                     );
                 }
                 if a.file_type == "image" {
+                    if self.board.active.is_none() {
+                        entries.push("AI 批量打标与摘要…")
+                    }
                     entries.push("复制原图")
                 }
                 entries.extend([
@@ -928,6 +934,15 @@ impl Studio {
                 );
             }
             if m.kind == "画布项" {
+                if selected.iter().any(|i| i.kind == "note")
+                    && (self.board.grouped() || selected.iter().any(|i| i.kind == "image"))
+                {
+                    let pos = entries
+                        .iter()
+                        .position(|e| *e == "导出拼图 PNG…")
+                        .map_or(0, |i| i + 1);
+                    entries.splice(pos..pos, ["导出故事板长图 PNG…", "导出故事板 PDF…"]);
+                }
                 if self.board.graph.selected.is_empty()
                     && self.board.active.as_ref().is_some_and(|b| {
                         b.items
@@ -1148,7 +1163,28 @@ impl Studio {
             .px_3()
             .py_1()
             .bg(rgb(0x222229))
-            .child(ui::heading("格式"));
+            .when(self.filters.open, |bar| {
+                bar.child(button("dedup", "查重清理", cx, |s, _, _| {
+                    s.scan_duplicates(2)
+                }))
+            })
+            .when_some(self.filters.color, |bar, f| {
+                bar.child(
+                    button("clear-color", "", cx, |s, _, _| {
+                        s.filters.color = None;
+                        s.scroll = Default::default();
+                        s.refresh()
+                    })
+                    .rounded_full()
+                    .bg(rgb(0x353843))
+                    .child(div().size(px(13.)).rounded_full().bg(rgb(f.rgb)))
+                    .child(format!("#{:06X}  ×", f.rgb)),
+                )
+            });
+        if !self.filters.open {
+            return d;
+        }
+        d = d.child(ui::heading("格式"));
         let mut formats = std::collections::BTreeSet::new();
         let mut tags = HashMap::new();
         for a in &self.library.assets {
@@ -1511,6 +1547,7 @@ fn board_entries(
             } else {
                 "全局黑白灰度"
             },
+            "导出画布全景图 PNG…",
         ];
     }
     let mut entries = vec![];
@@ -1549,7 +1586,9 @@ fn board_entries(
 fn board_symbol(label: &str) -> (&'static str, &'static str) {
     match label {
         "导入到素材库" => ("导出与入库", "import"),
-        "导出拼图 PNG…" => ("导出与入库", "collage"),
+        "导出故事板长图 PNG…" | "导出故事板 PDF…" | "导出画布全景图 PNG…" | "导出拼图 PNG…" => {
+            ("导出与入库", "collage")
+        }
         "复制原图" => ("导出与入库", "image"),
         "复制文件" => ("导出与入库", "copy"),
         "调色盘…" => ("调色与编辑", "palette"),
@@ -1648,6 +1687,7 @@ fn board_menu_groups() {
     assert!(!single.contains(&"选区紧密排布"));
     assert!(!single.contains(&"退出画笔 (Esc)"));
     let blank = board_entries("画布", &[], false, None, false, false);
+    assert!(blank.contains(&"导出画布全景图 PNG…"));
     assert!(blank.contains(&"画笔标注 (B)"));
     assert!(!blank.contains(&"重命名画布") && !blank.contains(&"删除画布"));
     assert!(blank.contains(&"适应全部") && blank.contains(&"重置视图"));

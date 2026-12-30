@@ -288,7 +288,7 @@ pub(super) fn picker_row(d: Stateful<Div>, a: &Asset, pic: Option<media::Media>)
         pic,
     )
 }
-fn row_preview(d: Stateful<Div>, a: &Asset, pic: Option<media::Media>) -> Stateful<Div> {
+pub(crate) fn row_preview(d: Stateful<Div>, a: &Asset, pic: Option<media::Media>) -> Stateful<Div> {
     let name = a.name.clone();
     let ratio = a.width.unwrap_or(1).max(1) as f32 / a.height.unwrap_or(1).max(1) as f32;
     d.tooltip(move |_, cx| cx.new(|_| Zoom(pic.clone(), name.clone(), ratio)).into())

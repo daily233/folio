@@ -1,4 +1,21 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
+
+## [2026-12-30] v0.6.0 汇总 — 画布、剪藏、Agent 与素材库
+
+[第二段功能分支](https://github.com/daily233/folio/tree/codex/v0.6.0-part2-export-dedup-palette) 基于已合并第一段的 origin/main `5e0b608a`。六份版本清单、四份锁文件和通过 CARGO_PKG_VERSION 生成的 UA 同步至 0.6.0。冻结的 src/ 未改，src-tauri/ 仅更新版本及锁文件。
+
+1. 视频深度提速。GPUI depth/ 和播放面板移除 Base，旧模型按媒体类型迁移。图片默认 Large，视频默认 SmallFp16 + Fast。播放、暂停和拖动统一短边 224 单次预览，待处理帧只保留最新一张。导出按精度独立推理，显示 DirectML 回退原因，CPU 最多 8 线程。
+2. 剪藏直投当前画布。扩展、Core clip 与 clipper_server、GPUI cloud 和 board/external 通过 active_board 将图片暂存本机，等面积避让，保留来源与提示词。手动入库带入元数据。没有活动画布时回退到库，下载时切换画布需重试。
+3. Agent 按画布恢复。db/boards 与 board/agent/persistence 异步保存会话、折叠状态、引用、配方、故事板镜号映射及用量，切换画布停止运行中任务，删除画布级联清理。快照排除运行句柄与配置，并脱敏密钥。
+4. 故事板导出。board/agent/story、agent 卡片、画布分组标题及组合选区右键共用 board/collage。未放置的故事板用副本排版。优先按镜头对象 ID 配图，普通选区按位置配对，缺图留框。复用中文便签栅格和原图效果，PNG 长图按约 9000 万像素缩放，超过 96 镜请用 PDF。A4 PDF 1.4 每页三镜，逐页内嵌高质量 JPEG。
+5. 画布全景。空白右键通过 controls、board.rs、board/collage 和 depth/jobs 异步导出长边 8192 像素的 PNG，包含分组标题框、便签、SDF 标注、图片和视频帧或封面，保留裁切、双轴翻转、调色、灰度和可用模型的深度效果。节点及非图像文件以文字卡表示。两类导出沿用源文件保护与同名冲突处理。
+6. 素材库查重及 AI 批处理。筛选栏打开查重，Core dedup 优先读缩略图，并行计算 dHash，按汉明距离 2、6、10 分组，每张副本与建议保留项直接比较，按像素面积乘文件大小推荐。相似度不保证文件相同，删除前请复核。batch、main、backend 沿用画布引用检查，强制回收站并清理缩略图。单选、多选及预览右键可选择启用的对话接口，开始后逐张发送最长边 1536 的 PNG。实际视觉能力依模型而定。取消保留已完成结果，按最新记录追加标签、中文摘要，保留手写备注与只读元信息并重建索引。
+7. 五色条检索。drawer 左键按主色在全库搜索，右键复制色值。search、main、controls、ui 和 navigation 保存加权 RGB 容差 36、按最近主色排序，筛选栏折叠时仍可通过色值胶囊清除。
+
+Linux 通过三个 crate 的 cargo fmt --check 和锁定离线元数据检查、剪藏回归、三个扩展 JS 语法、98 个 SVG、三个工作流 YAML 解析（无 actionlint）、版本和 git diff --check。旧环境没有共享 CARGO_TARGET_DIR，缺少 ALSA、xkbcommon-x11 开发库。按本轮授权跳过冷编译，人工核对 Rust 类型、接口、生命周期、回调和测试参数。未执行 cargo check/test。已补分镜排序与缺图、PDF 头尾及交叉引用、全景缩放、哈希与保留建议、AI JSON 容错与元信息保护、色距排序测试，待编译运行。
+
+未打包、打标签或发布。审核后按仓库流程做 Windows 编译与测试，实机重点验证中文多页打印、超大画布内存与视频深度、直投及会话恢复、查重引用保护与滚轮隔离、真实视觉接口取消写回、五色条导航。
+
 ## [2026-12-30] v0.6.0 第一段 — 视频深度、剪藏直投与 Agent 历史
 
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.0-part1-depth-clipper-agent-persist) 基于 origin/main 的 2b917f6f。三项实现与回归用例已提交，六份清单与锁文件保持 0.5.9。未改冻结 src/ 和 src-tauri/，未打标签或打包。第二段合并前统一升版，单次打包。

@@ -777,7 +777,7 @@ pub(crate) enum ConflictPolicy {
     Overwrite,
 }
 impl ConflictPolicy {
-    fn commit(
+    pub(crate) fn commit(
         self,
         mut temp: tempfile::NamedTempFile,
         path: &Path,

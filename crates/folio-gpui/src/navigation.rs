@@ -16,6 +16,7 @@ pub(super) struct NavSnapshot {
 impl NavSnapshot {
     fn same_view(&self, other: &Self) -> bool {
         self.filter == other.filter
+            && self.filters.color == other.filters.color
             && self.title == other.title
             && self.preview == other.preview
             && self.compare == other.compare

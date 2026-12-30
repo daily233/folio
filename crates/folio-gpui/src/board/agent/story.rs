@@ -132,6 +132,23 @@ impl StoryTask {
 }
 
 impl Story {
+    pub fn snapshot(&self, b: &Board, outputs: &HashMap<String, Output>) -> Board {
+        let mut copy = b.clone();
+        if !self.placed(b) {
+            self.place(&mut copy, outputs, (0., 0.));
+        }
+        let ids: Vec<_> = self
+            .rows
+            .iter()
+            .flat_map(|row| {
+                let (a, b) = row.ids(&copy);
+                [a, b]
+            })
+            .collect();
+        copy.items.retain(|i| ids.contains(&i.id));
+        copy.name = self.plan.title.clone();
+        copy
+    }
     pub fn missing(&self) -> bool {
         self.rows.iter().any(|r| r.asset.is_none())
     }

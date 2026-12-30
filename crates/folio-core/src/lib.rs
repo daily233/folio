@@ -1,5 +1,6 @@
 pub mod ai;
 pub mod db;
+pub mod dedup;
 pub mod delete;
 pub mod enrichment;
 pub mod import;
