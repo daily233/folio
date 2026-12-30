@@ -41,13 +41,44 @@ impl Studio {
     pub(crate) fn compare_view(&mut self, w: &Window, cx: &Context<Self>) -> Div {
         let v = self.board.graph.compare.as_ref().unwrap();
         let size = w.viewport_size();
+        const BAR_H: f32 = 48.;
         let width = f32::from(size.width).max(1.);
-        let height = f32::from(size.height);
-        let mut root = div()
-            .absolute()
-            .inset_0()
-            .bg(rgba(0x090a0df8))
-            .occlude()
+        let height = (f32::from(size.height) - BAR_H).max(1.);
+        let name = |i: usize| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(v.pics[i].name.clone())
+        };
+        let header = bar()
+            .flex_shrink_0()
+            .w_full()
+            .h(px(BAR_H))
+            .px_3()
+            .bg(rgb(0x14161c))
+            .border_b_1()
+            .border_color(rgba(0xffffff14))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(name(0))
+            .child(button("swap", "左右互换", cx, |s, _, _| {
+                s.board.graph.compare.as_mut().unwrap().swap()
+            }))
+            .child(button(
+                "mode",
+                if v.side { "卷帘" } else { "并排" },
+                cx,
+                |s, _, _| s.board.graph.compare.as_mut().unwrap().toggle(),
+            ))
+            .child(name(1))
+            .child(button("dismiss", "×", cx, |s, _, _| {
+                s.board.graph.compare = None
+            }));
+        let mut stage = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .overflow_hidden()
             .on_mouse_down(
                 MouseButton::Left,
@@ -122,10 +153,10 @@ impl Studio {
                         .top(px(height * (1. - v.zoom) / 2.) + v.pan.y),
                 )
             }
-            root = root.child(layer)
+            stage = stage.child(layer)
         }
         if !v.side {
-            root = root.child(
+            stage = stage.child(
                 div()
                     .absolute()
                     .left(px(width * v.split - 1.))
@@ -145,38 +176,14 @@ impl Studio {
                     ),
             )
         }
-        let name = |i: usize| {
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child(v.pics[i].name.clone())
-        };
-        root.child(
-            bar()
-                .absolute()
-                .top_3()
-                .left_3()
-                .right_3()
-                .bg(rgba(0x191b22ec))
-                .rounded_xl()
-                .p_2()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(name(0))
-                .child(button("swap", "左右互换", cx, |s, _, _| {
-                    s.board.graph.compare.as_mut().unwrap().swap()
-                }))
-                .child(button(
-                    "mode",
-                    if v.side { "卷帘" } else { "并排" },
-                    cx,
-                    |s, _, _| s.board.graph.compare.as_mut().unwrap().toggle(),
-                ))
-                .child(name(1))
-                .child(button("dismiss", "×", cx, |s, _, _| {
-                    s.board.graph.compare = None
-                })),
-        )
+        stack()
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x090a0df8))
+            .occlude()
+            .overflow_hidden()
+            .child(header)
+            .child(stage)
     }
 }
 
