@@ -1,6 +1,8 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 ## [2026-12-30] v0.5.8 — 本机 ComfyUI 按需静默启动与退出回收
 
+- **正式发布（已完成）**：合并提交 `d4a4e076`（含 4 项前端精修：去 AI 节点 `×`、去空选右键重命名/删除画布、「对比画面」移至「复制文件」下、对比顶部栏不遮图） · Tag `v0.5.8` · https://github.com/daily233/folio/releases/tag/v0.5.8 · 单次快速发布通道 `Folio GPUI Windows`（Run `52765461574`，总耗时 14 分 38 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `52765462224`）全绿通过；已发布 `Folio_0.5.8_x64-setup.exe`（17.17 MB，`sha256:e82cef23429d5468ed7baedee0f523c48184e322c84c79f9cd535798a41ed282`）与 `Folio-Clipper-Extension_0.5.8.zip`（`sha256:5443aa58f3d95833f4688c1fd321fa6e2ffa8fa82d95952ae0072051329b1c30`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程。
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.5.8-comfyui-managed-runtime) 基于 origin/main `c6c67fb4`。六份清单、四份锁文件和按 CARGO_PKG_VERSION 生成的 UA 已同步至 0.5.8。冻结的 src/ 未改，src-tauri/ 仅同步版本及锁文件。
 
 - Core 的 ai.rs、ai/comfy_runtime.rs 和 ai/discovery.rs 统一 ComfyUI 地址与回环直连。旧配置默认开启按需自启，未填写目录时可共享同地址工作流的路径。支持父目录、ComfyUI 目录、main.py、整合包 Python 和虚拟环境。连接测试不启动服务，外部服务只复用。按地址登记 Folio 子进程，并发任务共用启动过程，取消启动会结束该进程并停止同次启动的等待任务。启动失败返回有限日志摘要。
