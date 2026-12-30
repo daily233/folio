@@ -2,6 +2,8 @@
 
 ## [2026-12-30] v0.5.2 — 即梦、CLI 与画布参考图交互
 
+- **正式发布（已完成）**：合并提交 `fbe9e2d` · Tag `v0.5.2` · https://github.com/daily233/folio/releases/tag/v0.5.2 · 单次快速发布通道 `Folio GPUI Windows`（Run `52664921556`，总耗时 11 分 5 秒，含 `--release` 复用测试）与 `CI`（Run `52664906941`）全绿通过；已发布 `Folio_0.5.2_x64-setup.exe`（16.62 MB，`sha256:d1d3f0f4475f9b290c1054082f4cca0a4d615da46fdd06844f7fb71efec7ec74`）与 `Folio-Clipper-Extension_0.5.2.zip`（`sha256:3d4d6add75830e815fb2aa4c942549f6ce6fc896384a49565268da41e8bb06da`），已更新清爽中文 Release Notes。
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.5.2-fixes-jimeng-cli) 基于 origin/main `9702811`。六份清单与四份锁文件同步 0.5.2。冻结的 `src/` 无变更，Tauri 只更新版本和依赖锁，未引入 GPUI。
 
 - `ui.rs`、`controls.rs` 与 `settings_ai.rs` 修复纵向滚动区、设置页和当前及最近资产库路径宽度。官方地址移入主表单，自定义 API 按协议预填地址。保留中转站提醒。
