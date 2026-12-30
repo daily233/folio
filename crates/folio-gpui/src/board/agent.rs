@@ -549,6 +549,8 @@ pub(crate) struct Panel {
     choices: ScrollHandle,
     refs: ScrollHandle,
     pub(super) mentions: mentions::Menu,
+    pub(crate) width: f32,
+    pub(crate) resizing: bool,
 }
 impl Panel {
     pub(crate) fn generating(&self) -> bool {
@@ -591,6 +593,8 @@ impl Panel {
             scroll: Default::default(),
             choices: Default::default(),
             refs: Default::default(),
+            width: 336.,
+            resizing: false,
         }
     }
     pub(crate) fn reset(&mut self, w: &mut Window, cx: &mut Context<Studio>) {
@@ -1288,6 +1292,14 @@ fn tool(
         .child(icon(name).size(px(15.)))
 }
 impl Studio {
+    pub(crate) fn resize_agent(&mut self, x: Pixels, w: &Window, cx: &mut Context<Self>) {
+        if self.agent.resizing {
+            let vw = f32::from(w.viewport_size().width);
+            let max_w = (vw - 320.).clamp(336., 680.);
+            self.agent.width = (vw - f32::from(x)).clamp(280., max_w);
+            cx.notify();
+        }
+    }
     pub(crate) fn agent_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = &self.agent;
         let chat = p.chat();
@@ -1449,7 +1461,17 @@ impl Studio {
             }
             if !t.text.is_empty() {
                 turn = turn.child(
-                    selectable(format!("answer-{}-{i}", p.current), &t.text, w, cx).text_sm(),
+                    div()
+                        .mr_4()
+                        .rounded_xl()
+                        .bg(rgb(0x1f222b))
+                        .border_1()
+                        .border_color(rgba(0xffffff0f))
+                        .p_3()
+                        .child(
+                            selectable(format!("answer-{}-{i}", p.current), &t.text, w, cx)
+                                .text_sm(),
+                        ),
                 )
             }
             if let Some(story) = story {
@@ -1737,7 +1759,7 @@ impl Studio {
             );
         let mut panel = stack()
             .relative()
-            .w(px(336.))
+            .w(px(p.width))
             .h_full()
             .flex_shrink_0()
             .bg(rgb(0x18181d))
@@ -1746,7 +1768,27 @@ impl Studio {
             .text_xs()
             .child(header)
             .child(ui::vertical(ui::fill(), &p.scroll, messages))
-            .child(stack().flex_shrink_0().p_2().child(composer.child(toolbar)));
+            .child(stack().flex_shrink_0().p_2().child(composer.child(toolbar)))
+            .child(
+                div()
+                    .id("agent-resize")
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(6.))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .occlude()
+                    .hover(|d| d.bg(rgba(0x38bdf844)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, _, _, cx| {
+                            cx.stop_propagation();
+                            s.agent.resizing = true;
+                            cx.notify()
+                        }),
+                    ),
+            );
         if p.menu != Menu::Closed && self.board.drag.is_none() {
             let mut list = stack().id("agent-choices").max_h(px(224.)).gap_1();
             match p.menu {
