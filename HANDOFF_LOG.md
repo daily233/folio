@@ -2,6 +2,8 @@
 
 ## [2026-12-30] v0.5.1 — 模型提供商管理、画布 Agent、节点交互、深色滚动条与接口模型识别
 
+- **正式发布（已完成）**：合并提交 `ebd8a88` · Tag `v0.5.1` · https://github.com/daily233/folio/releases/tag/v0.5.1 · 单次快速发布通道 `Folio GPUI Windows`（Run `52656686059`，总耗时 10 分 54 秒，含 `--release` 复用测试）与 `CI`（Run `52656671008`）全绿通过；已发布 `Folio_0.5.1_x64-setup.exe`（16.54 MB，`sha256:ea6c150cb6b2eb73a126bf9d613a1d4620855146a1aecd2165262327d411c390`）与 `Folio-Clipper-Extension_0.5.1.zip`（`sha256:d921af14897104d76ce55294671fefee20c5f8ea32a59c78245478ab0ba5deb7`），已更新清爽中文 Release Notes。
+
 [评审分支](https://github.com/daily233/folio/tree/codex/v0.5.1-scrollbars-model-discovery) 基于 origin/main `3fc453a`。六处清单与四份锁文件同步 0.5.1，UA 沿用包版本。冻结的 `src/` 未动，Tauri 只同步版本及依赖锁。
 
 **第三批 · 接续 `b4fb5d6`，版本保持 0.5.1**
