@@ -105,18 +105,30 @@ pub(crate) struct Panel {
     scroll: ScrollHandle,
     choices: ScrollHandle,
     refs: ScrollHandle,
+    pub(super) mentions: mentions::Menu,
 }
 impl Panel {
     pub(crate) fn new(w: &mut Window, cx: &mut Context<Studio>) -> Self {
+        let field = cx.new(|cx| {
+            InputState::new(w, cx)
+                .multi_line(true)
+                .rows(4)
+                .placeholder("请输入你的设计需求")
+        });
+        cx.subscribe(&field, |s, f, event: &InputEvent, cx| {
+            match event {
+                InputEvent::Change => s.agent.mentions.update(f.read(cx)),
+                InputEvent::Blur => s.agent.mentions.close(),
+                _ => return,
+            }
+            cx.notify()
+        })
+        .detach();
         Self {
             chats: vec![Chat::default()],
             current: 0,
-            field: cx.new(|cx| {
-                InputState::new(w, cx)
-                    .multi_line(true)
-                    .rows(4)
-                    .placeholder("请输入你的设计需求")
-            }),
+            field,
+            mentions: Default::default(),
             provider: String::new(),
             options: Default::default(),
             menu: Menu::Closed,
@@ -283,6 +295,10 @@ impl Studio {
             self.board.point.0 += 240. * self.board.view.k;
         }
         self.save_board()
+    }
+    pub(super) fn insert_agent_ref(&mut self, j: usize, w: &mut Window, cx: &mut Context<Self>) {
+        self.agent.mentions.close();
+        mentions::insert(&self.agent.field, j, false, w, cx)
     }
     fn agent_send(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let p = &mut self.agent;
@@ -489,11 +505,15 @@ impl Studio {
                 .gap_2()
                 .flex_shrink_0();
             if !t.refs.is_empty() {
-                user = user.child(bar().flex_wrap().children(t.refs.iter().map(|r| {
-                    div()
-                        .size(px(42.))
-                        .child(picture(&mut self.decoder, &r.asset))
-                })))
+                user = user.child(bar().flex_wrap().children(t.refs.iter().enumerate().map(
+                    |(j, r)| {
+                        div()
+                            .relative()
+                            .size(px(42.))
+                            .child(picture(&mut self.decoder, &r.asset))
+                            .child(mentions::badge(j))
+                    },
+                )))
             }
             turn = turn
                 .child(user.child(div().whitespace_normal().text_sm().child(t.prompt.clone())))
@@ -582,11 +602,18 @@ impl Studio {
                         .relative()
                         .flex_shrink_0()
                         .size(px(42.))
-                        .child(picture(&mut self.decoder, &r.asset))
+                        .child(mentions::tile(
+                            None,
+                            j,
+                            picture(&mut self.decoder, &r.asset),
+                            cx,
+                        ))
                         .child(
                             button(("remove-ref", j), "×", cx, move |s, _, _| {
                                 s.agent.chats[s.agent.current].refs.remove(j);
                             })
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .absolute()
                             .right_0()
                             .top_0()
@@ -600,7 +627,12 @@ impl Studio {
             }
             composer = composer.child(ui::horizontal(stack().flex_shrink_0(), &p.refs, refs))
         }
-        composer = composer.child(
+        let assets = chat
+            .refs
+            .iter()
+            .map(|r| r.asset.clone())
+            .collect::<Vec<_>>();
+        composer = composer.child(mentions::wrap(
             div()
                 .h(px(86.))
                 .capture_action(cx.listener(|s, _: &gpui_component::input::Enter, w, cx| {
@@ -619,7 +651,12 @@ impl Studio {
                     }
                 }))
                 .child(Input::new(&p.field).appearance(false).h_full()),
-        );
+            &p.mentions,
+            false,
+            &assets,
+            &mut self.decoder,
+            cx,
+        ));
         let toolbar = bar()
             .gap_0p5()
             .child(tool("attach", "add", cx, Self::attach_images))

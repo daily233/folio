@@ -5,6 +5,7 @@ pub(crate) mod external;
 mod grading;
 mod hud;
 pub(crate) mod layout;
+mod mentions;
 mod nodes;
 mod notes;
 mod paint;
@@ -1559,6 +1560,9 @@ impl Studio {
             );
         }
         let mut panel = stack().flex_1().min_w_0().child(tools);
+        if state.panel == "参考图" {
+            area = area.child(self.reference_picker(cx));
+        }
         if state.panel == "搜索" {
             let size = state.region.get().size;
             let width = f32::from(size.width).clamp(240., 370.);

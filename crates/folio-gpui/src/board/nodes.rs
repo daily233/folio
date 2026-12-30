@@ -12,11 +12,14 @@ fn uid() -> String {
 #[derive(Default)]
 pub(crate) struct State {
     pub selected: HashSet<String>,
+    pub(super) mentions: mentions::Menu,
     params: bool,
     hover: HashMap<Port, f64>,
     target: Option<Port>,
     last: Option<std::time::Instant>,
     pub wire: Option<Port>,
+    // Cached only for highlighting. Always validate the current graph on drop.
+    targets: HashSet<Port>,
     menu: Option<String>,
     editor: Option<(String, Entity<InputState>)>,
 
@@ -33,6 +36,7 @@ impl State {
     pub fn close_menus(&mut self) {
         self.params = false;
         self.menu = None;
+        self.targets.clear();
         self.wire = None
     }
 }
@@ -54,7 +58,10 @@ fn node_mut<'a>(b: &'a mut Board, id: &str) -> Option<&'a mut Node> {
 fn pos(b: &Board, p: &Port) -> Option<XY> {
     let (is_item, id) = key(p);
     if is_item {
-        let i = b.items.iter().find(|i| i.id == id && i.kind == "image")?;
+        let i = b.items.iter().find(|i| {
+            i.id == id
+                && (i.kind == "image" || (i.kind == "note" && matches!(p, ItemOutput { .. })))
+        })?;
         return Some((
             if matches!(p, ItemOutput { .. }) {
                 i.x + i.width
@@ -66,17 +73,49 @@ fn pos(b: &Board, p: &Port) -> Option<XY> {
     }
     let n = node(b, id)?;
     match p {
+        NodePromptIn { .. } | NodeRefImageIn { .. } if n.kind == ImageGen => {
+            Some((n.x, n.y + (n.h + 34.) / 2.))
+        }
         NodePromptIn { .. } => Some((n.x, n.y + 62.)),
         NodeRefImageIn { .. } => Some((n.x, n.y + 99.)),
         NodeTextOut { .. } if n.kind == Agent => Some((n.x + n.w, n.y + n.h * 0.5)),
-        NodeImageOut { .. } if n.kind == ImageGen => Some((n.x + n.w, n.y + n.h * 0.5)),
+        NodeImageOut { .. } if n.kind == ImageGen => Some((n.x + n.w, n.y + (n.h + 34.) / 2.)),
         _ => None,
     }
 }
+fn normalize_wire(b: &Board, a: &Port, c: &Port) -> Option<(Port, Port)> {
+    let (from, to) = if matches!(
+        a,
+        ItemInput { .. } | NodeRefImageIn { .. } | NodePromptIn { .. }
+    ) {
+        (c, a)
+    } else {
+        (a, c)
+    };
+    let mut to = to.clone();
+    if let NodeRefImageIn { node_id } = &to {
+        let text = matches!(from, NodeTextOut { .. })
+            || matches!(from,ItemOutput{item_id} if b.items.iter().any(|i|i.id==*item_id&&i.kind=="note"));
+        if text && node(b, node_id)?.kind == ImageGen {
+            to = NodePromptIn {
+                node_id: node_id.clone(),
+            }
+        }
+    }
+    compatible(b, from, &to).then(|| (from.clone(), to))
+}
 fn compatible(b: &Board, from: &Port, to: &Port) -> bool {
+    if let ItemOutput { item_id } = from {
+        let note = b.items.iter().any(|i| i.id == *item_id && i.kind == "note");
+        if note != matches!(to, NodePromptIn { .. }) {
+            return false;
+        }
+    }
     if !matches!(
         (from, to),
-        (ItemOutput { .. }, NodeRefImageIn { .. })
+        (ItemOutput { .. }, NodePromptIn { .. })
+            | (NodeImageOut { .. }, NodeRefImageIn { .. })
+            | (ItemOutput { .. }, NodeRefImageIn { .. })
             | (NodeTextOut { .. }, NodePromptIn { .. })
             | (NodeImageOut { .. }, ItemInput { .. })
     ) || pos(b, from).is_none()
@@ -105,9 +144,9 @@ fn compatible(b: &Board, from: &Port, to: &Port) -> bool {
     true
 }
 fn connect(b: &mut Board, from: Port, to: Port) -> bool {
-    if !compatible(b, &from, &to) {
+    let Some((from, to)) = normalize_wire(b, &from, &to) else {
         return false;
-    }
+    };
     b.edges.push(Edge {
         id: uid(),
         from,
@@ -161,6 +200,19 @@ fn route(b: &mut Board, source: Port, kind: NodeKind, at: XY) -> String {
     connect(b, source, to);
     id
 }
+fn ref_item<'a>(b: &'a Board, port: &Port) -> Option<&'a BoardItem> {
+    match port {
+        ItemOutput { item_id } => b.items.iter().find(|i| i.id == *item_id),
+        NodeImageOut { node_id } => {
+            let asset = node(b, node_id)?.output_asset_ids.last()?;
+            b.items
+                .iter()
+                .rev()
+                .find(|i| i.asset_id.as_ref() == Some(asset))
+        }
+        _ => None,
+    }
+}
 fn inputs<'a>(b: &'a Board, n: &Node) -> (String, Vec<&'a BoardItem>) {
     let mut text = vec![];
     let mut images = vec![];
@@ -171,9 +223,13 @@ fn inputs<'a>(b: &'a Board, n: &Node) -> (String, Vec<&'a BoardItem>) {
                     text.push(a.output_text.as_str())
                 }
             }
-            ItemOutput { item_id } => {
-                if let Some(i) = b.items.iter().find(|i| &i.id == item_id) {
-                    images.push(i)
+            ItemOutput { .. } | NodeImageOut { .. } => {
+                if let Some(i) = ref_item(b, &e.from) {
+                    if i.kind == "note" {
+                        text.push(i.note_text.trim())
+                    } else {
+                        images.push(i)
+                    }
                 }
             }
             _ => (),
@@ -322,6 +378,30 @@ impl Studio {
             self.save_board()
         }
     }
+    pub(super) fn insert_node_ref(
+        &mut self,
+        id: String,
+        j: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let new = !self
+            .board
+            .graph
+            .editor
+            .as_ref()
+            .is_some_and(|(current, _)| current == &id);
+        if new {
+            self.edit_prompt(id.clone(), w, cx)
+        }
+        self.board.graph.mentions.close();
+        if let Some((_, f)) = &self.board.graph.editor {
+            mentions::insert(f, j, new, w, cx);
+            if let Some(n) = self.board.active.as_mut().and_then(|b| node_mut(b, &id)) {
+                n.prompt = f.read(cx).value().to_string()
+            }
+        }
+    }
     fn edit_prompt(&mut self, id: String, w: &mut Window, cx: &mut Context<Self>) {
         if self.board.graph.end_edit() {
             self.save_board()
@@ -349,11 +429,14 @@ impl Studio {
             }
             match event {
                 InputEvent::Change => {
+                    s.board.graph.mentions.update(field.read(cx));
+                    cx.notify();
                     if let Some(n) = s.board.active.as_mut().and_then(|b| node_mut(b, &id)) {
                         n.prompt = field.read(cx).value().to_string()
                     }
                 }
                 InputEvent::Blur => {
+                    s.board.graph.mentions.close();
                     s.board.graph.editor = None;
                     s.save_board();
                     cx.notify()
@@ -366,6 +449,7 @@ impl Studio {
     }
     pub(crate) fn finish_wire(&mut self, p: Point<Pixels>) {
         let st = &mut self.board;
+        st.graph.targets.clear();
         let Some(source) = st.graph.wire.take() else {
             return;
         };
@@ -377,7 +461,16 @@ impl Studio {
             }
             return;
         };
+        let linked = normalize_wire(b, &source, &to).and_then(|(_, to)| match to {
+            NodePromptIn { node_id } | NodeRefImageIn { node_id } => Some(node_id),
+            _ => None,
+        });
         if connect(b, source, to) {
+            if let Some(id) = linked {
+                st.selected = Default::default();
+                st.graph.selected = HashSet::from([id]);
+                st.reveal_creation();
+            }
             self.save_board()
         } else {
             self.error("端口类型不匹配、重复连线或形成循环")
@@ -386,19 +479,28 @@ impl Studio {
 }
 fn ports(b: &Board) -> Vec<Port> {
     let mut out = vec![];
-    for i in b.items.iter().filter(|i| i.kind == "image") {
+    for i in b
+        .items
+        .iter()
+        .filter(|i| matches!(i.kind.as_str(), "image" | "note"))
+    {
         out.push(ItemOutput {
             item_id: i.id.clone(),
         });
+        if i.kind == "note" {
+            continue;
+        }
         out.push(ItemInput {
             item_id: i.id.clone(),
         })
     }
     for n in &b.nodes {
         let node_id = n.id.clone();
-        out.push(NodePromptIn {
-            node_id: node_id.clone(),
-        });
+        if n.kind == Agent {
+            out.push(NodePromptIn {
+                node_id: node_id.clone(),
+            });
+        }
         out.push(NodeRefImageIn {
             node_id: node_id.clone(),
         });
@@ -446,7 +548,23 @@ fn line_pairs(st: &CanvasState) -> Vec<(XY, XY)> {
     if let Some(p) = &st.graph.wire
         && let Some(start) = pos(b, p)
     {
-        pairs.push((start, st.view.world(st.point)));
+        let end = st
+            .graph
+            .target
+            .as_ref()
+            .filter(|t| normalize_wire(b, p, t).is_some())
+            .and_then(|t| pos(b, t))
+            .unwrap_or_else(|| st.view.world(st.point));
+        pairs.push(
+            if matches!(
+                p,
+                NodeRefImageIn { .. } | NodePromptIn { .. } | ItemInput { .. }
+            ) {
+                (end, start)
+            } else {
+                (start, end)
+            },
+        );
     }
     pairs
 }
@@ -576,6 +694,16 @@ impl Studio {
             st.graph.errors.insert(id, "请先选择已启用的接口".into());
             return;
         };
+        if b.edges.iter().any(|e| {
+            key(&e.to) == (false, &id)
+                && matches!(e.from, NodeImageOut { .. })
+                && ref_item(b, &e.from).is_none()
+        }) {
+            st.graph
+                .errors
+                .insert(id, "上游节点尚无可用图片，请先生成或断开连线".into());
+            return;
+        }
         let (prompt, items) = inputs(b, n);
         if items.is_empty() && prompt.is_empty() {
             st.graph
@@ -1027,7 +1155,8 @@ impl Studio {
             for port in ports(b) {
                 if let ItemOutput { item_id } | ItemInput { item_id } = &port
                     && !st.selected.ids.contains(item_id)
-                    && !matches!(st.graph.wire, Some(NodeImageOut { .. }))
+                    && !st.graph.targets.contains(&port)
+                    && st.graph.target.as_ref() != Some(&port)
                     && !b.edges.iter().any(|e| e.from == port || e.to == port)
                 {
                     continue;
@@ -1056,14 +1185,17 @@ impl Studio {
                         )
                     }
                 }
-                let out = matches!(
-                    port,
-                    ItemOutput { .. } | NodeTextOut { .. } | NodeImageOut { .. }
-                );
+                let compatible = st.graph.targets.contains(&port);
                 let text = matches!(port, NodeTextOut { .. } | NodePromptIn { .. });
                 let progress = st.graph.hover.get(&port).copied().unwrap_or_default();
                 let radius = port_radius(v.k, progress);
-                let color = if text { 0xa5b4fc } else { 0x56c4ee };
+                let color = if compatible {
+                    0x80f2cd
+                } else if text {
+                    0xa5b4fc
+                } else {
+                    0x56c4ee
+                };
                 let mut dot = div()
                     .absolute()
                     .left(coord(x * v.k + v.x - 12.))
@@ -1089,12 +1221,20 @@ impl Studio {
                                     .border_color(rgb(color)),
                             ),
                     );
-                if out {
+                {
                     dot = dot.cursor(CursorStyle::Crosshair).on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                        cx.listener(move |s, e: &MouseDownEvent, w, cx| {
                             cx.stop_propagation();
+                            s.finish_note();
+                            w.focus(&s.focus);
                             s.board.graph.close_menus();
+                            let Some(b) = &s.board.active else { return };
+                            s.board.graph.targets = ports(b)
+                                .into_iter()
+                                .filter(|p| normalize_wire(b, &port, p).is_some())
+                                .collect();
+                            s.board.graph.target = None;
                             s.board.graph.wire = Some(port.clone());
                             s.board.point = s.board.local(e.position);
                             cx.notify()
@@ -1189,8 +1329,11 @@ mod tests {
             near_port(&b, (85., 99.), 2., Some(&source)),
             Some(input.clone())
         );
-        assert!(near_port(&b, (87., 99.), 2., Some(&source)).is_none());
-        assert!(near_port(&b, (80., 62.), 1., Some(&source)).is_none());
+        assert!(near_port(&b, (65., 99.), 2., Some(&source)).is_none());
+        assert_eq!(
+            near_port(&b, (80., 62.), 1., Some(&source)),
+            Some(input.clone())
+        );
         let mut s = State {
             target: Some(input.clone()),
             ..Default::default()
@@ -1380,6 +1523,55 @@ mod tests {
         assert!(node(&current, &n).is_none())
     }
     #[core::prelude::v1::test]
+    fn snap_and_reference_placement() {
+        let mut b = old();
+        let id = add(&mut b, ImageGen, (314., 20.));
+        let n = node(&b, &id).unwrap();
+        assert_eq!(free_spot(&b, n, 120.), (10., 89.));
+        let p = NodeRefImageIn {
+            node_id: id.clone(),
+        };
+        let dest = near_port(&b, (15., 25.), 2., Some(&p)).unwrap();
+        let mut state = CanvasState::default();
+        state.graph.wire = Some(p.clone());
+        state.graph.target = Some(dest.clone());
+        state.active = Some(b.clone());
+        assert_eq!(
+            line_pairs(&state),
+            vec![(pos(&b, &dest).unwrap(), pos(&b, &p).unwrap())]
+        );
+        assert_eq!(available(&b, &id).count(), 1);
+        assert!(connect(&mut b, p, dest));
+        assert_eq!(available(&b, &id).count(), 0)
+    }
+    #[core::prelude::v1::test]
+    fn bidirectional_note_and_chain() {
+        let mut b = old();
+        let a = add(&mut b, ImageGen, (200., 0.));
+        let z = add(&mut b, ImageGen, (760., 0.));
+        let mut note = b.items[0].clone();
+        note.id = "note".into();
+        note.kind = "note".into();
+        note.note_text = "风景".into();
+        note.x = 100.;
+        b.items.push(note);
+        let input = NodeRefImageIn { node_id: a.clone() };
+        let target = near_port(&b, (110., 40.), 1., Some(&input)).unwrap();
+        assert!(connect(&mut b, input.clone(), target.clone()));
+        assert!(!connect(&mut b, target, input.clone()));
+        assert_eq!(inputs(&b, node(&b, &a).unwrap()).0, "风景");
+        assert!(connect(
+            &mut b,
+            NodeRefImageIn { node_id: z.clone() },
+            NodeImageOut { node_id: a.clone() }
+        ));
+        assert!(!connect(&mut b, NodeImageOut { node_id: z }, input));
+        assert_eq!(
+            ports(&b).iter().filter(|p| key(p) == (false, &a)).count(),
+            2
+        );
+    }
+    #[core::prelude::v1::test]
     fn types_and_cycles() {
         let mut b = old();
         let a = add(&mut b, Agent, (0., 0.));
@@ -1430,6 +1622,20 @@ mod tests {
         assert_eq!(b.nodes[0].output_asset_ids, ["result"]);
         assert_eq!(b.items[1].width / b.items[1].height, 16. / 9.);
         assert!(b.items[1].crop_json.is_some());
+        let next = add(&mut b, ImageGen, (600., 0.));
+        assert!(connect(
+            &mut b,
+            NodeImageOut { node_id: id },
+            NodeRefImageIn {
+                node_id: next.clone()
+            }
+        ));
+        assert_eq!(
+            inputs(&b, node(&b, &next).unwrap()).1[0]
+                .asset_id
+                .as_deref(),
+            Some("result")
+        );
     }
     #[core::prelude::v1::test]
     fn upstream_inputs() {
@@ -1466,65 +1672,70 @@ fn port_radius(k: f64, t: f64) -> f64 {
 fn near_port(b: &Board, point: XY, k: f64, source: Option<&Port>) -> Option<Port> {
     let mut best = None;
     let mut distance = f64::INFINITY;
-    let mut consider = |p: Port, at: XY| {
-        let d = (at.0 - point.0).hypot(at.1 - point.1);
-        if d < distance && source.is_none_or(|s| compatible(b, s, &p)) {
-            distance = d;
-            best = Some(p)
+    let mut check = |p: Port, at: XY, inside: bool| {
+        let d = (at.0 - point.0).hypot(at.1 - point.1) * k;
+        if !(if source.is_some() {
+            inside || d <= 28.
+        } else {
+            port_hit(point, at, k)
+        }) {
+            return;
+        }
+        if d < distance && source.is_none_or(|s| normalize_wire(b, s, &p).is_some()) {
+            best = Some(p);
+            distance = d
         }
     };
-    for i in b.items.iter().filter(|i| i.kind == "image") {
-        let y = i.y + i.height * 0.5;
-        if port_hit(point, (i.x, y), k) {
-            consider(
+    let contains = |x: f64, y: f64, w: f64, h: f64| {
+        (x..=x + w).contains(&point.0) && (y..=y + h).contains(&point.1)
+    };
+    for i in &b.items {
+        if !matches!(i.kind.as_str(), "image" | "note") {
+            continue;
+        }
+        let at = i.y + i.height / 2.;
+        let inside = contains(i.x, i.y, i.width, i.height);
+        if (point.1 - at).abs() * k > 28. && !inside {
+            continue;
+        }
+        if i.kind == "image" {
+            check(
                 ItemInput {
                     item_id: i.id.clone(),
                 },
-                (i.x, y),
+                (i.x, at),
+                inside,
             )
         }
-        if port_hit(point, (i.x + i.width, y), k) {
-            consider(
-                ItemOutput {
-                    item_id: i.id.clone(),
-                },
-                (i.x + i.width, y),
-            )
-        }
+        check(
+            ItemOutput {
+                item_id: i.id.clone(),
+            },
+            (i.x + i.width, at),
+            inside,
+        )
     }
     for n in &b.nodes {
-        let (x, y) = (n.x, n.y);
-        if port_hit(point, (x, y + 62.), k) {
-            consider(
-                NodePromptIn {
-                    node_id: n.id.clone(),
-                },
-                (x, y + 62.),
-            )
+        let inside = contains(n.x, n.y, n.w, n.h);
+        let id = n.id.clone();
+        let mut test = |p: Port| {
+            if let Some(at) = pos(b, &p) {
+                check(p, at, inside)
+            }
+        };
+        if n.kind == Agent {
+            test(NodePromptIn {
+                node_id: id.clone(),
+            });
+            test(NodeTextOut {
+                node_id: id.clone(),
+            })
+        } else {
+            test(NodeImageOut {
+                node_id: id.clone(),
+            })
         }
-        if port_hit(point, (x, y + 99.), k) {
-            consider(
-                NodeRefImageIn {
-                    node_id: n.id.clone(),
-                },
-                (x, y + 99.),
-            )
-        }
-        let at = (x + n.w, y + n.h * 0.5);
-        if port_hit(point, at, k) {
-            consider(
-                if n.kind == Agent {
-                    NodeTextOut {
-                        node_id: n.id.clone(),
-                    }
-                } else {
-                    NodeImageOut {
-                        node_id: n.id.clone(),
-                    }
-                },
-                at,
-            )
-        }
+        test(NodeRefImageIn { node_id: id })
     }
     best
 }
@@ -1578,6 +1789,7 @@ impl State {
 }
 fn show_card(st: &CanvasState, n: &Node) -> bool {
     n.kind == ImageGen
+        && st.graph.wire.is_none()
         && st.drag.is_none()
         && st.selected.ids.is_empty()
         && st.graph.selected.len() == 1
@@ -1632,39 +1844,215 @@ fn set_ratio(n: &mut Node, r: &str) {
             };
 }
 impl Studio {
-    fn link_nearest(&mut self, id: String) {
+    fn open_refs(&mut self, id: String, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(b) = &self.board.active else { return };
+        self.board.category = if available(b, &id).next().is_some() {
+            "画布图片"
+        } else {
+            "素材库"
+        }
+        .into();
+        self.board.panel = "参考图";
+        self.board.graph.close_menus();
+        self.bars.picker = Default::default();
+        self.edit(String::new(), w, cx)
+    }
+    fn pick_reference(&mut self, id: String, item: Option<String>, asset: &Asset) {
         let Some(b) = &mut self.board.active else {
             return;
         };
         let Some(n) = node(b, &id) else { return };
-        let target = NodeRefImageIn {
-            node_id: id.clone(),
-        };
-        let nearest = b
-            .items
-            .iter()
-            .rev()
-            .filter(|i| {
-                i.kind == "image"
-                    && compatible(
-                        b,
-                        &ItemOutput {
-                            item_id: i.id.clone(),
-                        },
-                        &target,
-                    )
-            })
-            .min_by(|i, j| {
-                let dist = |a: &BoardItem| (a.x + a.width - n.x).hypot(a.y - n.y);
-                dist(i).total_cmp(&dist(j))
-            })
-            .map(|i| i.id.clone());
-        if let Some(item_id) = nearest {
-            connect(b, ItemOutput { item_id }, target);
-            self.save_board()
+        let item_id = if let Some(item) = item {
+            item
         } else {
-            self.error("请先添加图片，或从图片右侧端口拖线连接")
+            let height = asset
+                .width
+                .zip(asset.height)
+                .map_or(135., |(w, h)| 220. * h as f64 / w.max(1) as f64)
+                .clamp(30., 1600.);
+            let (x, y) = free_spot(b, n, height);
+            let uid = uid();
+            b.items.push(BoardItem {
+                id: uid.clone(),
+                kind: "image".into(),
+                asset_id: Some(asset.id.clone()),
+                width: 220.,
+                height,
+                x,
+                y,
+                z_index: b.items.last().map_or(0, |i| i.z_index + 1),
+                flip_x: false,
+                grayscale: false,
+                crop_json: None,
+                depth_json: None,
+                grade_json: None,
+                note_text: String::new(),
+            });
+            uid
+        };
+        if connect(b, ItemOutput { item_id }, NodeRefImageIn { node_id: id }) {
+            self.board.panel = "";
+            self.save_board()
         }
+    }
+    pub(super) fn reference_picker(&self, cx: &Context<Self>) -> Div {
+        let st = &self.board;
+        let Some(id) = st.graph.selected.iter().next().cloned() else {
+            return div();
+        };
+        let b = st.active.as_ref().unwrap();
+        let library = st.category == "素材库";
+        let mut tabs = bar();
+        for (j, label) in ["画布图片", "素材库"].into_iter().enumerate() {
+            tabs = tabs.child(
+                button(("refs-source", j), label, cx, move |s, w, cx| {
+                    s.board.category = label.into();
+                    s.bars.picker = Default::default();
+                    if j == 1 {
+                        s.field.update(cx, |f, cx| f.focus(w, cx));
+                    }
+                })
+                .flex_1()
+                .justify_center()
+                .rounded_lg()
+                .when(st.category == label, |v| v.bg(rgb(0x334355))),
+            )
+        }
+        let mut panel = ui::inset()
+            .on_mouse_down_out(cx.listener(|s, _, _, cx| {
+                s.board.panel = "";
+                cx.notify()
+            }))
+            .bg(rgb(0x1d1d22))
+            .rounded_2xl()
+            .w(px(418.))
+            .max_w_full()
+            .h(px(410.))
+            .max_h_full()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(tabs);
+        let q = self.value(cx).to_lowercase();
+        let hits: Vec<_> = if library {
+            panel = panel.child(Input::new(&self.field));
+            self.library
+                .assets
+                .iter()
+                .enumerate()
+                .filter(|(i, a)| a.file_type == "image" && self.library.index[*i].matches(&q))
+                .map(|(_, a)| (None, a.clone()))
+                .collect()
+        } else {
+            available(b, &id)
+                .filter_map(|i| Some((Some(i.id.clone()), external::resolve(i, &self.library)?)))
+                .collect()
+        };
+        if hits.is_empty() {
+            panel = panel.child(ui::heading("没有可添加的图片"))
+        } else {
+            panel = panel.child(ui::overlay(
+                ui::fill(),
+                &self.bars.picker,
+                uniform_list(
+                    "ref-grid",
+                    hits.len().div_ceil(3),
+                    cx.processor(move |s, rows: std::ops::Range<usize>, _, cx| {
+                        rows.map(|r| {
+                            let mut row = bar().h(px(108.)).pr_3();
+                            for k in r * 3..(r * 3 + 3).min(hits.len()) {
+                                let (item, a) = hits[k].clone();
+                                let target = id.clone();
+                                let thumb = agent::picture(&mut s.decoder, &a);
+                                let name = a.name.clone();
+                                row = row.child(
+                                    button(("ref-pick", k), "", cx, move |s, _, _| {
+                                        s.pick_reference(target.clone(), item.clone(), &a)
+                                    })
+                                    .flex_col()
+                                    .w_1_3()
+                                    .h(px(102.))
+                                    .gap_1()
+                                    .p_1()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(72.))
+                                            .rounded_md()
+                                            .overflow_hidden()
+                                            .child(thumb),
+                                    )
+                                    .child(div().w_full().truncate().text_xs().child(name)),
+                                )
+                            }
+                            row
+                        })
+                        .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(self.bars.picker.clone())
+                .size_full(),
+            ))
+        }
+        div()
+            .absolute()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000050))
+            .occlude()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, _, w, cx| {
+                    cx.stop_propagation();
+                    s.board.panel = "";
+                    w.focus(&s.focus);
+                    cx.notify()
+                }),
+            )
+            .child(panel)
+    }
+}
+fn available<'a>(b: &'a Board, id: &'a str) -> impl Iterator<Item = &'a BoardItem> {
+    let target = NodeRefImageIn { node_id: id.into() };
+    b.items.iter().filter(move |i| {
+        i.kind == "image"
+            && compatible(
+                b,
+                &ItemOutput {
+                    item_id: i.id.clone(),
+                },
+                &target,
+            )
+    })
+}
+fn free_spot(b: &Board, n: &Node, h: f64) -> XY {
+    let x = n.x - 304.;
+    let mut y = n.y;
+    // Jump below every intersecting rectangle, including other nodes.
+    loop {
+        let mut next = y;
+        let mut avoid = |left: f64, top: f64, width: f64, height: f64| {
+            if left < x + 244.
+                && left + width + 24. > x
+                && top < y + h + 24.
+                && top + height + 24. > y
+            {
+                next = next.max(top + height + 24.)
+            }
+        };
+        for i in &b.items {
+            avoid(i.x, i.y, i.width, i.height)
+        }
+        for i in &b.nodes {
+            avoid(i.x, i.y, i.w, i.h)
+        }
+        if next == y {
+            return (x, y);
+        }
+        y = next
     }
 }
 fn creation(
@@ -1699,6 +2087,7 @@ fn creation(
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
     let mut refs = bar().id("creative-refs").h(px(44.)).w_full();
     let mut linked = false;
+    let mut assets = vec![];
     for (j, e) in b
         .edges
         .iter()
@@ -1713,15 +2102,25 @@ fn creation(
             .overflow_hidden()
             .flex_shrink_0()
             .bg(rgb(0x313441));
-        if let ItemOutput { item_id } = &e.from
-            && let Some(a) = b
-                .items
-                .iter()
-                .find(|i| &i.id == item_id)
-                .and_then(|i| external::resolve(i, lib))
-        {
+        if let Some(item) = ref_item(b, &e.from) {
             linked = true;
-            tile = tile.child(agent::picture(decoder, &a))
+            if item.kind == "note" {
+                tile = tile
+                    .w(px(108.))
+                    .p_1()
+                    .child(icon("note"))
+                    .child(div().truncate().child(item.note_text.clone()))
+            } else if let Some(a) = external::resolve(item, lib) {
+                tile = tile.child(mentions::tile(
+                    Some(n.id.clone()),
+                    assets.len(),
+                    agent::picture(decoder, &a),
+                    cx,
+                ));
+                assets.push(a)
+            } else {
+                tile = tile.child("缺图")
+            }
         } else {
             tile = tile.child(icon("nodes"))
         }
@@ -1736,6 +2135,8 @@ fn creation(
                 .absolute()
                 .top_0()
                 .right_0()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .size(px(17.))
                 .px_0()
                 .justify_center()
@@ -1751,7 +2152,7 @@ fn creation(
             if linked { "+" } else { "参考图" },
             1.,
             cx,
-            |s, id, _, _| s.link_nearest(id),
+            |s, id, w, cx| s.open_refs(id, w, cx),
         )
         .child(icon("image"))
         .rounded_lg()
@@ -1761,7 +2162,14 @@ fn creation(
     let prompt = div().h(px(72.)).overflow_hidden().text_sm();
     card = card.child(
         if let Some((_, field)) = st.graph.editor.as_ref().filter(|(id, _)| id == &n.id) {
-            prompt.child(Input::new(field).appearance(false).h_full())
+            mentions::wrap(
+                prompt.child(Input::new(field).appearance(false).h_full()),
+                &st.graph.mentions,
+                true,
+                &assets,
+                decoder,
+                cx,
+            )
         } else {
             let id = n.id.clone();
             prompt

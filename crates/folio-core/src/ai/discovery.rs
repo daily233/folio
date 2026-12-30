@@ -121,6 +121,7 @@ fn catalog(c: &ApiProviderConfig, probe: bool) -> Result<ModelDiscovery> {
         }
         let v = match send(req, false) {
             Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
+            Err(e) if seedream(c) && e.contains("404") => break,
             Err(_) if probe && page > 0 => break,
             Err(e) if probe && (e.contains("404") || e.contains("405") || e.contains("501")) => {
                 break
@@ -142,6 +143,16 @@ fn catalog(c: &ApiProviderConfig, probe: bool) -> Result<ModelDiscovery> {
         token = string(&v["nextPageToken"]);
         if !gem || token.is_none() {
             break;
+        }
+    }
+    if items.is_empty() && seedream(c) {
+        out.source = "Seedream 常用候选，可填接入点 ID ep-...";
+        for id in [
+            "doubao-seedream-4-5-251128",
+            "doubao-seedream-4-0-250828",
+            "doubao-seedream-3-0-t2i-250415",
+        ] {
+            out.add(id)
         }
     }
     items.sort_by_key(|p| p.0);
@@ -196,6 +207,41 @@ struct Defaults {
     model: Option<String>,
     model_reasoning_effort: Option<String>,
 }
+pub fn model_slug(models: &[DiscoveredModel], raw: &str) -> String {
+    fn norm(s: &str) -> String {
+        let s = s.to_ascii_lowercase().replace([' ', '-'], "");
+        s.strip_prefix("gpt").unwrap_or(&s).into()
+    }
+    let raw = raw.trim();
+    if models.iter().any(|m| m.id == raw) {
+        return raw.into();
+    }
+    let alias = norm(raw);
+    models
+        .iter()
+        .find(|m| m.label.eq_ignore_ascii_case(raw))
+        .or_else(|| {
+            models
+                .iter()
+                .find(|m| norm(&m.id) == alias || norm(&m.label) == alias)
+        })
+        .map(|m| m.id.clone())
+        .unwrap_or_else(|| raw.into())
+}
+fn codex_home() -> Option<PathBuf> {
+    env::var_os("CODEX_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|p| p.join(".codex")))
+}
+pub fn resolve_codex_model_in(home: &Path, raw: &str) -> String {
+    model_slug(&codex(home).models, raw)
+}
+pub fn resolve_codex_model(raw: &str) -> String {
+    codex_home()
+        .map(|h| resolve_codex_model_in(&h, raw))
+        .unwrap_or_else(|| raw.into())
+}
 fn codex(home: &Path) -> ModelDiscovery {
     let mut out = ModelDiscovery::from_source("Codex 本机配置与缓存");
     let path = home.join("config.toml");
@@ -208,7 +254,7 @@ fn codex(home: &Path) -> ModelDiscovery {
         .unwrap_or_default();
     out.default_model = config.model.filter(|s| !s.trim().is_empty());
     out.default_reasoning_effort = config.model_reasoning_effort.filter(|s| valid_effort(s));
-    let latest = fs::read_dir(home)
+    let mut caches: Vec<_> = fs::read_dir(home)
         .into_iter()
         .flatten()
         .flatten()
@@ -217,10 +263,15 @@ fn codex(home: &Path) -> ModelDiscovery {
             let s = name.to_string_lossy();
             s.starts_with("models_cache.") && s.ends_with(".json") && s != "models_cache.json"
         })
-        .max_by_key(|e| e.metadata().ok()?.modified().ok())
-        .map(|e| e.path());
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    caches.sort_by(|a, b| b.cmp(a));
     let mut models = vec![];
-    for path in latest.into_iter().chain([home.join("models_cache.json")]) {
+    for path in caches
+        .into_iter()
+        .map(|(_, p)| p)
+        .chain([home.join("models_cache.json")])
+    {
         if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
             continue;
         }
@@ -245,6 +296,7 @@ fn codex(home: &Path) -> ModelDiscovery {
     }
     models.sort_by_key(|m| m.0);
     out.models = models.into_iter().map(|m| m.1).collect();
+    out.default_model = out.default_model.map(|s| model_slug(&out.models, &s));
     out.finish()
 }
 pub fn valid_effort(s: &str) -> bool {
@@ -441,13 +493,7 @@ pub fn discover_models(c: &ApiProviderConfig) -> Result<ModelDiscovery> {
                 tool(c)
             };
             match name.as_str() {
-                "codex" => Ok(codex(
-                    &env::var_os("CODEX_HOME")
-                        .filter(|s| !s.is_empty())
-                        .map(PathBuf::from)
-                        .or_else(|| dirs::home_dir().map(|p| p.join(".codex")))
-                        .ok_or("未找到 Codex 配置目录")?,
-                )),
+                "codex" => Ok(codex(&codex_home().ok_or("未找到 Codex 配置目录")?)),
                 "claude" | "gemini" => Ok(settings(
                     &dirs::home_dir().ok_or("找不到用户目录")?,
                     name == "claude",
@@ -489,7 +535,13 @@ pub(super) fn custom_args(c: &ApiProviderConfig) -> Vec<String> {
 pub(super) fn probe(c: &ApiProviderConfig) -> Result<String> {
     let count = match c.kind {
         ComfyUi | CustomCli | CodexCli => discover_models(c).ok().map_or(0, |d| d.models.len()),
-        _ => catalog(c, true)?.models.len(),
+        _ => {
+            let d = catalog(c, true)?;
+            if d.source.starts_with("Seedream") {
+                return Ok(format!("模型列表不可用 · {}", d.source));
+            }
+            d.models.len()
+        }
     };
     Ok(if count == 0 {
         "连接成功 · 暂未获取模型列表".into()

@@ -137,7 +137,7 @@ impl Studio {
         .detach();
         let field = cx.new(|cx| InputState::new(w, cx).placeholder("输入关键词"));
         cx.subscribe(&field, |s, _, e: &InputEvent, cx| {
-            if matches!(e, InputEvent::Change) && s.board.panel == "搜索" {
+            if matches!(e, InputEvent::Change) && matches!(s.board.panel, "搜索" | "参考图") {
                 s.bars.picker = Default::default();
             }
             if s.cg.open && matches!(e, InputEvent::PressEnter { .. }) {
@@ -499,7 +499,9 @@ impl Studio {
     fn edit(&self, value: String, w: &mut Window, cx: &mut Context<Self>) {
         self.field.update(cx, |i, cx| {
             i.set_placeholder(
-                if self.board.panel == "搜索" {
+                if self.board.panel == "参考图" {
+                    "搜索图片 / 拼音 / #标签"
+                } else if self.board.panel == "搜索" {
                     "搜索图片/视频（输入 @ 检索全部类型）"
                 } else {
                     "输入关键词"
