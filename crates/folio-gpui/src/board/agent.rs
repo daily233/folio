@@ -1740,7 +1740,7 @@ fn staged_output_recipe_and_history() {
         std::path::Path::new("old.png"),
         "old.png".into(),
         "image",
-        "png",
+        "png".into(),
         0,
     );
     let mut history = vec![Arc::new(a.clone())];
