@@ -89,6 +89,7 @@ fn fraction(done: u8, total: u8, seconds: f32) -> f32 {
 }
 
 pub struct Lightbox {
+    pub(crate) effects: media::Effects,
     assets: Vec<Arc<Asset>>,
     index: usize,
     zoom: f32,
@@ -104,6 +105,7 @@ impl Lightbox {
     }
     fn open(assets: Vec<Arc<Asset>>, index: usize) -> Option<Self> {
         (index < assets.len()).then_some(Self {
+            effects: Default::default(),
             assets,
             index,
             zoom: 1.,
@@ -152,9 +154,10 @@ impl Studio {
         let (width, height) = (a.width.unwrap_or(1).max(1), a.height.unwrap_or(1).max(1));
         let size = w.viewport_size();
         let (vw, vh) = (f32::from(size.width), f32::from(size.height));
+        let [_, _, cw, ch] = board::crop(view.effects.crop.as_deref().unwrap_or(""));
         let (nw, nh) = (
-            width as f32 / w.scale_factor(),
-            height as f32 / w.scale_factor(),
+            (width as f32 * cw as f32).max(1.) / w.scale_factor(),
+            (height as f32 * ch as f32).max(1.) / w.scale_factor(),
         );
         let fit = ((vw - 36.).max(1.) / nw).min((vh - 112.).max(1.) / nh);
         let scale = if view.native { 1. } else { fit * view.zoom };
@@ -178,7 +181,10 @@ impl Studio {
                     }
                 }),
             );
-        if let Some(media::Media::Picture(pic)) = self.decoder.get(&a, true) {
+        if let Some(media::Media::Picture(pic)) =
+            self.decoder
+                .effects(&a, media::Tier::High, view.effects.clone())
+        {
             photo = photo.child(img(pic).size_full().object_fit(ObjectFit::Contain))
         }
         let path = a.abs_path.clone();

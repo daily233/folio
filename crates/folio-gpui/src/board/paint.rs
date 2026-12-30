@@ -300,6 +300,7 @@ impl CanvasState {
             depth_json: None,
             grade_json: None,
             flip_x: false,
+            flip_y: false,
             grayscale: false,
         })
     }

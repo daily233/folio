@@ -1,5 +1,23 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-30] v0.5.6 — 画布、提示词与快捷键交互完善
+
+[评审分支](https://github.com/daily233/folio/tree/codex/v0.5.6-ux-polish) 基于 origin/main `88e7424d`。六份版本清单、四份锁文件及通过 CARGO_PKG_VERSION 生成的 UA 同步至 0.5.6。冻结的 src/ 未改，src-tauri/ 仅同步版本与锁文件。
+
+1. board/mentions.rs 按按钮边长居中绘制虚线，覆盖 Agent 44px 和节点 60px 两种尺寸。
+2. board/{mentions,nodes,agent}.rs 共用框内复制按钮，位于浮起编辑左侧。点击读取最新输入、保留焦点并提示已复制。成图使用暗底只读框，浮起编辑也能复制。
+3. board.rs 将常态、选中蓝框和未入库琥珀框改用绝对定位叠层，切换状态不改变内容尺寸。
+4. 画布项单选和多选右键移除画笔，保留空白右键、顶栏和 B。
+5. controls.rs 仅在至少选中两个画布项时列出导出拼图 PNG。
+6. ImageGen 移除 34px 标题栏，悬停或选中时浮显删除，保留内框拖动。画幅、端口中心和旧节点参考图尺寸同步。
+7. 右键快捷栏移除置顶置底及动作，保留聚焦，按选区显示裁切或还原、水平翻转、垂直翻转和黑白灰度。图标反馈状态，搜索时复用同组操作。folio-core 的 models.rs 和 db{,/boards}.rs 为 flip_y 提供旧 JSON 默认值和 SQLite 自动迁移。media.rs 统一裁切、双轴翻转、调色、灰度，覆盖图库与外部素材加入画布、静态图片和视频帧、调色缓存、全屏、原分辨率复制、拼图、卷帘对比、节点与 Agent 参考图预览和原图发送、深度缓存与图片及视频导出。同步裁切坐标反算、参考图复用和撤销重做。翻转视频等待首个处理帧时使用同方向封面。
+8. icons.rs、ui.rs 接入空心圆角三角导航图标，保留禁用灰态及后退、前进提示。
+9. shortcuts.rs、main.rs、controls.rs 统一素材库和画布的 copy 动作与菜单提示，默认 Ctrl+C。旧默认自动迁移，保留其他自定义键，文本框及便签编辑优先复制文字。
+
+Linux 已通过三个 crate 的 cargo fmt --check、锁定离线元数据、版本核对、node tests/clipper.mjs、三个扩展 JS 语法、96 个 GPUI SVG 与嵌入路径、三个工作流 YAML 解析（无 actionlint）、独立 SQLite 新旧表默认值与读写、git diff --check。已人工核对 Rust 签名、结构体初始化、调用点与新增测试。环境未配置共享 CARGO_TARGET_DIR，缺少 ALSA 和 xkbcommon-x11 开发库，按本次授权跳过冷编译，未执行 cargo check/test。新增或更新的迁移、双轴裁切和原图、拼图、对比、深度缓存、AI 引用、历史、虚线、比例、菜单与快捷键单测均待运行。
+
+未打包、未打标签、未发布。功能分支推送不会自动启动 gpui-windows.yml。待维护者审核合并后按单次发布流程运行 Windows 工作流，核对 Core、GPUI 的 release 测试和安装包。Windows 实机待核对高 DPI 虚线与选中无抖动、输入法和复制焦点、节点拖动与删除、右键检索及激活态、导航灰态、旧快捷键和便签、旧库重启、翻转与裁切还原、撤销重做、视频播放及深度导出、剪贴板与拼图像素、对比和两条 AI 参考图路径。
+
 ## [2026-12-30] v0.5.5 — 画布交互与生图入库（代码已提交，待 Rust 验证和推送）
 
 - **正式发布（已完成）**：合并提交 `18ec29e0` + 1 行测试类型修正 `5cc64542` · Tag `v0.5.5` · https://github.com/daily233/folio/releases/tag/v0.5.5 · 单次快速发布通道 `Folio GPUI Windows`（Run `52750394894`，总耗时 10 分 46 秒，含 `--release` 复用测试）与 `CI`（Run `52750395146`）全绿通过；已发布 `Folio_0.5.5_x64-setup.exe`（16.97 MB，`sha256:8f56a4372e1349d46a6a76e57b228d06cef5b0a8a1b9f16b897d973f4f4061bb`）与 `Folio-Clipper-Extension_0.5.5.zip`（`sha256:fd4977665d91f20f5794a0caa1a23416eea3c337e00d233024feb5412506d6b6`），已更新清爽中文 Release Notes。下一版请严格按 `AGENTS.md` 新开干净 Codex Cloud 线程，勿跨版本复用旧线程。

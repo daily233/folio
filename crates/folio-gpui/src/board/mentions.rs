@@ -76,14 +76,24 @@ pub(super) fn insert(
     });
     cx.notify()
 }
+pub(super) type Preview = (Arc<Asset>, media::Effects);
+pub(super) fn thumbnail(
+    decoder: &mut Decoder,
+    a: &Arc<Asset>,
+    fx: &media::Effects,
+) -> Option<media::Media> {
+    let tier = media::Tier::screen(240. * decoder.scale_factor as f64);
+    decoder.effects(a, tier, fx.clone())
+}
 pub(super) fn tile(
     id: Option<String>,
     j: usize,
     a: &Arc<Asset>,
+    fx: &media::Effects,
     decoder: &mut Decoder,
     cx: &Context<Studio>,
 ) -> Stateful<Div> {
-    let pic = decoder.get(a, false);
+    let pic = thumbnail(decoder, a, fx);
     preview(j, a, pic).cursor_pointer().on_mouse_down(
         MouseButton::Left,
         cx.listener(move |s, _, w, cx| {
@@ -101,7 +111,7 @@ pub(super) fn wrap(
     inner: Div,
     menu: &Menu,
     node: bool,
-    assets: &[Arc<Asset>],
+    assets: &[Preview],
     decoder: &mut Decoder,
     cx: &Context<Studio>,
 ) -> Div {
@@ -118,7 +128,7 @@ pub(super) fn wrap(
         })
         .size_full()
         .pr_3();
-    for (j, a) in assets.iter().enumerate() {
+    for (j, (a, fx)) in assets.iter().enumerate() {
         rows = rows.child(
             bar()
                 .id(("mention", j))
@@ -129,7 +139,11 @@ pub(super) fn wrap(
                 .flex_shrink_0()
                 .when(j == current, |v| v.bg(rgb(0x284464)))
                 .hover(|v| v.bg(rgb(0x364357)))
-                .child(div().size(px(30.)).child(agent::picture(decoder, a)))
+                .child(
+                    div()
+                        .size(px(30.))
+                        .child(agent::thumbnail(thumbnail(decoder, a, fx))),
+                )
                 .child(
                     div()
                         .text_color(rgb(0x7dd3fc))
@@ -147,6 +161,11 @@ pub(super) fn wrap(
         )
     }
     let popup = ui::inset()
+        .min_w_0()
+        .min_h_0()
+        .overflow_hidden()
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .absolute()
         .bottom_full()
         .p_2()
@@ -279,6 +298,10 @@ impl Render for Zoom {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         stack()
             .w(px(256.))
+            .overflow_hidden()
+            .min_w_0()
+            .min_h_0()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .rounded_xl()
             .bg(rgb(0x1c1e26))
             .shadow_lg()
@@ -313,6 +336,26 @@ fn reference_density() {
     assert_eq!(tile_side(true), 60.);
 }
 
+fn dashes(side: f32) -> impl Iterator<Item = (f32, f32)> {
+    let count = ((side - 14. + 3.) / 7.).floor().max(1.) as usize;
+    let start = (side - (count as f32 * 7. - 3.)) / 2.;
+    let end = (side - 2.).max(2.);
+    (0..count).map(move |i| (start + i as f32 * 7., end))
+}
+#[core::prelude::v1::test]
+fn centered_dashes() {
+    for side in [44_f32, 60.] {
+        let xs: Vec<_> = dashes(side)
+            .map(|(x, end)| {
+                assert_eq!(end + 1., side - 1.);
+                x
+            })
+            .collect();
+        assert_eq!(xs[0], side - xs.last().unwrap() - 4.);
+        assert!(xs.iter().all(|&x| x >= 7. && x + 4. <= side - 7.));
+        assert!(xs.windows(2).all(|p| p[1] - p[0] == 7.));
+    }
+}
 pub(super) fn plus(id: Option<String>, cx: &Context<Studio>) -> Stateful<Div> {
     let area = Region::default();
     let anchor = area.clone();
@@ -352,10 +395,10 @@ pub(super) fn plus(id: Option<String>, cx: &Context<Studio>) -> Stateful<Div> {
     .child(
         canvas(
             |_, _, _| (),
-            |b, _, w, _| {
-                for i in 0..7 {
-                    let x = px(7. + 7. * i as f32);
-                    for y in [px(1.), px(58.)] {
+            move |b, _, w, _| {
+                for (start, end) in dashes(side) {
+                    let x = px(start);
+                    for y in [px(1.), px(end)] {
                         for (dx, dy, width, height) in [(x, y, 4., 1.), (y, x, 1., 4.)] {
                             w.paint_quad(fill(
                                 Bounds::new(b.origin + point(dx, dy), size(px(width), px(height))),
@@ -370,7 +413,51 @@ pub(super) fn plus(id: Option<String>, cx: &Context<Studio>) -> Stateful<Div> {
         .inset_0(),
     )
 }
-pub(super) fn input_frame(node: bool, focused: bool, cx: &Context<Studio>) -> Div {
+pub(super) fn copy_button(
+    id: &'static str,
+    prompt: impl Fn(&App) -> String + 'static,
+    cx: &Context<Studio>,
+) -> Stateful<Div> {
+    bar()
+        .id(id)
+        .cursor_pointer()
+        .rounded_md()
+        .hover(|d| d.bg(rgb(0x353942)))
+        .on_click(cx.listener(move |s, _, _, cx| {
+            cx.stop_propagation();
+            let text = prompt(cx);
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            s.toast = Some(("已复制提示词".into(), std::time::Instant::now()));
+            cx.notify();
+        }))
+        .child(icon("copy"))
+        .size(px(26.))
+        .px_0()
+        .justify_center()
+        .on_mouse_down(MouseButton::Left, |_, w, cx| {
+            w.prevent_default();
+            cx.stop_propagation()
+        })
+        .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("复制提示词").build(w, cx))
+}
+pub(super) fn field_copy(
+    id: &'static str,
+    field: &Entity<InputState>,
+    cx: &Context<Studio>,
+) -> Stateful<Div> {
+    let field = field.clone();
+    copy_button(
+        id,
+        move |cx| nodes::copy_text("", false, Some(field.read(cx).value().to_string())),
+        cx,
+    )
+}
+pub(super) fn input_frame(
+    node: bool,
+    focused: bool,
+    field: &Entity<InputState>,
+    cx: &Context<Studio>,
+) -> Div {
     div()
         .relative()
         .h(px(if node { 116. } else { 94. }))
@@ -379,21 +466,34 @@ pub(super) fn input_frame(node: bool, focused: bool, cx: &Context<Studio>) -> Di
         .border_1()
         .border_color(rgba(if focused { 0x70c5ff99 } else { 0xffffff12 }))
         .p_2()
-        .pr_8()
+        .pr(px(64.))
         .text_sm()
         .child(
-            button(
-                if node { "node-full" } else { "agent-full" },
-                "",
-                cx,
-                move |s, w, cx| s.full_prompt(node, w, cx),
-            )
-            .absolute()
-            .top_1()
-            .right_1()
-            .px_1()
-            .child(icon("expand-output"))
-            .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("浮起编辑").build(w, cx)),
+            bar()
+                .absolute()
+                .top_1()
+                .right_1()
+                .gap_0()
+                .child(field_copy(
+                    if node { "node-copy" } else { "agent-copy" },
+                    field,
+                    cx,
+                ))
+                .child(
+                    button(
+                        if node { "node-full" } else { "agent-full" },
+                        "",
+                        cx,
+                        move |s, w, cx| s.full_prompt(node, w, cx),
+                    )
+                    .size(px(26.))
+                    .px_0()
+                    .justify_center()
+                    .child(icon("expand-output"))
+                    .tooltip(|w, cx| {
+                        gpui_component::tooltip::Tooltip::new("浮起编辑").build(w, cx)
+                    }),
+                ),
         )
 }
 

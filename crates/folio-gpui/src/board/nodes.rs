@@ -91,12 +91,12 @@ fn pos(b: &Board, p: &Port) -> Option<XY> {
     let n = node(b, id)?;
     match p {
         NodePromptIn { .. } | NodeRefImageIn { .. } if n.kind == ImageGen => {
-            Some((n.x, n.y + (n.h + 34.) / 2.))
+            Some((n.x, n.y + n.h / 2.))
         }
         NodePromptIn { .. } => Some((n.x, n.y + 62.)),
         NodeRefImageIn { .. } => Some((n.x, n.y + 99.)),
         NodeTextOut { .. } if n.kind == Agent => Some((n.x + n.w, n.y + n.h * 0.5)),
-        NodeImageOut { .. } if n.kind == ImageGen => Some((n.x + n.w, n.y + (n.h + 34.) / 2.)),
+        NodeImageOut { .. } if n.kind == ImageGen => Some((n.x + n.w, n.y + n.h / 2.)),
         _ => None,
     }
 }
@@ -274,7 +274,7 @@ fn ref_item(b: &Board, port: &Port, state: &State) -> Option<BoardItem> {
             let n = node(b, node_id)?;
             let asset = n.output_asset_ids.get(output_index(n, state))?;
             // Transient source for the shared reference pipeline, never added to the board.
-            let mut item = external::item("image", String::new(), n.w, n.h - 34.);
+            let mut item = external::item("image", String::new(), n.w, n.h);
             item.asset_id = Some(asset.clone());
             Some(item)
         }
@@ -1081,7 +1081,7 @@ impl Studio {
                 .w(coord(n.w * v.k))
                 .h(coord(n.h * v.k))
                 .rounded_lg()
-                .bg(rgb(0x202129))
+                .bg(rgb(if preview_node { 0x18181d } else { 0x202129 }))
                 .border_1()
                 .border_color(rgb(if st.graph.selected.contains(&id) {
                     0x38bdf8
@@ -1121,21 +1121,6 @@ impl Studio {
             let k = v.k;
             if n.kind == ImageGen {
                 let busy = ai.running.get(&n.id);
-                let mut head = bar()
-                    .h(coord(34. * k))
-                    .px_2()
-                    .flex_shrink_0()
-                    .child(icon("image"))
-                    .child(div().flex_1().truncate().child(n.title.clone()));
-                if !st.moving() {
-                    head = head.child(
-                        chip(n, "remove", "×", k, cx, |s, id, _, _| s.remove_node(id))
-                            .when(!st.graph.selected.contains(&n.id), |d| {
-                                d.invisible().group_hover("node-frame", |d| d.visible())
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
-                    )
-                }
                 let mut preview = stack()
                     .relative()
                     .flex_1()
@@ -1199,6 +1184,7 @@ impl Studio {
                                 }
                             }
                         })
+                        .right(px(42.))
                         .when(hidden, |d| {
                             d.invisible().group_hover("node-frame", |d| d.visible())
                         }),
@@ -1228,11 +1214,27 @@ impl Studio {
                         );
                     }
                 }
-                area = area.child(
-                    card.cursor(CursorStyle::OpenHand)
-                        .child(head)
-                        .child(preview),
-                );
+                if !st.moving() {
+                    preview = preview.child(
+                        chip(n, "remove", "×", 1., cx, |s, id, _, _| s.remove_node(id))
+                            .absolute()
+                            .top_2()
+                            .right_2()
+                            .size(px(30.))
+                            .px_0()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(rgba(0x101018cc))
+                            .when(!st.graph.selected.contains(&n.id), |d| {
+                                d.invisible().group_hover("node-frame", |d| d.visible())
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .tooltip(|w, cx| {
+                                gpui_component::tooltip::Tooltip::new("删除节点").build(w, cx)
+                            }),
+                    );
+                }
+                area = area.child(card.cursor(CursorStyle::OpenHand).child(preview));
 
                 continue;
             }
@@ -1614,8 +1616,8 @@ mod tests {
             prompt: "原文".into(),
             ..n
         };
-        assert_eq!(copy_text(&n, true, Some("其他".into())), "原文");
-        assert_eq!(copy_text(&n, false, Some("编辑中".into())), "编辑中");
+        assert_eq!(copy_text(&n.prompt, true, Some("其他".into())), "原文");
+        assert_eq!(copy_text(&n.prompt, false, Some("编辑中".into())), "编辑中");
         let mut st = CanvasState::default();
         st.begin_drag(Gesture::Pan, Point::default(), MouseButton::Middle);
         st.drag_moved = true;
@@ -1775,7 +1777,7 @@ mod tests {
             .set(Bounds::new(Point::default(), size(px(800.), px(600.))));
         st.reveal_creation();
         let n = &st.active.as_ref().unwrap().nodes[0];
-        assert_eq!(n.h, 34. + 200. * 16. / 9.);
+        assert!((n.h - 200. * 16. / 9.).abs() < 1e-9);
         assert_eq!(n.y, 600.);
         assert!(st.view.y + n.y + n.h + 215. <= 600.);
     }
@@ -2044,6 +2046,7 @@ mod tests {
         let moved = node_mut(current, &n).unwrap();
         assert_eq!((moved.x, moved.y), (520., 16.));
         moved.prompt = "更新".into();
+        current.items[0].flip_y = true;
         let before = current.clone();
         current.nodes.retain(|node| node.id != n);
         prune(current);
@@ -2060,6 +2063,7 @@ mod tests {
         assert_eq!(st.active.as_ref().unwrap().edges, b.edges);
         assert!(st.step_history(false, &library));
         assert_eq!(st.active.as_ref().unwrap().nodes, b.nodes);
+        assert!(!st.active.as_ref().unwrap().items[0].flip_y);
         assert!(st.step_history(false, &library));
         assert!(st.active.as_ref().unwrap().nodes.is_empty());
         for _ in 0..3 {
@@ -2067,6 +2071,7 @@ mod tests {
         }
         let current = st.active.unwrap();
         assert!(current.edges.is_empty());
+        assert!(current.items[0].flip_y);
         assert!(node(&current, &n).is_none())
     }
     #[core::prelude::v1::test]
@@ -2152,20 +2157,22 @@ mod tests {
     fn reference_and_output() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("full.png");
-        let src = image::RgbaImage::from_fn(2048, 32, |x, _| {
-            image::Rgba([if x < 768 { 0u8 } else { 255 }, 0, 0, 255])
+        let src = image::RgbaImage::from_fn(2048, 32, |x, y| {
+            image::Rgba([if x < 768 || y == 0 { 0u8 } else { 255 }, 0, 0, 255])
         });
         src.save(&path).unwrap();
         let asset:Asset=serde_json::from_value(json!({"id":"result","name":"full.png","relativePath":"full.png","absPath":path,"folderId":"","fileType":"image","format":"png","sizeBytes":100,"rating":0,"pinned":false,"tags":[],"note":"","palette":[],"syncStatus":"","modifiedAt":"today","width":2048,"height":32})).unwrap();
         let mut b = old();
         let mut item = b.items[0].clone();
         item.crop_json = Some(json!({"x":0,"y":0,"w":0.5,"h":1}).to_string());
+        item.flip_y = true;
         let png = reference(Arc::new(asset.clone()), item, false).unwrap();
         let out = image::load_from_memory(&png).unwrap().into_rgba8();
         assert_eq!(out.dimensions(), (1024, 32));
         let pixel = out.get_pixel(0, 0);
         assert_eq!(pixel[0], pixel[1]);
         assert!(pixel[0] > out.get_pixel(1023, 0)[0]);
+        assert!(pixel[0] > out.get_pixel(0, 31)[0]);
         let id = add(&mut b, ImageGen, (7., 8.));
         b.nodes[0].output_asset_ids.push(asset.id);
         assert!(b.edges.is_empty());
@@ -2405,16 +2412,15 @@ impl CanvasState {
 }
 fn set_ratio(n: &mut Node, r: &str) {
     n.aspect_ratio = r.into();
-    n.h = 34.
-        + n.w
-            * match r {
-                "16:9" => 9. / 16.,
-                "9:16" => 16. / 9.,
-                "4:3" => 0.75,
-                "3:2" => 2. / 3.,
-                "21:9" => 9. / 21.,
-                _ => 1.,
-            };
+    n.h = n.w
+        * match r {
+            "16:9" => 9. / 16.,
+            "9:16" => 16. / 9.,
+            "4:3" => 0.75,
+            "3:2" => 2. / 3.,
+            "21:9" => 9. / 21.,
+            _ => 1.,
+        };
 }
 impl Studio {
     pub(super) fn pick_for_chat(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -2542,6 +2548,7 @@ impl Studio {
                 y,
                 z_index: b.items.last().map_or(0, |i| i.z_index + 1),
                 flip_x: false,
+                flip_y: false,
                 grayscale: false,
                 crop_json: None,
                 depth_json: None,
@@ -2646,12 +2653,24 @@ impl Studio {
                     cx.processor(move |s, rows: std::ops::Range<usize>, _, cx| {
                         rows.map(|k| {
                             let (item, a) = hits[k].clone();
+                            let fx = item
+                                .as_ref()
+                                .and_then(|id| {
+                                    let board = s.board.active.as_ref()?;
+                                    let i = board.items.iter().find(|i| &i.id == id)?;
+                                    Some(media::Effects::from_item(i, board.global_grayscale))
+                                })
+                                .unwrap_or_default();
                             let target = id.clone();
                             let selected = a.clone();
                             let d = button(("ref-pick", k), "", cx, move |s, _, _| {
                                 s.pick_reference(target.clone(), item.clone(), &selected)
                             });
-                            mentions::picker_row(d, &a, s.decoder.get(&a, false))
+                            mentions::picker_row(
+                                d,
+                                &a,
+                                mentions::thumbnail(&mut s.decoder, &a, &fx),
+                            )
                         })
                         .collect::<Vec<_>>()
                     }),
@@ -2734,11 +2753,11 @@ pub(super) fn free_spot(b: &Board, n: &Node, w: f64, h: f64) -> XY {
         y = next
     }
 }
-fn copy_text(n: &Node, generated: bool, editor: Option<String>) -> String {
+pub(super) fn copy_text(prompt: &str, generated: bool, editor: Option<String>) -> String {
     if generated {
-        n.prompt.clone()
+        prompt.to_owned()
     } else {
-        editor.unwrap_or_else(|| n.prompt.clone())
+        editor.unwrap_or_else(|| prompt.to_owned())
     }
 }
 fn output_tier(n: &Node, v: View, scale: f32) -> media::Tier {
@@ -2809,12 +2828,13 @@ fn creation(
                     .child(icon("note"))
                     .child(div().truncate().child(item.note_text.clone()))
             } else if let Some(a) = external::resolve(&item, lib) {
+                let fx = media::Effects::from_item(&item, b.global_grayscale);
                 tile = tile.child(if generated {
-                    mentions::preview(assets.len(), &a, decoder.get(&a, false))
+                    mentions::preview(assets.len(), &a, mentions::thumbnail(decoder, &a, &fx))
                 } else {
-                    mentions::tile(Some(n.id.clone()), assets.len(), &a, decoder, cx)
+                    mentions::tile(Some(n.id.clone()), assets.len(), &a, &fx, decoder, cx)
                 });
-                assets.push(a)
+                assets.push((a, fx))
             } else {
                 tile = tile.child("缺图")
             }
@@ -2855,52 +2875,39 @@ fn creation(
     if !generated || !assets.is_empty() {
         card = card.child(ui::horizontal(mentions::tray(), &bars.creation, refs));
     }
-    let prompt = copy_text(
-        n,
-        generated,
-        st.graph
-            .editor
-            .as_ref()
-            .filter(|(id, _)| id == &n.id)
-            .map(|(_, f)| f.read(cx).value().to_string()),
-    );
-    let copy = bar()
-        .id("copy-prompt")
-        .cursor_pointer()
-        .rounded_md()
-        .hover(|d| d.bg(rgb(0x353942)))
-        .on_click(cx.listener(move |s, _, _, cx| {
-            cx.stop_propagation();
-            cx.write_to_clipboard(ClipboardItem::new_string(prompt.clone()));
-            s.toast = Some(("已复制提示词".into(), std::time::Instant::now()));
-            cx.notify();
-        }))
-        .child(icon("copy"))
-        .size(px(26.))
-        .px_0()
-        .justify_center()
-        .on_mouse_down(MouseButton::Left, |_, w, cx| {
-            w.prevent_default();
-            cx.stop_propagation()
-        });
     if generated {
         return card
             .bg(rgb(0x181a20))
-            .child(
-                bar()
+            .child({
+                let prompt = copy_text(&n.prompt, true, None);
+                div()
+                    .relative()
+                    .rounded_xl()
+                    .bg(rgb(0x12141a))
+                    .p_2()
+                    .pr(px(36.))
+                    .min_h(px(38.))
+                    .overflow_hidden()
+                    .min_w_0()
                     .child(
                         div()
                             .id("recipe-text")
-                            .flex_1()
-                            .min_w_0()
                             .max_h(px(112.))
+                            .min_h_0()
+                            .min_w_0()
                             .overflow_y_scroll()
+                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                             .whitespace_normal()
                             .text_color(rgb(0xb0b4bf))
                             .child(n.prompt.clone()),
                     )
-                    .child(copy),
-            )
+                    .child(
+                        mentions::copy_button("recipe-copy", move |_| prompt.clone(), cx)
+                            .absolute()
+                            .top_1()
+                            .right_1(),
+                    )
+            })
             .child(
                 bar().justify_end().child(
                     chip(n, "branch", "重新生成", 1., cx, |s, id, w, cx| {
@@ -2921,22 +2928,18 @@ fn creation(
     }
 
     if let Some((_, field)) = st.graph.editor.as_ref().filter(|(id, _)| id == &n.id) {
-        let frame = mentions::input_frame(true, st.graph.mentions.focused, cx)
+        let frame = mentions::input_frame(true, st.graph.mentions.focused, field, cx)
             .when(st.graph.expanded != Some(true), |d| {
                 d.child(Input::new(field).appearance(false).h_full())
             });
-        card = card.child(
-            bar()
-                .child(div().flex_1().min_w_0().child(mentions::wrap(
-                    frame,
-                    &st.graph.mentions,
-                    true,
-                    &assets,
-                    decoder,
-                    cx,
-                )))
-                .child(copy),
-        )
+        card = card.child(mentions::wrap(
+            frame,
+            &st.graph.mentions,
+            true,
+            &assets,
+            decoder,
+            cx,
+        ))
     }
     if let Some(err) = st.graph.errors.get(&n.id) {
         card = card.child(div().text_color(rgb(0xfda4af)).child(err.clone()))
@@ -3352,7 +3355,12 @@ impl Studio {
                 .filter(|e| key(&e.to).1 == id)
                 .filter_map(|e| ref_item(b, &e.from, &st.graph))
                 .filter(|i| i.kind == "image")
-                .filter_map(|i| external::resolve(&i, &self.library))
+                .filter_map(|i| {
+                    Some((
+                        external::resolve(&i, &self.library)?,
+                        media::Effects::from_item(&i, b.global_grayscale),
+                    ))
+                })
                 .collect();
             (f.clone(), pics, Some(id.clone()))
         } else {
@@ -3365,11 +3373,12 @@ impl Studio {
             &self.agent.mentions
         };
         let mut refs = bar().id("prompt-refs").h(px(60.)).w_full();
-        for (j, a) in assets.iter().enumerate() {
+        for (j, (a, fx)) in assets.iter().enumerate() {
             refs = refs.child(div().size(px(60.)).flex_shrink_0().child(mentions::tile(
                 id.clone(),
                 j,
                 a,
+                fx,
                 &mut self.decoder,
                 cx,
             )))
@@ -3380,6 +3389,14 @@ impl Studio {
                 .p_3()
                 .bg(rgb(0x12141a))
                 .text_lg()
+                .relative()
+                .pr(px(40.))
+                .child(
+                    mentions::field_copy("expanded-copy", &field, cx)
+                        .absolute()
+                        .top_1()
+                        .right_1(),
+                )
                 .child(Input::new(&field).appearance(false).h_full()),
             menu,
             node,

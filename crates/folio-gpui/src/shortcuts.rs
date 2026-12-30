@@ -7,7 +7,7 @@ const DEFAULTS: [(&str, &str, &str); 18] = [
     ("back", "后退", "alt-left"),
     ("forward", "前进", "alt-right"),
     ("rename", "重命名", "ctrl-r"),
-    ("copy", "复制原图", "ctrl-shift-c"),
+    ("copy", "复制原图", "ctrl-c"),
     ("path", "复制文件路径", "ctrl-alt-c"),
     ("refresh", "刷新素材库", "f5"),
     ("delete", "删除", "delete"),
@@ -65,6 +65,9 @@ impl Keys {
                     data[id]
                         .as_str()
                         .and_then(parse)
+                        .filter(|code| {
+                            id != "copy" || code != "ctrl-shift-c" || data["copy_custom"] == true
+                        })
                         .unwrap_or_else(|| key.into()),
                 )
             })
@@ -109,14 +112,22 @@ impl Keys {
         {
             return Err(format!("{} 已用于「{}」", label(&code), name));
         }
-        let mut next = Self::from_config(json!(self.bindings));
+        let mut next = Self::from_config(self.config());
         next.bindings.insert(id, code);
         Ok(next)
+    }
+    fn config(&self) -> Value {
+        let mut data = json!(self.bindings);
+        // A newly recorded binding may intentionally reuse the pre-0.5.6 default.
+        if self.bindings["copy"] == "ctrl-shift-c" {
+            data["copy_custom"] = json!(true);
+        }
+        data
     }
     fn apply(&mut self, change: Result<Self, String>) {
         match change.and_then(|next| {
             backend::shortcut_path()
-                .and_then(|path| backend::save_keys(&path, json!(next.bindings)))
+                .and_then(|path| backend::save_keys(&path, next.config()))
                 .map_err(|e| e.to_string())?;
             Ok(next)
         }) {
@@ -191,7 +202,26 @@ impl Studio {
 #[core::prelude::v1::test]
 fn shortcuts_roundtrip() {
     let keys = Keys::from_config(Value::Null);
-    assert_eq!(keys.hint("copy"), "Ctrl+Shift+C");
+    assert_eq!(keys.hint("copy"), "Ctrl+C");
+    let legacy = Keys::from_config(json!({"copy":"ctrl-shift-c","focus":"ctrl-k"}));
+    assert_eq!(
+        legacy.action(&Keystroke::parse("ctrl-c").unwrap()),
+        Some("copy")
+    );
+    assert_eq!(
+        legacy.action(&Keystroke::parse("ctrl-shift-c").unwrap()),
+        None
+    );
+    assert_eq!(legacy.hint("focus"), "Ctrl+K");
+    let old = Keystroke::parse("ctrl-shift-c").unwrap();
+    let explicit = keys.change("copy", &old).unwrap();
+    assert_eq!(
+        Keys::from_config(explicit.config()).action(&old),
+        Some("copy")
+    );
+    let custom = Keys::from_config(json!({"copy":"ctrl-k"}));
+    assert_eq!(custom.hint("copy"), "Ctrl+K");
+    assert_eq!(custom.action(&Keystroke::parse("ctrl-c").unwrap()), None);
     assert!(
         keys.change("focus", &Keystroke::parse("ctrl-r").unwrap())
             .is_err()
