@@ -1,6 +1,8 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 ## [2026-12-30] v0.5.9 — Agent 故事板与对话交互
 
+- **正式发布（已完成）**：合并提交 `7e90f256`（含助手深色气泡、修复收起右侧栏点不开 Agent 与左边界自由拉宽 `280–680px`） · Tag `v0.5.9` · https://github.com/daily233/folio/releases/tag/v0.5.9 · 单次快速发布通道 `Folio GPUI Windows`（Run `52772010921`，总耗时 9 分 27 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `52772010451`）全绿通过；已发布 `Folio_0.5.9_x64-setup.exe`（17.23 MB，`sha256:ff62d4bb12c721a8cd3c2c8e1fa725969d2a562437418fe16da348bf48b2f297`）与 `Folio-Clipper-Extension_0.5.9.zip`（`sha256:d3d26327e9357e47533172427d55b33143f2917aab8353683609eca352124f21`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程。
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.5.9-storyboard-agent-polish) 基于 origin/main 的 95274b26。六份版本清单、四份锁文件和由 CARGO_PKG_VERSION 生成的 UA 同步至 0.5.9。冻结的 src/ 未改，src-tauri/ 仅同步版本与锁文件。
 
 - folio-core 的 ai.rs 和 ai/image_tool.rs 共用工具块解析，故事板默认仅生成便签，显式带图或补图时逐镜调用生图。OpenAI、Gemini 读取官方用量，CLI 等缺失数据按字符估算，成图和放大记录返回张数。models.rs 为配方增加兼容旧记录的模型名与品牌快照。
