@@ -950,6 +950,7 @@ impl Studio {
             .running
             .insert(id.clone(), generation::Job::new(token.clone(), 0, count));
         st.graph.errors.remove(&id);
+        let providers = self.ai.providers.clone();
         std::thread::spawn(move || {
             let mut assets = vec![];
             let mut text = String::new();
@@ -960,8 +961,30 @@ impl Studio {
                     .collect::<Result<Vec<_>, String>>()?;
                 let options = agent::record_upscale(&mut recipe, &c, &refs);
                 for _ in 0..count {
-                    let out = ai::run_with_upscale(
-                        &c, &prompt, &refs, &ratio, &quality, resolution, &token, options,
+                    let out = ai::run_with_runtime(
+                        &c,
+                        &prompt,
+                        &refs,
+                        &ratio,
+                        &quality,
+                        resolution,
+                        &token,
+                        options,
+                        &providers,
+                        |stage| {
+                            let key = id.clone();
+                            let signal = token.clone();
+                            let _ = done.send(Box::new(move |s, cx| {
+                                if let Some(job) =
+                                    s.ai.running
+                                        .get_mut(&key)
+                                        .filter(|j| Arc::ptr_eq(&j.stop, &signal))
+                                {
+                                    job.stage = stage;
+                                    cx.notify()
+                                }
+                            }));
+                        },
                     )?;
                     text.push_str(&out.text);
                     if c.kind.image() {

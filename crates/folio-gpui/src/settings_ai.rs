@@ -78,10 +78,11 @@ pub struct Panel {
     draft: Config,
     fields: Vec<Entity<InputState>>,
     status: HashMap<String, (u32, String)>,
+    runtime_pending: HashMap<String, bool>,
     writer: Sender<Vec<Config>>,
     ready: bool,
 }
-const LABELS: [&str; 9] = [
+const LABELS: [&str; 10] = [
     "显示名称",
     "接口地址",
     "API 密钥",
@@ -91,8 +92,9 @@ const LABELS: [&str; 9] = [
     "额外参数",
     "推理强度",
     "工作流 JSON",
+    "ComfyUI 目录",
 ];
-fn values(c: &Config) -> [&str; 9] {
+fn values(c: &Config) -> [&str; 10] {
     [
         &c.name,
         &c.base_url,
@@ -103,6 +105,7 @@ fn values(c: &Config) -> [&str; 9] {
         &c.extra_args,
         &c.reasoning_effort,
         &c.workflow_json,
+        &c.comfy_dir,
     ]
 }
 fn upscalers(list: &[Config]) -> HashMap<String, ai::ComfyUpscaleKind> {
@@ -142,13 +145,14 @@ impl Panel {
                 }));
             }
         });
-        let fields: Vec<_> = (0..9)
+        let fields: Vec<_> = (0..10)
             .map(|i| {
                 cx.new(|cx| {
                     let field = InputState::new(w, cx).placeholder(match i {
                         2 => "编辑时留空保留原 Key",
                         5 => "Codex 留空自动探测",
                         7 => "minimal / none / low / medium / high / xhigh / max / ultra",
+                        9 => "可选父目录或 main.py，留空共享同地址目录",
                         8 => "API 或含 widgets_values_named 的网页 JSON，支持 {{prompt}}、{{model}}、{{scale}}、{{longer_size}}",
                         _ => "",
                     });
@@ -183,6 +187,7 @@ impl Panel {
             draft: Config::default(),
             fields,
             status: HashMap::new(),
+            runtime_pending: HashMap::new(),
             writer,
             ready: false,
         }
@@ -242,6 +247,7 @@ fn draft(mut c: Config, get: impl Fn(usize) -> String) -> Config {
     c.extra_args = get(6);
     c.reasoning_effort = get(7);
     c.workflow_json = get(8);
+    c.comfy_dir = get(9);
     let key = get(2);
     if !key.is_empty() {
         c.api_key = key
@@ -410,8 +416,57 @@ impl Studio {
         }
         p.persist(list)
     }
+    fn pick_comfy(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let generation = self.ai.generation;
+        cx.spawn_in(w, async move |view, cx| {
+            let path = cx
+                .background_executor()
+                .spawn(async move { rfd::FileDialog::new().pick_folder() })
+                .await;
+            if let Some(path) = path {
+                let _ = view.update_in(cx, |s, w, cx| {
+                    if generation == s.ai.generation {
+                        s.ai.set(9, path.to_string_lossy().into_owned(), w, cx);
+                    }
+                });
+            }
+        })
+        .detach()
+    }
+    fn manage_comfy(&mut self, stop: bool, cx: &mut Context<Self>) {
+        let cfg = self.ai.read(cx);
+        let providers = self.ai.providers.clone();
+        let base = cfg.base_url.clone();
+        self.ai.status.remove(&cfg.id);
+        self.ai.runtime_pending.insert(base.clone(), stop);
+        cx.notify();
+        let id = cfg.id.clone();
+        self.background(
+            move || {
+                Ok(if stop {
+                    ai::stop_managed_comfy(&cfg.base_url).map(|_| None)
+                } else {
+                    ai::start_managed_comfy(&cfg, &providers).map(Some)
+                })
+            },
+            move |s, result, cx| {
+                s.ai.runtime_pending.remove(&base);
+                match result {
+                    Ok(Some(ai::ComfyRuntimeState::Idle)) => {
+                        s.ai.status
+                            .insert(id, (0x86efac, "已连接（外部运行中）".into()));
+                        s.error("已连接（外部运行中）");
+                    }
+                    Err(e) if e != "已停止" => s.error(e),
+                    _ => {}
+                }
+                cx.notify()
+            },
+        )
+    }
     fn probe_provider(&mut self, index: usize) {
         let c = self.ai.providers[index].clone();
+        let providers = self.ai.providers.clone();
         if matches!(self.ai.status.get(&c.id), Some((0x7dd3fc, _))) {
             return;
         }
@@ -420,7 +475,7 @@ impl Studio {
             .status
             .insert(c.id.clone(), (0x7dd3fc, "正在测试已保存的配置…".into()));
         std::thread::spawn(move || {
-            let result = match ai::test_provider(&c) {
+            let result = match ai::test_provider_with_providers(&c, &providers) {
                 Ok(s) => (0x86efac, s),
                 Err(e) => (0xfda4af, e),
             };
@@ -823,6 +878,51 @@ impl Studio {
                     form = form.child(levels)
                 }
             }
+        }
+        if kind == ComfyUi {
+            use ai::ComfyRuntimeState::*;
+            let url = p.fields[1].read(cx).value();
+            let pending = p.runtime_pending.get(url.trim());
+            let state = ai::managed_comfy_state(url.trim());
+            let (label, color) = match (pending, state) {
+                (Some(true), _) => ("正在释放显存…", 0x7dd3fc),
+                (Some(false), _) | (_, Starting) => ("正在后台启动 ComfyUI…", 0x7dd3fc),
+                (_, ManagedRunning) => ("后台托管运行中", 0x86efac),
+                (_, Idle) => ("未托管", 0x9ca3af),
+            };
+            let mut status = bar().child(div().flex_1().text_color(rgb(color)).child(label));
+            if pending.is_none() || (pending == Some(&false) && state == Starting) {
+                let stop = state != Idle;
+                status = status.child(button(
+                    "manage-comfy",
+                    match state {
+                        Idle => "后台启动",
+                        Starting => "取消启动",
+                        ManagedRunning => "停止释放显存",
+                    },
+                    cx,
+                    move |s, _, cx| s.manage_comfy(stop, cx),
+                ));
+            }
+            form = form.child(
+                ui::inset()
+                    .gap_2()
+                    .child("本机托管启动（可选）")
+                    .child(
+                        field(9).child(button("pick-comfy", "选择目录", cx, |s, w, cx| {
+                            s.pick_comfy(w, cx)
+                        })),
+                    )
+                    .child(ui::toggle(
+                        "auto-comfy",
+                        "按需静默自启",
+                        "出图时后台启动，无黑框、不弹网页。退出 Folio 自动关闭并释放显存。",
+                        p.draft.comfy_auto_start,
+                        cx,
+                        |s, _, _| s.ai.draft.comfy_auto_start ^= true,
+                    ))
+                    .child(status),
+            );
         }
         let mut advanced = match mode {
             Mode::Official(_) => vec![0],

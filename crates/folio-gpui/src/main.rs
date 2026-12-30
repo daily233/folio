@@ -126,6 +126,7 @@ impl Studio {
         })
         .detach();
         cx.on_app_quit(|s, cx| {
+            folio_core::ai::shutdown_comfy_runtime();
             s.close_explore_preview(cx);
             s.finish_note();
             s.end_drag();
@@ -854,6 +855,7 @@ fn main() {
         theme.colors.scrollbar_thumb_hover = rgb(0x9393a5).into();
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
+                folio_core::ai::shutdown_comfy_runtime();
                 // X11 still holds the client borrow during the native close event.
                 cx.spawn(async move |cx| {
                     let _ = cx.update(|cx| cx.quit());
@@ -888,4 +890,5 @@ fn main() {
         .expect("Folio window");
         cx.activate(true);
     });
+    folio_core::ai::stop_all_managed_comfy();
 }

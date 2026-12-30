@@ -162,7 +162,8 @@ fn catalog(c: &ApiProviderConfig, probe: bool) -> Result<ModelDiscovery> {
     Ok(out.finish())
 }
 fn comfy_models(c: &ApiProviderConfig) -> Result<ModelDiscovery> {
-    let http = client()?;
+    let c = comfy_runtime::normalized_config(c)?;
+    let http = comfy_runtime::http_client(&c)?;
     let mut out = ModelDiscovery::from_source("ComfyUI object_info");
     let mut ok = false;
     for loader in [

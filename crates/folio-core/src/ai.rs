@@ -11,6 +11,8 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+mod comfy_runtime;
+pub use comfy_runtime::*;
 mod upscale;
 pub use upscale::*;
 type Result<T> = std::result::Result<T, String>;
@@ -62,6 +64,13 @@ pub struct ApiProviderConfig {
     pub extra_args: String,
     pub reasoning_effort: String,
     pub workflow_json: String,
+    #[serde(default)]
+    pub comfy_dir: String,
+    #[serde(default = "auto_start_default")]
+    pub comfy_auto_start: bool,
+}
+fn auto_start_default() -> bool {
+    true
 }
 pub struct ProviderPreset {
     pub name: &'static str,
@@ -172,6 +181,7 @@ impl ApiProviderConfig {
             name: format!("{kind:?}"),
             kind,
             enabled: true,
+            comfy_auto_start: true,
             base_url: base_url.into(),
             model: model.into(),
             ..Self::default()
@@ -702,7 +712,12 @@ fn cli_task(
     Ok(text)
 }
 fn client() -> Result<Client> {
-    Client::builder()
+    build_client(false)
+}
+fn build_client(local: bool) -> Result<Client> {
+    let builder = Client::builder();
+    let builder = if local { builder.no_proxy() } else { builder };
+    builder
         .user_agent(concat!("Folio/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(12))
@@ -767,6 +782,12 @@ fn request(r: RequestBuilder, edits: bool) -> Result<Value> {
     Ok(v)
 }
 pub fn test_provider(c: &ApiProviderConfig) -> Result<String> {
+    test_provider_with_providers(c, &[])
+}
+pub fn test_provider_with_providers(
+    c: &ApiProviderConfig,
+    providers: &[ApiProviderConfig],
+) -> Result<String> {
     if c.kind.cli() {
         let mut child = command(c)?
             .arg("--version")
@@ -791,14 +812,7 @@ pub fn test_provider(c: &ApiProviderConfig) -> Result<String> {
             return Err("CLI 版本检测失败".into());
         }
     } else if c.kind == ComfyUi {
-        request(
-            c.auth(
-                client()?
-                    .get(c.url("system_stats"))
-                    .timeout(Duration::from_secs(8)),
-            ),
-            false,
-        )?;
+        return comfy_runtime::test_comfy(c, providers);
     }
     discovery::probe(c)
 }
@@ -1035,6 +1049,8 @@ fn comfy(
     refs: &[Vec<u8>],
     stop: &AtomicBool,
     options: Option<ComfyUpscaleOptions>,
+    providers: &[ApiProviderConfig],
+    on_stage: impl FnMut(Option<&'static str>),
 ) -> Result<Output> {
     let mut graph = upscale::prepare(c, prompt, refs, options)?;
     // Only bind explicit LoadImage inputs in the user's API workflow.
@@ -1046,6 +1062,8 @@ fn comfy(
     if refs.len() > slots.len() {
         return Err("请在 ComfyUI 工作流中为每张参考图配置 LoadImage 节点".into());
     }
+    comfy_runtime::ensure_comfy_running(client, c, providers, stop, on_stage)?;
+    check_stop(stop)?;
     for (slot, png) in slots.into_iter().zip(refs) {
         let part = multipart::Part::bytes(png.clone())
             .file_name(format!("folio-{}.png", uuid::Uuid::new_v4()))
@@ -1171,6 +1189,31 @@ pub fn run_with_upscale(
     stop: &AtomicBool,
     options: Option<ComfyUpscaleOptions>,
 ) -> Result<Output> {
+    run_with_runtime(
+        c,
+        prompt,
+        refs,
+        ratio,
+        quality,
+        res,
+        stop,
+        options,
+        &[],
+        |_| {},
+    )
+}
+pub fn run_with_runtime(
+    c: &ApiProviderConfig,
+    prompt: &str,
+    refs: &[Vec<u8>],
+    ratio: &str,
+    quality: &str,
+    res: &str,
+    stop: &AtomicBool,
+    options: Option<ComfyUpscaleOptions>,
+    providers: &[ApiProviderConfig],
+    on_stage: impl FnMut(Option<&'static str>),
+) -> Result<Output> {
     check_stop(stop)?;
     if !c.enabled {
         return Err("接口已停用".into());
@@ -1194,10 +1237,14 @@ pub fn run_with_upscale(
             images: vec![],
         });
     }
-    let client = client()?;
     if c.kind == ComfyUi {
-        return comfy(&client, c, prompt, ratio, res, refs, stop, options);
+        let c = comfy_runtime::normalized_config(c)?;
+        let client = comfy_runtime::http_client(&c)?;
+        return comfy(
+            &client, &c, prompt, ratio, res, refs, stop, options, providers, on_stage,
+        );
     }
+    let client = client()?;
     let (path, v) = image_body(c, prompt, refs, ratio, quality, res)?;
     let edits = c.kind == OpenAiImage && !seedream(c) && !refs.is_empty();
     let r = if edits {
@@ -1506,7 +1553,7 @@ mod tests {
 mod integration {
     use super::*;
     use std::net::TcpListener;
-    fn server(
+    pub(super) fn server(
         n: usize,
         reply: impl Fn(usize, &str, &str) -> String + Send + 'static,
     ) -> (String, std::thread::JoinHandle<()>) {
@@ -1590,27 +1637,32 @@ mod integration {
     }
     #[test]
     fn empty_prompt_web_upscale_roundtrip() {
-        let (base, task) = server(4, |i, raw, _| match i {
-            0 => {
-                assert!(raw.starts_with("POST /upload/image "));
-                json!({"name":"ref.png"}).to_string()
+        let (base, task) = server(5, |i, raw, _| {
+            if i == 0 {
+                assert!(raw.starts_with("GET /system_stats "));
+                return "{}".into();
             }
-            1 => {
-                assert!(raw.starts_with("POST /prompt "));
-                let body: Value =
-                    serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
-                let graph = &body["prompt"];
-                assert_eq!(graph["1"]["inputs"]["image"], "ref.png");
-                assert_eq!(graph["2"]["inputs"]["upscale"], 3);
-                assert_eq!(graph["3"]["inputs"]["images"], json!(["2", 0]));
-                json!({"prompt_id":"job"}).to_string()
-            }
-            2 => {
-                json!({"job":{"outputs":{"3":{"images":[{"filename":"result.png"}]}}}}).to_string()
-            }
-            _ => {
-                assert!(raw.starts_with("GET /view?filename=result.png"));
-                "image".into()
+            match i - 1 {
+                0 => {
+                    assert!(raw.starts_with("POST /upload/image "));
+                    json!({"name":"ref.png"}).to_string()
+                }
+                1 => {
+                    assert!(raw.starts_with("POST /prompt "));
+                    let body: Value =
+                        serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+                    let graph = &body["prompt"];
+                    assert_eq!(graph["1"]["inputs"]["image"], "ref.png");
+                    assert_eq!(graph["2"]["inputs"]["upscale"], 3);
+                    assert_eq!(graph["3"]["inputs"]["images"], json!(["2", 0]));
+                    json!({"prompt_id":"job"}).to_string()
+                }
+                2 => json!({"job":{"outputs":{"3":{"images":[{"filename":"result.png"}]}}}})
+                    .to_string(),
+                _ => {
+                    assert!(raw.starts_with("GET /view?filename=result.png"));
+                    "image".into()
+                }
             }
         });
         let mut c = ApiProviderConfig::new(ComfyUi);
@@ -1644,28 +1696,24 @@ mod integration {
     }
     #[test]
     fn comfy_roundtrip() {
-        let (base, task) = server(9, |i, raw, _| match i {
-            1..=4 => {
-                assert!(raw.starts_with("GET /object_info/"));
-                "{}".into()
-            }
-            0 => {
+        let (base, task) = server(6, |i, raw, _| match i {
+            0 | 1 => {
                 assert!(raw.starts_with("GET /system_stats "));
                 "{}".into()
             }
-            5 => {
+            2 => {
                 assert!(raw.starts_with("POST /upload/image "));
                 assert!(raw.contains("image/png"));
                 json!({"name":"input.png"}).to_string()
             }
-            6 => {
+            3 => {
                 assert!(raw.starts_with("POST /prompt "));
                 assert!(raw.contains("input.png"));
                 assert!(raw.contains("tree"));
                 assert!(raw.contains(r#""width":2048"#) && raw.contains(r#""height":2048"#));
                 json!({"prompt_id":"job"}).to_string()
             }
-            7 => {
+            4 => {
                 assert!(raw.starts_with("GET /history/job "));
                 json!({"job":{"outputs":{"1":{"images":[{"filename":"out.png"}]}}}}).to_string()
             }
@@ -1677,7 +1725,8 @@ mod integration {
         let mut c = ApiProviderConfig::new(ComfyUi);
         c.base_url = base;
         c.workflow_json = r#"{"1":{"inputs":{"text":"{{prompt}}"}},"2":{"class_type":"LoadImage","inputs":{"image":"old.png"}},"3":{"class_type":"EmptyLatentImage","inputs":{"width":512,"height":512}}}"#.into();
-        test_provider(&c).unwrap();
+        assert_eq!(test_provider(&c).unwrap(), "已连接（外部运行中）");
+        assert!(!stop_managed_comfy(&c.base_url).unwrap());
         assert_eq!(
             run(&c, "tree", &[vec![1]], "auto").unwrap().images[0],
             b"bytes"
