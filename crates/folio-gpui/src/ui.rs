@@ -53,6 +53,8 @@ pub(crate) fn button(
 }
 pub fn inset() -> Div {
     stack()
+        .w_full()
+        .min_w_0()
         .flex_shrink_0()
         .bg(rgb(0x15151a))
         .rounded_lg()
@@ -1576,7 +1578,11 @@ pub(crate) fn overlay(
 }
 #[track_caller]
 pub(crate) fn vertical(frame: Div, h: &ScrollHandle, view: Stateful<Div>) -> Div {
-    overlay(frame, h, view.track_scroll(h).overflow_y_scroll())
+    overlay(
+        frame.min_w_0(),
+        h,
+        view.w_full().min_w_0().track_scroll(h).overflow_y_scroll(),
+    )
 }
 
 #[core::prelude::v1::test]

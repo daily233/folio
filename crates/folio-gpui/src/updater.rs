@@ -402,7 +402,7 @@ impl Studio {
     }
     pub fn update_view(&self, cx: &Context<Self>) -> Div {
         let u = &self.update;
-        let mut panel = stack().gap_3().flex_shrink_0().child(
+        let mut panel = stack().w_full().min_w_0().gap_3().flex_shrink_0().child(
             ui::inset().child(
                 bar()
                     .gap_3()
@@ -466,7 +466,7 @@ impl Studio {
             }
             panel = panel.child(
                 latest.child(ui::vertical(
-                    stack().max_h(px(250.)),
+                    stack().w_full().min_w_0().max_h(px(250.)),
                     &self.bars.notes,
                     stack()
                         .gap_1p5()
@@ -623,6 +623,7 @@ fn note_row(line: NoteLine) -> Div {
         NoteLine::Paragraph(text) => div().child(text),
     }
     .w_full()
+    .min_w_0()
     .flex_shrink_0()
     .whitespace_normal()
 }

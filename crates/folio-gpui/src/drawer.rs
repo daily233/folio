@@ -109,6 +109,8 @@ impl Studio {
             .border_l_1()
             .border_color(rgba(0xffffff14));
         let mut panel = stack()
+            .w_full()
+            .min_w_0()
             .id("inspector-scroll")
             .flex_1()
             .p_3()
@@ -401,7 +403,7 @@ impl Studio {
                         })
                         .flex_shrink()
                         .min_w_0()
-                        .child(div().min_w_0().truncate().child(format!("#{t}"))),
+                        .child(div().w_full().min_w_0().truncate().child(format!("#{t}"))),
                     )
                     .child(
                         button(("untag", n), "", cx, move |s, _, _| {
@@ -432,7 +434,7 @@ impl Studio {
                             .min_w_0()
                             .flex_shrink()
                             .text_color(rgb(0x7dd3fc))
-                            .child(div().truncate().child(label)),
+                            .child(div().w_full().min_w_0().truncate().child(label)),
                     )
                 } else {
                     row.child(div().min_w_0().flex_1().child(value))
@@ -525,6 +527,7 @@ impl Studio {
                     .px_0()
                     .child(
                         div()
+                            .w_full()
                             .min_w_0()
                             .truncate()
                             .text_xs()
@@ -580,7 +583,7 @@ impl Studio {
                         .flex_1()
                         .min_w_0()
                         .text_color(rgb(0x7dd3fc))
-                        .child(div().truncate().child(label)),
+                        .child(div().w_full().min_w_0().truncate().child(label)),
                     )
                     .child(
                         button("copy-url", "", cx, move |_, _, cx| {

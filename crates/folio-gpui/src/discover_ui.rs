@@ -472,7 +472,7 @@ impl Studio {
                             .text_color(rgb(0x7dd3fc))
                             .child(c.source_site),
                     )
-                    .child(div().flex_1().truncate().child(c.author))
+                    .child(div().flex_1().min_w_0().truncate().child(c.author))
                     .child(if c.width > 0 && c.height > 0 {
                         format!("{} × {}", c.width, c.height)
                     } else {
@@ -545,6 +545,7 @@ impl Studio {
                 .bg(rgb(0x24394a))
                 .text_xs()
                 .max_w_full()
+                .min_w_0()
                 .truncate(),
             );
         }
@@ -667,7 +668,6 @@ impl Studio {
                 &self.bars.detail,
                 stack()
                     .id(("detail", i))
-                    .w(px(320.))
                     .h_full()
                     .flex_shrink_0()
                     .p_2()
@@ -771,7 +771,7 @@ impl Studio {
                 }));
             }
             panel = panel.child(ui::vertical(
-                stack().max_h(px(145.)).flex_shrink_0(),
+                stack().w_full().min_w_0().max_h(px(145.)).flex_shrink_0(),
                 &self.bars.sites,
                 sites,
             ));
@@ -893,6 +893,7 @@ impl Studio {
                         },
                     )
                     .max_w(px(156.))
+                    .min_w_0()
                     .truncate(),
                 ),
             )
@@ -903,6 +904,8 @@ impl Studio {
                     .py_1()
                     .bg(rgba(0x38bdf811))
                     .text_xs()
+                    .w_full()
+                    .min_w_0()
                     .truncate()
                     .text_color(rgb(0xa5d8f6))
                     .child(self.cg.translated.clone()),

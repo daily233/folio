@@ -98,9 +98,12 @@ fn rank(kind: ProviderKind, id: &str, m: &Value) -> u8 {
         1
     }
 }
+const ARK_HINT: &str = "方舟未返回列表，可选内置 Seedream 模型或填写接入点 ID（ep-…）";
+
 fn catalog(c: &ApiProviderConfig, probe: bool) -> Result<ModelDiscovery> {
     let http = client()?;
     let gem = c.kind.gemini();
+    let ark = seedream(c);
     let mut out = ModelDiscovery::from_source(if gem {
         "Gemini /models"
     } else {
@@ -121,6 +124,7 @@ fn catalog(c: &ApiProviderConfig, probe: bool) -> Result<ModelDiscovery> {
         }
         let v = match send(req, false) {
             Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
+            Err(e) if ark && e.contains("HTTP 404") => break,
             Err(_) if probe && page > 0 => break,
             Err(e) if probe && (e.contains("404") || e.contains("405") || e.contains("501")) => {
                 break
@@ -137,12 +141,24 @@ fn catalog(c: &ApiProviderConfig, probe: bool) -> Result<ModelDiscovery> {
             if gem {
                 id = id.strip_prefix("models/").unwrap_or(&id).to_owned()
             }
-            items.push((rank(c.kind, &id, m), id));
+            items.push(((ark && !seedream_name(&id), rank(c.kind, &id, m)), id));
         }
         token = string(&v["nextPageToken"]);
         if !gem || token.is_none() {
             break;
         }
+    }
+    if ark && items.is_empty() {
+        out.source = ARK_HINT;
+        for id in [
+            "doubao-seedream-4-5-251128",
+            "doubao-seedream-4-0-250828",
+            "doubao-seedream-3-0-t2i-250415",
+        ] {
+            out.add(id)
+        }
+    } else if ark {
+        out.source = "方舟 /models";
     }
     items.sort_by_key(|p| p.0);
     for (_, id) in items {
@@ -196,6 +212,49 @@ struct Defaults {
     model: Option<String>,
     model_reasoning_effort: Option<String>,
 }
+fn codex_home() -> Option<PathBuf> {
+    env::var_os("CODEX_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|p| p.join(".codex")))
+}
+
+fn alias(raw: &str) -> String {
+    let compact: String = raw
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && *ch != '-')
+        .collect();
+    compact.strip_prefix("gpt").unwrap_or(&compact).to_owned()
+}
+
+impl ModelDiscovery {
+    pub fn codex_slug(&self, raw: &str) -> String {
+        if self.models.iter().any(|m| m.id == raw) {
+            return raw.into();
+        }
+        let key = alias(raw);
+        if !key.is_empty() {
+            if let Some(m) = self
+                .models
+                .iter()
+                .find(|m| alias(&m.id) == key || alias(&m.label) == key)
+            {
+                return m.id.clone();
+            }
+        }
+        raw.into()
+    }
+}
+
+pub fn resolve_codex_model(raw: &str) -> String {
+    codex_home().map_or_else(|| raw.into(), |home| resolve_codex_model_in(&home, raw))
+}
+
+fn resolve_codex_model_in(home: &Path, raw: &str) -> String {
+    codex(home).codex_slug(raw)
+}
+
 fn codex(home: &Path) -> ModelDiscovery {
     let mut out = ModelDiscovery::from_source("Codex 本机配置与缓存");
     let path = home.join("config.toml");
@@ -208,19 +267,20 @@ fn codex(home: &Path) -> ModelDiscovery {
         .unwrap_or_default();
     out.default_model = config.model.filter(|s| !s.trim().is_empty());
     out.default_reasoning_effort = config.model_reasoning_effort.filter(|s| valid_effort(s));
-    let latest = fs::read_dir(home)
+    let mut caches: Vec<_> = fs::read_dir(home)
         .into_iter()
         .flatten()
         .flatten()
         .filter(|e| {
             let name = e.file_name();
             let s = name.to_string_lossy();
-            s.starts_with("models_cache.") && s.ends_with(".json") && s != "models_cache.json"
+            s.starts_with("models_cache") && s.ends_with(".json")
         })
-        .max_by_key(|e| e.metadata().ok()?.modified().ok())
-        .map(|e| e.path());
+        .collect();
+    caches.sort_by_cached_key(|e| std::cmp::Reverse(e.metadata().and_then(|m| m.modified()).ok()));
     let mut models = vec![];
-    for path in latest.into_iter().chain([home.join("models_cache.json")]) {
+    for entry in caches {
+        let path = entry.path();
         if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
             continue;
         }
@@ -245,6 +305,7 @@ fn codex(home: &Path) -> ModelDiscovery {
     }
     models.sort_by_key(|m| m.0);
     out.models = models.into_iter().map(|m| m.1).collect();
+    out.default_model = out.default_model.take().map(|v| out.codex_slug(&v));
     out.finish()
 }
 pub fn valid_effort(s: &str) -> bool {
@@ -441,13 +502,7 @@ pub fn discover_models(c: &ApiProviderConfig) -> Result<ModelDiscovery> {
                 tool(c)
             };
             match name.as_str() {
-                "codex" => Ok(codex(
-                    &env::var_os("CODEX_HOME")
-                        .filter(|s| !s.is_empty())
-                        .map(PathBuf::from)
-                        .or_else(|| dirs::home_dir().map(|p| p.join(".codex")))
-                        .ok_or("未找到 Codex 配置目录")?,
-                )),
+                "codex" => Ok(codex(&codex_home().ok_or("未找到 Codex 配置目录")?)),
                 "claude" | "gemini" => Ok(settings(
                     &dirs::home_dir().ok_or("找不到用户目录")?,
                     name == "claude",
@@ -489,7 +544,13 @@ pub(super) fn custom_args(c: &ApiProviderConfig) -> Vec<String> {
 pub(super) fn probe(c: &ApiProviderConfig) -> Result<String> {
     let count = match c.kind {
         ComfyUi | CustomCli | CodexCli => discover_models(c).ok().map_or(0, |d| d.models.len()),
-        _ => catalog(c, true)?.models.len(),
+        _ => {
+            let d = catalog(c, true)?;
+            if d.source == ARK_HINT {
+                return Ok(d.source.into());
+            }
+            d.models.len()
+        }
     };
     Ok(if count == 0 {
         "连接成功 · 暂未获取模型列表".into()
@@ -586,4 +647,29 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn codex_aliases() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    fs::write(
+        home.join("models_cache_extra.json"),
+        r#"{"models":[{"slug":"gpt-6.3-astra","display_name":"Astra Preview"}]}"#,
+    )
+    .unwrap();
+    fs::write(home.join("config.toml"), "model='6.3 Astra'").unwrap();
+    for raw in [
+        "6.3 Astra",
+        "GPT-6.3-Astra",
+        "Astra Preview",
+        "gpt-6.3-astra",
+    ] {
+        assert_eq!(resolve_codex_model_in(home, raw), "gpt-6.3-astra");
+    }
+    assert_eq!(
+        resolve_codex_model_in(home, "Unknown Model"),
+        "Unknown Model"
+    );
+    assert_eq!(codex(home).default_model.as_deref(), Some("gpt-6.3-astra"));
 }

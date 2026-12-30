@@ -59,10 +59,36 @@ fn manual((kind, name): (ai::ProviderKind, &str)) -> Config {
     Config {
         official: Some(false),
         name: name.into(),
-        base_url: String::new(),
         model: String::new(),
         ..Config::new(kind)
     }
+}
+
+fn switch_protocol(old: &Config, option: (ai::ProviderKind, &str)) -> Config {
+    let mut next = manual(option);
+    if !old.kind.cli()
+        && !old.base_url.trim().is_empty()
+        && old.base_url.trim_end_matches('/') != Config::new(old.kind).base_url
+    {
+        next.base_url = old.base_url.clone();
+    }
+    next
+}
+
+#[core::prelude::v1::test]
+fn protocol_address() {
+    let mut c = manual(CUSTOM[0]);
+    assert_eq!(c.base_url, "https://api.openai.com/v1");
+    c = switch_protocol(&c, (GeminiImage, "Gemini"));
+    assert_eq!(
+        c.base_url,
+        "https://generativelanguage.googleapis.com/v1beta"
+    );
+    c.base_url.clear();
+    c = switch_protocol(&c, (ComfyUi, "ComfyUI"));
+    assert_eq!(c.base_url, "http://127.0.0.1:8188");
+    c.base_url = "https://relay.example".into();
+    assert_eq!(switch_protocol(&c, CUSTOM[0]).base_url, c.base_url);
 }
 
 pub struct Panel {
@@ -332,6 +358,13 @@ impl Studio {
                     Err(e) => p.search.message = e,
                     Ok(d) => {
                         let mut model = current.model;
+                        if c.kind == CodexCli {
+                            let slug = d.codex_slug(&model);
+                            if slug != model {
+                                model = slug;
+                                p.set(3, model.clone(), w, cx);
+                            }
+                        }
                         if model.is_empty()
                             && let Some(first) = d.models.first()
                         {
@@ -406,6 +439,8 @@ impl Studio {
     pub fn ai_panel(&self, cx: &Context<Self>) -> Div {
         let p = &self.ai;
         let mut page = stack()
+            .w_full()
+            .min_w_0()
             .gap_2()
             .text_xs()
             .flex_shrink_0()
@@ -459,9 +494,18 @@ impl Studio {
                                 .flex_1()
                                 .min_w_0()
                                 .gap_1()
-                                .child(div().truncate().text_sm().child(c.name.clone()))
                                 .child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_sm()
+                                        .child(c.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
                                         .truncate()
                                         .text_color(rgb(0xa1a1aa))
                                         .child(format!("{usage} · {model}")),
@@ -481,7 +525,14 @@ impl Studio {
                         )),
                 );
             if let Some((color, msg)) = status {
-                card = card.child(div().truncate().text_color(rgb(*color)).child(msg.clone()))
+                card = card.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(*color))
+                        .child(msg.clone()),
+                )
             }
             if active {
                 card = card.child(self.provider_form(Some(i), cx))
@@ -548,6 +599,8 @@ impl Studio {
             )
         }
         let mut form = stack()
+            .w_full()
+            .min_w_0()
             .flex_shrink_0()
             .gap_3()
             .pt_2()
@@ -587,7 +640,7 @@ impl Studio {
                     )
                 }
                 form = form.child(ui::vertical(
-                    stack().h(px(150.)).flex_shrink_0(),
+                    stack().w_full().min_w_0().h(px(150.)).flex_shrink_0(),
                     &p.catalog_scroll,
                     menu,
                 ))
@@ -624,7 +677,8 @@ impl Studio {
                 choices = choices.child(
                     button(("protocol", j), title, cx, move |s, w, cx| {
                         if k != kind {
-                            s.ai.switch(manual((k, title)), w, cx)
+                            let next = switch_protocol(&s.ai.read(cx), (k, title));
+                            s.ai.switch(next, w, cx)
                         }
                     })
                     .rounded_full()
@@ -634,8 +688,8 @@ impl Studio {
             form = form.child(choices)
         }
         let fields: &[usize] = match mode {
-            Mode::Official(_) if kind == ComfyUi => &[3],
-            Mode::Official(_) => &[2, 3],
+            Mode::Official(_) if kind == ComfyUi => &[1, 3],
+            Mode::Official(_) => &[1, 2, 3],
             Mode::Custom if kind == ComfyUi => &[0, 1, 3],
             Mode::Custom => &[0, 1, 2, 3],
             Mode::Cli if kind == CodexCli => &[5, 3, 7],
@@ -657,6 +711,8 @@ impl Studio {
                     button(("tool", j), path.clone(), cx, move |s, w, cx| {
                         s.choose_tool(path.clone(), w, cx)
                     })
+                    .w_full()
+                    .min_w_0()
                     .truncate(),
                 )
             }
@@ -664,6 +720,8 @@ impl Studio {
 
         let field = |i: usize| {
             bar()
+                .w_full()
+                .min_w_0()
                 .child(div().w(px(88.)).child(LABELS[i]))
                 .child(div().flex_1().min_w_0().child(Input::new(&p.fields[i])))
         };
@@ -737,18 +795,22 @@ impl Studio {
                     let title = if m.label == id {
                         id.clone()
                     } else {
-                        format!("{} · {}", m.label, id)
+                        format!("{} · {}", id, m.label)
                     };
                     list = list.child(
                         button(("model", j), "", cx, move |s, w, cx| {
                             s.ai.set(3, id.clone(), w, cx)
                         })
-                        .child(div().truncate().child(title))
+                        .w_full()
+                        .min_w_0()
+                        .child(div().w_full().min_w_0().truncate().child(title))
                         .when(selected.trim() == m.id, |b| b.bg(rgb(0x264b6b))),
                     )
                 }
                 form = form.child(ui::vertical(
                     stack()
+                        .w_full()
+                        .min_w_0()
                         .h(px(30. * d.models.len().min(5) as f32))
                         .flex_shrink_0(),
                     &p.search.scroll,
@@ -773,7 +835,7 @@ impl Studio {
             }
         }
         let mut advanced = match mode {
-            Mode::Official(_) => vec![0, 1],
+            Mode::Official(_) => vec![0],
             Mode::Custom => vec![],
             Mode::Cli => vec![0],
         };

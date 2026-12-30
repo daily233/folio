@@ -95,6 +95,12 @@ pub const CATALOG: &[ProviderPreset] = &[
         ],
     },
     ProviderPreset {
+        name: "即梦 (火山方舟 Seedream)",
+        base_url: "https://ark.cn-beijing.volces.com/api/v3",
+        env_var: "ARK_API_KEY",
+        options: &[(OpenAiImage, "doubao-seedream-4-5-251128")],
+    },
+    ProviderPreset {
         name: "DeepSeek",
         base_url: "https://api.deepseek.com/v1",
         env_var: "DEEPSEEK_API_KEY",
@@ -271,6 +277,90 @@ pub fn detect_codex() -> Option<PathBuf> {
     #[cfg(not(windows))]
     None
 }
+#[cfg(any(windows, test))]
+fn proxy_pair(raw: &str) -> Option<(String, String)> {
+    fn endpoint(raw: &str) -> Option<String> {
+        let (host, port) = raw.trim().rsplit_once(':')?;
+        if host.len() > 253
+            || host.split('.').any(|part| {
+                part.is_empty()
+                    || part.len() > 63
+                    || part.starts_with('-')
+                    || part.ends_with('-')
+                    || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().ok()? == 0
+        {
+            return None;
+        }
+        if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            host.parse::<std::net::Ipv4Addr>().ok()?;
+        }
+        Some(format!("http://{host}:{port}"))
+    }
+    if !raw.contains('=') {
+        let url = endpoint(raw)?;
+        return Some((url.clone(), url));
+    }
+    let mut http = None;
+    let mut https = None;
+    for part in raw.split(';') {
+        let (key, value) = part.split_once('=')?;
+        match key.trim().to_ascii_lowercase().as_str() {
+            "http" if http.is_none() => http = Some(endpoint(value)?),
+            "https" if https.is_none() => https = Some(endpoint(value)?),
+            _ => return None,
+        }
+    }
+    Some((http?, https?))
+}
+
+#[cfg(windows)]
+fn windows_proxy() -> Option<(String, String)> {
+    use std::os::windows::process::CommandExt;
+    if ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]
+        .iter()
+        .any(|key| {
+            env::var_os(key).is_some_and(|s| !s.is_empty())
+                || env::var_os(key.to_ascii_lowercase()).is_some_and(|s| !s.is_empty())
+        })
+    {
+        return None;
+    }
+    let reg = PathBuf::from(env::var_os("SystemRoot")?)
+        .join("System32")
+        .join("reg.exe");
+    let read = |key: &str, ty: &str| -> Option<String> {
+        let output = Command::new(&reg)
+            .creation_flags(0x08000000)
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+                "/v",
+                key,
+            ])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        text.lines().find_map(|line| {
+            let mut fields = line.split_whitespace();
+            if !fields.next()?.eq_ignore_ascii_case(key) || fields.next()? != ty {
+                return None;
+            }
+            let value = fields.next()?;
+            fields.next().is_none().then(|| value.to_owned())
+        })
+    };
+    if read("ProxyEnable", "REG_DWORD")? != "0x1" {
+        return None;
+    }
+    proxy_pair(&read("ProxyServer", "REG_SZ")?)
+}
+
 fn command(c: &ApiProviderConfig) -> Result<Command> {
     let path = if c.cli_path.is_empty() && c.kind == CodexCli {
         detect_codex().ok_or("未检测到本机 Codex")?
@@ -286,6 +376,9 @@ fn command(c: &ApiProviderConfig) -> Result<Command> {
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
+        if let Some((http, https)) = windows_proxy() {
+            cmd.env("HTTP_PROXY", http).env("HTTPS_PROXY", https);
+        }
     }
     Ok(cmd)
 }
@@ -295,10 +388,19 @@ fn codex_args(
     out: &Path,
     images: &[PathBuf],
 ) -> Result<()> {
-    cmd.args(["exec", "--skip-git-repo-check", "--output-last-message"])
-        .arg(out);
+    cmd.args([
+        "exec",
+        "--ephemeral",
+        "-c",
+        r#"approval_policy="never""#,
+        "-c",
+        "notify=[]",
+        "--skip-git-repo-check",
+        "--output-last-message",
+    ])
+    .arg(out);
     if !c.model.is_empty() {
-        cmd.arg("-m").arg(&c.model);
+        cmd.arg("-m").arg(resolve_codex_model(&c.model));
     }
     match c.reasoning_effort.as_str() {
         "" => (),
@@ -325,6 +427,83 @@ fn check_stop(stop: &AtomicBool) -> Result<()> {
         Ok(())
     }
 }
+fn cli_diagnostic(mut pipe: impl Read) -> String {
+    // Keep the tail, but drain until EOF even for very noisy tools.
+    const LIMIT: usize = 64 * 1024;
+    let mut tail = std::collections::VecDeque::with_capacity(LIMIT);
+    let mut buf = [0; 8192];
+    while let Ok(n) = pipe.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        tail.drain(..(tail.len() + n).saturating_sub(LIMIT));
+        tail.extend(&buf[..n]);
+    }
+    let text = String::from_utf8_lossy(tail.make_contiguous());
+    let mut fallback = None;
+    for line in text.lines().rev().map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = line.to_ascii_lowercase();
+        if [
+            "warn",
+            "openai codex",
+            "--------",
+            "workdir:",
+            "model:",
+            "provider:",
+            "approval:",
+            "sandbox:",
+            "reasoning ",
+            "session id:",
+            "tokens used",
+            "mcp ",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+            || matches!(lower.as_str(), "user" | "codex")
+            || lower.contains(" warn ")
+            || lower.contains(" warning:")
+        {
+            continue;
+        }
+        let explicit = ["error", "failed", "invalid", "denied", "错误", "失败"]
+            .iter()
+            .any(|k| lower.contains(k));
+        if !explicit && fallback.is_some() {
+            continue;
+        }
+        let end = [
+            "authorization",
+            "bearer",
+            "sk-",
+            "api_key",
+            "api-key",
+            "api key",
+            "apikey",
+            "token",
+            "password",
+            "secret",
+            "https://",
+            "http://",
+        ]
+        .iter()
+        .filter_map(|k| lower.find(k))
+        .min();
+        let mut summary = line[..end.unwrap_or(line.len())]
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(if end.is_some() { 177 } else { 180 })
+            .collect::<String>();
+        if end.is_some() {
+            summary.push_str("***")
+        }
+        if explicit {
+            return summary;
+        }
+        fallback = Some(summary);
+    }
+    fallback.unwrap_or_default()
+}
+
 fn cli_task(
     c: &ApiProviderConfig,
     prompt: &str,
@@ -352,9 +531,11 @@ fn cli_task(
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| "启动 CLI 失败")?;
+    let stderr = child.stderr.take().unwrap();
+    let diagnostics = std::thread::spawn(move || cli_diagnostic(stderr));
     let mut stdin = child.stdin.take().unwrap();
     let input = format!("{}\n\n{}", c.system_prompt, prompt);
     let writer = std::thread::spawn(move || stdin.write_all(input.trim().as_bytes()));
@@ -378,16 +559,19 @@ fn cli_task(
         .join()
         .map_err(|_| "CLI 输出异常")?
         .map_err(|_| "读取 CLI 输出失败")?;
+    if !status.success() {
+        let detail = diagnostics.join().unwrap_or_default();
+        let mut msg = format!("CLI 执行失败（{status}）");
+        if !detail.is_empty() {
+            msg.push('：');
+            msg.push_str(&detail);
+        }
+        return Err(msg);
+    }
     writer
         .join()
         .map_err(|_| "CLI 输入异常")?
         .map_err(|_| "CLI 输入失败")?;
-    if !status.success() {
-        return Err(format!(
-            "CLI 执行失败（{}），请检查安装、登录与模型配置",
-            status
-        ));
-    }
     let mut text = fs::read_to_string(out).unwrap_or_default();
     if text.trim().is_empty() {
         text = String::from_utf8_lossy(&output).into_owned()
@@ -512,6 +696,23 @@ fn body(
 ) -> Result<(String, Value)> {
     image_body(c, prompt, refs, ratio, "medium")
 }
+fn seedream_name(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    id.contains("seedream") || id.contains("jimeng")
+}
+
+fn seedream(c: &ApiProviderConfig) -> bool {
+    c.kind == OpenAiImage
+        && (seedream_name(&c.model)
+            || reqwest::Url::parse(&c.base_url).ok().is_some_and(|url| {
+                url.host_str().is_some_and(|host| {
+                    ["volces.com", "bytepluses.com"]
+                        .iter()
+                        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+                })
+            }))
+}
+
 fn image_body(
     c: &ApiProviderConfig,
     prompt: &str,
@@ -521,6 +722,25 @@ fn image_body(
 ) -> Result<(String, Value)> {
     let model = &c.model;
     let system = &c.system_prompt;
+    if seedream(c) {
+        let (low, normal) = match ratio {
+            "1:1" => ("1024x1024", "2048x2048"),
+            "16:9" => ("1280x720", "2560x1440"),
+            "9:16" => ("720x1280", "1440x2560"),
+            "4:3" => ("1152x864", "2304x1728"),
+            "3:2" => ("1152x768", "2496x1664"),
+            _ => ("1K", "2K"),
+        };
+        let size = if quality == "low" { low } else { normal };
+        let mut v = json!({"model":model,"prompt":prompt,"size":size,"response_format":"url","watermark":false});
+        let data = |b: &Vec<u8>| format!("data:image/png;base64,{}", B64.encode(b));
+        match refs {
+            [] => (),
+            [one] => v["image"] = json!(data(one)),
+            many => v["image"] = json!(many.iter().map(data).collect::<Vec<_>>()),
+        }
+        return Ok(("images/generations".into(), v));
+    }
     let dalle = model.starts_with("dall-e");
     let quality = match (dalle, quality) {
         (true, "high") => "hd",
@@ -783,7 +1003,7 @@ pub fn run_cancellable(
         return comfy(&client, c, prompt, ratio, refs, stop);
     }
     let (path, v) = image_body(c, prompt, refs, ratio, quality)?;
-    let edits = c.kind == OpenAiImage && !refs.is_empty();
+    let edits = c.kind == OpenAiImage && !refs.is_empty() && !seedream(c);
     let r = if edits {
         let mut form = multipart::Form::new()
             .text("model", c.model.clone())
@@ -817,10 +1037,11 @@ mod tests {
         .unwrap();
         assert!(old.env_var.is_empty() && old.official.is_none());
         assert_eq!(old.api_key, "explicit");
-        assert_eq!(CATALOG.len(), 9);
+        assert_eq!(CATALOG.len(), 10);
         for (p, key) in CATALOG.iter().zip([
             "OPENAI_API_KEY",
             "GEMINI_API_KEY",
+            "ARK_API_KEY",
             "DEEPSEEK_API_KEY",
             "OPENROUTER_API_KEY",
             "SILICONFLOW_API_KEY",
@@ -838,7 +1059,7 @@ mod tests {
                 assert!(c.api_key.is_empty())
             }
         }
-        assert_eq!(CATALOG[2].config(0).base_url, "https://api.deepseek.com/v1");
+        assert_eq!(CATALOG[3].config(0).base_url, "https://api.deepseek.com/v1");
     }
     #[test]
     fn runtime_key_stays_off_disk() {
@@ -997,6 +1218,68 @@ mod tests {
         )
     }
     #[test]
+    fn system_proxy_formats() {
+        for (raw, port) in [
+            ("127.0.0.1:7892", 7892),
+            ("http=127.0.0.1:7890;https=127.0.0.1:7890", 7890),
+        ] {
+            let url = format!("http://127.0.0.1:{port}");
+            assert_eq!(proxy_pair(raw), Some((url.clone(), url)));
+        }
+        assert_eq!(
+            proxy_pair("https=localhost:81;http=localhost:80"),
+            Some(("http://localhost:80".into(), "http://localhost:81".into()))
+        );
+        for raw in [
+            "",
+            "invalid",
+            "host:0",
+            "host:65536",
+            "999.1.1.1:80",
+            "host:x",
+            "http=host:80",
+            "user@host:80",
+            "http://host:80",
+            "host:123/path",
+            "host:12;bad",
+        ] {
+            assert_eq!(proxy_pair(raw), None);
+        }
+    }
+    #[test]
+    fn seedream_sizes() {
+        let mut c = CATALOG[2].config(0);
+        c.model = "ep-example".into();
+        for (ratio, low, high) in [
+            ("auto", "1K", "2K"),
+            ("?", "1K", "2K"),
+            ("1:1", "1024x1024", "2048x2048"),
+            ("16:9", "1280x720", "2560x1440"),
+            ("9:16", "720x1280", "1440x2560"),
+            ("4:3", "1152x864", "2304x1728"),
+            ("3:2", "1152x768", "2496x1664"),
+        ] {
+            let (path, v) = body(&c, "paint", &[], ratio).unwrap();
+            assert_eq!(path, "images/generations");
+            assert_eq!(
+                v,
+                json!({"model":"ep-example","prompt":"paint","size":high,"watermark":false,"response_format":"url"})
+            );
+            assert_eq!(
+                image_body(&c, "paint", &[], ratio, "low").unwrap().1["size"],
+                low
+            );
+        }
+        c.base_url = "https://ark.bytepluses.com/v3".into();
+        assert!(seedream(&c));
+        c.base_url = "https://example.com/volces.com".into();
+        assert!(!seedream(&c));
+        c.model = "JiMeng".into();
+        assert!(seedream(&c));
+        c.kind = OpenAiChat;
+        assert!(!seedream(&c));
+    }
+    #[test]
     fn codex() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("codex.exe");
@@ -1011,6 +1294,11 @@ mod tests {
             cmd.get_args().collect::<Vec<_>>(),
             [
                 "exec",
+                "--ephemeral",
+                "-c",
+                r#"approval_policy="never""#,
+                "-c",
+                "notify=[]",
                 "--skip-git-repo-check",
                 "--output-last-message",
                 "out",
@@ -1076,6 +1364,107 @@ mod integration {
         });
         (base, task)
     }
+    #[test]
+    fn seedream_missing_catalog() {
+        for status in [404, 401] {
+            let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut c = CATALOG[2].config(0);
+            c.api_key = "mock-key".into();
+            c.base_url = format!("http://{}", socket.local_addr().unwrap());
+            let task = std::thread::spawn(move || {
+                let (mut stream, _) = socket.accept().unwrap();
+                let mut request = [0; 4096];
+                assert!(stream.read(&mut request).unwrap() > 0);
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Error\r\nContent-Length: 0\r\n\r\n"
+                )
+                .unwrap();
+            });
+            let result = discover_models(&c);
+            task.join().unwrap();
+            if status == 404 {
+                assert_eq!(result.unwrap().models.len(), 3)
+            } else {
+                assert!(result.unwrap_err().contains("401"))
+            }
+        }
+    }
+
+    #[test]
+    fn seedream_generation_and_discovery() {
+        let (base, task) = server(5, |i, raw, _| {
+            assert!(raw
+                .to_ascii_lowercase()
+                .contains("authorization: bearer mock-key"));
+            if i >= 3 {
+                assert!(raw.starts_with("GET /models "));
+                return if i == 3 {
+                    r#"{"data":[]}"#
+                } else {
+                    r#"{"data":[{"id":"image-other"},{"id":"jimeng"},{"id":"seedream"}]}"#
+                }
+                .into();
+            }
+            assert!(raw.starts_with("POST /images/generations "));
+            assert!(raw.contains("application/json"));
+            let v: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert!(v.get("quality").is_none());
+            assert_eq!(v["watermark"], false);
+            let uri = "data:image/png;base64,AQ==";
+            match i {
+                0 => assert!(v.get("image").is_none()),
+                1 => assert_eq!(v["image"], uri),
+                _ => assert_eq!(v["image"], json!([uri, "data:image/png;base64,Ag=="])),
+            }
+            r#"{"data":[{"b64_json":"Aw=="}]}"#.into()
+        });
+        let mut c = CATALOG[2].config(0);
+        c.api_key = "mock-key".into();
+        c.base_url = base;
+        for n in 0..=2 {
+            assert_eq!(
+                run(&c, "paint", &[vec![1], vec![2]][..n], "auto")
+                    .unwrap()
+                    .images[0],
+                [3]
+            );
+        }
+        let d = discover_models(&c).unwrap();
+        assert_eq!(d.models.len(), 3);
+        assert!(d.source.contains("ep-"));
+        assert_eq!(discover_models(&c).unwrap().models[2].id, "image-other");
+        task.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn noisy_cli_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fail");
+        fs::write(
+            &path,
+            r#"#!/bin/sh
+head -c 200000 /dev/zero >&2
+head -c 200000 /dev/zero
+echo >&2
+echo 'ERROR: invalid model sk-private' >&2
+echo 'warning: retry later' >&2
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut c = ApiProviderConfig::new(CustomCli);
+        c.cli_path = path.to_string_lossy().into_owned();
+        let err = cli(&c, &"a".repeat(200000), &[]).unwrap_err();
+        assert!(
+            err.contains("invalid model") && !err.contains("private"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn multipart_and_download() {
         let (base, task) = server(2, |i, raw, url| {
@@ -1165,6 +1554,7 @@ mod integration {
             r#"#!/bin/sh
 if [ "$1" = "--version" ]; then exit 0; fi
 if [ "$1" = "exec" ]; then
+  shift 5
   test -s "$6" || exit 1
   cat > "$4"
   echo "$6" > "$0.path"
@@ -1289,10 +1679,13 @@ fi
         );
         assert_eq!(d.models[0].reasoning_efforts, ["xhigh"]);
         assert_eq!(d.models[0].label, "Local");
+        c.model = "Local".into();
         c.reasoning_effort = d.default_reasoning_effort.unwrap();
         let mut cmd = Command::new("codex");
         codex_args(&mut cmd, &c, Path::new("out"), &[]).unwrap();
         assert!(cmd.get_args().any(|s| s == "model_reasoning_effort=xhigh"));
+        assert!(cmd.get_args().any(|s| s == "custom"));
+        assert!(!cmd.get_args().any(|s| s == "Local"));
         c.kind = CustomCli;
         c.cli_path = "CODEX.cmd".into();
         assert_eq!(discover_models(&c).unwrap().models.len(), 3)

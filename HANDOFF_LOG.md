@@ -1,5 +1,15 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-30] v0.5.2 — 滚动区路径、接口地址、即梦生图与 Codex CLI 修复
+
+[评审分支](https://github.com/daily233/folio/tree/codex/v0.5.2-fixes-jimeng-cli) 基于 origin/main `9702811`。六份清单和四份锁文件同步至 0.5.2，UA 沿用包版本。冻结的 `src/` 未改动，Tauri 仅同步版本与锁文件，无 GPUI 依赖。
+
+- GPUI 的 `ui.rs`、`controls.rs`、`settings_ai.rs`、`drawer.rs`、`discover_ui.rs`、`board/agent.rs` 和 `updater.rs` 补齐滚动视口、容器及文本宽度约束。当前资产库路径可折行。官方接口地址直接展示并保留中转提示，自定义协议切换时仅替换空地址和原默认值。
+- Core 的 `ai.rs`、`ai/discovery.rs` 新增即梦预设和 ARK_API_KEY。画布节点和 Agent 共用 Seedream JSON 生图，支持单张和多张参考图。列表为空或 404 时提供三个内置模型和接入点提示，鉴权失败仍报错。
+- Codex 发送和设置页识别共用本机配置与缓存的别名解析。启用临时非交互执行，关闭通知钩子。并发排空 CLI 输出，保留末尾 64 KiB 错误输出并脱敏摘要。Windows 无代理环境变量时通过系统 reg.exe 只读查询当前用户已启用的静态代理，仅传给子进程。
+- Linux stable 最终验证零错误、零警告。Core、GPUI、Tauri 的 cargo check 通过，Core 100 项、GPUI 14 + 108 项测试通过。剪藏回归、三个扩展 JS 语法、三份工作流 YAML 解析（无 actionlint）、改动 Rust 文件格式、版本及 git diff --check 通过。Windows 代理函数单独通过 x86_64-pc-windows-gnu 元数据编译检查。
+- 未打包、未触发 Windows CI、未打标签。HTTP 和 CLI 使用本地模拟，未调用付费服务。下一步在 Windows 实机复核多 DPI 长路径和嵌套滚动、真实 Codex 旧配置及系统代理、方舟账号模型权限和各尺寸限制、画布与 Agent 的文生图及参考图生成。维护者审核后按仓库流程合并发布。
+
 ## [2026-12-30] v0.5.1 — 模型提供商管理、画布 Agent、节点交互、深色滚动条与接口模型识别
 
 - **正式发布（已完成）**：合并提交 `ebd8a88` · Tag `v0.5.1` · https://github.com/daily233/folio/releases/tag/v0.5.1 · 单次快速发布通道 `Folio GPUI Windows`（Run `52656686059`，总耗时 10 分 54 秒，含 `--release` 复用测试）与 `CI`（Run `52656671008`）全绿通过；已发布 `Folio_0.5.1_x64-setup.exe`（16.54 MB，`sha256:ea6c150cb6b2eb73a126bf9d613a1d4620855146a1aecd2165262327d411c390`）与 `Folio-Clipper-Extension_0.5.1.zip`（`sha256:d921af14897104d76ce55294671fefee20c5f8ea32a59c78245478ab0ba5deb7`），已更新清爽中文 Release Notes。

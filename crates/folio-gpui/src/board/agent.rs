@@ -452,6 +452,7 @@ impl Studio {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(chat.title()),
@@ -620,6 +621,7 @@ impl Studio {
                 }))
                 .child(Input::new(&p.field).appearance(false).h_full()),
         );
+        let provider_name = provider.map_or_else(|| "去配置接口".into(), |c| c.name.clone());
         let toolbar = bar()
             .gap_0p5()
             .child(tool("attach", "add", cx, Self::attach_images))
@@ -644,12 +646,7 @@ impl Studio {
                 .rounded_full()
                 .bg(rgb(0x30333e))
                 .child(icon("nodes").size(px(14.)))
-                .child(
-                    div()
-                        .flex_1()
-                        .truncate()
-                        .child(provider.map_or_else(|| "去配置接口".into(), |c| c.name.clone())),
-                )
+                .child(div().flex_1().min_w_0().truncate().child(provider_name))
                 .child("▾"),
             )
             .child(
@@ -751,6 +748,8 @@ impl Studio {
                                     s.agent.menu = Menu::Closed
                                 },
                             )
+                            .w_full()
+                            .min_w_0()
                             .truncate()
                             .when(provider.is_some_and(|p| p.id == c.id), |d| {
                                 d.bg(rgb(0x264b6b))
@@ -788,6 +787,8 @@ impl Studio {
                                 s.agent.menu = Menu::Closed;
                                 s.agent.write(text.into(), w, cx)
                             })
+                            .w_full()
+                            .min_w_0()
                             .truncate(),
                         )
                     }
@@ -809,7 +810,11 @@ impl Studio {
                         s.agent.menu = Menu::Closed;
                         cx.notify()
                     }))
-                    .child(ui::vertical(stack().max_h(px(224.)), &p.choices, list)),
+                    .child(ui::vertical(
+                        stack().w_full().min_w_0().max_h(px(224.)),
+                        &p.choices,
+                        list,
+                    )),
             )
         }
         panel

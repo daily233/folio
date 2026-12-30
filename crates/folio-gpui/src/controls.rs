@@ -1105,8 +1105,10 @@ impl Studio {
                             button(("recent", i), "", cx, move |s, _, _| {
                                 s.send(Command::Switch(path.clone().into()))
                             })
+                            .w_full()
+                            .min_w_0()
                             .child(icon("folder"))
-                            .child(div().min_w_0().truncate().child(label)),
+                            .child(div().w_full().min_w_0().flex_1().truncate().child(label)),
                         );
                     }
                 }
@@ -1125,7 +1127,10 @@ impl Studio {
                             .child(ui::heading("当前资产库"))
                             .child(
                                 div()
-                                    .truncate()
+                                    .w_full()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .flex_shrink_0()
                                     .child(self.library.root.display().to_string()),
                             )
                             .child(
@@ -1229,7 +1234,7 @@ impl Studio {
                     .id(("settings", tab))
                     .flex_1()
                     .min_h_0()
-                    .child(page.flex_shrink_0()),
+                    .child(page.w_full().min_w_0().flex_shrink_0()),
             ));
         div()
             .absolute()
