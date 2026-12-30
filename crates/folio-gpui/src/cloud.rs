@@ -410,6 +410,9 @@ impl Studio {
     }
     pub fn settings_tab(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.keys.recording = None;
+        if self.settings != Some(i) {
+            self.ai.close();
+        }
         self.bars.settings = Default::default();
         self.settings = Some(i);
         if i == 0 {

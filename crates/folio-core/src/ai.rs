@@ -46,6 +46,12 @@ pub struct ApiProviderConfig {
     pub enabled: bool,
     pub base_url: String,
     pub api_key: String,
+    #[serde(default)]
+    pub env_var: String,
+    // Legacy entries have no mode. Keep deliberately custom URLs distinct even
+    // when they happen to match the built-in catalog.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub official: Option<bool>,
     pub model: String,
     pub system_prompt: String,
     pub cli_path: String,
@@ -53,21 +59,104 @@ pub struct ApiProviderConfig {
     pub reasoning_effort: String,
     pub workflow_json: String,
 }
+pub struct ProviderPreset {
+    pub name: &'static str,
+    pub base_url: &'static str,
+    pub env_var: &'static str,
+    pub options: &'static [(ProviderKind, &'static str)],
+}
+impl ProviderPreset {
+    pub fn config(&self, option: usize) -> ApiProviderConfig {
+        let (kind, model) = self.options[option];
+        ApiProviderConfig {
+            name: self.name.into(),
+            base_url: self.base_url.into(),
+            env_var: self.env_var.into(),
+            official: Some(true),
+            model: model.into(),
+            ..ApiProviderConfig::new(kind)
+        }
+    }
+}
+pub const CATALOG: &[ProviderPreset] = &[
+    ProviderPreset {
+        name: "OpenAI",
+        base_url: "https://api.openai.com/v1",
+        env_var: "OPENAI_API_KEY",
+        options: &[(OpenAiImage, "gpt-image-1"), (OpenAiChat, "gpt-4o-mini")],
+    },
+    ProviderPreset {
+        name: "Google (Gemini)",
+        base_url: "https://generativelanguage.googleapis.com/v1beta",
+        env_var: "GEMINI_API_KEY",
+        options: &[
+            (GeminiImage, "gemini-2.5-flash-image-preview"),
+            (GeminiChat, "gemini-2.5-flash"),
+        ],
+    },
+    ProviderPreset {
+        name: "DeepSeek",
+        base_url: "https://api.deepseek.com/v1",
+        env_var: "DEEPSEEK_API_KEY",
+        options: &[(OpenAiChat, "deepseek-chat")],
+    },
+    ProviderPreset {
+        name: "OpenRouter",
+        base_url: "https://openrouter.ai/api/v1",
+        env_var: "OPENROUTER_API_KEY",
+        options: &[
+            (OpenAiChat, "openai/gpt-4o-mini"),
+            (OpenAiImage, "openai/gpt-image-1"),
+        ],
+    },
+    ProviderPreset {
+        name: "SiliconFlow (硅基流动)",
+        base_url: "https://api.siliconflow.cn/v1",
+        env_var: "SILICONFLOW_API_KEY",
+        options: &[
+            (OpenAiChat, "Qwen/Qwen2.5-7B-Instruct"),
+            (OpenAiImage, "black-forest-labs/FLUX.1-schnell"),
+        ],
+    },
+    ProviderPreset {
+        name: "Kimi (Moonshot)",
+        base_url: "https://api.moonshot.cn/v1",
+        env_var: "MOONSHOT_API_KEY",
+        options: &[(OpenAiChat, "moonshot-v1-8k")],
+    },
+    ProviderPreset {
+        name: "智谱 GLM",
+        base_url: "https://open.bigmodel.cn/api/paas/v4",
+        env_var: "ZHIPU_API_KEY",
+        options: &[
+            (OpenAiChat, "glm-4-flash"),
+            (OpenAiImage, "cogview-4-250304"),
+        ],
+    },
+    ProviderPreset {
+        name: "阿里云百炼 (DashScope)",
+        base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        env_var: "DASHSCOPE_API_KEY",
+        options: &[(OpenAiChat, "qwen-plus")],
+    },
+    ProviderPreset {
+        name: "ComfyUI (本机)",
+        base_url: "http://127.0.0.1:8188",
+        env_var: "",
+        options: &[(ComfyUi, "")],
+    },
+];
 impl ApiProviderConfig {
     pub fn new(kind: ProviderKind) -> Self {
-        let base_url = match kind {
-            ComfyUi => "http://127.0.0.1:8188",
-            GeminiChat | GeminiImage => "https://generativelanguage.googleapis.com/v1beta",
-            OpenAiChat | OpenAiImage => "https://api.openai.com/v1",
-            _ => "",
-        };
-        let model = match kind {
-            OpenAiImage => "gpt-image-1",
-            GeminiImage => "gemini-2.5-flash-image-preview",
-            OpenAiChat => "gpt-4o-mini",
-            GeminiChat => "gemini-2.5-flash",
-            _ => "",
-        };
+        let (base_url, model) = CATALOG
+            .iter()
+            .find_map(|p| {
+                p.options
+                    .iter()
+                    .find(|(k, _)| *k == kind)
+                    .map(|(_, m)| (p.base_url, *m))
+            })
+            .unwrap_or_default();
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             name: format!("{kind:?}"),
@@ -81,13 +170,36 @@ impl ApiProviderConfig {
     fn url(&self, path: &str) -> String {
         format!("{}/{}", self.base_url.trim_end_matches('/'), path)
     }
+    fn environment_key(&self) -> Option<String> {
+        let name = self.env_var.trim();
+        if name.is_empty() || name.contains(['=', '\0']) {
+            return None;
+        }
+        env::var(name).ok().filter(|s| !s.trim().is_empty())
+    }
+    pub fn has_env_key(&self) -> bool {
+        self.environment_key().is_some()
+    }
     fn auth(&self, r: RequestBuilder) -> RequestBuilder {
-        if self.kind.gemini() {
-            r.header("x-goog-api-key", &self.api_key)
-        } else if self.api_key.is_empty() {
-            r
+        // Resolve only for this request. Never copy an environment value to the config.
+        let from_env = if self.api_key.trim().is_empty() {
+            self.environment_key()
         } else {
-            r.bearer_auth(&self.api_key)
+            None
+        };
+        let key = from_env.as_deref().unwrap_or(&self.api_key).trim();
+        if key.is_empty() {
+            return r;
+        }
+        if self.kind.gemini() {
+            if let Ok(mut value) = reqwest::header::HeaderValue::from_str(key) {
+                value.set_sensitive(true);
+                r.header("x-goog-api-key", value)
+            } else {
+                r.header("x-goog-api-key", key)
+            }
+        } else {
+            r.bearer_auth(key)
         }
     }
 }
@@ -104,7 +216,9 @@ pub fn load_providers() -> Result<Vec<ApiProviderConfig>> {
     }
 }
 pub fn save_providers(list: &[ApiProviderConfig]) -> Result<()> {
-    let file = config_file()?;
+    save_at(&config_file()?, list)
+}
+fn save_at(file: &Path, list: &[ApiProviderConfig]) -> Result<()> {
     let dir = file.parent().unwrap();
     fs::create_dir_all(dir).map_err(|_| "无法创建配置目录")?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|_| "无法创建配置文件")?;
@@ -695,6 +809,81 @@ pub fn run_cancellable(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn catalog_and_old_json() {
+        let old: ApiProviderConfig = serde_json::from_value(
+            json!({"name":"legacy","kind":"OpenAiChat","api_key":"explicit"}),
+        )
+        .unwrap();
+        assert!(old.env_var.is_empty() && old.official.is_none());
+        assert_eq!(old.api_key, "explicit");
+        assert_eq!(CATALOG.len(), 9);
+        for (p, key) in CATALOG.iter().zip([
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "OPENROUTER_API_KEY",
+            "SILICONFLOW_API_KEY",
+            "MOONSHOT_API_KEY",
+            "ZHIPU_API_KEY",
+            "DASHSCOPE_API_KEY",
+            "",
+        ]) {
+            for (j, (kind, _)) in p.options.iter().enumerate() {
+                let c = p.config(j);
+                assert_eq!(c.name, p.name);
+                assert_eq!(c.base_url, p.base_url);
+                assert_eq!(c.env_var, key);
+                assert_eq!(c.kind, *kind);
+                assert!(c.api_key.is_empty())
+            }
+        }
+        assert_eq!(CATALOG[2].config(0).base_url, "https://api.deepseek.com/v1");
+    }
+    #[test]
+    fn runtime_key_stays_off_disk() {
+        const NAME: &str = "FOLIO_MOCK_PROVIDER_ENV";
+        if env::var_os(NAME).is_none() {
+            assert!(Command::new(env::current_exe().unwrap())
+                .arg("runtime_key_stays_off_disk")
+                .env(NAME, "runtime-test-key")
+                .status()
+                .unwrap()
+                .success());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ai_providers.json");
+        let http = client().unwrap();
+        for i in [0, 1] {
+            let mut c = CATALOG[i].config(0);
+            c.env_var = NAME.into();
+            assert!(c.has_env_key());
+            let headers = |c: &ApiProviderConfig| {
+                c.auth(http.get(c.url("models")))
+                    .build()
+                    .unwrap()
+                    .headers()
+                    .clone()
+            };
+            let header = if i == 0 {
+                "authorization"
+            } else {
+                "x-goog-api-key"
+            };
+            assert!(headers(&c)[header]
+                .to_str()
+                .unwrap()
+                .ends_with("runtime-test-key"));
+            save_at(&file, std::slice::from_ref(&c)).unwrap();
+            let raw = fs::read_to_string(&file).unwrap();
+            assert!(!raw.contains("runtime-test-key"));
+            assert!(raw.contains(NAME));
+            assert!(c.api_key.is_empty());
+            c.api_key = "manual".into();
+            assert!(headers(&c)[header].to_str().unwrap().ends_with("manual"));
+        }
+    }
     #[test]
     fn local_config() {
         for k in [

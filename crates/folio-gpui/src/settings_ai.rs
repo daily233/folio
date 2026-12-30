@@ -9,7 +9,66 @@ struct Search {
     result: Option<ai::ModelDiscovery>,
     scroll: ScrollHandle,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Official(usize),
+    Custom,
+    Cli,
+}
+
+#[derive(Default)]
+struct Editor {
+    mode: Option<Mode>,
+    advanced: bool,
+    dropdown: bool,
+}
+impl Editor {
+    fn open(&mut self, c: &Config) {
+        let preset = ai::CATALOG.iter().position(|p| {
+            p.options.iter().any(|(k, _)| *k == c.kind)
+                && if !c.env_var.is_empty() {
+                    c.env_var == p.env_var
+                } else {
+                    c.base_url.trim_end_matches('/') == p.base_url
+                        || (c.official == Some(true) && c.kind == ComfyUi)
+                }
+        });
+        self.mode = Some(if c.kind.cli() {
+            Mode::Cli
+        } else if c.official == Some(false) {
+            Mode::Custom
+        } else {
+            preset.map(Mode::Official).unwrap_or(Mode::Custom)
+        });
+        self.advanced = c.kind == ComfyUi;
+        self.dropdown = false;
+    }
+    fn close(&mut self) {
+        *self = Self::default()
+    }
+}
+const CUSTOM: &[(ai::ProviderKind, &str)] = &[
+    (OpenAiImage, "OpenAI 生图"),
+    (OpenAiChat, "OpenAI 对话"),
+    (GeminiImage, "Gemini 生图"),
+    (GeminiChat, "Gemini 对话"),
+    (ComfyUi, "ComfyUI"),
+];
+const CLI: &[(ai::ProviderKind, &str)] = &[(CodexCli, "Codex CLI"), (CustomCli, "自定义 CLI")];
+fn manual((kind, name): (ai::ProviderKind, &str)) -> Config {
+    Config {
+        official: Some(false),
+        name: name.into(),
+        base_url: String::new(),
+        model: String::new(),
+        ..Config::new(kind)
+    }
+}
+
 pub struct Panel {
+    editor: Editor,
+    catalog_scroll: ScrollHandle,
+    saving: bool,
     search: Search,
     generation: u64,
     pub providers: Vec<Config>,
@@ -23,7 +82,7 @@ pub struct Panel {
 const LABELS: [&str; 9] = [
     "显示名称",
     "接口地址",
-    "API Key",
+    "API 密钥",
     "模型",
     "系统提示词",
     "可执行文件",
@@ -57,9 +116,18 @@ impl Panel {
                 Err(e) => s.error(e),
             }));
             for list in rx {
-                if let Err(e) = ai::save_providers(&list) {
-                    let _ = done.send(Box::new(move |s, _| s.error(e)));
-                }
+                let result = ai::save_providers(&list);
+                let _ = done.send(Box::new(move |s, _| {
+                    s.ai.saving = false;
+                    match result {
+                        Ok(()) => {
+                            s.ai.status.remove(&s.ai.draft.id);
+                            s.ai.providers = list;
+                            s.ai.close()
+                        }
+                        Err(e) => s.error(e),
+                    }
+                }));
             }
         });
         let fields: Vec<_> = (0..9)
@@ -91,7 +159,10 @@ impl Panel {
             })
             .detach();
         }
-        let mut this = Self {
+        Self {
+            editor: Default::default(),
+            catalog_scroll: Default::default(),
+            saving: false,
             providers: vec![],
             search: Default::default(),
             generation: 0,
@@ -101,11 +172,37 @@ impl Panel {
             status: HashMap::new(),
             writer,
             ready: false,
-        };
-        this.edit(Config::new(OpenAiImage), w, cx);
-        this
+        }
     }
-    fn edit(&mut self, c: Config, w: &mut Window, cx: &mut Context<Studio>) {
+    pub fn close(&mut self) {
+        if self.saving {
+            return;
+        }
+        self.editor.close();
+        self.generation += 1;
+        self.search = Default::default();
+        self.draft = Default::default();
+    }
+    fn switch(&mut self, mut c: Config, w: &mut Window, cx: &mut Context<Studio>) {
+        c.id = self.draft.id.clone();
+        c.enabled = self.draft.enabled;
+        self.edit(c, w, cx)
+    }
+    fn edit(&mut self, mut c: Config, w: &mut Window, cx: &mut Context<Studio>) {
+        self.catalog_scroll = Default::default();
+        self.editor.open(&c);
+        if let Some(Mode::Official(i)) = self.editor.mode {
+            c.env_var = ai::CATALOG[i].env_var.into();
+            c.official = Some(true);
+        }
+        let hint = if !c.api_key.is_empty() {
+            "留空保留原 Key".to_string()
+        } else if !c.env_var.is_empty() {
+            format!("留空使用环境变量 ({})", c.env_var)
+        } else {
+            "无需鉴权时可留空".into()
+        };
+        self.fields[2].update(cx, |f, cx| f.set_placeholder(hint, w, cx));
         for (f, v) in self.fields.iter().zip(values(&c)) {
             f.update(cx, |i, cx| i.set_value(v.to_owned(), w, cx))
         }
@@ -113,8 +210,8 @@ impl Panel {
         self.search = Default::default();
         self.draft = c
     }
-    fn persist(&mut self) {
-        let _ = self.writer.send(self.providers.clone());
+    fn persist(&mut self, list: Vec<Config>) {
+        self.saving = self.writer.send(list).is_ok();
     }
 }
 fn draft(mut c: Config, get: impl Fn(usize) -> String) -> Config {
@@ -270,30 +367,30 @@ impl Studio {
         })
         .detach()
     }
-    fn save_provider(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn save_provider(&mut self, cx: &mut Context<Self>) {
         let p = &mut self.ai;
-        let mut c = p.read(cx);
+        let c = p.read(cx);
         if let Err(e) = validate(&c) {
             self.error(e);
             return;
         }
-        let kind = c.kind;
-        p.status.remove(&c.id);
-        if let Some(old) = p.providers.iter_mut().find(|a| a.id == c.id) {
-            c.enabled = old.enabled;
+        let mut list = p.providers.clone();
+        if let Some(old) = list.iter_mut().find(|a| a.id == c.id) {
             *old = c
         } else {
-            p.providers.push(c)
+            list.push(c)
         }
-        p.persist();
-        p.edit(Config::new(kind), w, cx)
+        p.persist(list)
     }
     fn probe_provider(&mut self, index: usize) {
         let c = self.ai.providers[index].clone();
+        if matches!(self.ai.status.get(&c.id), Some((0x7dd3fc, _))) {
+            return;
+        }
         let done = self.done.clone();
         self.ai
             .status
-            .insert(c.id.clone(), (0x7dd3fc, "正在测试…".into()));
+            .insert(c.id.clone(), (0x7dd3fc, "正在测试已保存的配置…".into()));
         std::thread::spawn(move || {
             let result = match ai::test_provider(&c) {
                 Ok(s) => (0x86efac, s),
@@ -308,104 +405,270 @@ impl Studio {
     }
     pub fn ai_panel(&self, cx: &Context<Self>) -> Div {
         let p = &self.ai;
+        let mut page = stack()
+            .gap_2()
+            .text_xs()
+            .flex_shrink_0()
+            .child(div().text_base().child("模型"))
+            .child(ui::heading(
+                "填入各提供商的 API 密钥或接入本机 CLI 即可使用其模型。",
+            ));
         if !p.ready {
-            return stack().child("接口配置尚未加载，请检查本机配置文件");
+            return page.child("接口配置尚未加载，请检查本机配置文件");
         }
-        let mut page = stack().gap_2().text_xs().flex_shrink_0();
+        if p.saving {
+            return page.child("正在保存…");
+        }
         for (i, c) in p.providers.iter().enumerate() {
-            let badge = match c.kind {
-                ComfyUi => "ComfyUI",
-                CodexCli | CustomCli => "CLI",
-                OpenAiImage | GeminiImage => "生图",
-                _ => "Agent",
+            let active = p.editor.mode.is_some() && p.draft.id == c.id;
+            let usage = if c.kind.cli() {
+                "CLI"
+            } else if c.kind.image() {
+                "生图"
+            } else {
+                "对话"
             };
-            let detail = if c.kind.cli() {
-                &c.cli_path
-            } else if c.kind == ComfyUi {
-                &c.base_url
+            let model = if c.model.is_empty() {
+                if c.kind == ComfyUi {
+                    "工作流默认"
+                } else {
+                    "本机默认"
+                }
             } else {
                 &c.model
             };
+            let status = p.status.get(&c.id);
+            let dot = if !c.enabled {
+                0x71717a
+            } else if matches!(status, Some((0xfda4af, _))) {
+                0xf87171
+            } else {
+                0x4ade80
+            };
             let mut card = ui::inset()
+                .p_3()
+                .gap_1()
+                .bg(rgb(0x1d1d22))
+                .rounded_xl()
                 .child(
                     bar()
-                        .child(div().text_color(rgb(0x7dd3fc)).child(badge))
-                        .child(div().flex_1().truncate().child(c.name.clone()))
+                        .gap_3()
+                        .child(div().size(px(7.)).rounded_full().bg(rgb(dot)))
+                        .child(
+                            stack()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(div().truncate().text_sm().child(c.name.clone()))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_color(rgb(0xa1a1aa))
+                                        .child(format!("{usage} · {model}")),
+                                ),
+                        )
                         .child(button(
-                            ("enabled", i),
-                            if c.enabled { "已启用" } else { "已停用" },
+                            ("edit-api", i),
+                            if active { "收起" } else { "编辑" },
                             cx,
-                            move |s, _, _| {
-                                s.ai.providers[i].enabled ^= true;
-                                s.ai.persist()
+                            move |s, w, cx| {
+                                if active {
+                                    s.ai.close()
+                                } else {
+                                    s.ai.edit(s.ai.providers[i].clone(), w, cx)
+                                }
                             },
-                        ))
-                        .child(button(("probe", i), "测试", cx, move |s, _, _| {
-                            s.probe_provider(i)
-                        }))
-                        .child(button(("edit-api", i), "编辑", cx, move |s, w, cx| {
-                            s.ai.edit(s.ai.providers[i].clone(), w, cx)
-                        }))
-                        .child(button(("delete-api", i), "删除", cx, move |s, w, cx| {
-                            let old = s.ai.providers.remove(i);
-                            s.ai.status.remove(&old.id);
-                            if old.id == s.ai.draft.id {
-                                s.ai.edit(Config::new(old.kind), w, cx)
-                            }
-                            s.ai.persist()
-                        })),
-                )
-                .child(div().truncate().text_color(rgb(0xa1a1aa)).child(format!(
-                    "{:?} · {}  {}",
-                    c.kind,
-                    detail,
-                    ai::mask_secret(&c.api_key)
-                )));
-            if let Some((color, msg)) = p.status.get(&c.id) {
-                card = card.child(div().text_color(rgb(*color)).child(msg.clone()))
+                        )),
+                );
+            if let Some((color, msg)) = status {
+                card = card.child(div().truncate().text_color(rgb(*color)).child(msg.clone()))
+            }
+            if active {
+                card = card.child(self.provider_form(Some(i), cx))
             }
             page = page.child(card)
         }
-        let kind = p.draft.kind;
-        let mut types = bar().flex_wrap();
-        for (i, (k, title)) in [
-            (OpenAiImage, "OpenAI 生图"),
-            (GeminiImage, "Gemini 生图"),
-            (ComfyUi, "ComfyUI"),
-            (OpenAiChat, "OpenAI 对话"),
-            (GeminiChat, "Gemini 对话"),
-            (CodexCli, "Codex CLI"),
-            (CustomCli, "自定义 CLI"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            types = types.child(
-                button(("api-type", i), title, cx, move |s, w, cx| {
-                    s.ai.edit(Config::new(k), w, cx)
+        if p.editor.mode.is_some() && !p.providers.iter().any(|c| c.id == p.draft.id) {
+            page.child(ui::inset().child(self.provider_form(None, cx)))
+        } else {
+            page.child(
+                button("add-provider", "+ 添加模型提供商", cx, |s, w, cx| {
+                    s.ai.edit(ai::CATALOG[0].config(0), w, cx)
                 })
-                .when(k == kind, |d| d.bg(rgb(0x264b6b))),
+                .border_1()
+                .border_dashed()
+                .border_color(rgb(0x50515b))
+                .rounded_xl()
+                .w_full()
+                .h(px(42.))
+                .justify_center(),
             )
         }
-        let editing = p.providers.iter().any(|c| c.id == p.draft.id);
-        let mut form = ui::inset()
-            .child(ui::heading(if editing {
-                "编辑接口"
-            } else {
-                "新增接口"
-            }))
-            .child(types);
-        let fields: &[usize] = match kind {
-            OpenAiImage | GeminiImage => &[0, 1, 2, 3],
-            OpenAiChat | GeminiChat => &[0, 1, 2, 3, 4],
-            CodexCli => &[0, 5, 3, 7, 4],
-            CustomCli => &[0, 5, 3, 6, 4],
-            ComfyUi => &[0, 1, 3, 8],
+    }
+    fn provider_form(&self, index: Option<usize>, cx: &Context<Self>) -> Div {
+        let p = &self.ai;
+        let mode = p.editor.mode.unwrap();
+        let kind = p.draft.kind;
+        let (segment, description) = match mode {
+            Mode::Official(_) => (
+                0,
+                "从内置目录选择 OpenAI、Google、DeepSeek、Kimi 等提供商，填入 API 密钥即可使用。",
+            ),
+            Mode::Custom => (
+                1,
+                "接入兼容 OpenAI / Gemini 协议的第三方中转站，或自建 ComfyUI 服务。",
+            ),
+            Mode::Cli => (
+                2,
+                "接入本机已安装的 Codex、Claude、Gemini、Ollama 等 CLI，直接复用本机登录态，不触碰账号凭证。",
+            ),
+        };
+        let mut tabs = bar().rounded_lg().bg(rgb(0x101014)).p_1();
+        for (i, title) in ["官方提供商", "自定义 API", "本机 CLI"]
+            .into_iter()
+            .enumerate()
+        {
+            tabs = tabs.child(
+                button(("segment", i), title, cx, move |s, w, cx| {
+                    if segment != i {
+                        s.ai.switch(
+                            match i {
+                                0 => ai::CATALOG[0].config(0),
+                                1 => manual(CUSTOM[0]),
+                                _ => manual(CLI[0]),
+                            },
+                            w,
+                            cx,
+                        )
+                    }
+                })
+                .flex_1()
+                .justify_center()
+                .when(segment == i, |b| b.bg(rgb(0x343540))),
+            )
+        }
+        let mut form = stack()
+            .flex_shrink_0()
+            .gap_3()
+            .pt_2()
+            .child(tabs)
+            .child(ui::heading(description));
+        let mut choices = bar().flex_wrap();
+        if let Mode::Official(n) = mode {
+            let preset = &ai::CATALOG[n];
+            form = form.child(
+                bar().child(div().w(px(88.)).child("提供商")).child(
+                    button("provider-picker", preset.name, cx, |s, _, _| {
+                        s.ai.editor.dropdown ^= true
+                    })
+                    .flex_1()
+                    .justify_between()
+                    .bg(rgb(0x292a32))
+                    .child("▾"),
+                ),
+            );
+            if p.editor.dropdown {
+                let mut menu = stack()
+                    .id("directory")
+                    .size_full()
+                    .bg(rgb(0x111116))
+                    .rounded_lg()
+                    .pr_3();
+                for (j, item) in ai::CATALOG.iter().enumerate() {
+                    menu = menu.child(
+                        button(("preset", j), item.name, cx, move |s, w, cx| {
+                            if j == n {
+                                s.ai.editor.dropdown = false
+                            } else {
+                                s.ai.switch(item.config(0), w, cx)
+                            }
+                        })
+                        .when(j == n, |b| b.bg(rgb(0x264b6b))),
+                    )
+                }
+                form = form.child(ui::vertical(
+                    stack().h(px(150.)).flex_shrink_0(),
+                    &p.catalog_scroll,
+                    menu,
+                ))
+            }
+            if preset.options.len() > 1 {
+                choices = choices.child(div().w(px(88.)).child("用途"));
+                for (j, &(k, _)) in preset.options.iter().enumerate() {
+                    choices = choices.child(
+                        button(
+                            ("usage", j),
+                            if k.image() { "生图" } else { "对话" },
+                            cx,
+                            move |s, w, cx| {
+                                if k != kind {
+                                    let mut next = s.ai.read(cx);
+                                    next.kind = k;
+                                    next.model = preset.options[j].1.into();
+                                    let typed = s.ai.fields[2].read(cx).value().to_string();
+                                    next.api_key = s.ai.draft.api_key.clone();
+                                    s.ai.edit(next, w, cx);
+                                    s.ai.set(2, typed, w, cx)
+                                }
+                            },
+                        )
+                        .rounded_full()
+                        .when(k == kind, |b| b.bg(rgb(0x264b6b))),
+                    )
+                }
+                form = form.child(choices)
+            }
+        } else {
+            let options = if kind.cli() { CLI } else { CUSTOM };
+            for (j, &(k, title)) in options.iter().enumerate() {
+                choices = choices.child(
+                    button(("protocol", j), title, cx, move |s, w, cx| {
+                        if k != kind {
+                            s.ai.switch(manual((k, title)), w, cx)
+                        }
+                    })
+                    .rounded_full()
+                    .when(k == kind, |b| b.bg(rgb(0x264b6b))),
+                )
+            }
+            form = form.child(choices)
+        }
+        let fields: &[usize] = match mode {
+            Mode::Official(_) if kind == ComfyUi => &[3],
+            Mode::Official(_) => &[2, 3],
+            Mode::Custom if kind == ComfyUi => &[0, 1, 3],
+            Mode::Custom => &[0, 1, 2, 3],
+            Mode::Cli if kind == CodexCli => &[5, 3, 7],
+            Mode::Cli => &[5, 3, 6],
+        };
+        if kind.cli() {
+            form = form.child(button(
+                "detect",
+                if kind == CodexCli {
+                    "自动检测本机 Codex"
+                } else {
+                    "自动检测本机 CLI"
+                },
+                cx,
+                |s, w, cx| s.find_tools(w, cx),
+            ));
+            for (j, path) in p.search.tools.iter().cloned().enumerate() {
+                form = form.child(
+                    button(("tool", j), path.clone(), cx, move |s, w, cx| {
+                        s.choose_tool(path.clone(), w, cx)
+                    })
+                    .truncate(),
+                )
+            }
+        }
+
+        let field = |i: usize| {
+            bar()
+                .child(div().w(px(88.)).child(LABELS[i]))
+                .child(div().flex_1().min_w_0().child(Input::new(&p.fields[i])))
         };
         for &i in fields {
-            let mut row = bar()
-                .child(div().w(px(88.)).child(LABELS[i]))
-                .child(div().flex_1().min_w_0().child(Input::new(&p.fields[i])));
+            let mut row = field(i);
             if i == 3 {
                 row = row.child(button(
                     "discover-models",
@@ -419,25 +682,36 @@ impl Studio {
                 ))
             }
             form = form.child(row);
-            if i == 5 {
-                form = form.child(button(
-                    "detect",
-                    if kind == CodexCli {
-                        "自动检测本机 Codex"
-                    } else {
-                        "自动检测本机 CLI"
-                    },
-                    cx,
-                    |s, w, cx| s.find_tools(w, cx),
-                ));
-                for (j, path) in p.search.tools.iter().cloned().enumerate() {
-                    form = form.child(
-                        button(("tool", j), path.clone(), cx, move |s, w, cx| {
-                            s.choose_tool(path.clone(), w, cx)
-                        })
-                        .truncate(),
+
+            if i == 2
+                && p.draft.api_key.is_empty()
+                && p.fields[2].read(cx).value().trim().is_empty()
+                && !p.draft.env_var.is_empty()
+            {
+                let var = &p.draft.env_var;
+                let (color, msg) = if p.draft.has_env_key() {
+                    (
+                        0x86efac,
+                        format!("已检测到环境变量 {var}，留空即可直接使用"),
                     )
-                }
+                } else {
+                    (
+                        0xfbbf24,
+                        format!("未检测到环境变量。请填写 API 密钥，或设置环境变量 {var}。"),
+                    )
+                };
+                form = form.child(div().text_color(rgb(color)).child(msg))
+            }
+            if i == 2
+                && let Mode::Official(n) = mode
+                && p.fields[1].read(cx).value().trim().trim_end_matches('/')
+                    != ai::CATALOG[n].base_url
+            {
+                form = form.child(
+                    div()
+                        .text_color(rgb(0xfbbf24))
+                        .child("已修改官方地址，密钥将发送到自定义服务。请确认地址可信。"),
+                );
             }
             if i != 3 {
                 continue;
@@ -498,23 +772,105 @@ impl Studio {
                 }
             }
         }
-        if kind == CodexCli {
-            form = form.child("通过本机官方 Codex CLI 运行，识别仅使用配置与模型缓存。")
+        let mut advanced = match mode {
+            Mode::Official(_) => vec![0, 1],
+            Mode::Custom => vec![],
+            Mode::Cli => vec![0],
+        };
+        if !kind.image() {
+            advanced.push(4)
+        } else if kind == ComfyUi {
+            advanced.push(8)
         }
-        page.child(form.child(ui::primary(button(
-            "save-api",
-            if editing {
-                "保存修改"
-            } else {
-                "添加接口"
-            },
-            cx,
-            |s, w, cx| s.save_provider(w, cx),
-        ))))
-        .child("密钥仅保存在本机应用配置中。请仅使用可信的服务和可执行文件。")
+        if !advanced.is_empty() {
+            form = form.child(button(
+                "advanced",
+                if p.editor.advanced {
+                    "⌄ 自定义设置"
+                } else {
+                    "› 自定义设置"
+                },
+                cx,
+                |s, _, _| s.ai.editor.advanced ^= true,
+            ));
+            if p.editor.advanced {
+                for i in advanced {
+                    form = form.child(field(i))
+                }
+            }
+        }
+        let mut actions = bar();
+        if let Some(i) = index {
+            actions = actions
+                .child(button("probe", "测试", cx, move |s, _, _| {
+                    s.probe_provider(i)
+                }))
+                .child(button(
+                    "enable",
+                    if p.draft.enabled {
+                        "已启用"
+                    } else {
+                        "已停用"
+                    },
+                    cx,
+                    |s, _, _| s.ai.draft.enabled ^= true,
+                ))
+                .child(
+                    button("delete-api", "删除", cx, move |s, _, _| {
+                        let mut list = s.ai.providers.clone();
+                        list.remove(i);
+                        s.ai.persist(list)
+                    })
+                    .text_color(rgb(0xfda4af)),
+                );
+        }
+        form.child(
+            actions
+                .child(div().flex_1())
+                .child(
+                    button("cancel-api", "取消", cx, |s, _, _| s.ai.close())
+                        .border_1()
+                        .border_color(rgb(0x484852)),
+                )
+                .child(
+                    button("save-api", "保存", cx, |s, _, cx| s.save_provider(cx))
+                        .bg(rgb(0xf4f4f5))
+                        .text_color(rgb(0x18181d))
+                        .px_4()
+                        .hover(|b| b.bg(rgb(0xd4e5ff)).text_color(rgb(0x18181d))),
+                ),
+        )
     }
 }
-
+#[core::prelude::v1::test]
+fn collapsed_editor_and_mode_recovery() {
+    let mut editor = Editor::default();
+    assert_eq!(editor.mode, None);
+    for (i, p) in ai::CATALOG.iter().enumerate() {
+        for j in 0..p.options.len() {
+            let mut c = p.config(j);
+            c.base_url = "https://relay.example".into();
+            editor.open(&c);
+            assert_eq!(editor.mode, Some(Mode::Official(i)));
+            assert_eq!(editor.advanced, c.kind == ComfyUi);
+            c.official = Some(false);
+            c.base_url = p.base_url.into();
+            editor.open(&c);
+            assert_eq!(editor.mode, Some(Mode::Custom));
+            c.official = None;
+            c.env_var.clear();
+            editor.open(&c);
+            assert_eq!(editor.mode, Some(Mode::Official(i)));
+        }
+    }
+    for &option in CLI {
+        editor.open(&manual(option));
+        assert_eq!(editor.mode, Some(Mode::Cli))
+    }
+    editor.dropdown = true;
+    editor.close();
+    assert!(editor.mode.is_none() && !editor.dropdown && !editor.advanced)
+}
 #[core::prelude::v1::test]
 fn inherited_secret_and_model_requirements() {
     for kind in [
