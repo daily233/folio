@@ -154,9 +154,6 @@ pub(super) fn save_still(generation: u64, a: &Arc<Asset>, key: String, v: Still)
         maps.photos.put(a.clone(), key, None, Arc::new(v));
     }
 }
-pub(super) fn has_live_frame(stream: &str, index: Option<i64>) -> bool {
-    MAPS.lock().unwrap().live.get(stream, index).is_some()
-}
 pub(super) fn live_frame(
     stream: &str,
     index: Option<i64>,

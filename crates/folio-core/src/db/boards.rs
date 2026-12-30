@@ -171,6 +171,23 @@ impl<C: Cleanup> Database<C> {
         )?;
         Ok(())
     }
+    pub fn get_board_agent_state(&self, board_id: &str) -> rusqlite::Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT state_json FROM board_agent_state WHERE board_id=?",
+                [board_id],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+    pub fn save_board_agent_state(&self, board_id: &str, json: &str) -> rusqlite::Result<()> {
+        // Late asynchronous writes must never recreate a deleted board's state.
+        self.conn.execute("INSERT INTO board_agent_state(board_id,state_json,updated_at)
+            SELECT id,?2,CURRENT_TIMESTAMP FROM boards WHERE id=?1
+            ON CONFLICT(board_id) DO UPDATE SET state_json=excluded.state_json,updated_at=excluded.updated_at",
+            params![board_id,json])?;
+        Ok(())
+    }
     pub fn delete_board(&self, id: String) -> rusqlite::Result<()> {
         self.conn.execute("DELETE FROM boards WHERE id=?", [id])?;
         Ok(())
@@ -295,4 +312,24 @@ impl<C: Cleanup> Database<C> {
         )?;
         tx.commit()
     }
+}
+
+#[test]
+fn board_agent_roundtrip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("folio.db");
+    let db = VaultDb::open(&path).unwrap();
+    let id = db.create_board("test".into()).unwrap();
+    assert_eq!(db.get_board_agent_state(&id).unwrap(), None);
+    db.save_board_agent_state(&id, "{}").unwrap();
+    db.save_board_agent_state(&id, "{\"current\":1}").unwrap();
+    drop(db);
+    let db = VaultDb::open(&path).unwrap();
+    assert_eq!(
+        db.get_board_agent_state(&id).unwrap().as_deref(),
+        Some("{\"current\":1}")
+    );
+    db.delete_board(id.clone()).unwrap();
+    db.save_board_agent_state(&id, "{}").unwrap();
+    assert_eq!(db.get_board_agent_state(&id).unwrap(), None);
 }

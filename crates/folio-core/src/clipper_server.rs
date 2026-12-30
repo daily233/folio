@@ -71,10 +71,32 @@ where
         )
         .route(
             "/api/clip",
-            post(move |Json(input): Json<Clip>| async move { respond(save(input).await) }),
+            post(move |Json(input): Json<Clip>| async move {
+                let board = input.target == crate::clip::Target::ActiveBoard;
+                respond(save(input).await.map(|v| receipt(board, v)))
+            }),
         )
         .layer(axum::extract::DefaultBodyLimit::max(48 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(token, authorize))
+}
+fn receipt(board: bool, mut result: Value) -> Value {
+    if board && result["target"] != "active_board" {
+        result["fallback"] = json!("library");
+        result["message"] = json!("未打开画布，已收录到素材库");
+    }
+    result
+}
+#[test]
+fn destinations() {
+    use crate::clip::Target;
+    let old: Clip = serde_json::from_str("{}").unwrap();
+    assert!(old.target == Target::Library);
+    let direct: Clip = serde_json::from_value(json!({"target":"active_board"})).unwrap();
+    assert!(direct.target == Target::ActiveBoard);
+    let saved = json!({"assetId":"a"});
+    assert_eq!(receipt(false, saved.clone()), saved);
+    assert_eq!(receipt(true, saved)["fallback"], "library");
+    assert!(receipt(true, json!({"target":"active_board"}))["fallback"].is_null());
 }
 #[tokio::test]
 async fn loopback_routes() {
@@ -179,6 +201,11 @@ async fn loopback_routes() {
         }
         id = result["assetId"].as_str().unwrap().to_owned();
     }
+    let response=http.post(&base).header("X-Folio-Token","secret")
+        .json(&json!({"target":"active_board","imageUrl":"https://example.org/a.jpg","folderId":"target"}))
+        .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+    assert_eq!(response["fallback"], "library");
+    assert_eq!(response["assetId"], id);
     let asset = db.get_asset(&id).unwrap().unwrap();
     assert_eq!(asset.drive_file_id.as_deref(), Some("remote"));
     assert_eq!(asset.folder_id, "target");

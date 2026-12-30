@@ -220,7 +220,7 @@ impl CanvasState {
         };
         let n = edit.index;
         if edit.depth {
-            let mut p = depth::DepthParams::parse(item.depth_json.as_deref());
+            let mut p = depth::DepthParams::for_item(item);
             *p.slider(n) = val;
             item.depth_json = p.encode();
         } else {

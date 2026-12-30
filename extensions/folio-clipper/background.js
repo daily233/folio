@@ -5,6 +5,7 @@ chrome.runtime.onInstalled.addListener(() => {
     title: "收入 Folio",
     contexts: ["image"],
   });
+  chrome.contextMenus.create({ id: "folio-board", title: "直投当前 Folio 画布", contexts: ["image"] });
   for (const [id, title] of [["folio-frame", "抓取视频当前帧到 Folio"], ["folio-video", "收录视频到 Folio"]])
     chrome.contextMenus.create({ id, title, contexts: ["video", "page", "frame", "image", "link"] });
 });
@@ -103,21 +104,24 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId === "folio-frame" || info.menuItemId === "folio-video") {
     return collectVideo(tab, info.frameId, info.menuItemId === "folio-frame" ? "frame" : "video");
   }
-  if (info.menuItemId !== "folio") return;
+  const board = info.menuItemId === "folio-board";
+  if (!board && info.menuItemId !== "folio") return;
+  const destination = board ? { target: "active_board" } : {};
   try {
     await chrome.tabs.sendMessage(
       tab.id,
-      { collect: info.srcUrl },
+      { collect: info.srcUrl, ...destination },
       { frameId: info.frameId },
     );
   } catch {
     const result = await call({
+      ...destination,
       imageUrl: info.srcUrl,
       pageUrl: info.pageUrl,
       title: tab.title,
       sourceSite: new URL(info.pageUrl).hostname,
     }).catch(() => null);
-    chrome.action.setBadgeText({ tabId: tab.id, text: result ? "✓" : "!" });
+    chrome.action.setBadgeText({ tabId: tab.id, text: !result ? "!" : board ? (result.target === "active_board" ? "画布" : "入库") : "✓" });
   }
 });
 

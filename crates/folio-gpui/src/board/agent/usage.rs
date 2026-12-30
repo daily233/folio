@@ -1,8 +1,9 @@
 use super::*;
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Totals(Vec<Model>);
-#[derive(Clone)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 struct Model {
     id: String,
     model: String,
@@ -152,6 +153,7 @@ fn per_model() {
     );
     p.model.push_str("-other");
     totals.add(&p, ai::Usage { images: 1, ..u });
+    let totals: Totals = serde_json::from_str(&serde_json::to_string(&totals).unwrap()).unwrap();
     assert_eq!(totals.0.len(), 2);
     assert_eq!(totals.0[0].calls, 2);
     assert_eq!(totals.0[0].usage.total_tokens, 10);

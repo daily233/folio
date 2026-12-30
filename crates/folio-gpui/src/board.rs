@@ -633,6 +633,9 @@ impl Studio {
         self.board.drag = None;
         self.decoder.clear_grade_base();
         self.board.stop_focus();
+        if self.board.active.is_some() {
+            self.close_agent();
+        }
         self.board.active = None;
         self.board.panel = "";
         self.cg.open = false;
@@ -649,6 +652,7 @@ impl Studio {
                 nodes::prune(&mut b);
                 nodes::normalize_previews(&mut b);
                 self.leave();
+                self.restore_agent(&b.id);
                 let v: Value = serde_json::from_str(&b.viewport_json).unwrap_or_default();
                 self.board = CanvasState {
                     view: View {
@@ -722,9 +726,14 @@ impl Studio {
         cx.notify()
     }
     pub fn save_board(&mut self) {
+        if let Err(e) = self.try_save_board() {
+            self.error(e)
+        }
+    }
+    fn try_save_board(&mut self) -> Result<(), String> {
         if self.board.drag.is_some() {
             self.board.pending_save = true;
-            return;
+            return Ok(());
         }
         self.board.pending_save = false;
         self.board.dirty = None;
@@ -733,6 +742,7 @@ impl Studio {
             b.viewport_json = json!({"x":v.x,"y":v.y,"k":v.k}).to_string();
             nodes::prune(b);
             b.items.sort_by_key(|i| i.z_index);
+            db.save_board_state(b.clone()).map_err(|e| e.to_string())?;
             if let Some(old) = self.board.checkpoint.replace(b.clone())
                 && (old.nodes != b.nodes
                     || old.recipes != b.recipes
@@ -755,10 +765,8 @@ impl Studio {
             {
                 self.board.movie = None
             }
-            if let Err(e) = db.save_board_state(b.clone()) {
-                self.error(e)
-            }
         }
+        Ok(())
     }
     pub fn board_list(&self, cx: &Context<Self>) -> Div {
         let mut list = stack().flex_shrink_0().child(
@@ -911,7 +919,8 @@ impl Studio {
                         .find(|i| Some(&i.id) == state.selected.current.as_ref())
                 {
                     let size = state.region.get().size;
-                    let width = (f32::from(size.width) + if self.right { self.agent.width } else { 0. }
+                    let width = (f32::from(size.width)
+                        + if self.right { self.agent.width } else { 0. }
                         - studio_panel::WIDTH) as f64;
                     let height = f32::from(size.height) as f64;
                     let v = &mut state.view;
@@ -935,8 +944,8 @@ impl Studio {
                 if state.depth_mode
                     && let Some(item) = state.current()
                 {
-                    if let Some(json) = item.depth_json.as_deref() {
-                        let model = depth::DepthParams::parse(Some(json)).model;
+                    if item.depth_json.is_some() {
+                        let model = depth::DepthParams::for_item(item).model;
                         depth::select_model(model);
                         depth::inspect_cache(model);
                     } else {
@@ -1488,7 +1497,6 @@ impl Studio {
                     movie.and_then(|m| m.frame()),
                     b.global_grayscale,
                     movie.is_some_and(|m| !m.paused),
-                    playback::ahead(movie),
                 );
                 let waiting = processed.is_none()
                     && movie.is_some()
@@ -1924,7 +1932,7 @@ impl Studio {
         panel
     }
     // Let the drag commit its own undo snapshot before applying AI output.
-    fn apply_when_idle(&mut self, task: Completion, cx: &mut Context<Self>) {
+    pub(crate) fn apply_when_idle(&mut self, task: Completion, cx: &mut Context<Self>) {
         if self.board.drag.is_some() {
             self.board.after_drag.push(task)
         } else {

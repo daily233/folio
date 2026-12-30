@@ -20,7 +20,8 @@ use std::{
 type Picture = Arc<RenderImage>;
 #[derive(Default, Clone)]
 pub struct Status {
-    providers: [&'static str; 3],
+    providers: [&'static str; 2],
+    fallback: [String; 2],
     selected: Option<DepthModel>,
     pub busy: bool,
     pub text: String,
@@ -29,7 +30,11 @@ pub struct Status {
 impl Status {
     fn preview_result(&mut self, model: DepthModel, message: String) {
         if !self.busy && self.selected.is_none_or(|m| m == model) {
-            self.text = message;
+            self.text = if message.is_empty() {
+                self.fallback[model as usize].clone()
+            } else {
+                message
+            };
             self.fraction = 0.;
         }
     }
@@ -38,14 +43,10 @@ impl Status {
         self.preview_result(m, String::new());
     }
     fn preferred(&self, video: bool) -> DepthModel {
-        if video && (self.providers[2] != "未下载" || self.providers.iter().all(|p| *p == "未下载"))
-        {
-            return DepthModel::SmallFp16;
-        }
-        if self.providers[0] == "未下载" && self.providers[1] != "未下载" {
-            DepthModel::Large
+        if video {
+            DepthModel::SmallFp16
         } else {
-            DepthModel::Base
+            DepthModel::Large
         }
     }
 }
@@ -58,7 +59,7 @@ pub(super) fn preview_result(m: DepthModel, message: String) {
     DIRTY.store(true, Relaxed);
 }
 pub(crate) fn default_model(video: bool) -> DepthModel {
-    for m in [DepthModel::Base, DepthModel::Large, DepthModel::SmallFp16] {
+    for m in [DepthModel::Large, DepthModel::SmallFp16] {
         if !video && m == DepthModel::SmallFp16 {
             continue;
         }
@@ -75,11 +76,16 @@ pub(crate) fn default_model(video: bool) -> DepthModel {
 fn preview_status_and_selection() {
     use DepthModel::*;
     let mut s = Status {
-        providers: ["未下载", "CPU", "已下载"],
+        providers: ["CPU", "已下载"],
         text: "missing".into(),
         fraction: 0.75,
         ..Default::default()
     };
+    assert_eq!(DepthParams::default().model, Large);
+    assert_eq!(
+        serde_json::from_str::<DepthModel>(r#""Base""#).unwrap(),
+        Large
+    );
     assert_eq!(s.preferred(false), Large);
     assert_eq!(s.preferred(true), SmallFp16);
     assert_eq!(
@@ -87,12 +93,12 @@ fn preview_status_and_selection() {
         DepthQuality::Fast
     );
     assert_eq!(
-        DepthParams::initial(false, Base).quality,
+        DepthParams::initial(false, Large).quality,
         DepthQuality::Fine1080
     );
     s.select(Large);
     assert!(s.text.is_empty() && s.fraction == 0.);
-    s.preview_result(Base, "late error".into());
+    s.preview_result(SmallFp16, "late error".into());
     assert!(s.text.is_empty());
     s.preview_result(Large, "old".into());
     s.preview_result(Large, String::new());
@@ -100,20 +106,13 @@ fn preview_status_and_selection() {
     s.busy = true;
     s.text = "export".into();
     s.fraction = 0.5;
-    s.select(Base);
-    s.preview_result(Base, String::new());
+    s.select(SmallFp16);
+    s.preview_result(SmallFp16, String::new());
     assert_eq!((s.text.as_str(), s.fraction), ("export", 0.5));
-    s.providers[0] = "CPU";
-    assert_eq!(s.preferred(false), Base);
-    s.providers = ["未下载"; 3];
-    assert_eq!(s.preferred(false), Base);
-    assert_eq!(s.preferred(true), SmallFp16);
-    s.providers[0] = "CPU";
-    assert_eq!(s.preferred(true), Base);
 }
 static STATUS: LazyLock<Mutex<Status>> = LazyLock::new(|| {
     Mutex::new(Status {
-        providers: ["未下载"; 3],
+        providers: ["未下载"; 2],
         ..Default::default()
     })
 });
@@ -130,9 +129,6 @@ pub fn changed(cx: &mut gpui::App, board: Option<&folio_core::models::Board>) ->
             })
         };
         q.wanted.retain(|id, _| active(id));
-        if q.ahead.as_ref().is_some_and(|j| !active(&j.item.id)) {
-            q.ahead = None
-        }
         q.pending.retain(|(_, j)| active(&j.item.id));
         let mut retired = std::mem::take(&mut q.retired);
         q.ready.retain(|id, pic| {
@@ -156,8 +152,23 @@ pub fn status() -> Status {
 pub(crate) fn provider(m: DepthModel) -> &'static str {
     STATUS.lock().unwrap().providers[m as usize]
 }
+pub(super) fn report_fallback(m: DepthModel, reason: &str) {
+    let short: String = reason
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(86)
+        .collect();
+    STATUS.lock().unwrap().fallback[m as usize] = format!("DirectML 不可用已回退 CPU：{short}");
+    preview_result(m, String::new());
+}
 pub(super) fn backend(m: DepthModel, v: &'static str) {
-    STATUS.lock().unwrap().providers[m as usize] = v;
+    let mut s = STATUS.lock().unwrap();
+    s.providers[m as usize] = v;
+    if v != "CPU" {
+        s.fallback[m as usize].clear();
+    }
     DIRTY.store(true, Relaxed)
 }
 pub(super) fn progress(text: String, fraction: f32) {
@@ -197,7 +208,7 @@ fn collage_with_model(
     gray: bool,
     ready: impl FnOnce(DepthModel) -> bool,
 ) -> Result<RgbaImage> {
-    let params = DepthParams::parse(item.depth_json.as_deref());
+    let params = DepthParams::for_item(&item);
     let frame = frame
         .map(|f| f.native(a.clone()))
         .transpose()
@@ -248,28 +259,6 @@ impl Job {
             self.playing,
         )
     }
-    fn prefetch(&self, estimator: &impl Estimator) -> Result<()> {
-        let Some(frame) = &self.frame else {
-            return Ok(());
-        };
-        let stream = self.stream_key();
-        let index = Some(frame.index());
-        if cache::has_live_frame(&stream, index) {
-            return Ok(());
-        }
-        let src = self.source()?;
-        let preview = fusion::fit(src.dimensions(), 640, 640, false);
-        let map = estimator.playback(&src)?;
-        cache::save_frame(
-            self.epoch,
-            &self.a,
-            stream,
-            index,
-            Some(preview),
-            Arc::new(map),
-        );
-        Ok(())
-    }
     fn source(&self) -> Result<RgbaImage> {
         self.source_at(self.playing)
     }
@@ -306,10 +295,10 @@ impl Job {
         if matches!(output, Output::Matte) {
             p.view = DepthViewMode::PureDepth;
         }
-        let live = self.playing && self.frame.is_some() && matches!(output, Output::Preview);
+        let live = self.a.file_type == "video" && matches!(output, Output::Preview);
         let video = self.a.file_type == "video";
         let key = self.key();
-        let stream = self.stream_key();
+        let stream = stream_id(&self.a, &self.item, p, self.frame.is_some(), live);
         let index = self.frame.as_ref().map(video::Frame::index);
         let photo_key = format!("{}:{key}", self.a.abs_path);
         if !video && let Some(entry) = cache::still(&photo_key) {
@@ -341,12 +330,13 @@ impl Job {
             cached.map(|v| v.0)
         };
         // Keep the same decoder geometry (including crop rounding) across pause/resume.
-        let realtime =
-            live || (video && matches!(output, Output::Preview) && p.quality == DepthQuality::Fast);
-        let src = self.source_at(realtime)?;
+        let src = self.source_at(live)?;
         let small = if matches!(output, Output::Preview) || !video {
-            let edge = if live { 640 } else { 1280 };
-            let (w, h) = fusion::fit(src.dimensions(), edge, edge, false);
+            let (w, h) = if live {
+                fusion::playback_size(src.dimensions())
+            } else {
+                fusion::fit(src.dimensions(), 1280, 1280, false)
+            };
             Some(imageops::resize(
                 &src,
                 w,
@@ -370,8 +360,8 @@ impl Job {
             } else {
                 None
             };
-            let map = if realtime {
-                estimator.playback(&src)?
+            let map = if live {
+                estimator.playback(small.as_ref().unwrap())?
             } else if let Some(map) = dir
                 .as_ref()
                 .and_then(|d| disk::read(d, &self.a, &key, epoch).ok())
@@ -420,7 +410,7 @@ impl Job {
 
 fn stream_id(a: &Asset, item: &BoardItem, params: DepthParams, frame: bool, live: bool) -> String {
     let quality = if live {
-        serde_json::json!("live392")
+        serde_json::json!("live224")
     } else {
         serde_json::json!(params.quality)
     };
@@ -448,7 +438,7 @@ fn stream_id(a: &Asset, item: &BoardItem, params: DepthParams, frame: bool, live
     }
 }
 pub(crate) fn cached_segments(a: &Asset, item: &BoardItem, frames: f64) -> Vec<(f32, f32)> {
-    let p = DepthParams::parse(item.depth_json.as_deref());
+    let p = DepthParams::for_item(item);
     if !p.enabled {
         return vec![];
     }
@@ -461,9 +451,6 @@ pub(crate) fn purge(p: Purge) {
     }
     if let Some((queue, _)) = LazyLock::get(&QUEUE) {
         let mut q = queue.lock().unwrap();
-        if q.ahead.as_ref().is_some_and(|j| p.matches(&j.a)) {
-            q.ahead = None
-        }
         q.pending.retain(|(_, j)| !p.matches(&j.a));
         let removed: Vec<_> = q
             .wanted
@@ -496,11 +483,20 @@ pub(crate) fn purge(p: Purge) {
 }
 #[derive(Default)]
 struct Queue {
-    ahead: Option<Job>,
     pending: VecDeque<(String, Job)>,
     wanted: HashMap<String, (String, String, Arc<Asset>)>,
     ready: HashMap<String, Picture>,
     retired: Vec<Picture>,
+}
+impl Queue {
+    fn enqueue(&mut self, key: String, job: Job) {
+        self.pending.retain(|(_, old)| old.item.id != job.item.id);
+        if job.frame.is_some() {
+            self.pending.push_front((key, job))
+        } else {
+            self.pending.push_back((key, job))
+        }
+    }
 }
 static QUEUE: LazyLock<(Mutex<Queue>, Condvar)> = LazyLock::new(|| {
     std::thread::spawn(worker);
@@ -510,18 +506,10 @@ fn worker() {
     loop {
         let (key, job) = {
             let mut q = QUEUE.0.lock().unwrap();
-            while q.pending.is_empty() && q.ahead.is_none() {
+            while q.pending.is_empty() {
                 q = QUEUE.1.wait(q).unwrap();
             }
-            if let Some(entry) = q.pending.pop_front() {
-                entry
-            } else {
-                let job = q.ahead.take().unwrap();
-                drop(q);
-                // Warm only the rolling depth cache. Never display a future frame early.
-                let _ = job.prefetch(&Onnx(job.params));
-                continue;
-            }
+            q.pending.pop_front().unwrap()
         };
         let result = if job.params.enabled && job.params.view != DepthViewMode::Original {
             job.render(Output::Preview, &Onnx(job.params))
@@ -562,9 +550,8 @@ pub fn preview(
     frame: Option<video::Frame>,
     global: bool,
     playing: bool,
-    next: Option<video::Frame>,
 ) -> Option<Picture> {
-    let params = DepthParams::parse(i.depth_json.as_deref());
+    let params = DepthParams::for_item(i);
     if (!params.enabled || params.view == DepthViewMode::Original)
         && (frame.is_none()
             || !(global
@@ -607,18 +594,9 @@ pub fn preview(
         {
             q.retired.push(pic);
         }
-        q.pending.retain(|(_, j)| j.item.id != i.id);
         q.wanted
             .insert(i.id.clone(), (stream, key.clone(), a.clone()));
-        if playing && params.enabled && params.view != DepthViewMode::Original {
-            q.ahead = next.map(|f| Job {
-                frame: Some(f),
-                ..job.clone()
-            })
-        } else if q.ahead.as_ref().is_some_and(|j| j.item.id == i.id) {
-            q.ahead = None
-        }
-        q.pending.push_back((key, job));
+        q.enqueue(key, job);
         QUEUE.1.notify_one();
     }
     q.ready.get(&i.id).cloned()
@@ -683,7 +661,11 @@ pub fn action(
         s.busy = false;
         match result {
             Ok(()) => {
-                s.text = "完成".into();
+                s.text = s
+                    .selected
+                    .map(|m| s.fallback[m as usize].clone())
+                    .filter(|msg| !msg.is_empty())
+                    .unwrap_or_else(|| "完成".into());
                 s.fraction = 1.;
             }
             Err(e) => {
@@ -702,7 +684,7 @@ fn run(
 ) -> Result<()> {
     use Action::*;
     let dialog = rfd::FileDialog::new();
-    let params = DepthParams::parse(item.depth_json.as_deref());
+    let params = DepthParams::for_item(&item);
     let stem = export_stem(&a.name);
     match op {
         Download | Import => {
@@ -1367,9 +1349,9 @@ mod tests {
         let mut job = fixture(&path);
         let fake = Fake::default();
         let key = job.key();
-        job.params.model = DepthModel::Large;
+        job.params.model = DepthModel::SmallFp16;
         assert_ne!(key, job.key());
-        job.params.model = DepthModel::Base;
+        job.params.model = DepthModel::Large;
         job.params.quality = DepthQuality::Fast;
         assert_ne!(key, job.key());
         job.params.quality = DepthQuality::Fine1080;
@@ -1453,7 +1435,7 @@ mod tests {
         j.render(Output::Preview, &modes).unwrap();
         j.frame = Some(video::Frame::test_frame(0.067));
         j.render(Output::Matte, &modes).unwrap();
-        assert_eq!((modes.fast.0.get(), modes.precise.0.get()), (1, 2));
+        assert_eq!((modes.fast.0.get(), modes.precise.0.get()), (1, 1));
     }
     #[test]
     fn cover_and_paused_frame() {
@@ -1469,7 +1451,7 @@ mod tests {
         assert_ne!(poster, job.key());
         assert_eq!(job.source().unwrap()[(0, 0)].0, [12, 24, 36, 255]);
         let preview = job.render(Output::Preview, &Fake::default()).unwrap();
-        assert_eq!(preview.dimensions(), (20, 15));
+        assert_eq!(preview.dimensions(), (294, 224));
         job.frame = Some(video::Frame::test_frame(0.));
         let frame = job.key();
         assert_ne!(poster, frame);
@@ -1512,16 +1494,28 @@ mod tests {
         }
     }
     #[test]
-    fn next_frame_is_inferred_once() {
-        let mut j = fixture(Path::new("ahead-clip.mp4"));
-        Arc::make_mut(&mut j.a).file_type = "video".into();
-        j.frame = Some(video::Frame::test_frame(0.04));
-        j.playing = true;
-        let est = Fake::default();
-        j.prefetch(&est).unwrap();
-        j.prefetch(&est).unwrap();
-        j.render(Output::Preview, &est).unwrap();
-        assert_eq!(est.0.get(), 1);
+    fn latest_frame_wins() {
+        let mut j = fixture(Path::new("latest.mp4"));
+        j.item.kind = "video".into();
+        let initial = DepthParams::for_item(&j.item);
+        assert_eq!(
+            (initial.model, initial.quality),
+            (DepthModel::SmallFp16, DepthQuality::Fast)
+        );
+        j.item.depth_json = Some(r#"{"model":"Large","quality":"Fine1080"}"#.into());
+        assert_eq!(DepthParams::for_item(&j.item).model, DepthModel::Large);
+        j.item.depth_json = Some(r#"{"enabled":true,"model":"Base"}"#.into());
+        assert_eq!(DepthParams::for_item(&j.item).model, DepthModel::SmallFp16);
+        j.item.kind = "image".into();
+        assert_eq!(DepthParams::for_item(&j.item).model, DepthModel::Large);
+        j.item.kind = "video".into();
+        let mut q = Queue::default();
+        for n in 0..10 {
+            j.frame = Some(video::Frame::test_frame(n as f64));
+            q.enqueue(n.to_string(), j.clone());
+        }
+        assert_eq!(q.pending.len(), 1);
+        assert_eq!(q.pending.front().unwrap().0, "9");
     }
     #[test]
     fn cancel_reaps_child() {

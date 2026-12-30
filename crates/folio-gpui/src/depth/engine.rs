@@ -19,11 +19,6 @@ impl DepthModel {
                 "4472b7362082ad9968fee890ca0f1e5aca36b93d",
                 "2df6223f206b5164e21f664ace61dabeb9bb6a49b8b5a3e00510b4807d0f5b04",
             ),
-            Self::Base => (
-                "base",
-                "bbfd1e8453c8cdeca624459b8f5b27a9549e4f02",
-                "dab40f67d5ead5e0ed52acfae41a717a708b02bc57f6cb761c5de828f26a7289",
-            ),
             Self::Large => (
                 "large",
                 "0306443f3d6bd5eab8723897d5201f2c8aac95de",
@@ -227,11 +222,15 @@ fn runtime(download: bool, offline: Option<&Path>) -> Result<PathBuf> {
 fn fallback<T>(
     gpu: impl FnOnce() -> Result<T>,
     cpu: impl FnOnce() -> Result<T>,
-) -> Result<(T, &'static str)> {
+) -> Result<(T, Option<String>)> {
     // ort can panic when a dynamically loaded provider lacks a required symbol.
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(gpu)) {
-        Ok(Ok(s)) => Ok((s, "DirectML GPU")),
-        _ => Ok((cpu()?, "CPU")),
+        Ok(Ok(s)) => Ok((s, None)),
+        Ok(Err(e)) => Ok((cpu()?, Some(format!("{e:#}")))),
+        Err(_) => Ok((
+            cpu()?,
+            Some("运行时初始化异常，请检查驱动和 DirectML.dll".into()),
+        )),
     }
 }
 fn open(m: DepthModel, cpu: bool) -> Result<Session> {
@@ -258,13 +257,12 @@ fn open(m: DepthModel, cpu: bool) -> Result<Session> {
         DML.get()
     };
     ort::init_from(lib.to_string_lossy()).commit()?;
-    #[cfg(not(windows))]
-    let _ = cpu;
-    let (session, backend) = fallback(
+    let (session, reason) = fallback(
         || {
             #[cfg(windows)]
             {
-                ensure!(!cpu && dml.is_some());
+                ensure!(!cpu, "GPU 推理失败");
+                ensure!(dml.is_some(), "无法加载 DirectML.dll");
                 let ep = ort::execution_providers::DirectMLExecutionProvider::default()
                     .build()
                     .error_on_failure();
@@ -277,9 +275,24 @@ fn open(m: DepthModel, cpu: bool) -> Result<Session> {
             #[cfg(not(windows))]
             anyhow::bail!("DirectML 仅支持 Windows")
         },
-        || Ok(Session::builder()?.commit_from_file(&path)?),
+        || {
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+            Ok(Session::builder()?
+                .with_intra_threads(threads)?
+                .commit_from_file(&path)?)
+        },
     )?;
-    jobs::backend(m, backend);
+    jobs::backend(
+        m,
+        if reason.is_some() {
+            "CPU"
+        } else {
+            "DirectML GPU"
+        },
+    );
+    if !cpu && let Some(reason) = reason {
+        jobs::report_fallback(m, &reason);
+    }
     Ok(session)
 }
 fn with_session<T>(m: DepthModel, f: impl Fn(&mut Session) -> Result<T>) -> Result<T> {
@@ -297,7 +310,9 @@ fn with_session<T>(m: DepthModel, f: impl Fn(&mut Session) -> Result<T>) -> Resu
         let result = run(&mut guard.as_mut().unwrap().1);
         if result.is_err() && jobs::provider(m) == "DirectML GPU" {
             *guard = None;
+            let reason = format!("推理失败，{:#}", result.as_ref().err().unwrap());
             *guard = Some((m, open(m, true)?));
+            jobs::report_fallback(m, &reason);
             return run(&mut guard.as_mut().unwrap().1);
         }
         result
@@ -421,7 +436,7 @@ fn integrity_and_cpu() {
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     assert_eq!(
         fallback(|| anyhow::bail!("no GPU"), || Ok(7)).unwrap(),
-        (7, "CPU")
+        (7, Some("no GPU".into()))
     );
 }
 
@@ -430,7 +445,7 @@ fn verified_registry_and_legacy_settings() {
     let legacy: DepthParams = serde_json::from_str(r#"{"enabled":true,"gamma":1.7}"#).unwrap();
     assert!(legacy.enabled);
     assert_eq!(legacy.gamma, 1.7);
-    assert_eq!(legacy.model, DepthModel::Base);
+    assert_eq!(legacy.model, DepthModel::Large);
     assert_eq!(legacy.quality, DepthQuality::Fine1080);
     assert!(serde_json::from_str::<DepthModel>(r#""Small""#).is_err());
     let invalid = tempfile::NamedTempFile::new().unwrap();
@@ -439,11 +454,6 @@ fn verified_registry_and_legacy_settings() {
             DepthModel::SmallFp16,
             "small",
             "2df6223f206b5164e21f664ace61dabeb9bb6a49b8b5a3e00510b4807d0f5b04",
-        ),
-        (
-            DepthModel::Base,
-            "base",
-            "dab40f67d5ead5e0ed52acfae41a717a708b02bc57f6cb761c5de828f26a7289",
         ),
         (
             DepthModel::Large,

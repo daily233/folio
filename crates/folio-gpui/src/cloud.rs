@@ -202,13 +202,14 @@ impl Queue {
         id: &str,
         prompt: &str,
         bytes: Vec<u8>,
+        original: Option<Clip>,
     ) -> Result<Asset, String> {
-        let clip = Clip {
+        let clip = original.unwrap_or_else(|| Clip {
             image_url: format!("folio:generated/{id}"),
             prompt: prompt.into(),
             source_site: "Folio".into(),
             ..Default::default()
-        };
+        });
         let (tx, rx) = oneshot::channel();
         self.send(root.clone(), Job::Clip(clip, bytes, policy(&root)?, tx))?;
         let response = rx.blocking_recv().map_err(|_| "收录服务已停止")??;
@@ -221,6 +222,60 @@ impl Queue {
         self.tx
             .send((root, job))
             .map_err(|_| "Drive 工作线程已停止".into())
+    }
+    async fn collect(
+        &self,
+        ui: Sender<Completion>,
+        root: PathBuf,
+        mut clip: Clip,
+    ) -> Result<Value, String> {
+        if clip.target != folio_core::clip::Target::ActiveBoard {
+            return self.ingest(root, clip).await;
+        }
+        let (tx, rx) = oneshot::channel();
+        let vault = root.clone();
+        ui.send(Box::new(move |s, _| {
+            let _ = tx.send(if s.library.root == vault {
+                Ok(s.board.active.as_ref().map(|b| b.id.clone()))
+            } else {
+                Err("素材库已切换，请重试")
+            });
+        }))
+        .map_err(|_| "窗口已关闭")?;
+        let Some(id) = rx.await.map_err(|_| "窗口已关闭")?? else {
+            clip.target = folio_core::clip::Target::Library;
+            return self.ingest(root, clip).await;
+        };
+        let _permit = self
+            .downloads
+            .try_acquire()
+            .map_err(|_| "正在收录，请稍后再试")?;
+        let bytes = clip.bytes().await?;
+        let vault = root.clone();
+        let item = tokio::task::spawn_blocking(move || {
+            let dir = media::cache_child("board-external").ok_or("画布缓存目录不可用")?;
+            board::external::stage_clip(&dir, &vault, clip, &bytes)
+                .map_err(|e| format!("剪藏暂存失败：{e}"))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let (tx, rx) = oneshot::channel();
+        ui.send(Box::new(move |s, cx| {
+            s.apply_when_idle(
+                Box::new(move |s, cx| {
+                    let result = if s.library.root == root {
+                        s.receive_clip(&id, item)
+                    } else {
+                        Err("素材库已切换，请重试".into())
+                    };
+                    let _ = tx.send(result);
+                    cx.notify();
+                }),
+                cx,
+            )
+        }))
+        .map_err(|_| "窗口已关闭")?;
+        rx.await.map_err(|_| "画布已切换，请重试")?
     }
     pub async fn ingest(&self, root: PathBuf, clip: Clip) -> Result<Value, String> {
         let _permit = self
@@ -392,6 +447,7 @@ impl Studio {
                     let port=socket.local_addr().map_err(|e|e.to_string())?.port();
                     let sync=clipper_dir().and_then(|dir|sync_extension(&dir,port,&token));
                     let synced=matches!(sync,Ok(true));
+                    let ui=done.clone();
                     let routes=folio_core::clipper_server::router(
                         token,
                         move || {
@@ -407,7 +463,7 @@ impl Studio {
                         },
                         move|clip|{
                             let q=queue.clone();
-                            async move { q.ingest(active()?,clip).await }
+                            let ui=ui.clone(); async move { q.collect(ui,active()?,clip).await }
                         }
                     );
                     let _ = done.send(Box::new(move |s, _| {

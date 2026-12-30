@@ -4,9 +4,17 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::{io::Write, net::IpAddr, path::Path, time::Duration};
 
+#[derive(Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Target {
+    #[default]
+    Library,
+    ActiveBoard,
+}
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Clip {
+    pub target: Target,
     pub image_url: String,
     pub video: bool,
     #[serde(skip_serializing, alias = "dataUrl")]
@@ -417,7 +425,7 @@ impl Clip {
             .ok_or("目标文件夹不存在".into())
     }
 }
-fn clip_stem(clip: &Clip) -> String {
+pub fn clip_stem(clip: &Clip) -> String {
     for (source, limit) in [
         (&clip.title, 64),
         (&clip.prompt, 48),

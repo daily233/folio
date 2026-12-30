@@ -1,4 +1,4 @@
-//! In-memory conversations, scoped to the current vault.
+//! Per-board conversations. Only the data snapshot crosses the persistence boundary.
 use super::*;
 mod story;
 use story::{Story, StoryTask};
@@ -10,7 +10,7 @@ pub(super) fn snapshot(n: &mut BoardNode, p: &Provider) {
     n.model_brand = icons::brand_key(p).into();
 }
 use folio_core::models::{BoardNode, NodeEndpoint};
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Output {
     item: BoardItem,
     recipe: BoardNode,
@@ -58,7 +58,8 @@ impl Output {
 
 use folio_core::ai::{self, ApiProviderConfig as Provider};
 use std::sync::atomic::{AtomicBool, Ordering};
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 struct Options {
     upscale: ai::ComfyUpscaleOptions,
     quality: String,
@@ -536,7 +537,18 @@ impl Models {
     }
 }
 
+mod persistence;
+use persistence::Writer;
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Snapshot {
+    chats: Vec<persistence::SavedChat>,
+    current: usize,
+    outputs: HashMap<String, Output>,
+}
 pub(crate) struct Panel {
+    writer: Writer,
+    restore_input: bool,
     outputs: HashMap<String, Output>,
     pub(super) importing: HashSet<String>,
     chats: Vec<Chat>,
@@ -581,6 +593,8 @@ impl Panel {
         })
         .detach();
         Self {
+            writer: Writer::new(),
+            restore_input: false,
             outputs: Default::default(),
             importing: Default::default(),
             chats: vec![Chat::default()],
@@ -598,6 +612,7 @@ impl Panel {
         }
     }
     pub(crate) fn reset(&mut self, w: &mut Window, cx: &mut Context<Studio>) {
+        self.restore_input = false;
         self.field.update(cx, |f, cx| f.set_value("", w, cx));
         for c in &mut self.chats {
             c.stop()
@@ -1058,11 +1073,13 @@ impl Studio {
         });
         p.menu = Menu::Closed;
         if !manual && upscale.is_none() {
+            p.chats[index].draft.clear();
             p.write(String::new(), w, cx);
         }
         p.scroll.scroll_to_bottom();
         cx.notify();
         let models = p.models.clone();
+        self.save_agent();
         let all_providers = self.ai.providers.clone();
         let providers = self
             .ai
@@ -1132,6 +1149,7 @@ impl Studio {
                                 chat.turns.iter().any(|t| Arc::ptr_eq(&t.stop, &token))
                             }) {
                                 chat.totals.add(&provider, usage);
+                                s.save_agent();
                                 cx.notify()
                             }
                         }));
@@ -1218,6 +1236,7 @@ impl Studio {
                         s.place_results(&images)
                     }
                 }
+                s.save_agent();
                 cx.notify()
             });
             let _ = done.send(Box::new(move |s, cx| s.apply_when_idle(task, cx)));
@@ -1246,7 +1265,8 @@ impl Studio {
             self.board.selected.current = group.members.first().cloned();
             self.board.fit_view(true, None);
         }
-        self.save_board()
+        self.save_board();
+        self.save_agent()
     }
     fn reuse_turn(&mut self, i: usize, send: bool, w: &mut Window, cx: &mut Context<Self>) {
         let p = &mut self.agent;
@@ -1344,7 +1364,8 @@ impl Studio {
                     .tooltip(move |_, cx| cx.new(|_| stats.clone()).into()),
             )
             .child(tool("new-chat", "add", cx, |s, w, cx| {
-                s.agent.switch(s.agent.chats.len(), w, cx)
+                s.agent.switch(s.agent.chats.len(), w, cx);
+                s.save_agent()
             }))
             .child(tool("history", "list", cx, |s, _, _| {
                 s.agent.toggle(Menu::History)
@@ -1397,7 +1418,8 @@ impl Studio {
                 .collect::<String>();
             turn = turn.child(
                 button(("fold", i), "", cx, move |s, _, _| {
-                    s.agent.chats[s.agent.current].toggle_turn(i)
+                    s.agent.chats[s.agent.current].toggle_turn(i);
+                    s.save_agent()
                 })
                 .h(px(24.))
                 .w_full()
@@ -1456,7 +1478,10 @@ impl Studio {
             if t.busy {
                 turn = turn.child(div().text_color(rgb(0x8ad5ff)).child(t.status.clone()));
                 if let Some(job) = &t.job {
-                    turn = turn.child(job.view(cx, |s| s.agent.chats[s.agent.current].stop()))
+                    turn = turn.child(job.view(cx, |s| {
+                        s.agent.chats[s.agent.current].stop();
+                        s.save_agent()
+                    }))
                 }
             }
             if !t.text.is_empty() {
@@ -1742,7 +1767,8 @@ impl Studio {
                     cx,
                     |s, w, cx| {
                         if s.agent.chat().busy() {
-                            s.agent.chats[s.agent.current].stop()
+                            s.agent.chats[s.agent.current].stop();
+                            s.save_agent()
                         } else {
                             s.agent_send(w, cx)
                         }
@@ -1796,7 +1822,8 @@ impl Studio {
                     for (j, chat) in p.chats.iter().enumerate() {
                         list = list.child(
                             button(("chat", j), chat.title(), cx, move |s, w, cx| {
-                                s.agent.switch(j, w, cx)
+                                s.agent.switch(j, w, cx);
+                                s.save_agent()
                             })
                             .when(j == p.current, |d| d.bg(rgb(0x264b6b))),
                         )
@@ -1811,9 +1838,32 @@ impl Studio {
                             p.chats[p.current] = Chat::default();
                             p.options = Options::default();
                             p.menu = Menu::Closed;
-                            p.write(String::new(), w, cx)
+                            p.write(String::new(), w, cx);
+                            s.save_agent()
                         },
-                    ))
+                    ));
+                    if p.chats.len() > 1 {
+                        list = list.child(button(
+                            "delete-dialog",
+                            "删除当前会话",
+                            cx,
+                            |s, w, cx| {
+                                let p = &mut s.agent;
+                                if p.chats.iter().any(Chat::busy) {
+                                    s.error("请先停止运行中的任务再删除会话");
+                                    return;
+                                }
+                                p.chats.remove(p.current);
+                                p.current = p.current.min(p.chats.len() - 1);
+                                p.options = p.chat().settings.clone();
+                                p.menu = Menu::Closed;
+                                p.scroll = Default::default();
+                                p.scroll.scroll_to_bottom();
+                                p.write(p.chat().draft.clone(), w, cx);
+                                s.save_agent()
+                            },
+                        ))
+                    }
                 }
                 Menu::Modes => {
                     for (j, m) in [Mode::Agent, Mode::Image].into_iter().enumerate() {

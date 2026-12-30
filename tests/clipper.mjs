@@ -27,7 +27,7 @@ function clip(host, src, alt = "", srcset = "", retry, fixture) {
     addEventListener(k, fn) {
       if (k === "contextmenu") context = fn;
     },
-    documentElement: { append() {} },
+    documentElement: { append(el) { if (retry) retry.toast = el.textContent; } },
   };
   const runtime = {
     id: "fixture",
@@ -43,6 +43,7 @@ function clip(host, src, alt = "", srcset = "", retry, fixture) {
         if (retry) {
           retry.calls.push(saved);
           if (!saved.imageBase64) return { error: "下载失败 403 Forbidden", retryImage: true };
+          if (retry.response) return retry.response;
         }
       }
       return { hover: false };
@@ -72,10 +73,22 @@ function clip(host, src, alt = "", srcset = "", retry, fixture) {
     clearTimeout() {},
   });
   context({ target: img });
-  receive({ collect: src }, null, () => {});
+  receive({ collect: src, target: retry?.target }, null, () => {});
   return saved;
 }
 const prompt = "ocean --sref 123 45 --p abc --ar 3:2 --stylize 200";
+const direct = { target: "active_board", calls: [], response: { target: "active_board" } };
+clip("example.org", "https://cdn.example.org/test.png", "", "", direct);
+await new Promise(resolve => setImmediate(resolve));
+assert.deepEqual(direct.calls.map(c => c.target), ["active_board", "active_board"]);
+assert.ok(direct.calls[1].imageBase64);
+assert.match(direct.toast, /已直投到当前画布/);
+const noBoard = { target: "active_board", calls: [], canvas: true, response: { fallback: "library" } };
+clip("example.org", "https://cdn.example.org/test.png", "", "", noBoard);
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(noBoard.calls[1].target, "active_board");
+assert.match(noBoard.toast, /未打开画布，已收录到素材库/);
+console.log("Active-board delivery and library fallback passed both image retry paths");
 const mj = clip(
   "www.midjourney.com",
   "https://cdn.midjourney.com/job/0_2_640_N.webp",
@@ -84,6 +97,7 @@ const mj = clip(
 assert.equal(mj.prompt, prompt);
 assert.equal(mj.sref, "123 45");
 assert.equal(mj.imageUrl, "https://cdn.midjourney.com/job/0_2.png");
+assert.equal(mj.target, undefined);
 const art = clip(
   "artstation.com",
   "https://cdna.artstation.com/test/small/a.jpg",
@@ -332,6 +346,7 @@ runInNewContext(background, {
       }
       assert.equal(id, active.id);
       assert.equal(options.frameId, 7);
+      if (msg.collect) assert.equal(msg.target, "active_board");
       return msg.videoAction ? player(msg.videoAction) : { accepted: true };
     } },
     action: { async setBadgeText({ text }) { badges.push(text); } },
@@ -346,6 +361,8 @@ runInNewContext(background, {
   },
 });
 installed[0]();
+assert.equal(menus.find(m => m.id === "folio-board").title, "直投当前 Folio 画布");
+await clickMenu({ menuItemId: "folio-board", frameId: 7, srcUrl: "https://example.org/a.png" }, active);
 for (const menuItemId of ["folio-frame", "folio-video"]) {
   const menu = menus.find(item => item.id === menuItemId);
   assert.ok(menu.contexts.includes("page") && menu.contexts.includes("video"));
