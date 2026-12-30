@@ -1,5 +1,17 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-30] v0.5.4 三批汇总 — 画布工作流与视频深度预览、导出
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.5.4-canvas-workflow-and-polish) 保持 0.5.4。基线 origin/main c08e4f7。沿用第一批六份清单、四份锁文件版本，第三批仅更新 GPUI 依赖关系，复用已锁定的 half、rayon。未改冻结 src/，Tauri 兼容层不依赖 GPUI。
+
+- [第一批 ae4ef66](https://github.com/daily233/folio/commit/ae4ef66) 修复 Drive 长传输和中断重试，隔离单文件失败。CLI 识别限额、登录、网络和模型错误。删除素材前提示画布引用，可解绑保留副本。设置和选材改为悬浮下拉，统一模型简称和品牌图标，精简滚动条、右键分组和二级菜单。
+- [第二批 5f75b54](https://github.com/daily233/folio/commit/5f75b54) 节点成图保存在本机 board-external/，转为未入库画布图片，可编辑提示词并继承来源新建分支。三层创作面板、参数记忆、浮起编辑、拖线空地菜单、端口遮挡、连线选择删除、打组和卷帘对比已接入。前两批细节见下方记录。
+- 第三批 depth/engine.rs、board/depth_panel.rs、board.rs 为视频增加极速视频 Small FP16（约 47.3 MB）。固定 onnx-community/depth-anything-v2-small 的 4472b7362082ad9968fee890ca0f1e5aca36b93d 版 onnx/model_fp16.onnx，下载与离线导入都校验 SHA-256，不随安装包分发。ORT 分别判断输入、输出 FP16/FP32，DirectML 初始化或运行失败回退 CPU。静态图继续沿用原 Base/Large 文件与校验值。
+- 新视频默认极速，优先本地 Small FP16，只有已安装的大模型时沿用本地可用模型，均未安装时推荐 Small。已保存的模型与精度继续生效，包括旧的精细 1080p 配置。video.rs、board/playback.rs、depth/{cache,jobs,fusion}.rs 复用两帧解码队列，空闲时仅预推下一帧，按需滚动保留原有最多 360 帧压缩深度历史。无需全片预处理。首帧深度未就绪时播放解码画面。播放及默认暂停预览使用相同解码几何和短边目标 392、14 倍数对齐。
+- depth.rs、depth/{guided,fusion,engine,jobs}.rs 视频快速路径使用 Triangle 缩放，按通道并行归一化、引导滤波及并行着色。极速与高清导出短边目标分别为 518 和 756，长边上限 1568，单次推理加原尺寸边缘引导。精细 1080p 保留分块。解码、推理、合成写出之间各用容量 2 的有界队列，监控取消并终止回收 FFmpeg。MP4 按 NVENC、AMF、QSV 顺序单帧试编码并缓存，奇数尺寸走软件。硬编失败时丢弃临时输出并用 libx264 veryfast CRF 18 从头重试。面板显示帧数和平均 fps。
+- Linux 加载 /workspace/.folio-dev/env.sh 复用共享 target，仅清理旧 Folio 增量目录。三个 crate 的 cargo fmt --check、cargo check、cargo test 全通过，零错误零警告。Core 104、GPUI 14 + 131、Tauri 23，共 272 项。覆盖模型注册与旧配置、单次推理与对齐、超前帧复用、编码器顺序与参数、三段顺序、取消、子进程回收和错误传播。使用 FFmpeg 7.1.5 和模拟估算器验证 PNG、MP4 顺序和尺寸。剪藏回归、三份扩展 JS 语法、三份工作流 YAML 解析（无 actionlint）、git diff --check 均通过。
+- Windows CI、实机与发布待执行。复测前两批 Drive 断线、CLI、删除保留副本、画布与 IME 交互。第三批验证 Small 在线及离线安装、Base/Large 旧缓存、FP16/FP32 真模型、DirectML 与 CPU 回退，长片首帧、循环、拖动定位、暂停、内存上限，三类显卡及软编、4K/竖屏/奇数裁切、取消与源文件保护。用同机同片对比旧版与本版吞吐、延迟、显存和边缘质量。尚未实测真实模型与 Windows GPU，10–20 倍为目标，未作为测试结论。仅推送功能分支，未打包、合并或打标签。
+
 ## [2026-12-30] v0.5.4 第二批 — 无限画布生图、连线、分组与卷帘对比
 
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.5.4-canvas-workflow-and-polish) 在第一批 ae4ef66 上继续，版本保持 0.5.4。冻结 src/、清单、锁文件及 src-tauri/ 未改动。

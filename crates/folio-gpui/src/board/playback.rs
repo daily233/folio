@@ -172,3 +172,8 @@ pub(super) fn controls(
             )
         })
 }
+pub(super) fn ahead(movie: Option<&video::Reference>) -> Option<video::Frame> {
+    movie
+        .filter(|m| !m.paused)
+        .and_then(video::Reference::upcoming)
+}

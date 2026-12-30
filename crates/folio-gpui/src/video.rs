@@ -317,6 +317,9 @@ impl Reference {
         self.track.ended = false;
         self.track.fresh = false;
     }
+    pub(crate) fn upcoming(&self) -> Option<Frame> {
+        self.track.next.clone()
+    }
     pub fn frame(&self) -> Option<Frame> {
         self.track.current.clone()
     }

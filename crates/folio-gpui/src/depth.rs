@@ -16,6 +16,7 @@ pub enum DepthModel {
     #[default]
     Base,
     Large,
+    SmallFp16,
 }
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Debug)]
 pub enum DepthQuality {
@@ -26,7 +27,9 @@ pub enum DepthQuality {
 }
 
 pub(crate) use engine::inspect_cache;
-use image::{ImageBuffer, Luma, Rgba, RgbaImage, imageops};
+#[cfg(test)]
+use image::Rgba;
+use image::{ImageBuffer, Luma, RgbaImage, imageops};
 pub use jobs::{Action, action, changed, preview, status};
 use serde::{Deserialize, Serialize};
 
@@ -73,6 +76,19 @@ fn unit(v: f32) -> f32 {
     if v.is_finite() { v.clamp(0., 1.) } else { 0. }
 }
 impl DepthParams {
+    pub(crate) fn initial(video: bool, model: DepthModel) -> Self {
+        Self {
+            enabled: true,
+            model,
+            quality: if video {
+                DepthQuality::Fast
+            } else {
+                DepthQuality::Fine1080
+            },
+            ..Default::default()
+        }
+    }
+
     pub fn parse(s: Option<&str>) -> Self {
         s.and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default()
@@ -106,7 +122,11 @@ impl DepthField {
         self.render_mode(src, p, false)
     }
     fn render_mode(&self, src: &RgbaImage, p: DepthParams, live: bool) -> RgbaImage {
+        self.composite(src, p, live, live)
+    }
+    fn composite(&self, src: &RgbaImage, p: DepthParams, live: bool, video: bool) -> RgbaImage {
         use DepthViewMode::*;
+        use rayon::prelude::*;
         if p.view == Original {
             return src.clone();
         }
@@ -116,7 +136,7 @@ impl DepthField {
             &raw,
             w,
             h,
-            if live {
+            if video {
                 imageops::FilterType::Triangle
             } else {
                 imageops::FilterType::CatmullRom
@@ -132,33 +152,37 @@ impl DepthField {
         } else {
             1.
         };
-        for d in z.as_mut() {
-            let v = unit((*d - far) / span).powf(power);
+        z.as_mut().par_iter_mut().with_min_len(16384).for_each(|d| {
+            let v = unit((*d - far) / span);
+            let v = if power == 1. { v } else { v.powf(power) };
             *d = if p.invert { 1. - v } else { v };
-        }
+        });
         if unit(p.feather) > 0. {
             z = imageops::blur(
                 &z,
                 (unit(p.feather) * w.min(h) as f32 / 100.).clamp(0.5, 24.),
             );
         }
-        RgbaImage::from_fn(w, h, |x, y| {
-            let v = z[(x, y)][0];
-            let gray = (v * 255.).round() as u8;
-            if p.view == PureDepth {
-                return Rgba([gray, gray, gray, 255]);
-            }
-            let mut color = src[(x, y)];
-            let alpha = unit(p.overlay_opacity);
-            for (c, t) in color
-                .0
-                .iter_mut()
-                .zip([v, 1. - (2. * v - 1.).abs(), 1. - v])
-            {
-                *c = (*c as f32 * (1. - alpha) + 255. * alpha * t).round() as u8;
-            }
-            color
-        })
+        let mut out = RgbaImage::new(w, h);
+        let alpha = unit(p.overlay_opacity);
+        out.as_flat_samples_mut()
+            .samples
+            .par_chunks_exact_mut(4)
+            .zip(z.as_raw().par_iter())
+            .with_min_len(16384)
+            .enumerate()
+            .for_each(|(i, (pixel, &v))| {
+                if p.view == PureDepth {
+                    let gray = (v * 255.).round() as u8;
+                    pixel.copy_from_slice(&[gray, gray, gray, 255]);
+                } else {
+                    pixel.copy_from_slice(&src.as_raw()[4 * i..4 * i + 4]);
+                    for (c, t) in pixel.iter_mut().zip([v, 1. - (2. * v - 1.).abs(), 1. - v]) {
+                        *c = (*c as f32 * (1. - alpha) + 255. * alpha * t).round() as u8;
+                    }
+                }
+            });
+        out
     }
 }
 #[test]

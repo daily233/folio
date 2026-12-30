@@ -1,6 +1,8 @@
 use super::*;
 use anyhow::{Context, Result, ensure};
-use ort::session::Session;
+use half::f16;
+use ort::{session::Session, tensor::TensorElementType};
+use rayon::prelude::*;
 use ring::digest::{Context as Hash, SHA256};
 use std::{
     fs,
@@ -12,6 +14,11 @@ use std::{
 impl DepthModel {
     fn pin(self) -> (&'static str, &'static str, &'static str) {
         match self {
+            Self::SmallFp16 => (
+                "small",
+                "4472b7362082ad9968fee890ca0f1e5aca36b93d",
+                "2df6223f206b5164e21f664ace61dabeb9bb6a49b8b5a3e00510b4807d0f5b04",
+            ),
             Self::Base => (
                 "base",
                 "bbfd1e8453c8cdeca624459b8f5b27a9549e4f02",
@@ -123,10 +130,15 @@ pub(super) fn setup(m: DepthModel, local: Option<PathBuf>) -> Result<()> {
         let size = f.metadata()?.len();
         install(f, &path, hash, size)?;
     } else if verify(&path, hash).is_err() {
+        let file = if m == DepthModel::SmallFp16 {
+            "model_fp16.onnx"
+        } else {
+            "model.onnx"
+        };
         let get = |host: &str| {
             fetch(
                 &format!(
-                    "https://{host}/onnx-community/depth-anything-v2-{name}/resolve/{rev}/onnx/model.onnx"
+                    "https://{host}/onnx-community/depth-anything-v2-{name}/resolve/{rev}/onnx/{file}"
                 ),
                 &path,
                 hash,
@@ -299,6 +311,9 @@ pub(super) trait Estimator {
         false
     }
     fn infer(&self, src: &RgbaImage) -> Result<DepthField>;
+    fn video(&self, src: &RgbaImage) -> Result<DepthField> {
+        self.infer(src)
+    }
     fn playback(&self, src: &RgbaImage) -> Result<DepthField> {
         self.infer(src)
     }
@@ -314,21 +329,59 @@ impl Estimator for Onnx {
     fn playback(&self, src: &RgbaImage) -> Result<DepthField> {
         fusion::playback(src, |rgb| self.pass(rgb))
     }
+    fn video(&self, src: &RgbaImage) -> Result<DepthField> {
+        fusion::video(src, self.0.quality, |rgb| self.pass(rgb))
+    }
 }
 impl Onnx {
     fn pass(&self, rgb: &RgbaImage) -> Result<DepthField> {
         let (w, h) = (rgb.width() as usize, rgb.height() as usize);
         let mut data = vec![0.; 3 * w * h];
-        for (i, p) in rgb.pixels().enumerate() {
-            for c in 0..3 {
-                data[c * w * h + i] =
-                    (p[c] as f32 / 255. - [0.485, 0.456, 0.406][c]) / [0.229, 0.224, 0.225][c];
-            }
-        }
+        let plane = w * h;
+        data.par_chunks_mut(plane)
+            .enumerate()
+            .for_each(|(c, channel)| {
+                let mean = [0.485, 0.456, 0.406][c];
+                let std = [0.229, 0.224, 0.225][c];
+                for (x, p) in channel.iter_mut().zip(rgb.as_raw().chunks_exact(4)) {
+                    *x = (p[c] as f32 / 255. - mean) / std;
+                }
+            });
         with_session(self.0.model, |session| {
-            let input = ort::value::TensorRef::from_array_view(([1, 3, h, w], data.as_slice()))?;
-            let result = session.run(ort::inputs![input])?;
-            let (shape, d) = result[0].try_extract_tensor::<f32>()?;
+            let shape = [1, 3, h, w];
+            let half;
+            let result = match session
+                .inputs
+                .first()
+                .context("模型缺少输入")?
+                .input_type
+                .tensor_type()
+            {
+                Some(TensorElementType::Float16) => {
+                    half = data
+                        .par_iter()
+                        .map(|&x| f16::from_f32(x))
+                        .collect::<Vec<_>>();
+                    let input = ort::value::TensorRef::from_array_view((shape, half.as_slice()))?;
+                    session.run(ort::inputs![input])?
+                }
+                Some(TensorElementType::Float32) => {
+                    let input = ort::value::TensorRef::from_array_view((shape, data.as_slice()))?;
+                    session.run(ort::inputs![input])?
+                }
+                _ => anyhow::bail!("不支持的深度输入类型"),
+            };
+            ensure!(result.len() > 0, "模型缺少输出");
+            let converted;
+            let (shape, d) = match result[0].dtype().tensor_type() {
+                Some(TensorElementType::Float16) => {
+                    let (shape, raw) = result[0].try_extract_tensor::<f16>()?;
+                    converted = raw.par_iter().map(|x| x.to_f32()).collect::<Vec<_>>();
+                    (shape, converted.as_slice())
+                }
+                Some(TensorElementType::Float32) => result[0].try_extract_tensor::<f32>()?,
+                _ => anyhow::bail!("不支持的深度输出类型"),
+            };
             ensure!(shape.len() >= 2);
             let (w, h) = (shape[shape.len() - 1] as u32, shape[shape.len() - 2] as u32);
             ensure!(
@@ -343,7 +396,7 @@ impl Onnx {
                 width: w,
                 height: h,
                 values: d
-                    .iter()
+                    .par_iter()
                     .map(|v| unit((v - min) / (max - min).max(1e-8)))
                     .collect(),
             })
@@ -379,6 +432,11 @@ fn verified_registry_and_legacy_settings() {
     assert!(serde_json::from_str::<DepthModel>(r#""Small""#).is_err());
     let invalid = tempfile::NamedTempFile::new().unwrap();
     for (m, name, sha) in [
+        (
+            DepthModel::SmallFp16,
+            "small",
+            "2df6223f206b5164e21f664ace61dabeb9bb6a49b8b5a3e00510b4807d0f5b04",
+        ),
         (
             DepthModel::Base,
             "base",

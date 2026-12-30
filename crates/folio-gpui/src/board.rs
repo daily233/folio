@@ -902,8 +902,9 @@ impl Studio {
                         depth::inspect_cache(model);
                     } else {
                         let id = item.id.clone();
+                        let video = item.kind == "video";
                         self.background(
-                            || Ok(depth::default_model()),
+                            move || Ok(depth::default_model(video)),
                             move |s, model, _| {
                                 if s.board.depth_mode
                                     && s.board.grading.as_ref() == Some(&id)
@@ -913,12 +914,8 @@ impl Studio {
                                 {
                                     depth::select_model(model);
                                     depth::inspect_cache(model);
-                                    item.depth_json = depth::DepthParams {
-                                        enabled: true,
-                                        model,
-                                        ..Default::default()
-                                    }
-                                    .encode();
+                                    item.depth_json =
+                                        depth::DepthParams::initial(video, model).encode();
                                     s.save_board();
                                 }
                             },
@@ -1460,6 +1457,7 @@ impl Studio {
                     movie.and_then(|m| m.frame()),
                     b.global_grayscale,
                     movie.is_some_and(|m| !m.paused),
+                    playback::ahead(movie),
                 ) {
                     card = card.child(img(pic).size_full().object_fit(ObjectFit::Fill))
                 } else if movie.is_some()
@@ -1469,11 +1467,27 @@ impl Studio {
                     })
                 {
                     let status = depth::status();
-                    card = card.child(if status.text.is_empty() {
-                        "正在生成深度…".to_owned()
-                    } else {
-                        status.text
-                    });
+                    if let Some(pic) = movie.filter(|m| !m.paused).and_then(|m| m.pic()) {
+                        // Keep playback visible while ORT verifies and initializes the first session.
+                        card = card.child(img(pic).size_full().object_fit(ObjectFit::Contain));
+                    }
+                    card = card.child(
+                        div()
+                            .absolute()
+                            .top_2()
+                            .left_2()
+                            .max_w_full()
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .rounded_md()
+                            .bg(rgba(0x111318cc))
+                            .child(if status.text.is_empty() {
+                                "正在生成深度…".to_owned()
+                            } else {
+                                status.text
+                            }),
+                    );
                 } else if let Some(pic) = movie.and_then(|m| m.pic()) {
                     card = card.child(img(pic).size_full().object_fit(ObjectFit::Contain))
                 } else if let Some(media::Media::Picture(pic)) = self.decoder.board_effects(

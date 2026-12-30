@@ -69,19 +69,22 @@ fn refine_strip(w: usize, h: usize, r: usize, src: &[u8], d: &mut [f32], strengt
         .map(|p| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 255.)
         .collect();
 
-    let ml = mean(w, h, r, |i| l[i]);
-    let mut b = mean(w, h, r, |i| d[i]);
-    let var = mean(w, h, r, |i| l[i] * l[i]);
-    let mut a = mean(w, h, r, |i| l[i] * d[i]);
+    let ((ml, mut b), (var, mut a)) = rayon::join(
+        || rayon::join(|| mean(w, h, r, |i| l[i]), || mean(w, h, r, |i| d[i])),
+        || {
+            rayon::join(
+                || mean(w, h, r, |i| l[i] * l[i]),
+                || mean(w, h, r, |i| l[i] * d[i]),
+            )
+        },
+    );
     for i in 0..a.len() {
         a[i] = (a[i] - ml[i] * b[i]) / ((var[i] - ml[i] * ml[i]).max(0.) + 0.0001);
         b[i] -= a[i] * ml[i];
     }
     drop(var);
     drop(ml);
-    let ma = mean(w, h, r, |i| a[i]);
-    drop(a);
-    let mb = mean(w, h, r, |i| b[i]);
+    let (ma, mb) = rayon::join(|| mean(w, h, r, |i| a[i]), || mean(w, h, r, |i| b[i]));
     for i in 0..d.len() {
         d[i] += (0.35 + 0.65 * strength) * (unit(ma[i] * l[i] + mb[i]) - d[i]);
     }

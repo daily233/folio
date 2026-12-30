@@ -85,7 +85,14 @@ pub(super) fn panel(
         );
     let mut root = card("模型与推理精度");
     let mut models = segments();
-    for (id, label, m) in [("base", "Base 推荐", Base), ("large", "Large 高精", Large)] {
+    for (id, label, m) in [
+        ("small", "极速视频 (47MB)", SmallFp16),
+        ("base", "Base", Base),
+        ("large", "Large", Large),
+    ] {
+        if m == SmallFp16 && i.kind != "video" {
+            continue;
+        }
         models = models.child(segment(
             button(id, label, cx, move |s, _, _| {
                 depth::select_model(m);
@@ -100,7 +107,15 @@ pub(super) fn panel(
     let mut qualities = segments();
     for (id, label, q) in [
         ("fast", "极速 518", Fast),
-        ("hd", "高清 1K", Hd1k),
+        (
+            "hd",
+            if i.kind == "video" {
+                "高清 756"
+            } else {
+                "高清 1K"
+            },
+            Hd1k,
+        ),
         ("fine", "精细 1080p", Fine1080),
     ] {
         qualities = qualities.child(segment(
@@ -118,6 +133,7 @@ pub(super) fn panel(
                 .p_2()
                 .gap_2()
                 .child(match p.model {
+                    SmallFp16 => "极速视频 (Small FP16) · 47.3 MB",
                     Base => "Depth Anything V2 Base · 389 MB",
                     Large => "Depth Anything V2 Large · 1.34 GB",
                 })
@@ -246,6 +262,8 @@ pub(super) fn panel(
             s.edit_depth(|p| {
                 *p = DepthParams {
                     enabled: p.enabled,
+                    model: p.model,
+                    quality: p.quality,
                     ..Default::default()
                 }
             });
