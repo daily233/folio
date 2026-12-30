@@ -1318,6 +1318,14 @@ impl Render for Studio {
                     w.prevent_default();
                     return;
                 }
+                if s.board.panel == "参考图" && e.keystroke.key == "escape" {
+                    s.board.panel = "";
+                    w.focus(&s.focus);
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    cx.notify();
+                    return;
+                }
                 if s.board_modal_open() {
                     match e.keystroke.key.as_str() {
                         "escape" => s.board.panel = "",

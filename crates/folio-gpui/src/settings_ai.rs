@@ -359,7 +359,7 @@ impl Studio {
                     Ok(d) => {
                         let mut model = current.model;
                         if c.kind == CodexCli {
-                            let slug = d.codex_slug(&model);
+                            let slug = ai::model_slug(&d.models, &model);
                             if slug != model {
                                 model = slug;
                                 p.set(3, model.clone(), w, cx);
@@ -924,6 +924,9 @@ fn collapsed_editor_and_mode_recovery() {
             editor.open(&c);
             assert_eq!(editor.mode, Some(Mode::Official(i)));
         }
+    }
+    for &opt in CUSTOM {
+        assert_eq!(manual(opt).base_url, Config::new(opt.0).base_url);
     }
     for &option in CLI {
         editor.open(&manual(option));

@@ -228,31 +228,33 @@ fn alias(raw: &str) -> String {
     compact.strip_prefix("gpt").unwrap_or(&compact).to_owned()
 }
 
-impl ModelDiscovery {
-    pub fn codex_slug(&self, raw: &str) -> String {
-        if self.models.iter().any(|m| m.id == raw) {
-            return raw.into();
-        }
-        let key = alias(raw);
-        if !key.is_empty() {
-            if let Some(m) = self
-                .models
-                .iter()
-                .find(|m| alias(&m.id) == key || alias(&m.label) == key)
-            {
-                return m.id.clone();
-            }
-        }
-        raw.into()
+pub fn model_slug(models: &[DiscoveredModel], raw: &str) -> String {
+    if models.iter().any(|m| m.id == raw) {
+        return raw.into();
     }
+    let key = alias(raw);
+    if !key.is_empty() {
+        if let Some(m) = models
+            .iter()
+            .find(|m| m.label.eq_ignore_ascii_case(raw))
+            .or_else(|| {
+                models
+                    .iter()
+                    .find(|m| alias(&m.id) == key || alias(&m.label) == key)
+            })
+        {
+            return m.id.clone();
+        }
+    }
+    raw.into()
 }
 
 pub fn resolve_codex_model(raw: &str) -> String {
     codex_home().map_or_else(|| raw.into(), |home| resolve_codex_model_in(&home, raw))
 }
 
-fn resolve_codex_model_in(home: &Path, raw: &str) -> String {
-    codex(home).codex_slug(raw)
+pub fn resolve_codex_model_in(home: &Path, raw: &str) -> String {
+    model_slug(&codex(home).models, raw)
 }
 
 fn codex(home: &Path) -> ModelDiscovery {
@@ -305,7 +307,10 @@ fn codex(home: &Path) -> ModelDiscovery {
     }
     models.sort_by_key(|m| m.0);
     out.models = models.into_iter().map(|m| m.1).collect();
-    out.default_model = out.default_model.take().map(|v| out.codex_slug(&v));
+    out.default_model = out
+        .default_model
+        .take()
+        .map(|v| model_slug(&out.models, &v));
     out.finish()
 }
 pub fn valid_effort(s: &str) -> bool {
