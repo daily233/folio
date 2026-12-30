@@ -307,6 +307,7 @@ pub struct CanvasState {
     drag: Option<(Gesture, Point<Pixels>)>,
     pub panel: &'static str,
     category: String,
+    pub(crate) category_open: bool,
     pub editing: Option<String>,
     font_menu: Option<String>,
 }
@@ -448,6 +449,55 @@ impl CanvasState {
         self.drag = None;
         self.right = None;
     }
+    pub(crate) fn refresh_deleted(&mut self, db: &VaultDb, lib: &Library) {
+        let Some(active) = &self.active else { return };
+        let ids: HashSet<_> = lib.assets.iter().map(|a| a.id.as_str()).collect();
+        if !active
+            .items
+            .iter()
+            .any(|i| i.asset_id.as_deref().is_some_and(|id| !ids.contains(id)))
+        {
+            return;
+        }
+        if let Ok(saved) = db.get_board_detail(active.id.clone()) {
+            for board in self
+                .active
+                .iter_mut()
+                .chain(self.undo.iter_mut())
+                .chain(self.redo.iter_mut())
+                .chain(self.checkpoint.iter_mut())
+            {
+                board.items.retain_mut(|item| {
+                    if item.asset_id.as_deref().is_none_or(|id| ids.contains(id)) {
+                        return true;
+                    }
+                    if let Some(copy) = saved
+                        .items
+                        .iter()
+                        .find(|i| i.id == item.id && external::external(i))
+                    {
+                        item.asset_id = None;
+                        item.note_text.clone_from(&copy.note_text);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                nodes::prune(board)
+            }
+            self.selected
+                .ids
+                .retain(|id| saved.items.iter().any(|i| i.id == *id));
+            if self
+                .selected
+                .current
+                .as_ref()
+                .is_some_and(|id| !self.selected.ids.contains(id))
+            {
+                self.selected.current = None
+            }
+        }
+    }
     pub(crate) fn workbench(&self) -> bool {
         self.graph.selected.is_empty()
             && self.selected.ids.len() == 1
@@ -540,7 +590,7 @@ impl Studio {
         self.cg.open = false;
         self.player.compare = false;
         self.preview = false;
-        self.confirm = false;
+        self.confirm = None;
     }
     pub fn open_board(&mut self, id: String) {
         self.flush_view();
@@ -741,6 +791,7 @@ impl Studio {
         self.board.panel = "搜索";
         self.bars.categories = Default::default();
         self.bars.picker = Default::default();
+        self.board.category_open = false;
         self.board.category = "推荐".into();
         self.edit(String::new(), w, cx);
     }
@@ -1550,27 +1601,62 @@ impl Studio {
             let size = state.region.get().size;
             let width = f32::from(size.width).clamp(240., 370.);
             let height = f32::from(size.height).clamp(160., 470.);
-            let mut tabs = bar().id("pick-types").w_full().flex_shrink_0();
-            let categories = ["推荐", "图片", "视频", "文档/3D", "全部"]
-                .into_iter()
-                .map(|s| (s.to_string(), s.to_string()))
-                .chain(
-                    self.paths()
-                        .into_iter()
-                        .skip(1)
-                        .map(|(p, _)| (format!("folder:{p}"), p)),
-                );
-            for (n, (key, label)) in categories.enumerate() {
-                let active = state.category == key;
-                tabs = tabs.child(
-                    button(("pick-tab", n), label, cx, move |s, _, _| {
-                        s.bars.picker = Default::default();
-                        s.board.category = key.clone()
+            let opened = state.category_open;
+            let mut picker = bar()
+                .relative()
+                .child(div().flex_1().min_w_0().child(Input::new(&self.field)))
+                .child(
+                    button("picker-category", "", cx, move |s, _, _| {
+                        s.board.category_open = !opened
                     })
-                    .text_xs()
-                    .rounded_full()
-                    .when(active, |v| v.bg(rgb(0x285070))),
+                    .max_w(px(122.))
+                    .bg(rgb(0x30333e))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(state.category.trim_start_matches("folder:").to_string()),
+                    )
+                    .child("▾"),
                 );
+            if opened {
+                let mut tabs = stack()
+                    .id("pick-types")
+                    .size_full()
+                    .child(ui::heading("类型"));
+                let categories = ["推荐", "图片", "视频", "文档/3D", "全部"]
+                    .into_iter()
+                    .map(|s| (s.to_string(), s.to_string()))
+                    .chain(
+                        self.paths()
+                            .into_iter()
+                            .skip(1)
+                            .map(|(p, _)| (format!("folder:{p}"), p)),
+                    );
+                for (n, (key, label)) in categories.enumerate() {
+                    if n == 5 {
+                        tabs = tabs.child(ui::heading("文件夹"))
+                    }
+                    let active = state.category == key;
+                    tabs = tabs.child(
+                        button(("pick-tab", n), "", cx, move |s, _, _| {
+                            s.bars.picker = Default::default();
+                            s.board.category_open = false;
+                            s.board.category = key.clone()
+                        })
+                        .child(div().flex_1().truncate().child(label))
+                        .text_xs()
+                        .when(active, |v| v.bg(rgb(0x285070))),
+                    );
+                }
+                picker = picker.child(ui::floating_list(
+                    218.,
+                    (height - 58.).min(248.),
+                    &self.bars.categories,
+                    tabs,
+                    cx,
+                    |s| s.board.category_open = false,
+                ));
             }
             let q = self.value(cx).to_lowercase();
             let (forced, term) = picker_query(&q);
@@ -1613,12 +1699,7 @@ impl Studio {
                 .p_3()
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(Input::new(&self.field))
-                .child(ui::horizontal(
-                    stack().flex_shrink_0().w_full(),
-                    &self.bars.categories,
-                    tabs,
-                ));
+                .child(picker);
             if hits.is_empty() {
                 edit = edit.child(ui::heading("没有匹配的素材"))
             } else {

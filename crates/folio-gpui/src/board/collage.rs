@@ -198,7 +198,7 @@ impl Studio {
     }
 }
 fn compose(mut layers: Vec<Layer>, opt: Options, gray: bool) -> Result<RgbaImage> {
-    ensure!(layers.len() >= 2, "请至少选择两项");
+    ensure!(!layers.is_empty(), "请至少选择一项");
     layers.sort_by_key(|v| v.item.z_index);
     let l = opt
         .layout(layers.iter().map(|v| &v.item))
@@ -316,6 +316,9 @@ fn export_geometry_effects_and_safety() {
             },
         ]
     };
+    let mut one = layers();
+    one.truncate(1);
+    assert!(compose(one, Options::default(), false).is_ok());
     let distant = BoardItem {
         x: 1e6,
         ..note.clone()

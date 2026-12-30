@@ -171,7 +171,7 @@ fn execute(
     if calls.is_empty() && text.is_empty() {
         return Err("未收到可用回复，请重试".into());
     }
-    let mut chain = provider_label(controller);
+    let mut chain = icons::friendly_model_name(controller);
     let total = calls
         .iter()
         .fold(0u8, |sum, c| sum.saturating_add(opts.requested(c).count));
@@ -190,7 +190,7 @@ fn execute(
         };
         let settings = opts.requested(&call);
         if !controller.kind.image() {
-            chain.push_str(&format!(" → {}", tool.name))
+            chain.push_str(&format!(" → {}", icons::friendly_model_name(tool)))
         }
         chain.push_str(&format!(
             " · {} · {} · {} 张",
@@ -464,13 +464,6 @@ pub(super) fn thumbnail(pic: Option<media::Media>) -> Div {
         _ => d.child(icon("image")),
     }
 }
-pub(super) fn provider_label(c: &Provider) -> String {
-    if c.model.is_empty() {
-        c.name.clone()
-    } else {
-        format!("{} · {}", c.name, c.model)
-    }
-}
 pub(super) fn quality(q: &str) -> &'static str {
     match q {
         "low" => "低",
@@ -610,7 +603,7 @@ impl Studio {
             return;
         }
         let opts = p.options.clone();
-        let meta = provider_label(&c);
+        let meta = icons::friendly_model_name(&c);
         let input = if c.kind.image() {
             prompt.clone()
         } else {
@@ -785,7 +778,7 @@ impl Studio {
             "当前{}：{}",
             if image { "生图模型" } else { "Agent" },
             provider
-                .map(provider_label)
+                .map(icons::full_model)
                 .unwrap_or_else(|| "未配置".into())
         );
         let busy = chat.busy();
@@ -852,7 +845,17 @@ impl Studio {
                 .child(
                     bar()
                         .text_color(rgb(0x9aa1b2))
-                        .child(icon("nodes").size(px(14.)))
+                        .id(("agent-meta", i))
+                        .map(|row| {
+                            if let Some(p) = self.ai.providers.iter().find(|p| p.id == t.provider) {
+                                let tip = icons::full_model(p);
+                                row.child(icons::brand(p)).tooltip(move |w, cx| {
+                                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                                })
+                            } else {
+                                row.child(icon("nodes"))
+                            }
+                        })
                         .child(div().flex_1().whitespace_normal().child(t.meta.clone())),
                 );
             if t.busy {
@@ -1118,7 +1121,7 @@ impl Studio {
                                 s.agent.menu = Menu::Closed
                             })
                             .flex_shrink_0()
-                            .child(div().flex_1().min_w_0().truncate().child(provider_label(c)))
+                            .map(|d| icons::model_row(d, c))
                             .when(provider.is_some_and(|p| p.id == c.id), |d| {
                                 d.bg(rgb(0x264b6b)).child("✓")
                             }),
@@ -1332,7 +1335,7 @@ fn controller_and_image_turn() {
         },
     );
     assert_eq!(saved, [vec![7], vec![7]]);
-    assert!(turn.meta.contains("→ 香蕉 · 4K · 21:9"));
+    assert!(turn.meta.contains("→ Nano Banana") && turn.meta.contains("4K · 21:9"));
     assert!(turn.status.contains("调用 香蕉"));
     assert!(turn.busy);
     assert_eq!(turn.text, "正在绘制");

@@ -12,6 +12,90 @@ fn summary(r: &rusqlite::Row) -> rusqlite::Result<Board> {
     })
 }
 impl<C: Cleanup> Database<C> {
+    pub fn boards_using_assets(&self, ids: &[String]) -> Result<usize, String> {
+        let json = serde_json::to_string(ids).map_err(|e| e.to_string())?;
+        self.conn.query_row(
+ "SELECT count(DISTINCT board_id) FROM board_items WHERE asset_id IN (SELECT value FROM json_each(?))",
+ [json],|r|r.get(0),
+ ).map_err(|e|e.to_string())
+    }
+    pub fn detach_board_items_for_assets(
+        &self,
+        ids: &[String],
+        mut prepare: impl FnMut(&str, &str) -> Result<String, String>,
+    ) -> Result<(), String> {
+        let mut query=self.conn.prepare("SELECT id,asset_id,note_text FROM board_items WHERE asset_id IN (SELECT value FROM json_each(?))").map_err(|e|e.to_string())?;
+        let mut updates = Vec::new();
+        let rows = query
+            .query_map(
+                [serde_json::to_string(ids).map_err(|e| e.to_string())?],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (item, asset, note) = row.map_err(|e| e.to_string())?;
+            let external = prepare(&asset, &note)?;
+            updates.push((item, asset, external));
+        }
+        self.batch(|| {
+            for (item, asset, note) in updates {
+                let changed = self.conn.execute(
+                    "UPDATE board_items SET asset_id=NULL,note_text=? WHERE id=? AND asset_id=?",
+                    params![note, item, asset],
+                ).map_err(|e| e.to_string())?;
+                if changed != 1 {
+                    return Err("画布引用已变化，请重试".into());
+                }
+            }
+            if self.boards_using_assets(ids)? > 0 {
+                return Err("画布新增了素材引用，请重试".into());
+            }
+            Ok(())
+        })
+    }
+    pub(super) fn prune_asset_edges(&self, ids: &[&str]) -> Result<(), String> {
+        use crate::models::NodeEndpoint::{ItemInput, ItemOutput};
+        let mut query=self.conn.prepare("SELECT board_id,id FROM board_items WHERE asset_id IN (SELECT value FROM json_each(?))").map_err(|e|e.to_string())?;
+
+        let mut affected: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+        for row in query
+            .query_map(
+                [serde_json::to_string(&ids).map_err(|e| e.to_string())?],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .map_err(|e| e.to_string())?
+        {
+            let (board, item) = row.map_err(|e| e.to_string())?;
+            affected.entry(board).or_default().insert(item);
+        }
+        for (id, items) in affected {
+            let mut board = self
+                .get_board_detail(id.clone())
+                .map_err(|e| e.to_string())?;
+            let removed = |port: &crate::models::NodeEndpoint| match port {
+                ItemInput { item_id } | ItemOutput { item_id } => items.contains(item_id),
+                _ => false,
+            };
+            board
+                .edges
+                .retain(|edge| !removed(&edge.from) && !removed(&edge.to));
+            let graph =
+                serde_json::to_string(&(board.nodes, board.edges)).map_err(|e| e.to_string())?;
+            self.conn
+                .execute(
+                    "UPDATE board_graphs SET graph=? WHERE board_id=?",
+                    params![graph, id],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
     pub fn list_boards(&self) -> rusqlite::Result<Vec<Board>> {
         let mut s = self.conn.prepare(
             "SELECT id,name,viewport_json,global_grayscale FROM boards ORDER BY created_at,rowid",

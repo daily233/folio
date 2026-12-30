@@ -2288,17 +2288,17 @@ fn creation(
         .iter()
         .filter(|c| c.enabled && c.kind.image())
         .collect::<Vec<_>>();
-    let label = providers
+    let current = providers
         .iter()
-        .find(|c| Some(&c.id) == n.provider_id.as_ref())
-        .map(|c| agent::provider_label(c))
-        .unwrap_or_else(|| {
-            if providers.is_empty() {
-                "去配置接口".into()
-            } else {
-                "选择模型".into()
-            }
-        });
+        .copied()
+        .find(|c| Some(&c.id) == n.provider_id.as_ref());
+    let label = current.map(icons::friendly_model_name).unwrap_or_else(|| {
+        if providers.is_empty() {
+            "去配置接口".into()
+        } else {
+            "选择模型".into()
+        }
+    });
     let busy = ai.running.contains_key(&n.id);
     let mut menu = None;
     if st.graph.params {
@@ -2325,16 +2325,11 @@ fn creation(
             let provider = p.id.clone();
             let id = n.id.clone();
             list = list.child(
-                button(
-                    ("image-provider", j),
-                    agent::provider_label(p),
-                    cx,
-                    move |s, _, _| {
-                        s.board.graph.close_menus();
-                        s.change_node(&id, |n| n.provider_id = Some(provider.clone()))
-                    },
-                )
-                .truncate(),
+                button(("image-provider", j), "", cx, move |s, _, _| {
+                    s.board.graph.close_menus();
+                    s.change_node(&id, |n| n.provider_id = Some(provider.clone()))
+                })
+                .map(|d| icons::model_row(d, p)),
             )
         }
         menu = Some(ui::vertical(stack().max_h(px(155.)), &bars.providers, list))
@@ -2377,8 +2372,14 @@ fn creation(
                 .min_w_0()
                 .rounded_full()
                 .bg(rgb(0x2d303a))
-                .child(icon("cube3d"))
-                .child(div().flex_1().truncate().child(label))
+                .map(|d| {
+                    if let Some(p) = current {
+                        icons::model_row(d, p)
+                    } else {
+                        d.child(icon("cube3d"))
+                            .child(div().flex_1().truncate().child(label))
+                    }
+                })
                 .child("▾"),
             )
             .child(

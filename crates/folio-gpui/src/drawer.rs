@@ -229,9 +229,15 @@ impl Studio {
                     .child(if board {
                         footer("从画布移除", cx, |s, w, cx| s.action("移除", w, cx))
                     } else {
-                        footer("将所选移至回收站", cx, move |s, _, _| {
-                            s.send(Command::Delete((*ids).clone(), LocalDeleteMode::Trash))
-                        })
+                        footer(
+                            if self.modes.1 == LocalDeleteMode::Permanent {
+                                "永久删除所选…"
+                            } else {
+                                "将所选移至回收站"
+                            },
+                            cx,
+                            move |s, _, _| s.request_delete((*ids).clone(), None),
+                        )
                     });
             }
             let pos = assets.iter().position(|v| v.id == a.id).unwrap_or_default();
@@ -596,12 +602,15 @@ impl Studio {
         let id = a.id.clone();
         shell
             .child(ui::vertical(ui::fill(), &self.bars.inspector, panel))
-            .child(footer("移至回收站", cx, move |s, _, _| {
-                s.send(Command::Delete(
-                    HashSet::from([id.clone()]),
-                    LocalDeleteMode::Trash,
-                ))
-            }))
+            .child(footer(
+                if self.modes.1 == LocalDeleteMode::Permanent {
+                    "永久删除…"
+                } else {
+                    "移至回收站"
+                },
+                cx,
+                move |s, _, _| s.request_delete(HashSet::from([id.clone()]), None),
+            ))
     }
 }
 fn footer(

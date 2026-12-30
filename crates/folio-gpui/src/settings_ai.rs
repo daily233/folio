@@ -3,6 +3,7 @@ use folio_core::ai::{self, ApiProviderConfig as Config, ProviderKind::*};
 
 #[derive(Default)]
 struct Search {
+    open: bool,
     busy: bool,
     message: String,
     tools: Vec<String>,
@@ -173,6 +174,12 @@ impl Panel {
             writer,
             ready: false,
         }
+    }
+    pub fn dismiss_dropdown(&mut self) -> bool {
+        let open = self.editor.dropdown || self.search.open;
+        self.editor.dropdown = false;
+        self.search.open = false;
+        open
     }
     pub fn close(&mut self) {
         if self.saving {
@@ -367,6 +374,8 @@ impl Studio {
                                 ""
                             }
                         );
+                        p.search.open = !d.models.is_empty();
+                        p.editor.dropdown = false;
                         p.search.result = Some(d)
                     }
                 }
@@ -435,15 +444,8 @@ impl Studio {
             } else {
                 "对话"
             };
-            let model = if c.model.is_empty() {
-                if c.kind == ComfyUi {
-                    "工作流默认"
-                } else {
-                    "本机默认"
-                }
-            } else {
-                &c.model
-            };
+            let model = icons::friendly_model_name(c);
+            let tip = icons::full_model(c);
             let status = p.status.get(&c.id);
             let dot = if !c.enabled {
                 0x71717a
@@ -460,7 +462,12 @@ impl Studio {
                 .child(
                     bar()
                         .gap_3()
+                        .id(SharedString::from(format!("config-{}", c.id)))
+                        .tooltip(move |w, cx| {
+                            gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                        })
                         .child(div().size(px(7.)).rounded_full().bg(rgb(dot)))
+                        .child(icons::brand(c))
                         .child(
                             stack()
                                 .flex_1()
@@ -563,24 +570,26 @@ impl Studio {
         let mut choices = bar().flex_wrap();
         if let Mode::Official(n) = mode {
             let preset = &ai::CATALOG[n];
-            form = form.child(
-                bar().child(div().w(px(88.)).child("提供商")).child(
-                    button("provider-picker", preset.name, cx, |s, _, _| {
-                        s.ai.editor.dropdown ^= true
+            let opened = p.editor.dropdown;
+            let mut picker = bar()
+                .relative()
+                .child(div().w(px(88.)).child("提供商"))
+                .child(
+                    button("provider-picker", preset.name, cx, move |s, _, _| {
+                        s.ai.search.open = false;
+                        s.ai.editor.dropdown = !opened
                     })
                     .flex_1()
                     .justify_between()
                     .bg(rgb(0x292a32))
                     .child("▾"),
-                ),
-            );
+                );
             if p.editor.dropdown {
                 let mut menu = stack()
                     .id("directory")
                     .size_full()
                     .bg(rgb(0x111116))
-                    .rounded_lg()
-                    .pr_3();
+                    .rounded_lg();
                 for (j, item) in ai::CATALOG.iter().enumerate() {
                     menu = menu.child(
                         button(("preset", j), item.name, cx, move |s, w, cx| {
@@ -593,12 +602,16 @@ impl Studio {
                         .when(j == n, |b| b.bg(rgb(0x264b6b))),
                     )
                 }
-                form = form.child(ui::vertical(
-                    stack().h(px(150.)).flex_shrink_0(),
+                picker = picker.child(ui::floating_list(
+                    470.,
+                    180.,
                     &p.catalog_scroll,
                     menu,
+                    cx,
+                    |s| s.ai.editor.dropdown = false,
                 ))
             }
+            form = form.child(picker);
             if preset.options.len() > 1 {
                 choices = choices.child(div().w(px(88.)).child("用途"));
                 for (j, &(k, _)) in preset.options.iter().enumerate() {
@@ -688,6 +701,53 @@ impl Studio {
                     |s, w, cx| s.identify(w, cx),
                 ))
             }
+            if i == 3
+                && let Some(d) = &p.search.result
+                && !d.models.is_empty()
+            {
+                let opened = p.search.open;
+                row = row.relative().child(
+                    button(
+                        "model-count",
+                        format!("已识别 {} 个 ▾", d.models.len()),
+                        cx,
+                        move |s, _, _| {
+                            s.ai.editor.dropdown = false;
+                            s.ai.search.open = !opened
+                        },
+                    )
+                    .bg(rgb(0x292a32)),
+                );
+                if opened {
+                    let selected = p.fields[3].read(cx).value();
+                    let mut list = stack().id("model-list").size_full().bg(rgb(0x18181d));
+                    for (j, m) in d.models.iter().enumerate() {
+                        let id = m.id.clone();
+                        let title = if m.label == id {
+                            id.clone()
+                        } else {
+                            format!("{} · {}", id, m.label)
+                        };
+                        list = list.child(
+                            button(("model", j), "", cx, move |s, w, cx| {
+                                s.ai.search.open = false;
+                                s.ai.set(3, id.clone(), w, cx)
+                            })
+                            .child(div().truncate().child(title))
+                            .when(selected.trim() == m.id, |b| b.bg(rgb(0x264b6b))),
+                        )
+                    }
+
+                    row = row.child(ui::floating_list(
+                        470.,
+                        30. * d.models.len().min(6) as f32,
+                        &p.search.scroll,
+                        list,
+                        cx,
+                        |s| s.ai.search.open = false,
+                    ))
+                }
+            }
             form = form.child(row);
 
             if i == 2
@@ -734,33 +794,6 @@ impl Studio {
                 && !d.models.is_empty()
             {
                 let selected = p.fields[3].read(cx).value();
-                let mut list = stack()
-                    .id("model-list")
-                    .size_full()
-                    .bg(rgb(0x18181d))
-                    .pr_3();
-                for (j, m) in d.models.iter().enumerate() {
-                    let id = m.id.clone();
-                    let title = if m.label == id {
-                        id.clone()
-                    } else {
-                        format!("{} · {}", id, m.label)
-                    };
-                    list = list.child(
-                        button(("model", j), "", cx, move |s, w, cx| {
-                            s.ai.set(3, id.clone(), w, cx)
-                        })
-                        .child(div().truncate().child(title))
-                        .when(selected.trim() == m.id, |b| b.bg(rgb(0x264b6b))),
-                    )
-                }
-                form = form.child(ui::vertical(
-                    stack()
-                        .h(px(30. * d.models.len().min(5) as f32))
-                        .flex_shrink_0(),
-                    &p.search.scroll,
-                    list,
-                ));
                 if kind == CodexCli
                     && let Some(m) = d.models.iter().find(|m| m.id == selected.trim())
                     && !m.reasoning_efforts.is_empty()
