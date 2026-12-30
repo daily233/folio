@@ -2,6 +2,8 @@
 
 ## [2026-12-30] v0.5.6 — 画布、提示词与快捷键交互完善
 
+- **正式发布（已完成）**：合并提交 `0e9db819` · Tag `v0.5.6` · https://github.com/daily233/folio/releases/tag/v0.5.6 · 单次快速发布通道 `Folio GPUI Windows`（Run `52756694043`，总耗时 10 分 37 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `52756694973`）全绿通过；已发布 `Folio_0.5.6_x64-setup.exe`（16.98 MB，`sha256:1233f393a17931240f7a7cdc84624fe92705658a42e29ca99377de24017a4198`）与 `Folio-Clipper-Extension_0.5.6.zip`（`sha256:8944196787b07968df115b1b378f1ce41fec0d170b1baf87ed7bc5b7cbfdac18`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程。
+
 [评审分支](https://github.com/daily233/folio/tree/codex/v0.5.6-ux-polish) 基于 origin/main `88e7424d`。六份版本清单、四份锁文件及通过 CARGO_PKG_VERSION 生成的 UA 同步至 0.5.6。冻结的 src/ 未改，src-tauri/ 仅同步版本与锁文件。
 
 1. board/mentions.rs 按按钮边长居中绘制虚线，覆盖 Agent 44px 和节点 60px 两种尺寸。
