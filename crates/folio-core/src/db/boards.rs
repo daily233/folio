@@ -50,6 +50,17 @@ fn summary(r: &rusqlite::Row) -> rusqlite::Result<Board> {
     })
 }
 impl<C: Cleanup> Database<C> {
+    /// Link every persisted placement of one staged image across boards.
+    pub fn link_staged_image(&self, file: &str, asset: &str) -> Result<usize, String> {
+        self.conn
+            .execute(
+                "UPDATE board_items SET asset_id=?2 WHERE kind='image' AND asset_id IS NULL
+ AND CASE WHEN json_valid(note_text) THEN json_extract(note_text,'$.file') END = ?1
+ AND EXISTS (SELECT 1 FROM assets WHERE id=?2)",
+                rusqlite::params![file, asset],
+            )
+            .map_err(|e| e.to_string())
+    }
     pub fn boards_using_assets(&self, ids: &[String]) -> Result<usize, String> {
         let json = serde_json::to_string(ids).map_err(|e| e.to_string())?;
         self.conn.query_row(

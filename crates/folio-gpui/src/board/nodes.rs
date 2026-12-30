@@ -167,7 +167,7 @@ fn compatible(b: &Board, from: &Port, to: &Port) -> bool {
     }
     true
 }
-fn connect(b: &mut Board, from: Port, to: Port) -> bool {
+pub(super) fn connect(b: &mut Board, from: Port, to: Port) -> bool {
     let Some((from, to)) = normalize_wire(b, &from, &to) else {
         return false;
     };
@@ -456,16 +456,12 @@ impl Studio {
     }
     fn change_node(&mut self, id: &str, f: impl FnOnce(&mut Node)) {
         if let Some(n) = self.board.active.as_mut().and_then(|b| node_mut(b, id)) {
-            let h = n.h;
             f(n);
-            let resized = n.h != h;
             let defaults = preferences(n);
             if n.kind == ImageGen {
                 self.board.active.as_mut().unwrap().defaults = defaults;
             }
-            if resized {
-                self.board.reveal_creation()
-            }
+
             self.save_board()
         }
     }
@@ -501,11 +497,7 @@ impl Studio {
         let Some(id) = st.graph.selected.iter().chain(&st.selected.ids).next() else {
             return;
         };
-        if st
-            .active
-            .as_ref()
-            .and_then(|b| node(b, id))
-            .is_some_and(|n| n.kind == ImageGen)
+        if st.active.as_ref().and_then(|b| editable(b, id)).is_some()
             && !st.graph.editor.as_ref().is_some_and(|(key, _)| key == id)
         {
             self.edit_prompt(id.clone(), w, cx, false)
@@ -513,7 +505,12 @@ impl Studio {
     }
     fn edit_prompt(&mut self, id: String, w: &mut Window, cx: &mut Context<Self>, focus: bool) {
         self.board.graph.end_edit();
-        let Some(n) = self.board.active.as_ref().and_then(|b| node(b, &id)) else {
+        let Some(n) = self
+            .board
+            .active
+            .as_ref()
+            .and_then(|b| b.nodes.iter().find(|n| n.id == id))
+        else {
             return;
         };
         let field = cx.new(|cx| {
@@ -598,7 +595,6 @@ impl Studio {
                 st.graph.edges.clear();
                 st.selected = Default::default();
                 st.graph.selected = HashSet::from([id]);
-                st.reveal_creation();
             }
             self.save_board()
         } else {
@@ -780,9 +776,6 @@ fn apply_output(
     let mut x = old.x;
     let mut z = b.items.iter().map(|i| i.z_index).max().unwrap_or_default();
     for i in &mut images {
-        let ratio = i.height / i.width.max(1.);
-        i.width = old.w.clamp(200., 480.);
-        i.height = i.width * ratio;
         i.x = x;
         i.y = old.y;
         z += 1;
@@ -825,6 +818,9 @@ fn apply_output(
     }
     b.edges.extend(extra);
     ids
+}
+fn editable<'a>(b: &'a Board, id: &str) -> Option<&'a Node> {
+    b.nodes.iter().find(|n| n.id == id && n.kind == ImageGen)
 }
 fn branch(b: &mut Board, id: &str) -> Option<String> {
     let mut n = b.recipes.iter().find(|r| r.id == id)?.clone();
@@ -1043,6 +1039,7 @@ fn chip(
 impl Studio {
     pub(super) fn node_layer(
         mut area: Div,
+        scale: f32,
         st: &CanvasState,
         ai: &settings_ai::Panel,
         bars: &ui::Scrolls,
@@ -1062,8 +1059,11 @@ impl Studio {
             let x = n.x * v.k + v.x;
             let y = n.y * v.k + v.y;
             let size = st.region.get().size;
+            if show_card(st, n) {
+                composer = Some(creation(st, n, ai, bars, library, decoder, cx));
+            }
             if x + n.w * v.k < 0.
-                || y + n.h * v.k < if show_card(st, n) { -215. } else { 0. }
+                || y + n.h * v.k < 0.
                 || x > f32::from(size.width).max(1920.) as f64
                 || y > f32::from(size.height).max(1080.) as f64
             {
@@ -1153,7 +1153,11 @@ impl Studio {
                     preview = preview.child(if st.moving() {
                         agent::thumbnail(decoder.cached(asset))
                     } else {
-                        agent::picture(decoder, asset)
+                        agent::thumbnail(decoder.effects(
+                            asset,
+                            output_tier(n, v, scale),
+                            Default::default(),
+                        ))
                     })
                 } else {
                     preview =
@@ -1229,9 +1233,7 @@ impl Studio {
                         .child(head)
                         .child(preview),
                 );
-                if show_card(st, n) {
-                    composer = Some(creation(st, n, ai, bars, library, decoder, cx));
-                }
+
                 continue;
             }
             let id = n.id.clone();
@@ -1539,17 +1541,21 @@ impl Studio {
             }
         }
 
-        if let Some(item) = st.current().filter(|_| {
-            st.selected.ids.len() == 1
-                && st.graph.edges.is_empty()
-                && st.graph.selected.is_empty()
-                && !st.moving()
-                && st.draft.is_none()
-                && st.grading.is_none()
-                && st.graph.wire.is_none()
-                && st.ink.tool == Tool::Off
-                && matches!(st.panel, "" | "参考图")
-        }) && let Some(meta) = b.recipes.iter().find(|n| n.id == item.id)
+        if let Some(item) = st
+            .first_selected()
+            .and_then(|id| b.items.iter().find(|i| i.id == id))
+            .filter(|_| {
+                st.selected.ids.len() == 1
+                    && st.graph.edges.is_empty()
+                    && st.graph.selected.is_empty()
+                    && composer_visible(st)
+                    && st.draft.is_none()
+                    && st.grading.is_none()
+                    && st.graph.wire.is_none()
+                    && st.ink.tool == Tool::Off
+                    && matches!(st.panel, "" | "参考图")
+            })
+            && let Some(meta) = b.recipes.iter().find(|n| n.id == item.id)
         {
             let mut n = meta.clone();
             n.x = item.x;
@@ -1565,6 +1571,56 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[core::prelude::v1::test]
+    fn guides_follow_pointer() {
+        let mut b = old();
+        let mut other = b.items[0].clone();
+        other.id = "target".into();
+        other.x += 100.;
+        other.y += 100.;
+        let x = other.x;
+        b.items.push(other);
+        let mut st = CanvasState {
+            active: Some(b),
+            ..Default::default()
+        };
+        st.view.k = 2.;
+        st.selected.ids.insert("photo".into());
+        assert_eq!(st.first_selected(), Some("photo"));
+        st.guided_move(195., 195., false);
+        assert_eq!(st.guides[0].unwrap().at, x);
+        assert!(st.guides[1].is_some());
+        st.guided_move(0., 0., true);
+        assert!(st.guides.iter().all(Option::is_none));
+        assert_eq!(st.active.unwrap().items[0].x, x - 2.5);
+    }
+    #[core::prelude::v1::test]
+    fn composer_and_legacy_zoom() {
+        let n = Node {
+            x: -500.,
+            y: -500.,
+            w: 200.,
+            h: 300.,
+            ..Default::default()
+        };
+        let v = View {
+            x: 0.,
+            y: 0.,
+            k: 2.,
+        };
+        assert_eq!(anchor(&n, v, 540.), (-1070., -390.));
+        assert_eq!(output_tier(&n, v, 2.), media::Tier::High);
+        let n = Node {
+            prompt: "原文".into(),
+            ..n
+        };
+        assert_eq!(copy_text(&n, true, Some("其他".into())), "原文");
+        assert_eq!(copy_text(&n, false, Some("编辑中".into())), "编辑中");
+        let mut st = CanvasState::default();
+        st.begin_drag(Gesture::Pan, Point::default(), MouseButton::Middle);
+        st.drag_moved = true;
+        assert!(composer_visible(&st));
+    }
     #[core::prelude::v1::test]
     fn mixed_marquee_move_fit_and_delete() {
         let mut b = old();
@@ -1683,6 +1739,8 @@ mod tests {
             "jpg".into(),
             0,
         );
+        assert!(matches_image(&a, "demo"));
+        assert!(!matches_image(&a, "png"));
         a.width = Some(1920);
         a.height = Some(1080);
         assert_eq!(
@@ -1697,10 +1755,10 @@ mod tests {
             &mut b,
             &id,
             String::new(),
-            vec![external::item("image", String::new(), 1920., 1080.)],
+            vec![external::item("image", String::new(), 480., 270.)],
             &recipe,
         );
-        assert_eq!(b.items[1].height, 112.5);
+        assert_eq!(b.items[1].height, 270.);
         assert!(b.nodes.is_empty());
     }
     #[core::prelude::v1::test]
@@ -1771,6 +1829,14 @@ mod tests {
         b.recipes[0].prompt = "修改".into();
         let next = branch(&mut b, &ids[0]).unwrap();
         assert_eq!(b.edges.len(), 6);
+        assert!(editable(&b, &ids[0]).is_none());
+        assert!(editable(&b, &next).is_some());
+        assert!(
+            b.edges
+                .iter()
+                .filter(|e| key(&e.to) == (false, next.as_str()))
+                .all(|e| key(&e.from) != (true, ids[0].as_str()))
+        );
         assert_eq!(node(&b, &next).unwrap().prompt, "修改");
         assert_eq!(b.nodes[0].count, 2);
         let new = add(&mut b, ImageGen, (0., 0.));
@@ -2008,7 +2074,7 @@ mod tests {
         let mut b = old();
         let id = add(&mut b, ImageGen, (314., 20.));
         let n = node(&b, &id).unwrap();
-        assert_eq!(free_spot(&b, n, 120.), (10., 89.));
+        assert_eq!(free_spot(&b, n, 220., 120.), (10., 89.));
         let p = NodeRefImageIn {
             node_id: id.clone(),
         };
@@ -2288,10 +2354,13 @@ impl State {
         moving
     }
 }
+fn composer_visible(st: &CanvasState) -> bool {
+    !st.moving() || matches!(st.drag, Some((Gesture::Pan, _)))
+}
 fn show_card(st: &CanvasState, n: &Node) -> bool {
     n.kind == ImageGen
         && st.graph.wire.is_none()
-        && !st.moving()
+        && composer_visible(st)
         && st.selected.ids.is_empty()
         && st.graph.selected.len() == 1
         && st.graph.selected.contains(&n.id)
@@ -2406,11 +2475,10 @@ impl Studio {
     fn pick_reference(&mut self, id: String, item: Option<String>, asset: &Arc<Asset>) {
         if let Some(a) = self.board.graph.compare_from.take() {
             if let Some(board) = self.board.active.as_ref() {
-                self.board.graph.compare =
-                    Some(super::compare::Compare::new(a, asset.clone()).edits(
-                        board,
-                        [self.board.selected.current.as_deref(), item.as_deref()],
-                    ));
+                self.board.graph.compare = Some(
+                    super::compare::Compare::new(a, asset.clone())
+                        .edits(board, [self.board.first_selected(), item.as_deref()]),
+                );
             }
             self.board.panel = "";
             return;
@@ -2427,7 +2495,8 @@ impl Studio {
                         .cloned()
                 })
                 .unwrap_or_else(|| {
-                    let mut i = external::item("image", String::new(), 220., 160.);
+                    let (width, height) = initial_size(asset);
+                    let mut i = external::item("image", String::new(), width, height);
                     i.asset_id = Some(asset.id.clone());
                     i
                 });
@@ -2450,11 +2519,7 @@ impl Studio {
         let item_id = if let Some(item) = item {
             item
         } else {
-            let height = asset
-                .width
-                .zip(asset.height)
-                .map_or(135., |(w, h)| 220. * h as f64 / w.max(1) as f64)
-                .clamp(30., 1600.);
+            let (width, height) = initial_size(asset);
             let mut source = n.clone();
             if let Some(image) = b.items.iter().find(|i| i.id == id) {
                 source.x = image.x;
@@ -2465,13 +2530,13 @@ impl Studio {
                 .graph
                 .drop_at
                 .take()
-                .unwrap_or_else(|| free_spot(b, &source, height));
+                .unwrap_or_else(|| free_spot(b, &source, width, height));
             let uid = uid();
             b.items.push(BoardItem {
                 id: uid.clone(),
                 kind: "image".into(),
                 asset_id: Some(asset.id.clone()),
-                width: 220.,
+                width,
                 height,
                 x,
                 y,
@@ -2512,9 +2577,7 @@ impl Studio {
                 button(("refs-source", j), label, cx, move |s, w, cx| {
                     s.board.category = label.into();
                     s.bars.picker = Default::default();
-                    if j == 1 {
-                        s.field.update(cx, |f, cx| f.focus(w, cx));
-                    }
+                    s.field.update(cx, |f, cx| f.focus(w, cx));
                 })
                 .flex_1()
                 .justify_center()
@@ -2522,7 +2585,17 @@ impl Studio {
                 .when(st.category == label, |v| v.bg(rgb(0x334355))),
             )
         }
+        let comparing = st.graph.compare_from.is_some();
         let mut panel = ui::inset()
+            .overflow_hidden()
+            .min_h_0()
+            .min_w_0()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(ui::heading(if comparing {
+                "选择对比图片"
+            } else {
+                "选择参考图"
+            }))
             .on_mouse_down_out(cx.listener(|s, _, _, cx| {
                 s.board.panel = "";
                 cx.notify()
@@ -2534,10 +2607,10 @@ impl Studio {
             .shadow_lg()
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(tabs);
+            .child(tabs)
+            .child(Input::new(&self.field));
         let q = self.value(cx).to_lowercase();
         let mut hits: Vec<_> = if library {
-            panel = panel.child(Input::new(&self.field));
             self.library
                 .assets
                 .iter()
@@ -2548,6 +2621,7 @@ impl Studio {
         } else {
             available(b, &id)
                 .filter_map(|i| Some((Some(i.id.clone()), external::resolve(i, &self.library)?)))
+                .filter(|(_, a)| matches_image(a, &q))
                 .collect()
         };
         if let Some(a) = &st.graph.compare_from {
@@ -2557,43 +2631,27 @@ impl Studio {
             })
         }
         if hits.is_empty() {
-            panel = panel.child(ui::heading("没有可添加的图片"))
+            panel = panel.child(ui::heading(if comparing {
+                "没有匹配的对比图片"
+            } else {
+                "没有匹配的参考图"
+            }))
         } else {
             panel = panel.child(ui::overlay(
                 ui::fill(),
                 &self.bars.picker,
                 uniform_list(
-                    "ref-grid",
-                    hits.len().div_ceil(3),
+                    SharedString::from(format!("refs:{library}:{q}")),
+                    hits.len(),
                     cx.processor(move |s, rows: std::ops::Range<usize>, _, cx| {
-                        rows.map(|r| {
-                            let mut row = bar().h(px(108.)).pr_3();
-                            for k in r * 3..(r * 3 + 3).min(hits.len()) {
-                                let (item, a) = hits[k].clone();
-                                let target = id.clone();
-                                let thumb = agent::picture(&mut s.decoder, &a);
-                                let name = a.name.clone();
-                                row = row.child(
-                                    button(("ref-pick", k), "", cx, move |s, _, _| {
-                                        s.pick_reference(target.clone(), item.clone(), &a)
-                                    })
-                                    .flex_col()
-                                    .w_1_3()
-                                    .h(px(102.))
-                                    .gap_1()
-                                    .p_1()
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .h(px(72.))
-                                            .rounded_md()
-                                            .overflow_hidden()
-                                            .child(thumb),
-                                    )
-                                    .child(div().w_full().truncate().text_xs().child(name)),
-                                )
-                            }
-                            row
+                        rows.map(|k| {
+                            let (item, a) = hits[k].clone();
+                            let target = id.clone();
+                            let selected = a.clone();
+                            let d = button(("ref-pick", k), "", cx, move |s, _, _| {
+                                s.pick_reference(target.clone(), item.clone(), &selected)
+                            });
+                            mentions::picker_row(d, &a, s.decoder.get(&a, false))
                         })
                         .collect::<Vec<_>>()
                     }),
@@ -2608,6 +2666,19 @@ impl Studio {
                 .snap_to_window_with_margin(px(8.))
                 .child(panel),
         ))
+    }
+}
+fn matches_image(a: &Asset, q: &str) -> bool {
+    q.is_empty()
+        || crate::search::Index::new(&a.name, &a.note, &a.tags).matches(q)
+        || a.format.to_lowercase().contains(q)
+}
+impl CanvasState {
+    fn first_selected(&self) -> Option<&str> {
+        self.selected
+            .current
+            .as_deref()
+            .or_else(|| self.selected.ids.iter().next().map(String::as_str))
     }
 }
 fn has_other_image(b: &Board, selected: &HashSet<String>) -> bool {
@@ -2636,14 +2707,14 @@ fn available<'a>(b: &'a Board, id: &'a str) -> impl Iterator<Item = &'a BoardIte
                 ))
     })
 }
-fn free_spot(b: &Board, n: &Node, h: f64) -> XY {
-    let x = n.x - 304.;
+pub(super) fn free_spot(b: &Board, n: &Node, w: f64, h: f64) -> XY {
+    let x = n.x - w - 84.;
     let mut y = n.y;
     // Jump below every intersecting rectangle, including other nodes.
     loop {
         let mut next = y;
         let mut avoid = |left: f64, top: f64, width: f64, height: f64| {
-            if left < x + 244.
+            if left < x + w + 24.
                 && left + width + 24. > x
                 && top < y + h + 24.
                 && top + height + 24. > y
@@ -2663,6 +2734,22 @@ fn free_spot(b: &Board, n: &Node, h: f64) -> XY {
         y = next
     }
 }
+fn copy_text(n: &Node, generated: bool, editor: Option<String>) -> String {
+    if generated {
+        n.prompt.clone()
+    } else {
+        editor.unwrap_or_else(|| n.prompt.clone())
+    }
+}
+fn output_tier(n: &Node, v: View, scale: f32) -> media::Tier {
+    media::Tier::screen((n.w * v.k).max(n.h * v.k) * scale as f64)
+}
+fn anchor(n: &Node, v: View, width: f64) -> XY {
+    (
+        (n.x + n.w / 2.) * v.k + v.x - width / 2.,
+        (n.y + n.h) * v.k + v.y + 10.,
+    )
+}
 fn creation(
     st: &CanvasState,
     n: &Node,
@@ -2676,10 +2763,7 @@ fn creation(
     let b = st.active.as_ref().unwrap();
     let bounds = st.region.get().size;
     let width = (f32::from(bounds.width) as f64).clamp(1., 540.);
-    let x = ((n.x + n.w / 2.) * v.k + v.x - width / 2.)
-        .clamp(0., (f32::from(bounds.width) as f64 - width).max(0.));
-    let y =
-        ((n.y + n.h) * v.k + v.y + 10.).clamp(0., (f32::from(bounds.height) as f64 - 300.).max(0.));
+    let (x, y) = anchor(n, v, width);
     let mut card = stack()
         .absolute()
         .left(coord(x))
@@ -2716,25 +2800,33 @@ fn creation(
             .bg(rgb(0x313441));
         if let Some(item) = ref_item(b, &e.from, &st.graph) {
             if item.kind == "note" {
+                if generated {
+                    continue;
+                }
                 tile = tile
                     .w(px(108.))
                     .p_1()
                     .child(icon("note"))
                     .child(div().truncate().child(item.note_text.clone()))
             } else if let Some(a) = external::resolve(&item, lib) {
-                tile = tile.child(mentions::tile(
-                    Some(n.id.clone()),
-                    assets.len(),
-                    &a,
-                    decoder,
-                    cx,
-                ));
+                tile = tile.child(if generated {
+                    mentions::preview(assets.len(), &a, decoder.get(&a, false))
+                } else {
+                    mentions::tile(Some(n.id.clone()), assets.len(), &a, decoder, cx)
+                });
                 assets.push(a)
             } else {
                 tile = tile.child("缺图")
             }
         } else {
+            if generated {
+                continue;
+            }
             tile = tile.child(icon("nodes"))
+        }
+        if generated {
+            refs = refs.child(tile);
+            continue;
         }
         refs = refs.child(
             tile.child(
@@ -2757,21 +2849,94 @@ fn creation(
             ),
         )
     }
-    refs = refs.child(mentions::plus(Some(n.id.clone()), cx));
-    card = card.child(ui::horizontal(mentions::tray(), &bars.creation, refs));
+    if !generated {
+        refs = refs.child(mentions::plus(Some(n.id.clone()), cx));
+    }
+    if !generated || !assets.is_empty() {
+        card = card.child(ui::horizontal(mentions::tray(), &bars.creation, refs));
+    }
+    let prompt = copy_text(
+        n,
+        generated,
+        st.graph
+            .editor
+            .as_ref()
+            .filter(|(id, _)| id == &n.id)
+            .map(|(_, f)| f.read(cx).value().to_string()),
+    );
+    let copy = bar()
+        .id("copy-prompt")
+        .cursor_pointer()
+        .rounded_md()
+        .hover(|d| d.bg(rgb(0x353942)))
+        .on_click(cx.listener(move |s, _, _, cx| {
+            cx.stop_propagation();
+            cx.write_to_clipboard(ClipboardItem::new_string(prompt.clone()));
+            s.toast = Some(("已复制提示词".into(), std::time::Instant::now()));
+            cx.notify();
+        }))
+        .child(icon("copy"))
+        .size(px(26.))
+        .px_0()
+        .justify_center()
+        .on_mouse_down(MouseButton::Left, |_, w, cx| {
+            w.prevent_default();
+            cx.stop_propagation()
+        });
+    if generated {
+        return card
+            .bg(rgb(0x181a20))
+            .child(
+                bar()
+                    .child(
+                        div()
+                            .id("recipe-text")
+                            .flex_1()
+                            .min_w_0()
+                            .max_h(px(112.))
+                            .overflow_y_scroll()
+                            .whitespace_normal()
+                            .text_color(rgb(0xb0b4bf))
+                            .child(n.prompt.clone()),
+                    )
+                    .child(copy),
+            )
+            .child(
+                bar().justify_end().child(
+                    chip(n, "branch", "重新生成", 1., cx, |s, id, w, cx| {
+                        if let Some(next) = s.board.active.as_mut().and_then(|b| branch(b, &id)) {
+                            s.board.graph.dismiss();
+                            s.board.selected = Default::default();
+                            s.board.graph.selected = HashSet::from([next.clone()]);
+                            s.board.reveal_creation();
+                            s.edit_prompt(next, w, cx, true);
+                            s.save_board()
+                        }
+                    })
+                    .rounded_full()
+                    .bg(rgb(0xa6dfff))
+                    .text_color(rgb(0x102030)),
+                ),
+            );
+    }
+
     if let Some((_, field)) = st.graph.editor.as_ref().filter(|(id, _)| id == &n.id) {
         let frame = mentions::input_frame(true, st.graph.mentions.focused, cx)
             .when(st.graph.expanded != Some(true), |d| {
                 d.child(Input::new(field).appearance(false).h_full())
             });
-        card = card.child(mentions::wrap(
-            frame,
-            &st.graph.mentions,
-            true,
-            &assets,
-            decoder,
-            cx,
-        ))
+        card = card.child(
+            bar()
+                .child(div().flex_1().min_w_0().child(mentions::wrap(
+                    frame,
+                    &st.graph.mentions,
+                    true,
+                    &assets,
+                    decoder,
+                    cx,
+                )))
+                .child(copy),
+        )
     }
     if let Some(err) = st.graph.errors.get(&n.id) {
         card = card.child(div().text_color(rgb(0xfda4af)).child(err.clone()))
@@ -2882,27 +3047,12 @@ fn creation(
                 chip(
                     n,
                     "create",
-                    if generated {
-                        "新建节点"
-                    } else if busy {
-                        "生成中…"
-                    } else {
-                        "生成"
-                    },
+                    if busy { "生成中…" } else { "生成" },
                     1.,
                     cx,
                     move |s, id, _, _| {
                         s.board.graph.close_menus();
-                        if !generated {
-                            s.run_node(id);
-                            return;
-                        }
-                        if let Some(next) = s.board.active.as_mut().and_then(|b| branch(b, &id)) {
-                            s.board.selected = Default::default();
-                            s.board.graph.selected = HashSet::from([next]);
-                            s.board.reveal_creation();
-                            s.save_board()
-                        }
+                        s.run_node(id);
                     },
                 )
                 .rounded_full()

@@ -53,10 +53,26 @@ fn policy(root: &Path) -> Result<bool, String> {
     if v["vault_root"].as_str().map(Path::new) != Some(root) {
         return Err("资产库已变更，停止收录".into());
     }
+    ingest_policy(&v)
+}
+fn ingest_policy(v: &Value) -> Result<bool, String> {
     match v.get("cloudFirstIngest") {
         None => Ok(false),
         Some(v) => v.as_bool().ok_or("云盘配置异常，拒绝写盘".into()),
     }
+}
+fn show_ingest_warning(connected: bool, enabled: bool) -> bool {
+    !connected && enabled
+}
+#[core::prelude::v1::test]
+fn offline_ingest_policy() {
+    assert!(!ingest_policy(&json!({})).unwrap());
+    assert!(show_ingest_warning(
+        false,
+        ingest_policy(&json!({"cloudFirstIngest":true})).unwrap()
+    ));
+    assert!(!show_ingest_warning(true, true));
+    assert!(!show_ingest_warning(false, false));
 }
 pub fn available(cloud: bool, cfg: &DriveConfig) -> Result<(), String> {
     if cloud
@@ -180,9 +196,15 @@ async fn execute(root: &Path, job: Job) -> Result<(), String> {
     Ok(())
 }
 impl Queue {
-    pub fn generated(&self, root: PathBuf, prompt: &str, bytes: Vec<u8>) -> Result<Asset, String> {
+    pub fn import_generated(
+        &self,
+        root: PathBuf,
+        id: &str,
+        prompt: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Asset, String> {
         let clip = Clip {
-            image_url: format!("folio:generated/{}", uuid::Uuid::new_v4()),
+            image_url: format!("folio:generated/{id}"),
             prompt: prompt.into(),
             source_site: "Folio".into(),
             ..Default::default()
@@ -488,6 +510,13 @@ impl Studio {
             cx,
             |s, _, _| s.send(Command::Cloud(!s.cloud)),
         ));
+        let safety = safety.when(show_ingest_warning(connected, self.cloud), |d| {
+            d.child(
+                div()
+                    .text_color(rgb(0xfda4af))
+                    .child("未登录会拦截网络收录。请在此关闭开关或先登录 Google Drive。"),
+            )
+        });
         let mut sync = ui::inset().child(ui::heading("镜像同步")).child(
             bar()
                 .child(div().flex_1().child(Input::new(&self.services.name)))
@@ -565,11 +594,12 @@ impl Studio {
         let mut page = stack()
             .flex_shrink_0()
             .gap_3()
+            .child(safety)
             .child(account)
             .when_some(self.services.login_error.clone(), |d, e| {
                 d.child(div().text_color(rgb(0xfb7185)).child(e))
             })
-            .when(connected, |d| d.child(safety).child(sync))
+            .when(connected, |d| d.child(sync))
             .when(!connected, |d| d.child(advanced));
         let logs = db.list_sync_logs().unwrap_or_default();
         if connected && !logs.is_empty() {

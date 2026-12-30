@@ -1769,15 +1769,22 @@ pub(crate) fn overlay(
     h: &(impl ScrollbarHandle + Clone),
     view: impl IntoElement,
 ) -> Div {
-    frame.relative().child(view).child(
-        div().absolute().inset_0().overflow_hidden().child(
-            div()
-                .absolute()
-                .left(px(5.))
-                .size_full()
-                .child(Scrollbar::vertical(h).scrollbar_show(ScrollbarShow::Scrolling)),
-        ),
-    )
+    frame
+        .relative()
+        .overflow_hidden()
+        .min_h_0()
+        .min_w_0()
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .child(view)
+        .child(
+            div().absolute().inset_0().overflow_hidden().child(
+                div()
+                    .absolute()
+                    .left(px(5.))
+                    .size_full()
+                    .child(Scrollbar::vertical(h).scrollbar_show(ScrollbarShow::Scrolling)),
+            ),
+        )
 }
 #[track_caller]
 pub(crate) fn vertical(frame: Div, h: &ScrollHandle, view: Stateful<Div>) -> Div {

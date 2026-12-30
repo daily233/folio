@@ -95,6 +95,13 @@ pub struct Lightbox {
     native: bool,
 }
 impl Lightbox {
+    pub(crate) fn imported(&mut self, id: &str, asset: &Arc<Asset>) {
+        for a in &mut self.assets {
+            if a.id == id {
+                *a = asset.clone()
+            }
+        }
+    }
     fn open(assets: Vec<Arc<Asset>>, index: usize) -> Option<Self> {
         (index < assets.len()).then_some(Self {
             assets,
@@ -206,6 +213,15 @@ impl Studio {
                     })
                     .text_lg(),
                 )
+        }
+        if self.output_prompt(&a).is_some() {
+            let output = a.clone();
+            tools = tools.child(button(
+                "import-preview",
+                "导入到素材库",
+                cx,
+                move |s, _, _| s.import_output(&output),
+            ));
         }
         tools = tools
             .child(button("copy-output", "复制原图", cx, move |s, _, _| {

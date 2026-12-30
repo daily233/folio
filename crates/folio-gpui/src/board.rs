@@ -18,6 +18,42 @@ use folio_core::models::{Board, BoardItem};
 pub(crate) use paint::Tool;
 use serde_json::{Value, json};
 use std::{cell::Cell, rc::Rc};
+fn row_start(center: f64, widths: impl Iterator<Item = f64>) -> f64 {
+    center - (widths.map(|w| w + 24.).sum::<f64>() - 24.).max(0.) / 2.
+}
+fn initial_size(a: &Asset) -> (f64, f64) {
+    media_size(a.width.zip(a.height))
+}
+fn media_size(dim: Option<(u32, u32)>) -> (f64, f64) {
+    let (w, h) = dim.filter(|&(w, h)| w > 0 && h > 0).unwrap_or((16, 9));
+    let ratio = (w as f64 / h as f64).clamp(1. / 9., 9.);
+    let height = 360. / ratio.sqrt();
+    (height * ratio, height)
+}
+#[core::prelude::v1::test]
+fn canvas_sizes() {
+    let widths = [480., 270., 360.];
+    let mut x = row_start(0., widths.into_iter());
+    let first = x;
+    for w in widths {
+        x += w + 24.;
+    }
+    assert_eq!(first, -(x - 24.));
+    for (w, h, x, y) in [
+        (16, 9, 480., 270.),
+        (9, 16, 270., 480.),
+        (1, 1, 360., 360.),
+        (4, 3, 416., 312.),
+        (3, 2, 441., 294.),
+        (21, 9, 550., 236.),
+    ] {
+        let (a, b) = media_size(Some((w, h)));
+        assert_eq!((a.round(), b.round()), (x, y));
+        assert!((a * b - 129600.).abs() < 0.01);
+    }
+    assert_eq!(media_size(None), (480., 270.));
+    assert_eq!(media_size(Some((999, 1))), (1080., 120.));
+}
 pub type Region = Rc<Cell<Bounds<Pixels>>>;
 pub fn measure(area: Region) -> impl IntoElement {
     canvas(move |b, _, _| area.set(b), |_, _, _, _| {})
@@ -266,6 +302,7 @@ enum Gesture {
 }
 #[derive(Default)]
 pub struct CanvasState {
+    guides: [Option<Guide>; 2],
     drag_origin: Point<Pixels>,
     drag_moved: bool,
     drag_button: Option<MouseButton>,
@@ -316,6 +353,7 @@ pub struct CanvasState {
 }
 impl CanvasState {
     fn begin_drag(&mut self, mode: Gesture, p: Point<Pixels>, button: MouseButton) {
+        self.guides = Default::default();
         self.drag = Some((mode, p));
         self.drag_button = Some(button);
         self.drag_origin = p;
@@ -345,6 +383,7 @@ impl CanvasState {
     fn take_commit(&mut self) -> Option<Gesture> {
         self.drag_button = None;
         let moved = std::mem::take(&mut self.drag_moved);
+        self.guides = Default::default();
         let (mode, _) = self.drag.take()?;
         match mode {
             Gesture::Marquee | Gesture::Crop(..) => None,
@@ -767,8 +806,7 @@ impl Studio {
         }
         for a in items {
             self.add_item(Some(&a));
-            self.board.point.0 += 32.;
-            self.board.point.1 += 32.;
+            self.board.point.0 += (initial_size(&a).0 + 24.) * self.board.view.k;
         }
         self.save_board();
     }
@@ -778,17 +816,16 @@ impl Studio {
             return;
         };
         let id = uuid::Uuid::new_v4().to_string();
-        let height = a
-            .and_then(|a| Some(220. * a.height? as f64 / a.width?.max(1) as f64))
-            .unwrap_or(135.)
-            .clamp(30., 1600.);
+        let (width, height) = a
+            .filter(|a| matches!(a.file_type.as_str(), "image" | "video"))
+            .map_or((220., 135.), initial_size);
         b.items.push(BoardItem {
             id: id.clone(),
             kind: a.map_or("note", |a| &a.file_type).into(),
             asset_id: a.map(|a| a.id.clone()),
             x,
             y,
-            width: 220.,
+            width,
             height,
             z_index: b.items.last().map_or(0, |v| v.z_index + 1),
             flip_x: false,
@@ -1630,6 +1667,7 @@ impl Studio {
         }
         area = Self::node_layer(
             area,
+            scale,
             state,
             &self.ai,
             &self.bars,
@@ -1638,6 +1676,25 @@ impl Studio {
             cx,
         );
         area = paint::overlay(area, state, cx);
+        if state.moving() {
+            let v = state.view;
+            for (axis, g) in state.guides.iter().enumerate() {
+                if let Some(g) = g {
+                    let line = div().absolute().bg(rgb(0x5ae0ff));
+                    area = area.child(if axis == 0 {
+                        line.left(coord(g.at * v.k + v.x))
+                            .top_0()
+                            .h_full()
+                            .w(px(1.))
+                    } else {
+                        line.top(coord(g.at * v.k + v.y))
+                            .left_0()
+                            .w_full()
+                            .h(px(1.))
+                    });
+                }
+            }
+        }
         if let Some(item) = state.current().filter(|i| i.kind == "note")
             && state.panel.is_empty()
         {
@@ -1736,6 +1793,10 @@ impl Studio {
                 .collect();
             hits.sort_unstable();
             let mut edit = stack()
+                .overflow_hidden()
+                .min_w_0()
+                .min_h_0()
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .absolute()
                 .w(px(width))
                 .h(px(height))
@@ -1778,6 +1839,17 @@ impl Studio {
                                     let n = hits[r].1;
                                     let asset = s.library.assets[n].clone();
                                     let add = asset.clone();
+                                    if asset.file_type == "image" {
+                                        let d = button(("hit", n), "", cx, move |s, _, _| {
+                                            s.add_item(Some(&add));
+                                            s.save_board()
+                                        });
+                                        return mentions::picker_row(
+                                            d,
+                                            &asset,
+                                            s.decoder.get(&asset, false),
+                                        );
+                                    }
                                     let thumb =
                                         div().w(px(48.)).h(px(36.)).rounded_md().overflow_hidden();
                                     let thumb = if let Some(media::Media::Picture(pic)) =
@@ -1799,7 +1871,7 @@ impl Studio {
                                         s.add_item(Some(&add));
                                         s.save_board()
                                     })
-                                    .h(px(44.))
+                                    .h(px(52.))
                                     .w_full()
                                     .child(thumb)
                                     .child(
@@ -1899,7 +1971,7 @@ impl Studio {
                 st.collapse = None;
             }
             if matches!(mode, Gesture::Node | Gesture::Move) {
-                st.move_node(x, y)
+                st.guided_move(x, y, e.modifiers.alt)
             } else if mode == Gesture::Draw {
                 st.draw(false)
             } else if mode == Gesture::Marquee {
@@ -2363,4 +2435,69 @@ fn selection_info(st: &CanvasState, lib: &Library, cx: &Context<Studio>) -> Div 
             .child(format);
     }
     row
+}
+
+#[derive(Clone, Copy)]
+struct Guide {
+    at: f64,
+    offset: f64,
+}
+impl CanvasState {
+    fn guided_move(&mut self, x: f64, y: f64, alt: bool) {
+        let Some(b) = &self.active else { return };
+        let k = self.view.k;
+        // Remove the previous correction so small pointer deltas accumulate through the snap.
+        let mut delta = [x / k, y / k];
+        for (d, g) in delta.iter_mut().zip(self.guides) {
+            *d -= g.map_or(0., |g| g.offset);
+        }
+        let rects = b
+            .items
+            .iter()
+            .filter(|i| i.kind != "stroke")
+            .map(|i| {
+                (
+                    self.selected.ids.contains(&i.id),
+                    [i.x, i.y, i.x + i.width, i.y + i.height],
+                )
+            })
+            .chain(b.nodes.iter().map(|n| {
+                (
+                    self.graph.selected.contains(&n.id),
+                    [n.x, n.y, n.x + n.w, n.y + n.h],
+                )
+            }));
+        self.guides = [None; 2];
+        if !alt
+            && let Some(selection) = rects.clone().filter(|r| r.0).map(|r| r.1).reduce(|a, b| {
+                [
+                    a[0].min(b[0]),
+                    a[1].min(b[1]),
+                    a[2].max(b[2]),
+                    a[3].max(b[3]),
+                ]
+            })
+        {
+            for (_, target) in rects.filter(|r| !r.0) {
+                for axis in 0..2 {
+                    let anchors =
+                        |a: [f64; 4]| [a[axis], (a[axis] + a[axis + 2]) / 2., a[axis + 2]];
+                    for origin in anchors(selection) {
+                        for at in anchors(target) {
+                            let offset = at - (origin + delta[axis]);
+                            if offset.abs() <= 6. / k
+                                && self.guides[axis].is_none_or(|g| offset.abs() < g.offset.abs())
+                            {
+                                self.guides[axis] = Some(Guide { at, offset });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (d, g) in delta.iter_mut().zip(self.guides) {
+            *d += g.map_or(0., |g| g.offset);
+        }
+        self.move_node(delta[0] * k, delta[1] * k);
+    }
 }
