@@ -2763,8 +2763,9 @@ fn available<'a>(b: &'a Board, id: &'a str) -> impl Iterator<Item = &'a BoardIte
     })
 }
 pub(super) fn free_spot(b: &Board, n: &Node, w: f64, h: f64) -> XY {
-    let x = n.x - w - 84.;
-    let mut y = n.y;
+    vacant(b, n.x - w - 84., n.y, w, h)
+}
+pub(super) fn vacant(b: &Board, x: f64, mut y: f64, w: f64, h: f64) -> XY {
     // Jump below every intersecting rectangle, including other nodes.
     loop {
         let mut next = y;

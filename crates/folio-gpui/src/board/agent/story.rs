@@ -10,10 +10,10 @@ pub(super) struct Story {
     pub plan: ai::Storyboard,
     pub group_id: String,
     pub refs: Vec<Reference>,
-    rows: Vec<Row>,
+    pub(super) rows: Vec<Row>,
 }
-#[derive(Clone)]
-struct Row {
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct Row {
     key: String,
     asset: Option<String>,
 }

@@ -1,5 +1,6 @@
 use super::*;
 use anyhow::{Context as _, Result, ensure};
+use folio_core::clip::Clip;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -26,6 +27,8 @@ fn directory() -> Option<PathBuf> {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Source {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clip: Option<Clip>,
     file: String,
     name: String,
     width: Option<u32>,
@@ -49,6 +52,10 @@ impl Source {
             return None;
         }
         let mut a = media::local_record(&dir.join(p), self.name, kind, format, self.bytes);
+        if let Some(clip) = self.clip {
+            a.note = clip.note();
+            a.source_url = Some(clip.image_url);
+        }
         a.width = self.width;
         a.height = self.height;
         a.duration_sec = self.duration;
@@ -159,6 +166,7 @@ fn stage(
     let a = media::local_asset(tmp.path(), name)?;
     let (width, height) = initial_size(&a);
     let meta = Source {
+        clip: None,
         file: file.clone(),
         name: a.name,
         width: a.width,
@@ -257,6 +265,7 @@ fn preserve_in(dir: &Path, asset: &Asset, note: &str) -> Result<String> {
     );
     tmp.as_file().sync_all()?;
     let source = Source {
+        clip: None,
         file: file.clone(),
         name: asset.name.clone(),
         width: asset.width,
@@ -289,6 +298,42 @@ fn upgrade(b: &mut Board, links: &[(String, String)]) {
     }
 }
 impl Studio {
+    pub(crate) fn receive_clip(&mut self, board: &str, mut i: BoardItem) -> Result<Value, String> {
+        let b = self
+            .board
+            .active
+            .as_mut()
+            .filter(|b| b.id == board)
+            .ok_or("画布已切换，请重试")?;
+        let size = self.board.region.get().size;
+        let (x, y) = self.board.view.world((
+            f32::from(size.width) as f64 / 2.,
+            f32::from(size.height) as f64 / 2.,
+        ));
+        (i.x, i.y) = nodes::vacant(b, x - i.width / 2., y - i.height / 2., i.width, i.height);
+        i.z_index = b.items.last().map_or(0, |v| v.z_index.saturating_add(1));
+        let clip = serde_json::from_str::<Source>(&i.note_text)
+            .map_err(|e| e.to_string())?
+            .clip
+            .ok_or("缺少剪藏信息")?;
+        let id = i.id.clone();
+        b.recipes.push(folio_core::models::BoardNode {
+            id: id.clone(),
+            x: i.x,
+            y: i.y,
+            prompt: clip.prompt,
+            ..Default::default()
+        });
+        b.items.push(i);
+        if let Err(e) = self.try_save_board() {
+            if let Some(b) = &mut self.board.active {
+                b.items.retain(|i| i.id != id);
+                b.recipes.retain(|r| r.id != id);
+            }
+            return Err(format!("画布保存失败：{e}"));
+        }
+        Ok(json!({"target":"active_board","itemId":id,"message":"已直投到当前画布"}))
+    }
     pub(crate) fn stage_board(&mut self, paths: Option<Vec<PathBuf>>, w: &Window) {
         let st = &self.board;
         let Some(b) = &st.active else { return };
@@ -366,13 +411,21 @@ impl Studio {
         }
         let root = self.library.root.clone();
 
+        let clip = self.board.active.as_ref().and_then(|b| {
+            b.items.iter().filter(|i| external(i)).find_map(|i| {
+                let src = serde_json::from_str::<Source>(&i.note_text).ok()?;
+                (Path::new(&a.abs_path).file_name()? == std::ffi::OsStr::new(&src.file))
+                    .then_some(src.clip)
+                    .flatten()
+            })
+        });
         let path = a.abs_path.clone();
         let queue = self.services.queue.clone();
         let done = self.done.clone();
         std::thread::spawn(move || {
             let result = fs::read(&path)
                 .map_err(|e| e.to_string())
-                .and_then(|bytes| queue.import_generated(root.clone(), &id, &prompt, bytes));
+                .and_then(|bytes| queue.import_generated(root.clone(), &id, &prompt, bytes, clip));
             let result = result.and_then(|asset| {
                 let file = Path::new(&path)
                     .file_name()
@@ -394,6 +447,7 @@ impl Studio {
                     }
                 };
                 s.agent.imported(&id, &asset);
+                s.save_agent();
                 if let Some(view) = &mut s.lightbox {
                     view.imported(&id, &asset);
                 }
@@ -630,4 +684,67 @@ pub(super) fn stage_generated(dir: &Path, root: &Path, bytes: &[u8]) -> Result<B
         out.sync_all()?;
         Ok(())
     })
+}
+
+pub(crate) fn stage_clip(
+    dir: &Path,
+    root: &Path,
+    mut clip: Clip,
+    bytes: &[u8],
+) -> Result<BoardItem> {
+    let mut i = stage_generated(dir, root, bytes)?;
+    let mut src: Source = serde_json::from_str(&i.note_text)?;
+    let ext = Path::new(&src.file)
+        .extension()
+        .and_then(|e| e.to_str())
+        .context("图片格式未知")?;
+    src.name = format!("{}.{ext}", folio_core::clip::clip_stem(&clip));
+    clip.folder_id.clear();
+    clip.target = folio_core::clip::Target::Library;
+    src.clip = Some(clip);
+    i.note_text = serde_json::to_string(&src)?;
+    Ok(i)
+}
+#[core::prelude::v1::test]
+fn direct_clip_stays_external() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("vault");
+    fs::create_dir(&root).unwrap();
+    let dir = tmp.path().join("board-external");
+    let mut buf = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(16, 9)
+        .write_to(&mut buf, image::ImageFormat::Png)
+        .unwrap();
+    assert!(stage_clip(&root.join("bad"), &root, Clip::default(), buf.get_ref()).is_err());
+    fs::remove_dir(root.join("bad")).unwrap();
+    let i = stage_clip(
+        &dir,
+        &root,
+        Clip {
+            title: "test".into(),
+            prompt: "sky".into(),
+            author: "artist".into(),
+            ..Default::default()
+        },
+        buf.get_ref(),
+    )
+    .unwrap();
+    let a = serde_json::from_str::<Source>(&i.note_text)
+        .unwrap()
+        .asset(&dir, "image")
+        .unwrap();
+    assert!(i.asset_id.is_none() && Path::new(&a.abs_path).is_file());
+    assert!(a.note.contains("Prompt sky") && a.note.contains("artist"));
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    let db = VaultDb::open(&root.join(".folio/folio.db")).unwrap();
+    let id = db.create_board("clip".into()).unwrap();
+    let mut board = db.get_board_detail(id.clone()).unwrap();
+    board.items.push(i.clone());
+    db.save_board_state(board.clone()).unwrap();
+    board.items.push(i);
+    assert!(db.save_board_state(board).is_err());
+    let saved = db.get_board_detail(id).unwrap();
+    assert_eq!(saved.items.len(), 1);
+    let source: Source = serde_json::from_str(&saved.items[0].note_text).unwrap();
+    assert_eq!(source.clip.unwrap().prompt, "sky");
 }

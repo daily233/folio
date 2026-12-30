@@ -14,7 +14,7 @@ pub(crate) use jobs::{
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Debug)]
 pub enum DepthModel {
     #[default]
-    Base,
+    #[serde(alias = "Base")]
     Large,
     SmallFp16,
 }
@@ -89,6 +89,28 @@ impl DepthParams {
         }
     }
 
+    pub(crate) fn for_item(item: &folio_core::models::BoardItem) -> Self {
+        let raw = item.depth_json.as_deref();
+        let mut p = Self::parse(raw);
+        if item.kind == "video" {
+            #[derive(Deserialize)]
+            struct Saved {
+                model: String,
+            }
+            if !raw
+                .and_then(|s| serde_json::from_str::<Saved>(s).ok())
+                .is_some_and(|s| s.model == "Large")
+            {
+                p.model = DepthModel::SmallFp16;
+                if raw.is_none() {
+                    p.quality = DepthQuality::Fast;
+                }
+            }
+        } else {
+            p.model = DepthModel::Large;
+        }
+        p
+    }
     pub fn parse(s: Option<&str>) -> Self {
         s.and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default()
@@ -132,16 +154,20 @@ impl DepthField {
         }
         let (w, h) = src.dimensions();
         let raw = Plane::from_raw(self.width, self.height, self.values.clone()).unwrap();
-        let mut z = imageops::resize(
-            &raw,
-            w,
-            h,
-            if video {
-                imageops::FilterType::Triangle
-            } else {
-                imageops::FilterType::CatmullRom
-            },
-        );
+        let mut z = if raw.dimensions() == (w, h) {
+            raw
+        } else {
+            imageops::resize(
+                &raw,
+                w,
+                h,
+                if video {
+                    imageops::FilterType::Triangle
+                } else {
+                    imageops::FilterType::CatmullRom
+                },
+            )
+        };
         if !live && (p.smooth > 0. || self.width != w || self.height != h) {
             guided::refine(src, &mut z, unit(p.smooth));
         }

@@ -388,10 +388,11 @@
   }
 
   let timer;
-  async function collect(img, src) {
+  async function collect(img, src, target) {
     button.remove();
     try {
       const clip = extract(img, src);
+      if (target === "active_board") clip.target = target;
       if (clip.sourceSite === "MidLibrary") {
         if (/^\/library\/?$/.test(location.pathname)) await fetchStyle(clip);
         completeStyle(clip, img);
@@ -408,7 +409,9 @@
       }
       if (!result) return;
       toast.textContent =
-        result.error || (result.duplicate ? "✓ 已入库" : "✓ 已收入 Folio");
+        result.error || (result.target === "active_board" ? "✓ 已直投到当前画布" :
+          result.fallback === "library" ? "未打开画布，已收录到素材库" :
+          result.duplicate ? "✓ 已入库" : "✓ 已收入 Folio");
     } catch {
       toast.textContent = "剪藏失败，请检查 Folio";
     }
@@ -440,7 +443,7 @@
     }
     if (msg.collect) {
       reply({ accepted: true });
-      void collect(last, msg.collect);
+      void collect(last, msg.collect, msg.target);
     }
   });
   function refresh() {

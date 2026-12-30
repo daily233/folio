@@ -446,7 +446,11 @@ impl Studio {
                     .flex_shrink_0()
                     .when(self.right && self.cg.detail.is_none(), |v| {
                         v.w(px(if self.board.active.is_some() {
-                            if self.board.workbench() { 316. } else { self.agent.width }
+                            if self.board.workbench() {
+                                316.
+                            } else {
+                                self.agent.width
+                            }
                         } else {
                             268.
                         }))
@@ -1252,6 +1256,7 @@ impl Studio {
 }
 impl Render for Studio {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.agent.restore_field(w, cx);
         self.prepare_prompt(w, cx);
         self.track_navigation();
         let current = self.selected_asset();

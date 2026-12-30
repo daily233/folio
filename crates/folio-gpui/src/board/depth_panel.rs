@@ -8,7 +8,7 @@ pub(super) fn range(n: usize) -> (f32, f32) {
 impl Studio {
     fn edit_depth(&mut self, edit: impl FnOnce(&mut DepthParams)) {
         if let Some(i) = self.board.current_mut() {
-            let mut p = DepthParams::parse(i.depth_json.as_deref());
+            let mut p = DepthParams::for_item(i);
             edit(&mut p);
             i.depth_json = p.encode();
         }
@@ -60,7 +60,7 @@ pub(super) fn panel(
     movie: Option<&video::Reference>,
     cx: &Context<Studio>,
 ) -> impl IntoElement + use<> {
-    let mut p = DepthParams::parse(i.depth_json.as_deref());
+    let mut p = DepthParams::for_item(i);
     let status = depth::status();
 
     let provider = depth::provider(p.model);
@@ -83,12 +83,15 @@ pub(super) fn panel(
         .child(
             button("close-depth", "", cx, |s, _, _| s.board.grading = None).child(icon("close")),
         );
-    let mut root = card("模型与推理精度");
+    let mut root = card(if i.kind == "video" {
+        "模型与导出精度"
+    } else {
+        "模型与推理精度"
+    });
     let mut models = segments();
     for (id, label, m) in [
         ("small", "极速视频 (47MB)", SmallFp16),
-        ("base", "Base", Base),
-        ("large", "Large", Large),
+        ("large", "精细 Large (1.34GB)", Large),
     ] {
         if m == SmallFp16 && i.kind != "video" {
             continue;
@@ -134,7 +137,6 @@ pub(super) fn panel(
                 .gap_2()
                 .child(match p.model {
                     SmallFp16 => "极速视频 (Small FP16) · 47.3 MB",
-                    Base => "Depth Anything V2 Base · 389 MB",
                     Large => "Depth Anything V2 Large · 1.34 GB",
                 })
                 .child("Windows 运行时另约 220 MB")

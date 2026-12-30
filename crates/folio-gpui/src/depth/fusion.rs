@@ -98,13 +98,34 @@ fn single(
     })
 }
 // Keep the fast path to one pass even on ultrawide video. Bound the
-// long edge for extreme crops and pad to the model's patch grid.
+// long edge for extreme crops and align both axes to the model's patch grid.
+pub(super) fn playback_size(dim: (u32, u32)) -> (u32, u32) {
+    let (w, h) = fit(dim, 1568, 224, true);
+    let patch = |x: u32| ((x + 7) / 14).max(16) * 14;
+    (patch(w), patch(h))
+}
 pub(super) fn playback(
     src: &RgbaImage,
     infer: impl Fn(&RgbaImage) -> Result<DepthField>,
 ) -> Result<DepthField> {
-    let size = fit(src.dimensions(), 1568, 392, true);
-    single(src, size, infer)
+    let size = playback_size(src.dimensions());
+    let scaled;
+    let input = if src.dimensions() == size {
+        src
+    } else {
+        scaled = imageops::resize(src, size.0, size.1, imageops::FilterType::Triangle);
+        &scaled
+    };
+    let field = infer(input)?;
+    if (field.width, field.height) == size {
+        return Ok(field);
+    }
+    let plane = Plane::from_raw(field.width, field.height, field.values).unwrap();
+    Ok(DepthField {
+        width: size.0,
+        height: size.1,
+        values: imageops::resize(&plane, size.0, size.1, imageops::FilterType::Triangle).into_raw(),
+    })
 }
 pub(super) fn estimate(
     src: &RgbaImage,
@@ -270,7 +291,7 @@ fn playback_is_one_aligned_pass() {
     let calls = std::cell::Cell::new(0);
     let field = playback(&RgbaImage::new(360, 640), |src| {
         calls.set(calls.get() + 1);
-        assert_eq!(src.dimensions(), (392, 700));
+        assert_eq!(src.dimensions(), (224, 392));
         Ok(DepthField {
             width: 1,
             height: 1,
@@ -279,7 +300,7 @@ fn playback_is_one_aligned_pass() {
     })
     .unwrap();
     assert_eq!(calls.get(), 1);
-    assert_eq!((field.width, field.height), (392, 697));
+    assert_eq!((field.width, field.height), (224, 392));
 }
 
 #[test]

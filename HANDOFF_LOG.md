@@ -1,4 +1,13 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
+## [2026-12-30] v0.6.0 第一段 — 视频深度、剪藏直投与 Agent 历史
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.0-part1-depth-clipper-agent-persist) 基于 origin/main 的 2b917f6f。三项实现与回归用例已提交，六份清单与锁文件保持 0.5.9。未改冻结 src/ 和 src-tauri/，未打标签或打包。第二段合并前统一升版，单次打包。
+
+- GPUI depth/、深度面板及播放控件移除 Base，旧记录按媒体类型兼容。图片默认 Large，视频默认 SmallFp16 + Fast，播放、暂停、拖动统一短边 224 单次预览，只保留最新待处理帧。导出单独按精度推理。DirectML 回退显示原因，CPU 最多 8 线程。
+- Core clip、clipper_server 与 GPUI cloud、board/external 和扩展右键支持 active_board，本机暂存、等面积避让、来源与提示词随项保存，手动入库带入元数据。无画布时回退素材库，下载时切换画布需重试。
+- db/boards 与 board/agent/persistence 按画布有序异步保存多会话、折叠、引用、成图配方、故事板映射和用量，删除画布级联清理。切走时停止运行中任务，恢复后空闲。快照排除配置和运行句柄，并脱敏已配置密钥。
+- Linux 三个 crate 格式及锁定离线元数据、剪藏回归、三个 JS 语法、98 个 SVG、3 个工作流 YAML、SQLite 内存读写与级联、版本和 diff 检查通过。无共享目标缓存且缺 ALSA、xkbcommon-x11 开发库，按授权人工核对 Rust 和 Windows 分支，跳过冷编译。cargo check/test、新增 Rust 用例及 Windows 实机验证待执行，重点检查推理帧率与回退、直投与补图重启恢复。
+
 ## [2026-12-30] v0.5.9 — Agent 故事板与对话交互
 
 - **正式发布（已完成）**：合并提交 `7e90f256`（含助手深色气泡、修复收起右侧栏点不开 Agent 与左边界自由拉宽 `280–680px`） · Tag `v0.5.9` · https://github.com/daily233/folio/releases/tag/v0.5.9 · 单次快速发布通道 `Folio GPUI Windows`（Run `52772010921`，总耗时 9 分 27 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `52772010451`）全绿通过；已发布 `Folio_0.5.9_x64-setup.exe`（17.23 MB，`sha256:ff62d4bb12c721a8cd3c2c8e1fa725969d2a562437418fe16da348bf48b2f297`）与 `Folio-Clipper-Extension_0.5.9.zip`（`sha256:d3d26327e9357e47533172427d55b33143f2917aab8353683609eca352124f21`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程。
