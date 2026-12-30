@@ -1,4 +1,14 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
+## [2026-12-30] v0.5.9 — Agent 故事板与对话交互
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.5.9-storyboard-agent-polish) 基于 origin/main 的 95274b26。六份版本清单、四份锁文件和由 CARGO_PKG_VERSION 生成的 UA 同步至 0.5.9。冻结的 src/ 未改，src-tauri/ 仅同步版本与锁文件。
+
+- folio-core 的 ai.rs 和 ai/image_tool.rs 共用工具块解析，故事板默认仅生成便签，显式带图或补图时逐镜调用生图。OpenAI、Gemini 读取官方用量，CLI 等缺失数据按字符估算，成图和放大记录返回张数。models.rs 为配方增加兼容旧记录的模型名与品牌快照。
+- GPUI 的 board/agent.rs、agent/story.rs、board/external.rs 和 board.rs 复用便签、等面积尺寸、board-external/、参考图连线、进度取消和画布历史。按镜号或卡片补全缺图，按画布区分镜头对象 ID。每批便签和成图同组保存一次，可撤销。对话、用量与镜号映射保留在内存，重启后画布内容和配方仍在，原卡片不可恢复。
+- agent/usage.rs 和 icons.rs 提供单图标悬停统计。历史轮可独立展开，发送时收起上一轮。ui.rs、pdf.rs、board/nodes.rs 和 Agent 共用转义后的 TextView，覆盖用户提问、助手回复和成图提示词。Agent 模型按钮、画布创建卡和旧节点选择器统一品牌显示。成图和放大读配方快照，旧记录回退到接口配置。
+- Linux 通过三个 crate 的 cargo fmt --check、锁定离线元数据检查、版本核对、剪藏回归、三个扩展脚本语法、98 个 SVG 和三个工作流 YAML 解析（无 actionlint）、git diff --check。当前容器缺少共享 CARGO_TARGET_DIR 及 ALSA、xkbcommon-x11 开发库，按本轮授权跳过冷编译。已人工核对 Rust 类型、生命周期、GPUI 组件接口、回调及测试参数，未运行 cargo check/test。新增协议容错与防重复调用、成对排版和跨画布放置、折叠切换、多模型统计、旧配方回退测试待执行。
+- 未打包、未打标签、未发布。功能分支推送不会自动触发 gpui-windows.yml。审核后按仓库流程运行 Windows 编译、全套测试与打包。实机重点验证带参考图的指定镜号补图、取消、撤销、Ctrl+C 局部复制、悬浮统计与删除接口后的成图模型显示。
+
 ## [2026-12-30] v0.5.8 — 本机 ComfyUI 按需静默启动与退出回收
 
 - **正式发布（已完成）**：合并提交 `d4a4e076`（含 4 项前端精修：去 AI 节点 `×`、去空选右键重命名/删除画布、「对比画面」移至「复制文件」下、对比顶部栏不遮图） · Tag `v0.5.8` · https://github.com/daily233/folio/releases/tag/v0.5.8 · 单次快速发布通道 `Folio GPUI Windows`（Run `52765461574`，总耗时 14 分 38 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `52765462224`）全绿通过；已发布 `Folio_0.5.8_x64-setup.exe`（17.17 MB，`sha256:e82cef23429d5468ed7baedee0f523c48184e322c84c79f9cd535798a41ed282`）与 `Folio-Clipper-Extension_0.5.8.zip`（`sha256:5443aa58f3d95833f4688c1fd321fa6e2ffa8fa82d95952ae0072051329b1c30`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程。

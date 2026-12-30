@@ -446,7 +446,7 @@ impl Studio {
                     .flex_shrink_0()
                     .when(self.right && self.cg.detail.is_none(), |v| {
                         v.w(px(if self.board.active.is_some() {
-                            if self.board.workbench() { 316. } else { 336. }
+                            if self.board.workbench() { 316. } else { self.agent.width }
                         } else {
                             268.
                         }))
@@ -492,7 +492,13 @@ impl Studio {
             .items_center()
             .when(left, |d| d.left_0())
             .when(!left, |d| d.right_0().justify_end())
-            .opacity(self.grips[left as usize].1)
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .opacity(if visible {
+                self.grips[left as usize].1
+            } else {
+                self.grips[left as usize].1.max(0.45)
+            })
             .on_hover(cx.listener(move |s, hover: &bool, _, _| s.grips[left as usize].0 = *hover))
             .cursor_pointer()
             .child(
@@ -1112,7 +1118,7 @@ impl Studio {
             self.player.clear(cx);
         }
         if self.board.active.is_some() {
-            return self.board_view(w.scale_factor(), cx);
+            return self.board_view(w, cx);
         }
         if self.cg.open {
             return self.discover_view(self.center_width(w), w.scale_factor(), cx);
@@ -1273,7 +1279,7 @@ impl Render for Studio {
             if self.board.active.is_none() {
                 body = body.child(self.inspector(current.as_ref(), w, cx))
             } else if !self.board.workbench() {
-                body = body.child(self.agent_panel(cx))
+                body = body.child(self.agent_panel(w, cx))
             }
         }
         self.decoder.scale_factor = w.scale_factor();
@@ -1447,17 +1453,21 @@ impl Render for Studio {
                 }
             }))
             .on_key_down(cx.listener(Self::key))
-            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, w, cx| {
                 if e.pressed_button == Some(MouseButton::Left) {
+                    s.resize_agent(e.position.x, w, cx);
                     s.scrub_board(e.position.x, false, cx);
                     s.grade_motion(e.position, false, cx);
                     s.depth_motion(e.position, false, cx);
                     s.player.motion(e.position, false, cx)
+                } else if s.agent.resizing {
+                    s.agent.resizing = false;
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseUpEvent, _, cx| {
+                    s.agent.resizing = false;
                     s.scrub_board(e.position.x, true, cx);
                     s.player.motion(e.position, true, cx);
                     s.end_drag();

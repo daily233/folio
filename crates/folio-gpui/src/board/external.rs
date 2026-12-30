@@ -122,17 +122,23 @@ pub(super) fn item(kind: &str, text: String, width: f64, height: f64) -> BoardIt
     }
 }
 fn note(text: String) -> BoardItem {
+    sized_note(text, None)
+}
+pub(super) fn fixed_note(text: String, width: usize) -> BoardItem {
+    sized_note(text, Some(width))
+}
+fn sized_note(text: String, width: Option<usize>) -> BoardItem {
     let widths: Vec<usize> = text
         .lines()
         .map(|l| l.chars().map(|c| if c.is_ascii() { 10 } else { 18 }).sum())
         .collect();
-    let w = widths.iter().copied().max().unwrap_or(0).clamp(200, 540);
+    let w = width.unwrap_or_else(|| widths.iter().copied().max().unwrap_or(0).clamp(200, 540));
     let rows: usize = widths.iter().map(|n| n.div_ceil(w).max(1)).sum();
     item(
         "note",
         text,
         (w + 24) as f64,
-        (rows * 24 + 24).clamp(96, 960) as f64,
+        (rows * 24 + 24).clamp(96, if width.is_some() { usize::MAX } else { 960 }) as f64,
     )
 }
 fn stage(

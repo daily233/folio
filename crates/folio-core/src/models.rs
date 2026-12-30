@@ -256,6 +256,10 @@ pub enum NodeKind {
 #[serde(default)]
 pub struct BoardNode {
     #[serde(default)]
+    pub model_label: String,
+    #[serde(default)]
+    pub model_brand: String,
+    #[serde(default)]
     pub upscale: crate::ai::ComfyUpscaleOptions,
     #[serde(default)]
     pub upscale_model: Option<String>,
@@ -280,6 +284,8 @@ impl Default for BoardNode {
         Self {
             id: String::new(),
             kind: NodeKind::ImageGen,
+            model_label: String::new(),
+            model_brand: String::new(),
             upscale: Default::default(),
             upscale_model: None,
             x: 0.,

@@ -816,8 +816,96 @@ pub fn test_provider_with_providers(
     }
     discovery::probe(c)
 }
-#[derive(Default)]
+pub const STORYBOARD_PROMPT: &str = r#"
+用户要求故事板或分镜时，即使没有生图接口也只返回简短说明和一个如下指令，禁止同时输出单独生图指令。
+[[FOLIO_STORYBOARD]]{"title":"故事板标题","generate_images":false,"shots":[{"index":1,"title":"镜1 · 远景","note":"景别 / 运镜 / 画面与台词说明","prompt":"该镜独立的中英文生图提示词","use_refs":[],"aspect_ratio":"16:9"}]}[[/FOLIO_STORYBOARD]]
+默认 generate_images 必须为 false，只出便签，不消耗生图额度。仅当本轮用户明确要求带图生成、把分镜图也画出来、给刚才的故事板补图等才设为 true。镜号从1开始且不重复，use_refs 为本轮参考图序号，从1开始。补图时复用原标题，shots 为空数组表示补全最近故事板，指定镜号时只列需要的 index（无需重写内容）。新故事板提供完整内容和独立标题。"#;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Storyboard {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub generate_images: bool,
+    pub shots: Vec<Shot>,
+}
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Shot {
+    pub index: usize,
+    pub title: String,
+    pub note: String,
+    pub prompt: String,
+    pub use_refs: Vec<usize>,
+    pub aspect_ratio: String,
+}
+pub fn parse_storyboard(raw: &str) -> (String, Option<Storyboard>) {
+    let (text, boards) =
+        image_tool::blocks::<Storyboard>(raw, "[[FOLIO_STORYBOARD]]", "[[/FOLIO_STORYBOARD]]");
+    (
+        text,
+        boards.into_iter().find(|story| {
+            let mut seen = std::collections::HashSet::new();
+            (story.generate_images || !story.shots.is_empty())
+                && story
+                    .shots
+                    .iter()
+                    .all(|s| s.index > 0 && seen.insert(s.index))
+        }),
+    )
+}
+
+#[derive(Default, Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub images: u32,
+    pub estimated: bool,
+}
+pub fn estimate_tokens(text: &str) -> u64 {
+    let ascii = text.bytes().filter(u8::is_ascii).count();
+    (text.chars().count() - ascii + ascii.div_ceil(4)) as u64
+}
+impl Output {
+    fn measured(mut self, v: &Value, c: &ApiProviderConfig, prompt: &str) -> Self {
+        let u = &v["usage"];
+        let g = &v["usageMetadata"];
+        let input = u["prompt_tokens"]
+            .as_u64()
+            .or(u["input_tokens"].as_u64())
+            .or(g["promptTokenCount"].as_u64());
+        let output = u["completion_tokens"]
+            .as_u64()
+            .or(u["output_tokens"].as_u64())
+            .or(g["candidatesTokenCount"].as_u64());
+        let input_tokens = input.unwrap_or_else(|| {
+            estimate_tokens(prompt)
+                + if c.kind.image() {
+                    0
+                } else {
+                    estimate_tokens(&c.system_prompt)
+                }
+        });
+        let output_tokens = output.unwrap_or_else(|| estimate_tokens(&self.text));
+        self.usage = Usage {
+            input_tokens,
+            output_tokens,
+            total_tokens: u["total_tokens"]
+                .as_u64()
+                .or(g["totalTokenCount"].as_u64())
+                .unwrap_or_else(|| input_tokens.saturating_add(output_tokens)),
+            images: self.images.len() as u32,
+            estimated: input.is_none() || output.is_none(),
+        };
+        self
+    }
+}
+#[derive(Default, Serialize, Deserialize)]
 pub struct Output {
+    #[serde(default)]
+    pub usage: Usage,
     pub text: String,
     pub images: Vec<Vec<u8>>,
 }
@@ -1124,7 +1212,9 @@ fn comfy(
                 return Ok(Output {
                     text: String::new(),
                     images: vec![bytes],
-                });
+                    ..Default::default()
+                }
+                .measured(job, c, prompt));
             }
         }
         if job["status"]["completed"] == true {
@@ -1235,7 +1325,9 @@ pub fn run_with_runtime(
         return Ok(Output {
             text: cli_task(c, prompt, refs, stop)?,
             images: vec![],
-        });
+            ..Default::default()
+        }
+        .measured(&Value::Null, c, prompt));
     }
     if c.kind == ComfyUi {
         let c = comfy_runtime::normalized_config(c)?;
@@ -1266,7 +1358,7 @@ pub fn run_with_runtime(
     };
     let result = request(c.auth(r), edits)?;
     check_stop(stop)?;
-    parse(&client, c, &result)
+    parse(&client, c, &result).map(|out| out.measured(&result, c, prompt))
 }
 
 #[cfg(test)]
@@ -2083,4 +2175,64 @@ fn gemini_and_latent_resolution() {
             }
         }
     }
+}
+
+#[test]
+fn storyboard_protocol() {
+    let (text, s) = parse_storyboard(
+        r#"开场[[FOLIO_STORYBOARD]]{"title":"雨","shots":[{"index":1,"title":"镜1","note":"雨","prompt":"rain","use_refs":[1],"aspect_ratio":"16:9"},{"index":2,"note":"晴"}]}[[/FOLIO_STORYBOARD]]完成"#,
+    );
+    assert_eq!(text, "开场完成");
+    let story = s.unwrap();
+    assert!(!story.generate_images);
+    assert_eq!(story.shots.len(), 2);
+    assert_eq!(story.shots[0].use_refs, vec![1]);
+    let (_, fill) = parse_storyboard(
+        r#"[[FOLIO_STORYBOARD]]{"generate_images":true,"shots":[{"index":2}]}[[/FOLIO_STORYBOARD]]"#,
+    );
+    assert!(fill.unwrap().generate_images);
+    for raw in [
+        "正文[[FOLIO_STORYBOARD]]bad[[/FOLIO_STORYBOARD]]",
+        "正文[[FOLIO_STORYBOARD]]{",
+    ] {
+        let (text, story) = parse_storyboard(raw);
+        assert_eq!(text, "正文");
+        assert!(story.is_none())
+    }
+}
+
+#[test]
+fn response_usage() {
+    let mut p = ApiProviderConfig::new(OpenAiChat);
+    p.system_prompt.clear();
+    for v in [
+        json!({"usage":{"prompt_tokens":7,"completion_tokens":5,"total_tokens":13}}),
+        json!({"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":5,"totalTokenCount":13}}),
+    ] {
+        assert_eq!(
+            Output::default().measured(&v, &p, "").usage,
+            Usage {
+                input_tokens: 7,
+                output_tokens: 5,
+                total_tokens: 13,
+                ..Default::default()
+            }
+        )
+    }
+    let o = Output {
+        text: "图".into(),
+        images: vec![vec![1], vec![2]],
+        ..Default::default()
+    }
+    .measured(&Value::Null, &p, "中文abcd");
+    assert_eq!(
+        o.usage,
+        Usage {
+            input_tokens: 3,
+            output_tokens: 1,
+            total_tokens: 4,
+            images: 2,
+            estimated: true
+        }
+    );
 }
