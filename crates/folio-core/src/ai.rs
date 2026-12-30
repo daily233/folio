@@ -3,6 +3,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use reqwest::blocking::{multipart, Client, RequestBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     env, fs,
     io::{Read, Write},
@@ -23,6 +24,8 @@ pub enum ProviderKind {
     ComfyUi,
 }
 use ProviderKind::*;
+mod discovery;
+pub use discovery::*;
 impl ProviderKind {
     pub fn image(self) -> bool {
         matches!(self, OpenAiImage | GeminiImage | ComfyUi)
@@ -43,6 +46,12 @@ pub struct ApiProviderConfig {
     pub enabled: bool,
     pub base_url: String,
     pub api_key: String,
+    #[serde(default)]
+    pub env_var: String,
+    // Legacy entries have no mode. Keep deliberately custom URLs distinct even
+    // when they happen to match the built-in catalog.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub official: Option<bool>,
     pub model: String,
     pub system_prompt: String,
     pub cli_path: String,
@@ -50,21 +59,104 @@ pub struct ApiProviderConfig {
     pub reasoning_effort: String,
     pub workflow_json: String,
 }
+pub struct ProviderPreset {
+    pub name: &'static str,
+    pub base_url: &'static str,
+    pub env_var: &'static str,
+    pub options: &'static [(ProviderKind, &'static str)],
+}
+impl ProviderPreset {
+    pub fn config(&self, option: usize) -> ApiProviderConfig {
+        let (kind, model) = self.options[option];
+        ApiProviderConfig {
+            name: self.name.into(),
+            base_url: self.base_url.into(),
+            env_var: self.env_var.into(),
+            official: Some(true),
+            model: model.into(),
+            ..ApiProviderConfig::new(kind)
+        }
+    }
+}
+pub const CATALOG: &[ProviderPreset] = &[
+    ProviderPreset {
+        name: "OpenAI",
+        base_url: "https://api.openai.com/v1",
+        env_var: "OPENAI_API_KEY",
+        options: &[(OpenAiImage, "gpt-image-1"), (OpenAiChat, "gpt-4o-mini")],
+    },
+    ProviderPreset {
+        name: "Google (Gemini)",
+        base_url: "https://generativelanguage.googleapis.com/v1beta",
+        env_var: "GEMINI_API_KEY",
+        options: &[
+            (GeminiImage, "gemini-2.5-flash-image-preview"),
+            (GeminiChat, "gemini-2.5-flash"),
+        ],
+    },
+    ProviderPreset {
+        name: "DeepSeek",
+        base_url: "https://api.deepseek.com/v1",
+        env_var: "DEEPSEEK_API_KEY",
+        options: &[(OpenAiChat, "deepseek-chat")],
+    },
+    ProviderPreset {
+        name: "OpenRouter",
+        base_url: "https://openrouter.ai/api/v1",
+        env_var: "OPENROUTER_API_KEY",
+        options: &[
+            (OpenAiChat, "openai/gpt-4o-mini"),
+            (OpenAiImage, "openai/gpt-image-1"),
+        ],
+    },
+    ProviderPreset {
+        name: "SiliconFlow (硅基流动)",
+        base_url: "https://api.siliconflow.cn/v1",
+        env_var: "SILICONFLOW_API_KEY",
+        options: &[
+            (OpenAiChat, "Qwen/Qwen2.5-7B-Instruct"),
+            (OpenAiImage, "black-forest-labs/FLUX.1-schnell"),
+        ],
+    },
+    ProviderPreset {
+        name: "Kimi (Moonshot)",
+        base_url: "https://api.moonshot.cn/v1",
+        env_var: "MOONSHOT_API_KEY",
+        options: &[(OpenAiChat, "moonshot-v1-8k")],
+    },
+    ProviderPreset {
+        name: "智谱 GLM",
+        base_url: "https://open.bigmodel.cn/api/paas/v4",
+        env_var: "ZHIPU_API_KEY",
+        options: &[
+            (OpenAiChat, "glm-4-flash"),
+            (OpenAiImage, "cogview-4-250304"),
+        ],
+    },
+    ProviderPreset {
+        name: "阿里云百炼 (DashScope)",
+        base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        env_var: "DASHSCOPE_API_KEY",
+        options: &[(OpenAiChat, "qwen-plus")],
+    },
+    ProviderPreset {
+        name: "ComfyUI (本机)",
+        base_url: "http://127.0.0.1:8188",
+        env_var: "",
+        options: &[(ComfyUi, "")],
+    },
+];
 impl ApiProviderConfig {
     pub fn new(kind: ProviderKind) -> Self {
-        let base_url = match kind {
-            ComfyUi => "http://127.0.0.1:8188",
-            GeminiChat | GeminiImage => "https://generativelanguage.googleapis.com/v1beta",
-            OpenAiChat | OpenAiImage => "https://api.openai.com/v1",
-            _ => "",
-        };
-        let model = match kind {
-            OpenAiImage => "gpt-image-1",
-            GeminiImage => "gemini-2.5-flash-image-preview",
-            OpenAiChat => "gpt-4o-mini",
-            GeminiChat => "gemini-2.5-flash",
-            _ => "",
-        };
+        let (base_url, model) = CATALOG
+            .iter()
+            .find_map(|p| {
+                p.options
+                    .iter()
+                    .find(|(k, _)| *k == kind)
+                    .map(|(_, m)| (p.base_url, *m))
+            })
+            .unwrap_or_default();
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             name: format!("{kind:?}"),
@@ -78,13 +170,36 @@ impl ApiProviderConfig {
     fn url(&self, path: &str) -> String {
         format!("{}/{}", self.base_url.trim_end_matches('/'), path)
     }
+    fn environment_key(&self) -> Option<String> {
+        let name = self.env_var.trim();
+        if name.is_empty() || name.contains(['=', '\0']) {
+            return None;
+        }
+        env::var(name).ok().filter(|s| !s.trim().is_empty())
+    }
+    pub fn has_env_key(&self) -> bool {
+        self.environment_key().is_some()
+    }
     fn auth(&self, r: RequestBuilder) -> RequestBuilder {
-        if self.kind.gemini() {
-            r.header("x-goog-api-key", &self.api_key)
-        } else if self.api_key.is_empty() {
-            r
+        // Resolve only for this request. Never copy an environment value to the config.
+        let from_env = if self.api_key.trim().is_empty() {
+            self.environment_key()
         } else {
-            r.bearer_auth(&self.api_key)
+            None
+        };
+        let key = from_env.as_deref().unwrap_or(&self.api_key).trim();
+        if key.is_empty() {
+            return r;
+        }
+        if self.kind.gemini() {
+            if let Ok(mut value) = reqwest::header::HeaderValue::from_str(key) {
+                value.set_sensitive(true);
+                r.header("x-goog-api-key", value)
+            } else {
+                r.header("x-goog-api-key", key)
+            }
+        } else {
+            r.bearer_auth(key)
         }
     }
 }
@@ -101,7 +216,9 @@ pub fn load_providers() -> Result<Vec<ApiProviderConfig>> {
     }
 }
 pub fn save_providers(list: &[ApiProviderConfig]) -> Result<()> {
-    let file = config_file()?;
+    save_at(&config_file()?, list)
+}
+fn save_at(file: &Path, list: &[ApiProviderConfig]) -> Result<()> {
     let dir = file.parent().unwrap();
     fs::create_dir_all(dir).map_err(|_| "无法创建配置目录")?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|_| "无法创建配置文件")?;
@@ -127,7 +244,7 @@ pub fn mask_secret(key: &str) -> String {
 fn in_path(paths: &std::ffi::OsStr) -> Option<PathBuf> {
     env::split_paths(paths)
         .filter(|p| p.is_absolute())
-        .flat_map(|p| ["codex.exe", "codex"].map(|s| p.join(s)))
+        .flat_map(|p| ["codex.exe", "codex.cmd", "codex.bat", "codex"].map(|s| p.join(s)))
         .find(|p| p.is_file())
 }
 pub fn detect_codex() -> Option<PathBuf> {
@@ -185,11 +302,11 @@ fn codex_args(
     }
     match c.reasoning_effort.as_str() {
         "" => (),
-        "low" | "medium" | "high" => {
+        v if valid_effort(v) => {
             cmd.arg("-c")
                 .arg(format!("model_reasoning_effort={}", c.reasoning_effort));
         }
-        _ => return Err("推理强度仅支持 low / medium / high".into()),
+        _ => return Err("不支持此推理强度".into()),
     }
     for path in images {
         cmd.arg("-i").arg(path);
@@ -197,7 +314,23 @@ fn codex_args(
     cmd.arg("-");
     Ok(())
 }
+#[cfg(test)]
 fn cli(c: &ApiProviderConfig, prompt: &str, refs: &[Vec<u8>]) -> Result<String> {
+    cli_task(c, prompt, refs, &AtomicBool::new(false))
+}
+fn check_stop(stop: &AtomicBool) -> Result<()> {
+    if stop.load(Ordering::Acquire) {
+        Err("已停止".into())
+    } else {
+        Ok(())
+    }
+}
+fn cli_task(
+    c: &ApiProviderConfig,
+    prompt: &str,
+    refs: &[Vec<u8>],
+    stop: &AtomicBool,
+) -> Result<String> {
     let mut cmd = command(c)?;
     let tmp = tempfile::tempdir().map_err(|_| "无法创建临时目录")?;
     let out = tmp.path().join("answer.txt");
@@ -214,7 +347,7 @@ fn cli(c: &ApiProviderConfig, prompt: &str, refs: &[Vec<u8>]) -> Result<String> 
         if !refs.is_empty() {
             return Err("自定义 CLI 仅支持文本输入".into());
         }
-        cmd.args(c.extra_args.split_whitespace());
+        cmd.args(discovery::custom_args(c));
     }
     let mut child = cmd
         .stdin(Stdio::piped())
@@ -225,20 +358,39 @@ fn cli(c: &ApiProviderConfig, prompt: &str, refs: &[Vec<u8>]) -> Result<String> 
     let mut stdin = child.stdin.take().unwrap();
     let input = format!("{}\n\n{}", c.system_prompt, prompt);
     let writer = std::thread::spawn(move || stdin.write_all(input.trim().as_bytes()));
-    let result = child.wait_with_output().map_err(|_| "CLI 执行失败")?;
+    let mut stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut bytes = vec![];
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let status = loop {
+        if stop.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("已停止".into());
+        }
+        if let Some(status) = child.try_wait().map_err(|_| "CLI 执行失败")? {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(30))
+    };
+    let output = reader
+        .join()
+        .map_err(|_| "CLI 输出异常")?
+        .map_err(|_| "读取 CLI 输出失败")?;
     writer
         .join()
         .map_err(|_| "CLI 输入异常")?
         .map_err(|_| "CLI 输入失败")?;
-    if !result.status.success() {
+    if !status.success() {
         return Err(format!(
             "CLI 执行失败（{}），请检查安装、登录与模型配置",
-            result.status
+            status
         ));
     }
     let mut text = fs::read_to_string(out).unwrap_or_default();
     if text.trim().is_empty() {
-        text = String::from_utf8_lossy(&result.stdout).into_owned()
+        text = String::from_utf8_lossy(&output).into_owned()
     }
     if text.trim().is_empty() {
         return Err("CLI 未返回文本".into());
@@ -334,38 +486,50 @@ pub fn test_provider(c: &ApiProviderConfig) -> Result<String> {
         if !status.success() {
             return Err("CLI 版本检测失败".into());
         }
-    } else {
-        let path = if c.kind == ComfyUi {
-            "system_stats"
-        } else {
-            "models"
-        };
-        let r = client()?.get(c.url(path)).timeout(Duration::from_secs(15));
+    } else if c.kind == ComfyUi {
         request(
-            if c.kind.gemini() {
-                r.query(&[("key", &c.api_key)])
-            } else {
-                c.auth(r)
-            },
+            c.auth(
+                client()?
+                    .get(c.url("system_stats"))
+                    .timeout(Duration::from_secs(8)),
+            ),
             false,
         )?;
     }
-    Ok("连接成功".into())
+    discovery::probe(c)
 }
 #[derive(Default)]
 pub struct Output {
     pub text: String,
     pub images: Vec<Vec<u8>>,
 }
+#[cfg(test)]
 fn body(
     c: &ApiProviderConfig,
     prompt: &str,
     refs: &[Vec<u8>],
     ratio: &str,
 ) -> Result<(String, Value)> {
+    image_body(c, prompt, refs, ratio, "medium")
+}
+fn image_body(
+    c: &ApiProviderConfig,
+    prompt: &str,
+    refs: &[Vec<u8>],
+    ratio: &str,
+    quality: &str,
+) -> Result<(String, Value)> {
     let model = &c.model;
     let system = &c.system_prompt;
+    let dalle = model.starts_with("dall-e");
+    let quality = match (dalle, quality) {
+        (true, "high") => "hd",
+        (true, _) => "standard",
+        (_, "high" | "low") => quality,
+        _ => "medium",
+    };
     let size = match ratio {
+        "auto" if model.starts_with("gpt-image") => "auto",
         "16:9" | "3:2" | "4:3" => "1536x1024",
         "9:16" => "1024x1536",
         _ => "1024x1024",
@@ -373,7 +537,7 @@ fn body(
     match c.kind {
         OpenAiImage => Ok((
             "images/generations".into(),
-            json!({"model":model,"prompt":prompt,"size":size}),
+            json!({"model":model,"prompt":prompt,"size":size,"quality":quality}),
         )),
         OpenAiChat => {
             let mut messages = vec![];
@@ -394,10 +558,13 @@ fn body(
             if !refs.is_empty() {
                 return Err("Imagen 文生图不支持参考图，请使用 Gemini 图片模型".into());
             }
-            Ok((
-                format!("models/{model}:predict"),
-                json!({"instances":[{"prompt":prompt}],"parameters":{"sampleCount":1,"aspectRatio":ratio}}),
-            ))
+            Ok((format!("models/{model}:predict"), {
+                let mut v = json!({"instances":[{"prompt":prompt}],"parameters":{"sampleCount":1}});
+                if ratio != "auto" {
+                    v["parameters"]["aspectRatio"] = json!(ratio)
+                }
+                v
+            }))
         }
         GeminiChat | GeminiImage => {
             let mut parts = vec![json!({"text":prompt})];
@@ -406,7 +573,10 @@ fn body(
             }
             let mut v = json!({"contents":[{"role":"user","parts":parts}]});
             if c.kind.image() {
-                v["generationConfig"] = json!({"responseModalities":["IMAGE","TEXT"],"imageConfig":{"aspectRatio":ratio}})
+                v["generationConfig"] = json!({"responseModalities":["IMAGE","TEXT"]});
+                if ratio != "auto" {
+                    v["generationConfig"]["imageConfig"] = json!({"aspectRatio":ratio})
+                }
             } else if !system.is_empty() {
                 v["systemInstruction"] = json!({"parts":[{"text":system}]})
             }
@@ -463,13 +633,23 @@ fn parse(client: &Client, c: &ApiProviderConfig, v: &Value) -> Result<Output> {
     }
     Ok(out)
 }
-fn workflow(raw: &str, prompt: &str) -> Result<Value> {
+fn workflow(raw: &str, prompt: &str, model: &str) -> Result<Value> {
     if raw.trim().is_empty() {
         return Err("请在设置中填写 ComfyUI API 格式工作流 JSON".into());
     }
     let escaped = json!(prompt).to_string();
-    serde_json::from_str(&raw.replace("{{prompt}}", &escaped[1..escaped.len() - 1]))
-        .map_err(|_| "工作流 JSON 格式错误".into())
+    let filename = json!(model).to_string();
+    let separator = if model.is_empty() {
+        "{{model}}"
+    } else {
+        &filename[1..filename.len() - 1]
+    };
+    let expanded = raw
+        .split("{{model}}")
+        .map(|part| part.replace("{{prompt}}", &escaped[1..escaped.len() - 1]))
+        .collect::<Vec<_>>()
+        .join(separator);
+    serde_json::from_str(&expanded).map_err(|_| "工作流 JSON 格式错误".into())
 }
 fn comfy(
     client: &Client,
@@ -477,8 +657,9 @@ fn comfy(
     prompt: &str,
     ratio: &str,
     refs: &[Vec<u8>],
+    stop: &AtomicBool,
 ) -> Result<Output> {
-    let mut graph = workflow(&c.workflow_json, prompt)?;
+    let mut graph = workflow(&c.workflow_json, prompt, &c.model)?;
     // Only bind explicit LoadImage inputs in the user's API workflow.
     let graph_nodes = graph.as_object_mut().ok_or("需要 API 格式工作流")?;
     let slots = graph_nodes
@@ -502,6 +683,7 @@ fn comfy(
         slot["inputs"]["image"] =
             json!(uploaded["name"].as_str().ok_or("ComfyUI 参考图上传失败")?);
     }
+    check_stop(stop)?;
     let (w, h) = match ratio {
         "16:9" => (1280, 720),
         "9:16" => (720, 1280),
@@ -528,6 +710,7 @@ fn comfy(
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(300) {
         std::thread::sleep(Duration::from_secs(1));
+        check_stop(stop)?;
         let v = request(
             client
                 .get(c.url(&format!("history/{id}")))
@@ -566,25 +749,46 @@ fn comfy(
     Err("ComfyUI 等待超时".into())
 }
 pub fn run(c: &ApiProviderConfig, prompt: &str, refs: &[Vec<u8>], ratio: &str) -> Result<Output> {
+    run_with_quality(c, prompt, refs, ratio, "medium")
+}
+pub fn run_with_quality(
+    c: &ApiProviderConfig,
+    prompt: &str,
+    refs: &[Vec<u8>],
+    ratio: &str,
+    quality: &str,
+) -> Result<Output> {
+    run_cancellable(c, prompt, refs, ratio, quality, &AtomicBool::new(false))
+}
+pub fn run_cancellable(
+    c: &ApiProviderConfig,
+    prompt: &str,
+    refs: &[Vec<u8>],
+    ratio: &str,
+    quality: &str,
+    stop: &AtomicBool,
+) -> Result<Output> {
+    check_stop(stop)?;
     if !c.enabled {
         return Err("接口已停用".into());
     }
     if c.kind.cli() {
         return Ok(Output {
-            text: cli(c, prompt, refs)?,
+            text: cli_task(c, prompt, refs, stop)?,
             images: vec![],
         });
     }
     let client = client()?;
     if c.kind == ComfyUi {
-        return comfy(&client, c, prompt, ratio, refs);
+        return comfy(&client, c, prompt, ratio, refs, stop);
     }
-    let (path, v) = body(c, prompt, refs, ratio)?;
+    let (path, v) = image_body(c, prompt, refs, ratio, quality)?;
     let edits = c.kind == OpenAiImage && !refs.is_empty();
     let r = if edits {
         let mut form = multipart::Form::new()
             .text("model", c.model.clone())
             .text("prompt", prompt.to_owned())
+            .text("quality", v["quality"].as_str().unwrap().to_owned())
             .text("size", v["size"].as_str().unwrap().to_owned());
         for (i, bytes) in refs.iter().enumerate() {
             let part = multipart::Part::bytes(bytes.clone())
@@ -598,12 +802,88 @@ pub fn run(c: &ApiProviderConfig, prompt: &str, refs: &[Vec<u8>], ratio: &str) -
         client.post(c.url(&path)).json(&v)
     };
     let result = request(c.auth(r), edits)?;
+    check_stop(stop)?;
     parse(&client, c, &result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn catalog_and_old_json() {
+        let old: ApiProviderConfig = serde_json::from_value(
+            json!({"name":"legacy","kind":"OpenAiChat","api_key":"explicit"}),
+        )
+        .unwrap();
+        assert!(old.env_var.is_empty() && old.official.is_none());
+        assert_eq!(old.api_key, "explicit");
+        assert_eq!(CATALOG.len(), 9);
+        for (p, key) in CATALOG.iter().zip([
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "OPENROUTER_API_KEY",
+            "SILICONFLOW_API_KEY",
+            "MOONSHOT_API_KEY",
+            "ZHIPU_API_KEY",
+            "DASHSCOPE_API_KEY",
+            "",
+        ]) {
+            for (j, (kind, _)) in p.options.iter().enumerate() {
+                let c = p.config(j);
+                assert_eq!(c.name, p.name);
+                assert_eq!(c.base_url, p.base_url);
+                assert_eq!(c.env_var, key);
+                assert_eq!(c.kind, *kind);
+                assert!(c.api_key.is_empty())
+            }
+        }
+        assert_eq!(CATALOG[2].config(0).base_url, "https://api.deepseek.com/v1");
+    }
+    #[test]
+    fn runtime_key_stays_off_disk() {
+        const NAME: &str = "FOLIO_MOCK_PROVIDER_ENV";
+        if env::var_os(NAME).is_none() {
+            assert!(Command::new(env::current_exe().unwrap())
+                .arg("runtime_key_stays_off_disk")
+                .env(NAME, "runtime-test-key")
+                .status()
+                .unwrap()
+                .success());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ai_providers.json");
+        let http = client().unwrap();
+        for i in [0, 1] {
+            let mut c = CATALOG[i].config(0);
+            c.env_var = NAME.into();
+            assert!(c.has_env_key());
+            let headers = |c: &ApiProviderConfig| {
+                c.auth(http.get(c.url("models")))
+                    .build()
+                    .unwrap()
+                    .headers()
+                    .clone()
+            };
+            let header = if i == 0 {
+                "authorization"
+            } else {
+                "x-goog-api-key"
+            };
+            assert!(headers(&c)[header]
+                .to_str()
+                .unwrap()
+                .ends_with("runtime-test-key"));
+            save_at(&file, std::slice::from_ref(&c)).unwrap();
+            let raw = fs::read_to_string(&file).unwrap();
+            assert!(!raw.contains("runtime-test-key"));
+            assert!(raw.contains(NAME));
+            assert!(c.api_key.is_empty());
+            c.api_key = "manual".into();
+            assert!(headers(&c)[header].to_str().unwrap().ends_with("manual"));
+        }
+    }
     #[test]
     fn local_config() {
         for k in [
@@ -711,7 +991,10 @@ mod tests {
     #[test]
     fn workflow_escape() {
         let p = "a\n\"\\中";
-        assert_eq!(workflow(r#"{"text":"{{prompt}}"}"#, p).unwrap()["text"], p)
+        assert_eq!(
+            workflow(r#"{"text":"{{prompt}}"}"#, p, "").unwrap()["text"],
+            p
+        )
     }
     #[test]
     fn codex() {
@@ -801,6 +1084,8 @@ mod integration {
                 assert!(raw.contains("multipart/form-data"));
                 assert!(raw.contains("image/png"));
                 assert!(raw.contains("sample prompt"));
+                assert!(raw.contains("name=\"quality\"") && raw.contains("high"));
+                assert!(raw.contains("auto"));
                 assert!(raw.contains("reference-image"));
                 assert!(raw.contains("Bearer mock-key"));
                 json!({"data":[{"url":format!("{url}/image")}]}).to_string()
@@ -814,32 +1099,43 @@ mod integration {
         c.base_url = base;
         c.api_key = "mock-key".into();
         assert_eq!(
-            run(&c, "sample prompt", &[b"reference-image".to_vec()], "1:1")
-                .unwrap()
-                .images[0],
+            run_with_quality(
+                &c,
+                "sample prompt",
+                &[b"reference-image".to_vec()],
+                "auto",
+                "high"
+            )
+            .unwrap()
+            .images[0],
             b"image bytes"
         );
         task.join().unwrap();
     }
     #[test]
     fn comfy_roundtrip() {
-        let (base, task) = server(5, |i, raw, _| match i {
+        let (base, task) = server(9, |i, raw, _| match i {
+            1..=4 => {
+                assert!(raw.starts_with("GET /object_info/"));
+                "{}".into()
+            }
             0 => {
                 assert!(raw.starts_with("GET /system_stats "));
                 "{}".into()
             }
-            1 => {
+            5 => {
                 assert!(raw.starts_with("POST /upload/image "));
                 assert!(raw.contains("image/png"));
                 json!({"name":"input.png"}).to_string()
             }
-            2 => {
+            6 => {
                 assert!(raw.starts_with("POST /prompt "));
                 assert!(raw.contains("input.png"));
                 assert!(raw.contains("tree"));
+                assert!(raw.contains(r#""width":1024"#) && raw.contains(r#""height":1024"#));
                 json!({"prompt_id":"job"}).to_string()
             }
-            3 => {
+            7 => {
                 assert!(raw.starts_with("GET /history/job "));
                 json!({"job":{"outputs":{"1":{"images":[{"filename":"out.png"}]}}}}).to_string()
             }
@@ -850,10 +1146,10 @@ mod integration {
         });
         let mut c = ApiProviderConfig::new(ComfyUi);
         c.base_url = base;
-        c.workflow_json = r#"{"1":{"inputs":{"text":"{{prompt}}"}},"2":{"class_type":"LoadImage","inputs":{"image":"old.png"}}}"#.into();
+        c.workflow_json = r#"{"1":{"inputs":{"text":"{{prompt}}"}},"2":{"class_type":"LoadImage","inputs":{"image":"old.png"}},"3":{"class_type":"EmptyLatentImage","inputs":{"width":512,"height":512}}}"#.into();
         test_provider(&c).unwrap();
         assert_eq!(
-            run(&c, "tree", &[vec![1]], "1:1").unwrap().images[0],
+            run(&c, "tree", &[vec![1]], "auto").unwrap().images[0],
             b"bytes"
         );
         task.join().unwrap()
@@ -890,4 +1186,206 @@ fi
         c.kind = CustomCli;
         assert_eq!(cli(&c, "input", &[]).unwrap(), "system\n\ninput")
     }
+
+    #[test]
+    fn openai_catalog_and_probe() {
+        let (base, t) = server(4, |i, raw, _| {
+            assert!(raw.starts_with("GET /models "));
+            assert!(!raw.to_lowercase().contains("authorization:"));
+            if i == 3 {
+                return "{}".into();
+            }
+            json!({"data":[{"id":"private"},{"id":"flux-xl"},{"id":"gpt-chat"}],"models":[{"name":"dall-e"},{"id":"private"}]}).to_string()
+        });
+        let mut c = ApiProviderConfig::new(OpenAiImage);
+        c.base_url = base;
+        let ids = |c: &ApiProviderConfig| {
+            discover_models(c)
+                .unwrap()
+                .models
+                .into_iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&c), ["flux-xl", "dall-e", "private", "gpt-chat"]);
+        c.kind = OpenAiChat;
+        assert_eq!(ids(&c)[0], "gpt-chat");
+        assert!(test_provider(&c).unwrap().contains("4 个模型"));
+        assert!(test_provider(&c).unwrap().contains("连接成功"));
+        t.join().unwrap()
+    }
+    #[test]
+    fn gemini_pages_and_header() {
+        let (base, t) = server(4, |i, raw, _| {
+            assert!(raw.starts_with("GET /models?pageSize=100"));
+            assert!(raw.to_lowercase().contains("x-goog-api-key: private"));
+            assert!(!raw.lines().next().unwrap().contains("private"));
+            if i % 2 == 0 {
+                json!({"models":[{"name":"models/embedding"},{"name":"models/imagen-4","supportedGenerationMethods":["predict"]}],"nextPageToken":"abc"}).to_string()
+            } else {
+                assert!(raw.contains("pageToken=abc"));
+                json!({"models":[{"name":"models/gemini-chat","supportedGenerationMethods":["generateContent"]}]}).to_string()
+            }
+        });
+        let mut c = ApiProviderConfig::new(GeminiImage);
+        c.api_key = "private".into();
+        c.base_url = base;
+        assert_eq!(discover_models(&c).unwrap().models[0].id, "imagen-4");
+        c.kind = GeminiChat;
+        let d = discover_models(&c).unwrap();
+        assert_eq!(d.models[0].id, "gemini-chat");
+        assert_eq!(d.models[2].id, "embedding");
+        t.join().unwrap()
+    }
+    #[test]
+    fn comfy_catalog_and_template() {
+        let (base, t) = server(4, |_, raw, _| {
+            assert!(raw.starts_with("GET /object_info/"));
+            json!({"CheckpointLoaderSimple":{"input":{"required":{"ckpt_name":[["a","b"]]}}},"UNETLoader":{"input":{"required":{"unet_name":[["b","c"]]}}}}).to_string()
+        });
+        let mut c = ApiProviderConfig::new(ComfyUi);
+        c.base_url = base;
+        assert_eq!(discover_models(&c).unwrap().models.len(), 3);
+        t.join().unwrap();
+        let raw = r#"["{{prompt}}","{{model}}"]"#;
+        let model = "a\\b\"{{prompt}}";
+        assert_eq!(
+            workflow(raw, "{{model}}", model).unwrap(),
+            json!(["{{model}}", model])
+        );
+        assert_eq!(workflow(raw, "p", "").unwrap(), json!(["p", "{{model}}"]));
+    }
+    #[test]
+    fn codex_home_cache() {
+        if env::var_os("FOLIO_MOCK_CODEX").is_none() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            fs::write(
+                dir.join("config.toml"),
+                "model='custom'\nmodel_reasoning_effort='xhigh'\n[profile]\nmodel='other'",
+            )
+            .unwrap();
+            fs::write(dir.join("models_cache.json"),r#"{"models":[{"slug":"hidden"},{"slug":"custom","display_name":"Local","default_reasoning_level":"high","supported_reasoning_levels":[{"effort":"xhigh"}]}]}"#).unwrap();
+            fs::write(
+                dir.join("models_cache.1.json"),
+                r#"{"models":[{"slug":"listed","visibility":"list"}]}"#,
+            )
+            .unwrap();
+            fs::write(dir.join("auth.json"), r#"{"models":[{"slug":"never"}]}"#).unwrap();
+            assert!(Command::new(env::current_exe().unwrap())
+                .arg("codex_home_cache")
+                .env("CODEX_HOME", dir)
+                .env("FOLIO_MOCK_CODEX", "1")
+                .status()
+                .unwrap()
+                .success());
+            return;
+        }
+        let mut c = ApiProviderConfig::new(CodexCli);
+        let d = discover_models(&c).unwrap();
+        assert_eq!(
+            d.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["custom", "listed", "hidden"]
+        );
+        assert_eq!(d.models[0].reasoning_efforts, ["xhigh"]);
+        assert_eq!(d.models[0].label, "Local");
+        c.reasoning_effort = d.default_reasoning_effort.unwrap();
+        let mut cmd = Command::new("codex");
+        codex_args(&mut cmd, &c, Path::new("out"), &[]).unwrap();
+        assert!(cmd.get_args().any(|s| s == "model_reasoning_effort=xhigh"));
+        c.kind = CustomCli;
+        c.cli_path = "CODEX.cmd".into();
+        assert_eq!(discover_models(&c).unwrap().models.len(), 3)
+    }
+
+    #[test]
+    fn gemini_cap_and_redacted_error() {
+        let (base, t) = server(6, |i, _, _| {
+            if i == 5 {
+                return json!({"error":{"message":"reflected-secret"}}).to_string();
+            }
+            json!({"models":[{"name":format!("models/item{i}")}],"nextPageToken":"repeat"})
+                .to_string()
+        });
+        let mut c = ApiProviderConfig::new(GeminiChat);
+        c.base_url = base;
+        c.api_key = "reflected-secret".into();
+        assert_eq!(discover_models(&c).unwrap().models.len(), 5);
+        assert!(!discover_models(&c).unwrap_err().contains(&c.api_key));
+        t.join().unwrap()
+    }
+    #[cfg(unix)]
+    #[test]
+    fn custom_cli_passes_model_as_one_argument() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local");
+        fs::write(&path, "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' \"$@\"\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut c = ApiProviderConfig::new(CustomCli);
+        c.cli_path = path.to_string_lossy().into_owned();
+        c.model = "my model".into();
+        c.extra_args = "ask".into();
+        assert_eq!(
+            cli(&c, "test", &[]).unwrap().trim(),
+            "ask\n--model\nmy model"
+        );
+        c.extra_args = "ask -m {{model}}".into();
+        assert_eq!(cli(&c, "test", &[]).unwrap().trim(), "ask\n-m\nmy model");
+    }
+}
+
+#[test]
+fn image_options_and_legacy_nodes() {
+    use crate::models::BoardNode;
+    let old: BoardNode = serde_json::from_value(json!({"aspect_ratio":"1:1"})).unwrap();
+    assert_eq!(old.quality, "medium");
+    assert_eq!(old.aspect_ratio, "1:1");
+    assert_eq!(BoardNode::default().aspect_ratio, "auto");
+    let mut c = ApiProviderConfig::new(OpenAiImage);
+    for (model, size, q, expected) in [
+        ("gpt-image-1", "auto", "low", "low"),
+        ("gpt-image-1", "auto", "", "medium"),
+        ("dall-e-3", "1024x1024", "high", "hd"),
+        ("dall-e-3", "1024x1024", "low", "standard"),
+    ] {
+        c.model = model.into();
+        let v = image_body(&c, "p", &[], "auto", q).unwrap().1;
+        assert_eq!(v["size"], size);
+        assert_eq!(v["quality"], expected);
+    }
+    c.kind = GeminiImage;
+    for m in ["gemini-image", "imagen-4"] {
+        c.model = m.into();
+        for r in ["auto", "16:9"] {
+            assert_eq!(
+                body(&c, "p", &[], r)
+                    .unwrap()
+                    .1
+                    .to_string()
+                    .contains("aspectRatio"),
+                r != "auto"
+            )
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_stop_terminates_local_cli() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("slow");
+    fs::write(&script, "#!/bin/sh\nexec sleep 8\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut c = ApiProviderConfig::new(CustomCli);
+    c.cli_path = script.to_string_lossy().into_owned();
+    let token = std::sync::Arc::new(AtomicBool::new(false));
+    let flag = token.clone();
+    let t = std::thread::spawn(move || run_cancellable(&c, "hello", &[], "auto", "medium", &flag));
+    std::thread::sleep(Duration::from_millis(150));
+    let start = Instant::now();
+    token.store(true, Ordering::Release);
+    assert_eq!(t.join().unwrap().err().as_deref(), Some("已停止"));
+    assert!(start.elapsed() < Duration::from_secs(3))
 }

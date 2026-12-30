@@ -54,6 +54,7 @@ struct Studio {
     services: cloud::Panel,
     keys: shortcuts::Keys,
     settings: Option<usize>,
+    agent: board::agent::Panel,
     ai: settings_ai::Panel,
     zoom_step: i32,
     grips: [(bool, f32); 2],
@@ -66,6 +67,7 @@ struct Studio {
     find: Entity<InputState>,
     filters: controls::Filters,
     cloud: bool,
+    bars: ui::Scrolls,
     scroll: UniformListScrollHandle,
     reveal: bool,
     toast: Option<(&'static str, std::time::Instant)>,
@@ -135,6 +137,9 @@ impl Studio {
         .detach();
         let field = cx.new(|cx| InputState::new(w, cx).placeholder("输入关键词"));
         cx.subscribe(&field, |s, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) && s.board.panel == "搜索" {
+                s.bars.picker = Default::default();
+            }
             if s.cg.open && matches!(e, InputEvent::PressEnter { .. }) {
                 s.explore(cx)
             }
@@ -156,6 +161,10 @@ impl Studio {
             .detach();
         let find = cx.new(|cx| InputState::new(w, cx).placeholder("搜索..."));
         cx.subscribe_in(&find, w, |s, _, e: &InputEvent, w, cx| {
+            if matches!(e, InputEvent::Change) {
+                s.bars.peers = Default::default();
+                s.bars.menu = Default::default();
+            }
             if matches!(e, InputEvent::PressEnter { .. }) {
                 s.submit_name(cx);
                 if s.popup.is_none() {
@@ -228,11 +237,11 @@ impl Studio {
         }
         let (done, completed) = std::sync::mpsc::channel::<Completion>();
         let (tx, events) = backend::start();
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(w, async move |view, cx| {
             loop {
                 Timer::after(Duration::from_millis(12)).await;
                 if view
-                    .update(cx, |s, cx| {
+                    .update_in(cx, |s, w, cx| {
                         let mut changed = s.decoder.poll(cx);
                         changed |= video::codecs::changed();
                         changed |= depth::changed(cx, s.board.active.as_ref());
@@ -287,6 +296,7 @@ impl Studio {
                                         .and_then(|v| v["cloudFirstIngest"].as_bool())
                                         .unwrap_or(false);
                                     if s.library.root != lib.root {
+                                        s.agent.reset(w, cx);
                                         s.leave();
                                         s.db = None;
                                         s.cache = None;
@@ -409,6 +419,7 @@ impl Studio {
             services: cloud::Panel::new(done.clone(), w, cx),
             keys: shortcuts::Keys::load(),
             settings: None,
+            agent: board::agent::Panel::new(w, cx),
             ai: settings_ai::Panel::new(done.clone(), w, cx),
             zoom_step: 0,
             grips: [(false, 0.); 2],
@@ -421,6 +432,7 @@ impl Studio {
             find,
             filters: Default::default(),
             cloud: false,
+            bars: Default::default(),
             scroll: Default::default(),
             reveal: false,
             toast: None,
@@ -625,6 +637,7 @@ impl Studio {
                         cx.notify();
                         return;
                     }
+                    self.end_drag();
                     self.board.cancel_drag();
                     if self.board.draft.take().is_none() {
                         self.board.selected = Default::default()
@@ -664,6 +677,7 @@ impl Studio {
         let key = self
             .keys
             .action(&e.keystroke)
+            .or_else(|| (board && e.keystroke.unparse() == "backspace").then_some("delete"))
             .or_else(|| (board && e.keystroke.unparse() == "ctrl-c").then_some("copy"));
         if board && self.board.draft.is_some() && key != Some("crop") {
             return;
@@ -704,10 +718,8 @@ impl Studio {
                 }
                 "refresh" => self.send(Command::Scan),
                 "delete" if board => {
-                    if self.remove_selected_node() {
-                        return;
-                    }
-                    if !self.board.selected.ids.is_empty() {
+                    if !self.board.graph.selected.is_empty() || !self.board.selected.ids.is_empty()
+                    {
                         self.action("移除", w, cx)
                     }
                 }
@@ -763,6 +775,10 @@ fn main() {
     Application::new().with_assets(icons::Icons).run(|cx| {
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
+        let theme = Theme::global_mut(cx);
+        theme.colors.scrollbar = rgba(0x18181d80).into();
+        theme.colors.scrollbar_thumb = rgb(0x545460).into();
+        theme.colors.scrollbar_thumb_hover = rgb(0x9393a5).into();
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 // X11 still holds the client borrow during the native close event.

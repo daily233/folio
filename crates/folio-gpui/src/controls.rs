@@ -168,6 +168,7 @@ impl Studio {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.bars.folder = Default::default();
         let existing = node(&self.library.folders, path);
         let target = existing.filter(|_| edit);
         if edit && target.is_none() {
@@ -293,7 +294,6 @@ impl Studio {
             .id("folder-panel")
             .w(px(448.))
             .max_h(px(530.))
-            .overflow_y_scroll()
             .occlude()
             .bg(rgb(0x1e1e24))
             .rounded_xl()
@@ -351,7 +351,11 @@ impl Studio {
                     cx.notify()
                 }),
             )
-            .child(card)
+            .child(ui::vertical(
+                stack().w(px(448.)).max_h(px(530.)),
+                &self.bars.folder,
+                card,
+            ))
     }
     pub fn copy_asset(&self, a: &Asset, original: bool) {
         let mut paths = vec![a.abs_path.clone()];
@@ -453,6 +457,8 @@ impl Studio {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.bars.menu = Default::default();
+        self.bars.peers = Default::default();
         let value = if kind == "重命名" {
             asset.as_ref().unwrap().name.clone()
         } else {
@@ -628,6 +634,8 @@ impl Studio {
             .border_1()
             .border_color(rgba(0xffffff1a))
             .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|s, _, w, cx| {
                 cx.stop_propagation();
                 w.focus(&s.focus);
@@ -644,7 +652,7 @@ impl Studio {
         let matches = |label: &str| Index::new(label, "", &[]).matches(&q);
         let mut height: f32 = 60.;
         let max_rows = (f32::from(size.height) - 80.).max(32.);
-        let mut rows = stack().id("rows").max_h(px(max_rows)).overflow_y_scroll();
+        let mut rows = stack().id("rows").max_h(px(max_rows));
         if matches!(m.kind, "对比图片…" | "对比视频…")
             && let Some(a) = &m.asset
         {
@@ -664,7 +672,9 @@ impl Studio {
                 let h = (40. * count as f32).min(max_rows);
                 return menu
                     .top(m.pos.y.min(size.height - px(h + 65.)).max(px(0.)))
-                    .child(
+                    .child(ui::overlay(
+                        stack().h(px(h)),
+                        &self.bars.peers,
                         uniform_list(
                             SharedString::from(format!("peers-{q}")),
                             count,
@@ -702,9 +712,9 @@ impl Studio {
                                     .collect::<Vec<_>>()
                             }),
                         )
-                        .h(px(h))
-                        .w_full(),
-                    );
+                        .track_scroll(self.bars.peers.clone())
+                        .size_full(),
+                    ));
             }
             rows = rows.child(ui::heading("没有匹配的对比素材"));
             height += 36.;
@@ -979,7 +989,11 @@ impl Studio {
                 .min(size.height - px(height.min(max_rows + 60.) + 6.))
                 .max(px(0.)),
         )
-        .child(rows)
+        .child(ui::vertical(
+            stack().max_h(px(max_rows)),
+            &self.bars.menu,
+            rows,
+        ))
     }
     pub fn filter_bar(&self, cx: &Context<Self>) -> Div {
         let mut d = bar()
@@ -1187,6 +1201,7 @@ impl Studio {
         };
         let card = stack()
             .w(px(660.))
+            .h_full()
             .max_h(px(640.))
             .p_5()
             .gap_3()
@@ -1207,12 +1222,15 @@ impl Studio {
                     ),
             )
             .child(tabs)
-            .child(
+            .child(ui::vertical(
+                ui::fill(),
+                &self.bars.settings,
                 stack()
                     .id(("settings", tab))
-                    .overflow_y_scroll()
-                    .child(page),
-            );
+                    .flex_1()
+                    .min_h_0()
+                    .child(page.flex_shrink_0()),
+            ));
         div()
             .absolute()
             .inset_0()
@@ -1293,7 +1311,6 @@ fn board_entries(
             "添加素材",
             "新建便签",
             "添加 AI 生图节点",
-            "添加 Agent 节点",
             brush,
             "适应全部",
             "重置 100%",
@@ -1316,11 +1333,7 @@ fn board_entries(
         entries.push("导出拼图 PNG…");
     }
     if image {
-        entries.extend([
-            "作为参考图发到 AI 生图节点",
-            "发给 Agent 节点分析",
-            "复制原图",
-        ])
+        entries.extend(["作为参考图发到 AI 生图节点", "发给右侧 Agent", "复制原图"])
     }
     if asset {
         entries.push("复制文件")
@@ -1383,10 +1396,9 @@ fn board_symbol(label: &str) -> (&'static str, &'static str) {
         "在资源管理器定位" => ("图层与定位", "locate"),
         "从画布移除" => ("移除", "delete"),
         "添加素材" => ("创建与标注", "add"),
-        "添加 AI 生图节点"
-        | "添加 Agent 节点"
-        | "作为参考图发到 AI 生图节点"
-        | "发给 Agent 节点分析" => ("节点", "nodes"),
+        "添加 AI 生图节点" | "作为参考图发到 AI 生图节点" | "发给右侧 Agent" => {
+            ("节点", "nodes")
+        }
         "新建便签" => ("创建与标注", "note"),
         "适应全部" => ("视图与排布", "fit"),
         "重置 100%" | "重置视图" => ("视图与排布", "reset"),
@@ -1425,6 +1437,9 @@ fn board_menu_groups() {
     assert!(single.contains(&"退出画笔 (Esc)"));
     let blank = board_entries("画布", &[], false, None, false, false);
     assert!(blank.contains(&"画笔标注 (B)"));
+    assert!(!blank.contains(&"添加 Agent 节点"));
+    assert!(blank.contains(&"添加 AI 生图节点"));
+    assert!(single.contains(&"发给右侧 Agent"));
     for label in blank
         .into_iter()
         .chain(single)

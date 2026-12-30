@@ -1,5 +1,31 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-30] v0.5.1 — 模型提供商管理、画布 Agent、节点交互、深色滚动条与接口模型识别
+
+[评审分支](https://github.com/daily233/folio/tree/codex/v0.5.1-scrollbars-model-discovery) 基于 origin/main `3fc453a`。六处清单与四份锁文件同步 0.5.1，UA 沿用包版本。冻结的 `src/` 未动，Tauri 只同步版本及依赖锁。
+
+**第三批 · 接续 `b4fb5d6`，版本保持 0.5.1**
+
+- GPUI 的 `settings_ai.rs` 与 `cloud.rs` 将模型页改为默认折叠的卡片列表。编辑时按配置恢复官方、自定义 API 或本机 CLI 分段。保留异步模型选择、CLI 探测和推理档位，切换提供商或关闭编辑器时旧请求失效。测试针对已保存配置，启停随保存生效，写入成功后收起。修改官方地址时提醒确认密钥接收方。
+- Core 的 `ai.rs` 内置九个提供商预设，旧 JSON 兼容读取。显式密钥优先，留空时请求按环境变量名取值，变量值不写入配置。自定义 API 默认不继承官方环境变量。切换提供商清空原密钥，同一家切换用途保留密钥。
+- Linux stable 全量复验零错误、零警告。三个 crate 均通过 cargo check 与 cargo test，Core 94、GPUI 14 + 107、Tauri 23，共 238 项。新增目录、旧配置、请求头与落盘、卡片折叠和分段恢复测试。剪藏回归、三个扩展 JS 语法、三份工作流 YAML 解析（无 actionlint）、改动 Rust 文件格式、六份清单、四份锁文件与 git diff --check 通过。本批未改动 `src/` 或 `src-tauri/`。
+- 未打包、未触发 Windows CI、未打标签。Windows 实机待测不同 DPI 下的下拉和嵌套滚动、旧配置重开、切换分段时的慢请求、环境变量提示、CLI 探测及真实服务鉴权。目录默认模型需按账号权限核实，未调用付费服务。维护者审核后按发布流程合并。
+
+**第二批 · 接续 `3ab1ddd`，版本保持 0.5.1**
+
+- `board/agent.rs`、`board.rs`、`ui.rs` 与 `controls.rs` 在画布中使用 336 px 可折叠 Agent 栏，调色与深度工作台按需替换。非画布模式沿用 268 px 属性栏。支持发送参考图、多轮文本、提示词复用、重新生成、复制、生图参数、入库和放置。图片预览优先定位已有画布项。会话仅保留在当前素材库的内存里，同一接口携带最近六轮文本，切库或退出清空。
+- `models.rs`、`ai.rs` 与 `board/nodes.rs` 支持质量和自适应画幅，保留旧调用和历史 Agent 节点。移除新建 Agent 入口。生图节点单选时展开创作卡片，预览框可拖动，端口使用 24 px 命中区和约 140 ms 空心环动画。画布工具栏展示精简素材信息，琥珀色标签区分尚未入库的素材。
+- `board.rs`、`board/nodes.rs`、`media.rs` 与 `main.rs` 支持节点与素材混合框选、增减选、移动、适应和批量删除。坐标即时更新，按帧合并重绘。拖动时隐藏创作卡片，解码器只查缓存，松手后处理等待中的 AI 输出并独立保存。停止操作会结束本机 CLI 子进程、停止轮询和后续批次，无法撤销服务端已接收的任务或已完成的入库。切到其他画布时生成图仍可从会话手动放置。
+- Linux stable 最终复验零错误、零警告。三个 crate 均通过 cargo check 和 cargo test，Core 92、GPUI 14 + 106、Tauri 23，共 235 项。覆盖旧节点反序列化、协议请求与质量映射、CLI 停止、混选移动与删除、端口动画和命中、创作卡片可见性、拖动解码缓存、素材信息及会话状态。剪藏回归、三个扩展 JS 语法、三份工作流 YAML 解析（未安装 actionlint）、改动文件 rustfmt、版本及 git diff --check 通过。第二批未改动 `src/` 和 `src-tauri/`。
+- 未打包、未触发 Windows 工作流、未打标签。Windows 实机待测 250–1000 Hz 鼠标拖动与帧率、多 DPI、混选撤销、缩放下端口拖线与断线、旧库重开、调色与深度切换、未入库标识和导入、输入法与 Enter / Shift+Enter、会话与真实模型、取消及云盘优先入库。由维护者审核后决定合并和发布。
+
+**第一批 · `3ab1ddd`**
+
+- GPUI 的 `ui.rs`、`main.rs` 复用 gpui-component 0.5.1 常显滚动条，独立保存普通和虚拟列表句柄。覆盖素材、抽屉、探索、设置与模型选择、文件夹、长菜单和对比、画布工作台与节点、文档及更新日志。横向工具栏同步接入。保留 228/268 px 抽屉尺寸和原网格计算。
+- Core 的 `ai.rs`、`ai/discovery.rs` 与 GPUI 的 `settings_ai.rs` 接入七种接口的异步模型识别、选择和测试计数。Gemini 使用头部鉴权，最多五页。Codex 只查配置和模型缓存，支持 xhigh 等档位。自定义 CLI 支持本机候选、模型参数与占位符，ComfyUI 工作流支持可选 `{{model}}`。Claude 和 Gemini CLI 候选含常用别名或推荐值，实际可用性由本机登录与权限决定。
+- Linux stable 最终检查零错误、零警告。三个 crate 的 cargo check 和 cargo test 通过，Core 90 项、GPUI 14 + 99 项、Tauri 23 项。剪藏测试、三个扩展脚本语法、三份工作流 YAML 解析（无 actionlint）、本轮 Rust 格式、版本与 git diff --check 通过。环境补齐 ALSA 与 xkbcommon-x11 库，共用构建目录。HTTP 和 CLI 以本地模拟服务、临时程序与配置验证，未调用付费模型。
+- 未打包、未打标签、未触发 Windows 工作流。Windows 实机待测多 DPI 下滚动条拖动、轨道点击、嵌套滚轮与复位，顶栏拖动及抽屉对齐，菜单不穿透、双屏对比、画布缩放、节点拖线和文档划选。另测真实中转站、ComfyUI 模型路径、Codex 默认值与档位、多个 CLI 选择、Windows 无黑框启动与超时。由维护者审核后决定合并和发布。
+
 ## [2026-12-29] v0.5.0 — 画布节点与 API、Agent 管理
 
 - **正式发布（已完成）**：合并提交 `aa5b54ed` · Tag `v0.5.0` · https://github.com/daily233/folio/releases/tag/v0.5.0 · 单次快速发布通道 `Folio GPUI Windows`（Run `52544607345`，总耗时 12 分 50 秒，含 `--release` 复用测试）与 `CI`（Run `52544608300`）全绿通过；已发布 `Folio_0.5.0_x64-setup.exe`（16.31 MB，`sha256:ba722aa33f33dd1f831bb082cf36af63a46884eb6d3ec336d2e05c3a95f0484e`）与 `Folio-Clipper-Extension_0.5.0.zip`（`sha256:0a0c742ad750ce0c0dfd6e10433e9cdfdcd5c695412ffb014a0eb04d1c71bbde`），已更新清爽中文 Release Notes。

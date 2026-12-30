@@ -150,7 +150,28 @@ fn decode_base(a: &Arc<Asset>, large: Tier, fx: &Effects) -> Option<image::RgbaI
         None
     }
 }
+#[core::prelude::v1::test]
+fn canvas_drag_does_not_queue_decodes() {
+    let mut decoder = Decoder::new();
+    decoder.cache_only = true;
+    let asset = Arc::new(local_record(
+        std::path::Path::new("test.png"),
+        "test.png".into(),
+        "image",
+        "png".into(),
+        0,
+    ));
+    for _ in 0..20 {
+        let _ = decoder.get(&asset, false);
+    }
+    assert!(decoder.pending.is_empty());
+    decoder.cache_only = false;
+    let _ = decoder.get(&asset, false);
+    assert_eq!(decoder.pending.len(), 1);
+}
 pub struct Decoder {
+    // During canvas gestures keep existing GPU textures, including lower tiers.
+    pub(crate) cache_only: bool,
     // Only the active grading item retains ungraded pixels, initialized on the decode worker.
     base: Option<(String, SharedBase)>,
     // Keep only cache keys, never retain evicted GPU textures. Coalesce wheel motion
@@ -197,6 +218,7 @@ impl Decoder {
             })
             .collect();
         Self {
+            cache_only: false,
             previews: Default::default(),
             live: None,
             base: None,
@@ -286,7 +308,7 @@ impl Decoder {
         } else {
             tier
         };
-        let base = if active {
+        let base = if active && !self.cache_only {
             let geometry = Effects(fx.0, false, fx.2.clone(), None);
             let key = Self::key(a, Tier::High, &geometry);
             if self.base.as_ref().is_none_or(|(k, _)| k != &key) {
@@ -365,7 +387,7 @@ impl Decoder {
         if matches!(exact, Some(Media::Picture(_))) {
             return exact;
         }
-        if exact.is_none() && !self.pending.contains(&key) {
+        if !self.cache_only && exact.is_none() && !self.pending.contains(&key) {
             let workers = if large != Tier::Thumb {
                 &self.queues[2..]
             } else {

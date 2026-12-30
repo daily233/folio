@@ -465,17 +465,18 @@ impl Studio {
                 latest = latest.child("当前已是最新版本");
             }
             panel = panel.child(
-                latest.child(
+                latest.child(ui::vertical(
+                    stack().max_h(px(250.)),
+                    &self.bars.notes,
                     stack()
                         .gap_1p5()
                         .id("notes-release")
                         .max_h(px(250.))
-                        .overflow_y_scroll()
                         .bg(rgb(0x202028))
                         .rounded_md()
                         .p_3()
                         .children(note_lines(&r.notes).into_iter().map(note_row)),
-                ),
+                )),
             );
         }
         panel

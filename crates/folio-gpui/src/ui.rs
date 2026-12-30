@@ -438,7 +438,12 @@ impl Studio {
                     .gap_0()
                     .flex_shrink_0()
                     .when(self.right && self.cg.detail.is_none(), |v| {
-                        v.w(px(268.)).child(div().flex_1())
+                        v.w(px(if self.board.active.is_some() {
+                            if self.board.workbench() { 316. } else { 336. }
+                        } else {
+                            268.
+                        }))
+                        .child(div().flex_1())
                     })
                     .child(
                         button("gear", "", cx, |s, w, cx| s.settings_tab(0, w, cx))
@@ -732,7 +737,7 @@ impl Studio {
         }
         rows
     }
-    fn sidebar(&self, cx: &Context<Self>) -> Stateful<Div> {
+    fn sidebar(&self, cx: &Context<Self>) -> Div {
         let mut side = stack()
             .id("sidebar")
             .w(px(228.))
@@ -741,7 +746,6 @@ impl Studio {
             .bg(rgb(SIDE))
             .p_2()
             .gap_1()
-            .overflow_y_scroll()
             .border_r_1()
             .border_color(line())
             .child(
@@ -782,27 +786,31 @@ impl Studio {
                     .child(self.nav(key, title, Filter::Kind(key.into()), cx)),
             );
         }
-        side.child(div().my_2().h(px(1.)).bg(line()))
-            .child(self.board_list(cx))
-            .child(
-                bar()
-                    .mt_2()
-                    .pl_2()
-                    .text_color(rgb(DIM))
-                    .child(div().flex_1().child("文件夹"))
-                    .child(
-                        button("new", "", cx, |s, w, cx| s.folder_dialog("", false, w, cx))
-                            .child(icon("add")),
-                    ),
-            )
-            .children(self.folders(&self.library.folders, 0., cx))
-            .child(div().flex_1().min_h(px(40.)))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|s, e: &MouseDownEvent, w, cx| {
-                    s.menu("分类区", None, String::new(), e.position, w, cx)
-                }),
-            )
+        vertical(
+            stack().w(px(228.)).h_full().flex_shrink_0(),
+            &self.bars.sidebar,
+            side.child(div().my_2().h(px(1.)).bg(line()))
+                .child(self.board_list(cx))
+                .child(
+                    bar()
+                        .mt_2()
+                        .pl_2()
+                        .text_color(rgb(DIM))
+                        .child(div().flex_1().child("文件夹"))
+                        .child(
+                            button("new", "", cx, |s, w, cx| s.folder_dialog("", false, w, cx))
+                                .child(icon("add")),
+                        ),
+                )
+                .children(self.folders(&self.library.folders, 0., cx))
+                .child(div().flex_1().min_h(px(40.)))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|s, e: &MouseDownEvent, w, cx| {
+                        s.menu("分类区", None, String::new(), e.position, w, cx)
+                    }),
+                ),
+        )
     }
     pub(crate) fn artwork(&mut self, a: &Arc<Asset>, large: bool) -> Div {
         let d = stack()
@@ -1178,64 +1186,55 @@ impl Studio {
             self.reveal = false;
         }
         let rows = (self.visible.len() + folders.len()).div_ceil(cols);
-        center.child(
-            uniform_list(
-                "assets",
-                rows,
-                cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
-                    range
-                        .map(|r| {
-                            let mut d = div().flex().w_full().h(px(s.view.height(s.zoom_step)));
-                            for i in row(r, cols, s.visible.len() + folders.len()) {
-                                let card = if i < s.visible.len() {
-                                    s.tile(i, cx).into_any_element()
-                                } else {
-                                    let (path, name, glyph, color) = &folders[i - s.visible.len()];
-                                    let tint =
-                                        u32::from_str_radix(color.trim_start_matches('#'), 16)
-                                            .unwrap_or(BLUE);
-                                    let target = path.clone();
-                                    s.folder_nav(
-                                        &format!("/{path}"),
-                                        name,
-                                        Filter::Folder(path.clone()),
-                                        cx,
-                                        Some((glyph, tint)),
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-                                            cx.stop_propagation();
-                                            s.menu(
-                                                "文件夹",
-                                                None,
-                                                target.clone(),
-                                                e.position,
-                                                w,
-                                                cx,
-                                            )
-                                        }),
-                                    )
-                                    .relative()
-                                    .into_any_element()
-                                };
+        let list = uniform_list(
+            "assets",
+            rows,
+            cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .map(|r| {
+                        let mut d = div().flex().w_full().h(px(s.view.height(s.zoom_step)));
+                        for i in row(r, cols, s.visible.len() + folders.len()) {
+                            let card = if i < s.visible.len() {
+                                s.tile(i, cx).into_any_element()
+                            } else {
+                                let (path, name, glyph, color) = &folders[i - s.visible.len()];
+                                let tint = u32::from_str_radix(color.trim_start_matches('#'), 16)
+                                    .unwrap_or(BLUE);
+                                let target = path.clone();
+                                s.folder_nav(
+                                    &format!("/{path}"),
+                                    name,
+                                    Filter::Folder(path.clone()),
+                                    cx,
+                                    Some((glyph, tint)),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                                        cx.stop_propagation();
+                                        s.menu("文件夹", None, target.clone(), e.position, w, cx)
+                                    }),
+                                )
+                                .relative()
+                                .into_any_element()
+                            };
 
-                                d = d.child(
-                                    div()
-                                        .w(relative(1. / cols as f32))
-                                        .h_full()
-                                        .p_1()
-                                        .child(card),
-                                );
-                            }
-                            d
-                        })
-                        .collect::<Vec<_>>()
-                }),
-            )
-            .track_scroll(self.scroll.clone())
-            .size_full(),
+                            d = d.child(
+                                div()
+                                    .w(relative(1. / cols as f32))
+                                    .h_full()
+                                    .p_1()
+                                    .child(card),
+                            );
+                        }
+                        d
+                    })
+                    .collect::<Vec<_>>()
+            }),
         )
+        .track_scroll(self.scroll.clone())
+        .size_full();
+        center.child(overlay(fill(), &self.scroll, list))
     }
 }
 impl Render for Studio {
@@ -1263,8 +1262,13 @@ impl Render for Studio {
         }
         body = body.child(middle);
         if self.right && self.cg.detail.is_none() {
-            body = body.child(self.inspector(current.as_ref(), w, cx));
+            if self.board.active.is_none() {
+                body = body.child(self.inspector(current.as_ref(), w, cx))
+            } else if !self.board.workbench() {
+                body = body.child(self.agent_panel(cx))
+            }
         }
+        self.decoder.cache_only = false;
         if !cx.has_active_drag() {
             self.external = None;
         }
@@ -1406,7 +1410,13 @@ impl Render for Studio {
                 cx.notify();
             }))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::board_right))
-            .on_mouse_up(MouseButton::Middle, cx.listener(|s, _, _, _| s.end_drag()))
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|s, _, _, cx| {
+                    s.end_drag();
+                    cx.notify()
+                }),
+            )
             .child(self.header(w, cx))
             .when(
                 self.filters.open
@@ -1512,5 +1522,72 @@ impl Render for Studio {
             root = root.child(self.board_modal(cx));
         }
         root
+    }
+}
+
+use gpui_component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarShow};
+#[derive(Default)]
+pub(crate) struct Scrolls {
+    pub sidebar: ScrollHandle,
+    pub inspector: ScrollHandle,
+    pub settings: ScrollHandle,
+    pub folder: ScrollHandle,
+    pub menu: ScrollHandle,
+    pub peers: UniformListScrollHandle,
+    pub sites: ScrollHandle,
+    pub themes: ScrollHandle,
+    pub categories: ScrollHandle,
+    pub detail: ScrollHandle,
+    pub notes: ScrollHandle,
+    pub grade: ScrollHandle,
+    pub depth: ScrollHandle,
+    pub picker: UniformListScrollHandle,
+    pub creation: ScrollHandle,
+    pub providers: ScrollHandle,
+    pub nodes: std::cell::RefCell<HashMap<String, NodeScrolls>>,
+}
+#[derive(Default)]
+pub(crate) struct NodeScrolls {
+    pub result: ScrollHandle,
+    pub text: ScrollHandle,
+    pub images: ScrollHandle,
+}
+#[track_caller]
+pub(crate) fn horizontal(frame: Div, h: &ScrollHandle, view: Stateful<Div>) -> Div {
+    frame
+        .relative()
+        .child(view.track_scroll(h).overflow_x_scroll())
+        .child(Scrollbar::horizontal(h).scrollbar_show(ScrollbarShow::Always))
+}
+pub(crate) fn fill() -> Div {
+    stack().flex_1().min_h_0().min_w_0()
+}
+/// Scrollbar uses absolute positioning. Only the viewport contributes to layout.
+#[track_caller]
+pub(crate) fn overlay(
+    frame: Div,
+    h: &(impl ScrollbarHandle + Clone),
+    view: impl IntoElement,
+) -> Div {
+    frame
+        .relative()
+        .child(view)
+        .child(Scrollbar::vertical(h).scrollbar_show(ScrollbarShow::Always))
+}
+#[track_caller]
+pub(crate) fn vertical(frame: Div, h: &ScrollHandle, view: Stateful<Div>) -> Div {
+    overlay(frame, h, view.track_scroll(h).overflow_y_scroll())
+}
+
+#[core::prelude::v1::test]
+fn overlay_preserves_independent_offsets() {
+    let bars = Scrolls::default();
+    let offset = point(px(0.), px(-42.));
+    bars.settings.set_offset(offset);
+    for _ in 0..2 {
+        let _ = vertical(fill(), &bars.settings, stack().id("settings"));
+        let _ = overlay(fill(), &bars.peers, div());
+        assert_eq!(bars.settings.offset(), offset);
+        assert_eq!(bars.menu.offset(), Point::default());
     }
 }

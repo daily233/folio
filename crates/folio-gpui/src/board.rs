@@ -1,3 +1,4 @@
+pub(crate) mod agent;
 mod collage;
 mod depth_panel;
 pub(crate) mod external;
@@ -262,7 +263,14 @@ enum Gesture {
 }
 #[derive(Default)]
 pub struct CanvasState {
-    graph: nodes::State,
+    frame_pending: bool,
+    pending_save: bool,
+    after_drag: Vec<Completion>,
+    node_base: HashSet<String>,
+    collapse: Option<(bool, String)>,
+    note_bar: ScrollHandle,
+    ink_bar: ScrollHandle,
+    pub(crate) graph: nodes::State,
     line_mode: nodes::LineMode,
     ink: paint::Ink,
     strokes: paint::Cache,
@@ -357,9 +365,7 @@ impl CanvasState {
             .active
             .iter()
             .flat_map(|b| &b.nodes)
-            .filter(|n| {
-                double.is_none() && (!selected || self.graph.selected.as_ref() == Some(&n.id))
-            })
+            .filter(|n| double.is_none() && (!selected || self.graph.selected.contains(&n.id)))
             .map(|n| (n.x, n.y, n.x + n.w, n.y + n.h));
         let Some(mut target) = View::fit(
             items
@@ -394,14 +400,34 @@ impl CanvasState {
     }
     pub fn cancel_drag(&mut self) {
         self.graph.dismiss();
+        self.collapse = None;
         self.scrub = None;
         self.drag = None;
         self.right = None;
+    }
+    pub(crate) fn workbench(&self) -> bool {
+        self.graph.selected.is_empty()
+            && self.selected.ids.len() == 1
+            && self.current().is_some_and(|i| {
+                Some(&i.id) == self.grading.as_ref() && matches!(i.kind.as_str(), "image" | "video")
+            })
     }
     fn marquee(&mut self) {
         let (x, y) = self.view.world(self.anchor);
         let (u, v) = self.view.world(self.point);
         self.selected.ids.clone_from(&self.base);
+        self.graph.selected.clone_from(&self.node_base);
+        if let Some(b) = &self.active {
+            for n in &b.nodes {
+                if n.x <= x.max(u)
+                    && n.y <= y.max(v)
+                    && n.x + n.w >= x.min(u)
+                    && n.y + n.h >= y.min(v)
+                {
+                    self.graph.selected.insert(n.id.clone());
+                }
+            }
+        }
         if let Some(b) = &self.active {
             for i in &b.items {
                 if i.x <= x.max(u)
@@ -480,6 +506,7 @@ impl Studio {
             Err(e) => self.error(e),
             Ok(mut b) => {
                 nodes::prune(&mut b);
+                nodes::normalize_previews(&mut b);
                 self.leave();
                 let v: Value = serde_json::from_str(&b.viewport_json).unwrap_or_default();
                 self.board = CanvasState {
@@ -499,6 +526,9 @@ impl Studio {
         }
     }
     pub fn flush_view(&mut self) {
+        if self.board.drag.is_some() {
+            return;
+        }
         if self.board.dirty.take().is_none() {
             return;
         }
@@ -545,6 +575,11 @@ impl Studio {
         cx.notify()
     }
     pub fn save_board(&mut self) {
+        if self.board.drag.is_some() {
+            self.board.pending_save = true;
+            return;
+        }
+        self.board.pending_save = false;
         self.board.dirty = None;
         let v = self.board.view;
         if let (Some(db), Some(b)) = (&self.db, &mut self.board.active) {
@@ -654,16 +689,23 @@ impl Studio {
             grade_json: None,
             note_text: String::new(),
         });
+        self.board.graph.dismiss();
         self.board.selected.select(id, false);
         self.board.panel = "";
     }
     pub fn pick(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.board.ink.tool = Tool::Off;
         self.board.panel = "搜索";
+        self.bars.categories = Default::default();
+        self.bars.picker = Default::default();
         self.board.category = "推荐".into();
         self.edit(String::new(), w, cx);
     }
     pub fn action(&mut self, op: &'static str, w: &mut Window, cx: &mut Context<Self>) {
+        if op == "发给右侧 Agent" {
+            self.attach_images(w, cx);
+            return;
+        }
         if self.node_action(op) {
             return;
         }
@@ -712,7 +754,8 @@ impl Studio {
                         .find(|i| Some(&i.id) == state.selected.current.as_ref())
                 {
                     let size = state.region.get().size;
-                    let width = (f32::from(size.width) - studio_panel::WIDTH) as f64;
+                    let width = (f32::from(size.width) + if self.right { 336. } else { 0. }
+                        - studio_panel::WIDTH) as f64;
                     let height = f32::from(size.height) as f64;
                     let v = &mut state.view;
                     if i.x * v.k + v.x < 0.
@@ -806,8 +849,10 @@ impl Studio {
                         .filter(|i| state.selected.ids.contains(&i.id)),
                     &self.library,
                 );
-                b.items.retain(|i| !state.selected.ids.contains(&i.id));
-                state.selected = Default::default();
+                for id in &state.graph.selected {
+                    self.ai.running.remove(id);
+                }
+                state.delete_selection();
                 state.panel = "";
             }
             "编辑便签" => {
@@ -1007,6 +1052,7 @@ impl Studio {
     }
     pub fn board_view(&mut self, scale: f32, cx: &Context<Self>) -> Div {
         let state = &self.board;
+        self.decoder.cache_only = state.drag.is_some();
         if state.grading.is_none() || state.depth_mode {
             self.decoder.clear_grade_base();
         }
@@ -1021,12 +1067,21 @@ impl Studio {
                 button("board-name", b.name.clone(), cx, |s, w, cx| {
                     s.action("重命名", w, cx)
                 })
+                .max_w(px(180.))
                 .truncate(),
             )
-            .child(div().flex_1())
+            .child(selection_info(state, &self.library, cx))
             .child(
                 button("fit", format!("{:.0}%", v.k * 100.), cx, |s, w, cx| {
-                    s.action("适应", w, cx)
+                    s.action(
+                        if s.board.selected.ids.is_empty() && s.board.graph.selected.is_empty() {
+                            "适应"
+                        } else {
+                            "聚焦选中项"
+                        },
+                        w,
+                        cx,
+                    )
                 })
                 .rounded_full()
                 .bg(rgb(0x292932)),
@@ -1096,7 +1151,7 @@ impl Studio {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseDownEvent, w, cx| {
-                    s.board.graph.dismiss();
+                    s.board.graph.close_menus();
                     s.finish_note();
                     w.focus(&s.focus);
                     if s.board.draft.is_some() {
@@ -1114,10 +1169,27 @@ impl Studio {
                     } else if e.click_count == 2 {
                         s.pick(w, cx)
                     } else {
-                        if !e.modifiers.shift {
+                        let multi = e.modifiers.shift || e.modifiers.control;
+                        if let Some(id) = st
+                            .active
+                            .as_ref()
+                            .and_then(|b| {
+                                b.items.iter().rev().find(|i| {
+                                    paint::hit(i, st.view.world(st.point), 4. / st.view.k)
+                                })
+                            })
+                            .map(|i| i.id.clone())
+                        {
+                            st.pick_item(id, multi, e.position);
+                            cx.notify();
+                            return;
+                        }
+                        if !multi {
+                            st.graph.selected.clear();
                             st.selected = Default::default();
                             st.grading = None;
                         }
+                        st.node_base = st.graph.selected.clone();
                         st.base = st.selected.ids.clone();
                         st.anchor = st.point;
                         st.drag = Some((Gesture::Marquee, e.position));
@@ -1134,12 +1206,12 @@ impl Studio {
                 s.board.dirty = Some(std::time::Instant::now());
                 cx.notify();
             }))
-            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, w, cx| {
                 let st = &mut s.board;
                 if st.panel.is_empty() && s.popup.is_none() {
                     st.point = st.local(e.position);
-                    if st.graph.wire.is_some() {
-                        cx.notify()
+                    if st.drag.is_none() {
+                        st.hover_ports(w, cx)
                     }
                 }
                 if let Some((start, _)) = &st.right {
@@ -1162,7 +1234,10 @@ impl Studio {
                     let delta = e.position - last;
                     st.drag = Some((mode, e.position));
                     let (x, y) = (f32::from(delta.x) as f64, f32::from(delta.y) as f64);
-                    if mode == Gesture::Node {
+                    if x != 0. || y != 0. {
+                        st.collapse = None;
+                    }
+                    if matches!(mode, Gesture::Node | Gesture::Move) {
                         st.move_node(x, y)
                     } else if mode == Gesture::Draw {
                         st.draw(false)
@@ -1180,9 +1255,6 @@ impl Studio {
                         {
                             let (dx, dy) = (x / st.view.k, y / st.view.k);
                             if i.kind == "stroke" {
-                                if mode == Gesture::Move {
-                                    paint::translate(i, dx, dy);
-                                }
                                 continue;
                             }
                             if let Gesture::Resize(x, y) = mode {
@@ -1206,7 +1278,7 @@ impl Studio {
                             }
                         }
                     }
-                    cx.notify();
+                    st.schedule_frame(w, cx);
                 }
             }));
         area = nodes::lines(area, state);
@@ -1255,7 +1327,14 @@ impl Studio {
                 .h(coord(h))
                 .overflow_hidden()
                 .border_1()
-                .border_color(if chosen { rgb(0x38bdf8) } else { rgb(0x303038) })
+                .when(external::external(i) || chosen, |d| d.border_2())
+                .border_color(rgb(if chosen {
+                    0x38bdf8
+                } else if external::external(i) {
+                    0xf59e0b
+                } else {
+                    0x303038
+                }))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |s, e: &MouseDownEvent, w, cx| {
@@ -1274,7 +1353,7 @@ impl Studio {
                         if editing {
                             return;
                         }
-                        s.board.graph.dismiss();
+                        s.board.graph.close_menus();
                         s.finish_note();
                         w.focus(&s.focus);
                         s.board.panel = "";
@@ -1286,16 +1365,7 @@ impl Studio {
                             return;
                         }
                         let multi = e.modifiers.control || e.modifiers.shift;
-                        if multi {
-                            s.board.selected.select(id.clone(), true);
-                            if !s.board.selected.ids.contains(&id) {
-                                cx.notify();
-                                return;
-                            }
-                        } else {
-                            s.board.focus_item(&id)
-                        }
-                        s.board.drag = Some((Gesture::Move, e.position));
+                        s.board.pick_item(id.clone(), multi, e.position);
                         if focusable && !multi && e.click_count == 2 {
                             s.board.drag = None;
                             s.board.fit_view(true, Some(&id));
@@ -1345,6 +1415,30 @@ impl Studio {
                 } else {
                     card = card.child(a.name.clone());
                 }
+            }
+            if external::external(i) && chosen {
+                card = card.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .border_1()
+                        .border_color(rgba(0xf59e0b80)),
+                )
+            }
+            if external::external(i) && w >= 64. && h >= 44. {
+                card = card.child(
+                    div()
+                        .absolute()
+                        .top_1()
+                        .left_1()
+                        .rounded_md()
+                        .px_1p5()
+                        .py_0p5()
+                        .text_xs()
+                        .bg(rgba(0x432a0be8))
+                        .text_color(rgb(0xffcd79))
+                        .child("未入库"),
+                );
             }
             if chosen && !editing {
                 let cropping = state.draft.is_some();
@@ -1434,7 +1528,15 @@ impl Studio {
             }
             area = area.child(card);
         }
-        area = self.node_layer(area, cx);
+        area = Self::node_layer(
+            area,
+            state,
+            &self.ai,
+            &self.bars,
+            &self.library,
+            &mut self.decoder,
+            cx,
+        );
         area = paint::overlay(area, state, cx);
         if let Some(item) = state.current().filter(|i| i.kind == "note")
             && state.panel.is_empty()
@@ -1461,11 +1563,7 @@ impl Studio {
             let size = state.region.get().size;
             let width = f32::from(size.width).clamp(240., 370.);
             let height = f32::from(size.height).clamp(160., 470.);
-            let mut tabs = bar()
-                .id("pick-types")
-                .w_full()
-                .flex_shrink_0()
-                .overflow_x_scroll();
+            let mut tabs = bar().id("pick-types").w_full().flex_shrink_0();
             let categories = ["推荐", "图片", "视频", "文档/3D", "全部"]
                 .into_iter()
                 .map(|s| (s.to_string(), s.to_string()))
@@ -1479,6 +1577,7 @@ impl Studio {
                 let active = state.category == key;
                 tabs = tabs.child(
                     button(("pick-tab", n), label, cx, move |s, _, _| {
+                        s.bars.picker = Default::default();
                         s.board.category = key.clone()
                     })
                     .text_xs()
@@ -1528,11 +1627,17 @@ impl Studio {
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(Input::new(&self.field))
-                .child(tabs);
+                .child(ui::horizontal(
+                    stack().flex_shrink_0().w_full(),
+                    &self.bars.categories,
+                    tabs,
+                ));
             if hits.is_empty() {
                 edit = edit.child(ui::heading("没有匹配的素材"))
             } else {
-                edit = edit.child(
+                edit = edit.child(ui::overlay(
+                    ui::fill(),
+                    &self.bars.picker,
                     uniform_list(
                         SharedString::from(format!("picker:{}:{q}", state.category)),
                         hits.len(),
@@ -1578,34 +1683,52 @@ impl Studio {
                                 .collect::<Vec<_>>()
                         }),
                     )
-                    .flex_1()
-                    .min_h_0()
-                    .w_full(),
-                );
+                    .track_scroll(self.bars.picker.clone())
+                    .size_full(),
+                ));
             }
             area = area.child(edit);
         }
         let mut row = div().flex().flex_1().min_h_0().min_w_0().child(area);
-        if let Some(i) = state.current().filter(|i| {
-            state.selected.ids.len() == 1
-                && Some(&i.id) == state.grading.as_ref()
-                && (i.kind == "image" || i.kind == "video")
-        }) {
+        if let Some(i) = state.current().filter(|_| state.workbench()) {
             if state.depth_mode {
                 row = row.child(depth_panel::panel(
+                    &self.bars.depth,
                     i,
                     state.numeric.as_ref(),
                     state.movie.as_ref().filter(|m| m.item == i.id),
                     cx,
                 ))
             } else {
-                row = row.child(grading::panel(i, state.numeric.as_ref(), cx))
+                row = row.child(grading::panel(
+                    &self.bars.grade,
+                    i,
+                    state.numeric.as_ref(),
+                    cx,
+                ))
             }
         }
         panel = panel.child(row);
         panel
     }
+    // Let the drag commit its own undo snapshot before applying AI output.
+    fn apply_when_idle(&mut self, task: Completion, cx: &mut Context<Self>) {
+        if self.board.drag.is_some() {
+            self.board.after_drag.push(task)
+        } else {
+            task(self, cx)
+        }
+    }
     pub fn end_drag(&mut self) {
+        if let Some((node, id)) = self.board.collapse.take() {
+            if node {
+                self.board.selected = Default::default();
+                self.board.graph.selected = HashSet::from([id]);
+            } else {
+                self.board.graph.selected.clear();
+                self.board.selected.select(id, false)
+            }
+        }
         self.board.scrub = None;
         if self.board.grade_drag.take().is_some() || self.board.depth_drag.take().is_some() {
             self.save_board()
@@ -1621,6 +1744,12 @@ impl Studio {
             } else {
                 self.save_board()
             }
+        }
+        if self.board.pending_save {
+            self.save_board()
+        }
+        for task in self.board.after_drag.drain(..) {
+            let _ = self.done.send(task);
         }
     }
 }
@@ -1860,4 +1989,105 @@ impl CanvasState {
             false
         });
     }
+}
+
+impl CanvasState {
+    fn pick_item(&mut self, id: String, multi: bool, p: Point<Pixels>) {
+        self.collapse = None;
+        if multi {
+            self.selected.select(id.clone(), true);
+            if !self.selected.ids.contains(&id) {
+                return;
+            }
+        } else {
+            if self.selected.ids.contains(&id) {
+                self.collapse = Some((false, id.clone()))
+            } else {
+                self.graph.selected.clear()
+            }
+            self.focus_item(&id)
+        }
+        self.drag = Some((Gesture::Move, p))
+    }
+    fn schedule_frame(&mut self, w: &Window, cx: &Context<Studio>) {
+        if self.frame_pending {
+            return;
+        }
+        self.frame_pending = true;
+        let view = cx.weak_entity();
+        w.on_next_frame(move |w, cx| {
+            let _ = view.update(cx, |s, cx| {
+                let st = &mut s.board;
+                st.frame_pending = false;
+                if st.drag.is_none() && st.animate_ports(w) {
+                    st.schedule_frame(w, cx)
+                }
+                cx.notify()
+            });
+        });
+    }
+}
+fn media_info(i: &BoardItem, a: &Asset) -> (bool, String, String, String) {
+    (
+        external::external(i),
+        a.name.clone(),
+        a.width
+            .zip(a.height)
+            .filter(|(w, h)| *w > 0 && *h > 0)
+            .map(|(w, h)| format!("{w} × {h}"))
+            .unwrap_or_default(),
+        a.format.to_uppercase(),
+    )
+}
+fn selection_info(st: &CanvasState, lib: &Library, cx: &Context<Studio>) -> Div {
+    let mut row = bar()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .gap_2()
+        .text_xs()
+        .text_color(rgb(0xa1a1aa));
+    let count = st.selected.ids.len() + st.graph.selected.len();
+    if count > 1 {
+        let pending = st
+            .active
+            .iter()
+            .flat_map(|b| &b.items)
+            .filter(|i| st.selected.ids.contains(&i.id) && external::external(i))
+            .count();
+        row = row.child(format!("已选 {count} 项"));
+        if pending > 0 {
+            row = row.child(
+                div()
+                    .text_color(rgb(0xfbbf24))
+                    .child(format!("含 {pending} 项尚未入库")),
+            )
+        }
+    } else if let Some(i) = st.current()
+        && let Some(a) = external::resolve(i, lib)
+    {
+        let (pending, name, size, format) = media_info(i, &a);
+        if pending {
+            row = row.child(
+                button("import-selection", "尚未入库", cx, |s, _, _| {
+                    s.import_external()
+                })
+                .rounded_full()
+                .h(px(23.))
+                .bg(rgb(0x49351c))
+                .text_color(rgb(0xffcb75)),
+            )
+        }
+        row = row
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(0xd4d4d8))
+                    .child(name),
+            )
+            .child(div().flex_shrink_0().child(size))
+            .child(format);
+    }
+    row
 }

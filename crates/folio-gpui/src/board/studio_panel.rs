@@ -1,6 +1,12 @@
 use super::*;
 pub(super) const WIDTH: f32 = 316.;
-pub(super) fn shell(header: Div, body: Div, footer: Div, id: &'static str) -> Div {
+pub(super) fn shell(
+    scroll: &ScrollHandle,
+    header: Div,
+    body: Div,
+    footer: Div,
+    id: &'static str,
+) -> Div {
     stack()
         .w(px(WIDTH))
         .h_full()
@@ -19,7 +25,11 @@ pub(super) fn shell(header: Div, body: Div, footer: Div, id: &'static str) -> Di
                 .border_color(rgba(0xffffff12))
                 .bg(rgb(0x1b1c23)),
         )
-        .child(body.id(id).flex_1().overflow_y_scroll().p_3().gap_3())
+        .child(ui::vertical(
+            ui::fill(),
+            scroll,
+            body.id(id).flex_1().p_3().gap_3(),
+        ))
         .child(
             footer
                 .flex_shrink_0()

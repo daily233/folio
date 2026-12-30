@@ -250,6 +250,7 @@ impl Studio {
                 if items.is_empty() {
                     return;
                 }
+                s.board.graph.dismiss();
                 s.board.selected = Default::default();
                 s.board.grading = None;
                 for (n, mut i) in items.into_iter().enumerate() {

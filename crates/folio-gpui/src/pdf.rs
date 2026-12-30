@@ -3,6 +3,9 @@ use folio_core::documents::{DocumentPreview, preview};
 
 #[derive(Default)]
 pub struct Reader {
+    scroll: ScrollHandle,
+    slides: HashMap<usize, ScrollHandle>,
+    viewport: String,
     key: String,
     plain: Option<Entity<InputState>>,
     data: Option<Arc<DocumentPreview>>,
@@ -218,6 +221,11 @@ impl Studio {
             "paper-{}-{}-{}",
             self.reader.key, self.reader.sheet, self.reader.text
         ));
+        if self.reader.viewport != page_key.as_ref() {
+            self.reader.viewport = page_key.to_string();
+            self.reader.scroll = Default::default();
+            self.reader.slides.clear();
+        }
         let mut body = stack()
             .id(page_key)
             .w_full()
@@ -225,6 +233,7 @@ impl Studio {
             .flex_1()
             .gap_3()
             .overflow_scroll()
+            .track_scroll(&self.reader.scroll)
             .p_2();
         let doc_id = format!("doc-{}-{}", self.reader.key, self.reader.sheet);
         let rich = |id: usize, html: String, w: &mut Window, cx: &mut Context<Self>| {
@@ -387,16 +396,26 @@ impl Studio {
                     }
                     body = body.child(
                         stack()
-                            .id(("slide", slide.index))
+                            .relative()
+                            .id(("slide-frame", slide.index))
                             .mx_auto()
                             .w(px(width))
                             .h(px(width * 9. / 16.))
                             .flex_shrink_0()
-                            .overflow_y_scroll()
-                            .p_4()
-                            .rounded_lg()
-                            .bg(rgb(0x282831))
-                            .child(rich(slide.index, html, w, cx)),
+                            .child(ui::vertical(
+                                ui::fill(),
+                                self.reader.slides.entry(slide.index).or_default(),
+                                stack()
+                                    .id(("slide", slide.index))
+                                    .mx_auto()
+                                    .w(px(width))
+                                    .h(px(width * 9. / 16.))
+                                    .flex_shrink_0()
+                                    .p_4()
+                                    .rounded_lg()
+                                    .bg(rgb(0x282831))
+                                    .child(rich(slide.index, html, w, cx)),
+                            )),
                     );
                 }
             } else if d.text_content.is_empty() {
@@ -420,7 +439,12 @@ impl Studio {
                 );
             }
         }
-        panel = panel.child(tools).child(body);
+        panel = panel.child(tools).child(
+            ui::fill().relative().child(body).child(
+                gpui_component::scroll::Scrollbar::new(&self.reader.scroll)
+                    .scrollbar_show(gpui_component::scroll::ScrollbarShow::Always),
+            ),
+        );
         panel
     }
 }
