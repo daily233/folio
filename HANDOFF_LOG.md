@@ -1,6 +1,8 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 ## [2026-12-30] v0.5.7 — ComfyUI 超分放大与参考图深度回退
 
+- **正式发布（已完成）**：合并提交 `65b913c1`（含 ComfyUI 真取消中断 `b76bd788`） · Tag `v0.5.7` · https://github.com/daily233/folio/releases/tag/v0.5.7 · 单次快速发布通道 `Folio GPUI Windows`（Run `52760511456`，总耗时 13 分 53 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `52760511071`）全绿通过；已发布 `Folio_0.5.7_x64-setup.exe`（17.12 MB，`sha256:c3c2779fe8c1c8a057d6140345add3d1888557c02c1bba40e9775f28eb347b54`）与 `Folio-Clipper-Extension_0.5.7.zip`（`sha256:7a3c3dfa8f704037deccc5c5583d41bd7aefe97ca662a45de31141d1558c8d7f`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程。
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.5.7-comfyui-upscale-ui) 基于 origin/main `1cbec52d`。六份版本清单、四份锁文件和通过 CARGO_PKG_VERSION 生成的 UA 同步至 0.5.7。冻结的 src/ 未改，src-tauri/ 仅同步清单与锁文件。
 
 - Core 的 ai.rs、ai/upscale.rs 解析 API 和带 widgets_values_named 的网页工作流，恢复连线、过滤对比节点。缺少可靠的命名参数时提示导出 API JSON。按工作流识别浮点、整数或原生长边设置，执行时按第一张实际发送的参考图换算，清理互斥参数。
