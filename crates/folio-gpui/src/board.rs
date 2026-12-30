@@ -911,7 +911,7 @@ impl Studio {
                         .find(|i| Some(&i.id) == state.selected.current.as_ref())
                 {
                     let size = state.region.get().size;
-                    let width = (f32::from(size.width) + if self.right { 336. } else { 0. }
+                    let width = (f32::from(size.width) + if self.right { self.agent.width } else { 0. }
                         - studio_panel::WIDTH) as f64;
                     let height = f32::from(size.height) as f64;
                     let v = &mut state.view;
