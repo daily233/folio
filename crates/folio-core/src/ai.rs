@@ -3,6 +3,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use reqwest::blocking::{multipart, Client, RequestBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     env, fs,
     io::{Read, Write},
@@ -199,7 +200,23 @@ fn codex_args(
     cmd.arg("-");
     Ok(())
 }
+#[cfg(test)]
 fn cli(c: &ApiProviderConfig, prompt: &str, refs: &[Vec<u8>]) -> Result<String> {
+    cli_task(c, prompt, refs, &AtomicBool::new(false))
+}
+fn check_stop(stop: &AtomicBool) -> Result<()> {
+    if stop.load(Ordering::Acquire) {
+        Err("已停止".into())
+    } else {
+        Ok(())
+    }
+}
+fn cli_task(
+    c: &ApiProviderConfig,
+    prompt: &str,
+    refs: &[Vec<u8>],
+    stop: &AtomicBool,
+) -> Result<String> {
     let mut cmd = command(c)?;
     let tmp = tempfile::tempdir().map_err(|_| "无法创建临时目录")?;
     let out = tmp.path().join("answer.txt");
@@ -227,20 +244,39 @@ fn cli(c: &ApiProviderConfig, prompt: &str, refs: &[Vec<u8>]) -> Result<String> 
     let mut stdin = child.stdin.take().unwrap();
     let input = format!("{}\n\n{}", c.system_prompt, prompt);
     let writer = std::thread::spawn(move || stdin.write_all(input.trim().as_bytes()));
-    let result = child.wait_with_output().map_err(|_| "CLI 执行失败")?;
+    let mut stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut bytes = vec![];
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let status = loop {
+        if stop.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("已停止".into());
+        }
+        if let Some(status) = child.try_wait().map_err(|_| "CLI 执行失败")? {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(30))
+    };
+    let output = reader
+        .join()
+        .map_err(|_| "CLI 输出异常")?
+        .map_err(|_| "读取 CLI 输出失败")?;
     writer
         .join()
         .map_err(|_| "CLI 输入异常")?
         .map_err(|_| "CLI 输入失败")?;
-    if !result.status.success() {
+    if !status.success() {
         return Err(format!(
             "CLI 执行失败（{}），请检查安装、登录与模型配置",
-            result.status
+            status
         ));
     }
     let mut text = fs::read_to_string(out).unwrap_or_default();
     if text.trim().is_empty() {
-        text = String::from_utf8_lossy(&result.stdout).into_owned()
+        text = String::from_utf8_lossy(&output).into_owned()
     }
     if text.trim().is_empty() {
         return Err("CLI 未返回文本".into());
@@ -353,15 +389,33 @@ pub struct Output {
     pub text: String,
     pub images: Vec<Vec<u8>>,
 }
+#[cfg(test)]
 fn body(
     c: &ApiProviderConfig,
     prompt: &str,
     refs: &[Vec<u8>],
     ratio: &str,
 ) -> Result<(String, Value)> {
+    image_body(c, prompt, refs, ratio, "medium")
+}
+fn image_body(
+    c: &ApiProviderConfig,
+    prompt: &str,
+    refs: &[Vec<u8>],
+    ratio: &str,
+    quality: &str,
+) -> Result<(String, Value)> {
     let model = &c.model;
     let system = &c.system_prompt;
+    let dalle = model.starts_with("dall-e");
+    let quality = match (dalle, quality) {
+        (true, "high") => "hd",
+        (true, _) => "standard",
+        (_, "high" | "low") => quality,
+        _ => "medium",
+    };
     let size = match ratio {
+        "auto" if model.starts_with("gpt-image") => "auto",
         "16:9" | "3:2" | "4:3" => "1536x1024",
         "9:16" => "1024x1536",
         _ => "1024x1024",
@@ -369,7 +423,7 @@ fn body(
     match c.kind {
         OpenAiImage => Ok((
             "images/generations".into(),
-            json!({"model":model,"prompt":prompt,"size":size}),
+            json!({"model":model,"prompt":prompt,"size":size,"quality":quality}),
         )),
         OpenAiChat => {
             let mut messages = vec![];
@@ -390,10 +444,13 @@ fn body(
             if !refs.is_empty() {
                 return Err("Imagen 文生图不支持参考图，请使用 Gemini 图片模型".into());
             }
-            Ok((
-                format!("models/{model}:predict"),
-                json!({"instances":[{"prompt":prompt}],"parameters":{"sampleCount":1,"aspectRatio":ratio}}),
-            ))
+            Ok((format!("models/{model}:predict"), {
+                let mut v = json!({"instances":[{"prompt":prompt}],"parameters":{"sampleCount":1}});
+                if ratio != "auto" {
+                    v["parameters"]["aspectRatio"] = json!(ratio)
+                }
+                v
+            }))
         }
         GeminiChat | GeminiImage => {
             let mut parts = vec![json!({"text":prompt})];
@@ -402,7 +459,10 @@ fn body(
             }
             let mut v = json!({"contents":[{"role":"user","parts":parts}]});
             if c.kind.image() {
-                v["generationConfig"] = json!({"responseModalities":["IMAGE","TEXT"],"imageConfig":{"aspectRatio":ratio}})
+                v["generationConfig"] = json!({"responseModalities":["IMAGE","TEXT"]});
+                if ratio != "auto" {
+                    v["generationConfig"]["imageConfig"] = json!({"aspectRatio":ratio})
+                }
             } else if !system.is_empty() {
                 v["systemInstruction"] = json!({"parts":[{"text":system}]})
             }
@@ -483,6 +543,7 @@ fn comfy(
     prompt: &str,
     ratio: &str,
     refs: &[Vec<u8>],
+    stop: &AtomicBool,
 ) -> Result<Output> {
     let mut graph = workflow(&c.workflow_json, prompt, &c.model)?;
     // Only bind explicit LoadImage inputs in the user's API workflow.
@@ -508,6 +569,7 @@ fn comfy(
         slot["inputs"]["image"] =
             json!(uploaded["name"].as_str().ok_or("ComfyUI 参考图上传失败")?);
     }
+    check_stop(stop)?;
     let (w, h) = match ratio {
         "16:9" => (1280, 720),
         "9:16" => (720, 1280),
@@ -534,6 +596,7 @@ fn comfy(
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(300) {
         std::thread::sleep(Duration::from_secs(1));
+        check_stop(stop)?;
         let v = request(
             client
                 .get(c.url(&format!("history/{id}")))
@@ -572,25 +635,46 @@ fn comfy(
     Err("ComfyUI 等待超时".into())
 }
 pub fn run(c: &ApiProviderConfig, prompt: &str, refs: &[Vec<u8>], ratio: &str) -> Result<Output> {
+    run_with_quality(c, prompt, refs, ratio, "medium")
+}
+pub fn run_with_quality(
+    c: &ApiProviderConfig,
+    prompt: &str,
+    refs: &[Vec<u8>],
+    ratio: &str,
+    quality: &str,
+) -> Result<Output> {
+    run_cancellable(c, prompt, refs, ratio, quality, &AtomicBool::new(false))
+}
+pub fn run_cancellable(
+    c: &ApiProviderConfig,
+    prompt: &str,
+    refs: &[Vec<u8>],
+    ratio: &str,
+    quality: &str,
+    stop: &AtomicBool,
+) -> Result<Output> {
+    check_stop(stop)?;
     if !c.enabled {
         return Err("接口已停用".into());
     }
     if c.kind.cli() {
         return Ok(Output {
-            text: cli(c, prompt, refs)?,
+            text: cli_task(c, prompt, refs, stop)?,
             images: vec![],
         });
     }
     let client = client()?;
     if c.kind == ComfyUi {
-        return comfy(&client, c, prompt, ratio, refs);
+        return comfy(&client, c, prompt, ratio, refs, stop);
     }
-    let (path, v) = body(c, prompt, refs, ratio)?;
+    let (path, v) = image_body(c, prompt, refs, ratio, quality)?;
     let edits = c.kind == OpenAiImage && !refs.is_empty();
     let r = if edits {
         let mut form = multipart::Form::new()
             .text("model", c.model.clone())
             .text("prompt", prompt.to_owned())
+            .text("quality", v["quality"].as_str().unwrap().to_owned())
             .text("size", v["size"].as_str().unwrap().to_owned());
         for (i, bytes) in refs.iter().enumerate() {
             let part = multipart::Part::bytes(bytes.clone())
@@ -604,6 +688,7 @@ pub fn run(c: &ApiProviderConfig, prompt: &str, refs: &[Vec<u8>], ratio: &str) -
         client.post(c.url(&path)).json(&v)
     };
     let result = request(c.auth(r), edits)?;
+    check_stop(stop)?;
     parse(&client, c, &result)
 }
 
@@ -810,6 +895,8 @@ mod integration {
                 assert!(raw.contains("multipart/form-data"));
                 assert!(raw.contains("image/png"));
                 assert!(raw.contains("sample prompt"));
+                assert!(raw.contains("name=\"quality\"") && raw.contains("high"));
+                assert!(raw.contains("auto"));
                 assert!(raw.contains("reference-image"));
                 assert!(raw.contains("Bearer mock-key"));
                 json!({"data":[{"url":format!("{url}/image")}]}).to_string()
@@ -823,9 +910,15 @@ mod integration {
         c.base_url = base;
         c.api_key = "mock-key".into();
         assert_eq!(
-            run(&c, "sample prompt", &[b"reference-image".to_vec()], "1:1")
-                .unwrap()
-                .images[0],
+            run_with_quality(
+                &c,
+                "sample prompt",
+                &[b"reference-image".to_vec()],
+                "auto",
+                "high"
+            )
+            .unwrap()
+            .images[0],
             b"image bytes"
         );
         task.join().unwrap();
@@ -850,6 +943,7 @@ mod integration {
                 assert!(raw.starts_with("POST /prompt "));
                 assert!(raw.contains("input.png"));
                 assert!(raw.contains("tree"));
+                assert!(raw.contains(r#""width":1024"#) && raw.contains(r#""height":1024"#));
                 json!({"prompt_id":"job"}).to_string()
             }
             7 => {
@@ -863,10 +957,10 @@ mod integration {
         });
         let mut c = ApiProviderConfig::new(ComfyUi);
         c.base_url = base;
-        c.workflow_json = r#"{"1":{"inputs":{"text":"{{prompt}}"}},"2":{"class_type":"LoadImage","inputs":{"image":"old.png"}}}"#.into();
+        c.workflow_json = r#"{"1":{"inputs":{"text":"{{prompt}}"}},"2":{"class_type":"LoadImage","inputs":{"image":"old.png"}},"3":{"class_type":"EmptyLatentImage","inputs":{"width":512,"height":512}}}"#.into();
         test_provider(&c).unwrap();
         assert_eq!(
-            run(&c, "tree", &[vec![1]], "1:1").unwrap().images[0],
+            run(&c, "tree", &[vec![1]], "auto").unwrap().images[0],
             b"bytes"
         );
         task.join().unwrap()
@@ -1050,4 +1144,59 @@ fi
         c.extra_args = "ask -m {{model}}".into();
         assert_eq!(cli(&c, "test", &[]).unwrap().trim(), "ask\n-m\nmy model");
     }
+}
+
+#[test]
+fn image_options_and_legacy_nodes() {
+    use crate::models::BoardNode;
+    let old: BoardNode = serde_json::from_value(json!({"aspect_ratio":"1:1"})).unwrap();
+    assert_eq!(old.quality, "medium");
+    assert_eq!(old.aspect_ratio, "1:1");
+    assert_eq!(BoardNode::default().aspect_ratio, "auto");
+    let mut c = ApiProviderConfig::new(OpenAiImage);
+    for (model, size, q, expected) in [
+        ("gpt-image-1", "auto", "low", "low"),
+        ("gpt-image-1", "auto", "", "medium"),
+        ("dall-e-3", "1024x1024", "high", "hd"),
+        ("dall-e-3", "1024x1024", "low", "standard"),
+    ] {
+        c.model = model.into();
+        let v = image_body(&c, "p", &[], "auto", q).unwrap().1;
+        assert_eq!(v["size"], size);
+        assert_eq!(v["quality"], expected);
+    }
+    c.kind = GeminiImage;
+    for m in ["gemini-image", "imagen-4"] {
+        c.model = m.into();
+        for r in ["auto", "16:9"] {
+            assert_eq!(
+                body(&c, "p", &[], r)
+                    .unwrap()
+                    .1
+                    .to_string()
+                    .contains("aspectRatio"),
+                r != "auto"
+            )
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_stop_terminates_local_cli() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("slow");
+    fs::write(&script, "#!/bin/sh\nexec sleep 8\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut c = ApiProviderConfig::new(CustomCli);
+    c.cli_path = script.to_string_lossy().into_owned();
+    let token = std::sync::Arc::new(AtomicBool::new(false));
+    let flag = token.clone();
+    let t = std::thread::spawn(move || run_cancellable(&c, "hello", &[], "auto", "medium", &flag));
+    std::thread::sleep(Duration::from_millis(150));
+    let start = Instant::now();
+    token.store(true, Ordering::Release);
+    assert_eq!(t.join().unwrap().err().as_deref(), Some("已停止"));
+    assert!(start.elapsed() < Duration::from_secs(3))
 }

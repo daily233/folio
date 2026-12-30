@@ -438,7 +438,12 @@ impl Studio {
                     .gap_0()
                     .flex_shrink_0()
                     .when(self.right && self.cg.detail.is_none(), |v| {
-                        v.w(px(268.)).child(div().flex_1())
+                        v.w(px(if self.board.active.is_some() {
+                            if self.board.workbench() { 316. } else { 336. }
+                        } else {
+                            268.
+                        }))
+                        .child(div().flex_1())
                     })
                     .child(
                         button("gear", "", cx, |s, w, cx| s.settings_tab(0, w, cx))
@@ -1257,8 +1262,13 @@ impl Render for Studio {
         }
         body = body.child(middle);
         if self.right && self.cg.detail.is_none() {
-            body = body.child(self.inspector(current.as_ref(), w, cx));
+            if self.board.active.is_none() {
+                body = body.child(self.inspector(current.as_ref(), w, cx))
+            } else if !self.board.workbench() {
+                body = body.child(self.agent_panel(cx))
+            }
         }
+        self.decoder.cache_only = false;
         if !cx.has_active_drag() {
             self.external = None;
         }
@@ -1400,7 +1410,13 @@ impl Render for Studio {
                 cx.notify();
             }))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::board_right))
-            .on_mouse_up(MouseButton::Middle, cx.listener(|s, _, _, _| s.end_drag()))
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|s, _, _, cx| {
+                    s.end_drag();
+                    cx.notify()
+                }),
+            )
             .child(self.header(w, cx))
             .when(
                 self.filters.open
@@ -1526,6 +1542,7 @@ pub(crate) struct Scrolls {
     pub grade: ScrollHandle,
     pub depth: ScrollHandle,
     pub picker: UniformListScrollHandle,
+    pub creation: ScrollHandle,
     pub providers: ScrollHandle,
     pub nodes: std::cell::RefCell<HashMap<String, NodeScrolls>>,
 }

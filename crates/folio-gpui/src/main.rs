@@ -54,6 +54,7 @@ struct Studio {
     services: cloud::Panel,
     keys: shortcuts::Keys,
     settings: Option<usize>,
+    agent: board::agent::Panel,
     ai: settings_ai::Panel,
     zoom_step: i32,
     grips: [(bool, f32); 2],
@@ -236,11 +237,11 @@ impl Studio {
         }
         let (done, completed) = std::sync::mpsc::channel::<Completion>();
         let (tx, events) = backend::start();
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(w, async move |view, cx| {
             loop {
                 Timer::after(Duration::from_millis(12)).await;
                 if view
-                    .update(cx, |s, cx| {
+                    .update_in(cx, |s, w, cx| {
                         let mut changed = s.decoder.poll(cx);
                         changed |= video::codecs::changed();
                         changed |= depth::changed(cx, s.board.active.as_ref());
@@ -295,6 +296,7 @@ impl Studio {
                                         .and_then(|v| v["cloudFirstIngest"].as_bool())
                                         .unwrap_or(false);
                                     if s.library.root != lib.root {
+                                        s.agent.reset(w, cx);
                                         s.leave();
                                         s.db = None;
                                         s.cache = None;
@@ -417,6 +419,7 @@ impl Studio {
             services: cloud::Panel::new(done.clone(), w, cx),
             keys: shortcuts::Keys::load(),
             settings: None,
+            agent: board::agent::Panel::new(w, cx),
             ai: settings_ai::Panel::new(done.clone(), w, cx),
             zoom_step: 0,
             grips: [(false, 0.); 2],
@@ -634,6 +637,7 @@ impl Studio {
                         cx.notify();
                         return;
                     }
+                    self.end_drag();
                     self.board.cancel_drag();
                     if self.board.draft.take().is_none() {
                         self.board.selected = Default::default()
@@ -673,6 +677,7 @@ impl Studio {
         let key = self
             .keys
             .action(&e.keystroke)
+            .or_else(|| (board && e.keystroke.unparse() == "backspace").then_some("delete"))
             .or_else(|| (board && e.keystroke.unparse() == "ctrl-c").then_some("copy"));
         if board && self.board.draft.is_some() && key != Some("crop") {
             return;
@@ -713,10 +718,8 @@ impl Studio {
                 }
                 "refresh" => self.send(Command::Scan),
                 "delete" if board => {
-                    if self.remove_selected_node() {
-                        return;
-                    }
-                    if !self.board.selected.ids.is_empty() {
+                    if !self.board.graph.selected.is_empty() || !self.board.selected.ids.is_empty()
+                    {
                         self.action("移除", w, cx)
                     }
                 }

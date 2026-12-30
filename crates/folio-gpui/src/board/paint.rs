@@ -310,6 +310,7 @@ impl Studio {
         self.end_drag();
         let st = &mut self.board;
         st.grading = None;
+        st.graph.dismiss();
         st.selected = Default::default();
         st.panel = "";
         st.draft = None;

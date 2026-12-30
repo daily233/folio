@@ -1311,7 +1311,6 @@ fn board_entries(
             "添加素材",
             "新建便签",
             "添加 AI 生图节点",
-            "添加 Agent 节点",
             brush,
             "适应全部",
             "重置 100%",
@@ -1334,11 +1333,7 @@ fn board_entries(
         entries.push("导出拼图 PNG…");
     }
     if image {
-        entries.extend([
-            "作为参考图发到 AI 生图节点",
-            "发给 Agent 节点分析",
-            "复制原图",
-        ])
+        entries.extend(["作为参考图发到 AI 生图节点", "发给右侧 Agent", "复制原图"])
     }
     if asset {
         entries.push("复制文件")
@@ -1401,10 +1396,9 @@ fn board_symbol(label: &str) -> (&'static str, &'static str) {
         "在资源管理器定位" => ("图层与定位", "locate"),
         "从画布移除" => ("移除", "delete"),
         "添加素材" => ("创建与标注", "add"),
-        "添加 AI 生图节点"
-        | "添加 Agent 节点"
-        | "作为参考图发到 AI 生图节点"
-        | "发给 Agent 节点分析" => ("节点", "nodes"),
+        "添加 AI 生图节点" | "作为参考图发到 AI 生图节点" | "发给右侧 Agent" => {
+            ("节点", "nodes")
+        }
         "新建便签" => ("创建与标注", "note"),
         "适应全部" => ("视图与排布", "fit"),
         "重置 100%" | "重置视图" => ("视图与排布", "reset"),
@@ -1443,6 +1437,9 @@ fn board_menu_groups() {
     assert!(single.contains(&"退出画笔 (Esc)"));
     let blank = board_entries("画布", &[], false, None, false, false);
     assert!(blank.contains(&"画笔标注 (B)"));
+    assert!(!blank.contains(&"添加 Agent 节点"));
+    assert!(blank.contains(&"添加 AI 生图节点"));
+    assert!(single.contains(&"发给右侧 Agent"));
     for label in blank
         .into_iter()
         .chain(single)
