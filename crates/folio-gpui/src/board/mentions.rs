@@ -3,6 +3,7 @@ use gpui_component::input::{Enter, Escape, IndentInline, MoveDown, MoveUp, Posit
 
 #[derive(Default)]
 pub(super) struct Menu {
+    pub(super) focused: bool,
     active: Option<usize>,
     scroll: ScrollHandle,
 }
@@ -36,7 +37,8 @@ pub(super) fn badge(j: usize) -> Div {
         .rounded_md()
         .bg(rgba(0x101218e0))
         .text_color(rgb(0xbae6fd))
-        .text_xs()
+        .text_size(px(10.))
+        .line_height(px(13.))
         .child(format!("图{}", j + 1))
 }
 pub(super) fn insert(
@@ -74,25 +76,26 @@ pub(super) fn insert(
     });
     cx.notify()
 }
-pub(super) fn tile(id: Option<String>, j: usize, image: Div, cx: &Context<Studio>) -> Div {
-    div()
-        .relative()
-        .size_full()
-        .cursor_pointer()
-        .child(image)
-        .child(badge(j))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |s, _, w, cx| {
-                cx.stop_propagation();
-                w.prevent_default();
-                if let Some(id) = &id {
-                    s.insert_node_ref(id.clone(), j, w, cx)
-                } else {
-                    s.insert_agent_ref(j, w, cx)
-                }
-            }),
-        )
+pub(super) fn tile(
+    id: Option<String>,
+    j: usize,
+    a: &Arc<Asset>,
+    decoder: &mut Decoder,
+    cx: &Context<Studio>,
+) -> Stateful<Div> {
+    let pic = decoder.get(a, false);
+    preview(j, a, pic).cursor_pointer().on_mouse_down(
+        MouseButton::Left,
+        cx.listener(move |s, _, w, cx| {
+            cx.stop_propagation();
+            w.prevent_default();
+            if let Some(id) = &id {
+                s.insert_node_ref(id.clone(), j, w, cx)
+            } else {
+                s.insert_agent_ref(j, w, cx)
+            }
+        }),
+    )
 }
 pub(super) fn wrap(
     inner: Div,
@@ -190,7 +193,15 @@ impl Studio {
     fn choose_mention(&mut self, node: bool, j: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.mention_menu(node).close();
         if node {
-            if let Some(id) = self.board.graph.selected.iter().next().cloned() {
+            if let Some(id) = self
+                .board
+                .graph
+                .selected
+                .iter()
+                .chain(&self.board.selected.ids)
+                .next()
+                .cloned()
+            {
                 self.insert_node_ref(id, j, w, cx)
             }
         } else {
@@ -233,4 +244,129 @@ fn completion_cursor_and_wrap() {
     assert_eq!(m.active, Some(0));
     m.close();
     assert!(m.active.is_none())
+}
+
+struct Zoom(Option<media::Media>, String, f32);
+impl Render for Zoom {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        stack()
+            .w(px(256.))
+            .rounded_xl()
+            .bg(rgb(0x1c1e26))
+            .shadow_lg()
+            .p_2()
+            .gap_1()
+            .items_center()
+            .child(
+                div()
+                    .w(px(240. * self.2.min(1.)))
+                    .h(px(240. / self.2.max(1.)))
+                    .child(agent::thumbnail(self.0.clone())),
+            )
+            .child(div().text_xs().w_full().truncate().child(self.1.clone()))
+    }
+}
+pub(super) fn tray() -> Div {
+    stack()
+        .flex_shrink_0()
+        .p_2()
+        .rounded_xl()
+        .bg(rgb(0x14161c))
+        .border_1()
+        .border_color(rgba(0xffffff0e))
+}
+pub(super) fn plus(id: Option<String>, cx: &Context<Studio>) -> Stateful<Div> {
+    let area = Region::default();
+    let anchor = area.clone();
+    button(
+        if id.is_some() {
+            "node-add-ref"
+        } else {
+            "agent-add-ref"
+        },
+        "+",
+        cx,
+        move |s, w, cx| {
+            match &id {
+                Some(id) => s.open_refs(id.clone(), w, cx),
+                None => s.pick_for_chat(w, cx),
+            }
+            let b = anchor.get();
+            let below = b.origin.y + b.size.height + px(6.);
+            let top = if below + px(340.) <= w.viewport_size().height {
+                below
+            } else {
+                b.origin.y - px(338.)
+            };
+            s.board.graph.picker_at = point(b.origin.x, top)
+        },
+    )
+    .size(px(60.))
+    .relative()
+    .child(measure(area))
+    .justify_center()
+    .text_xl()
+    .rounded_xl()
+    .bg(rgb(0x212530))
+    .hover(|d| d.text_color(rgb(0x7dd3fc)).bg(rgb(0x26364a)))
+    .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("添加参考图").build(w, cx))
+    .child(
+        canvas(
+            |_, _, _| (),
+            |b, _, w, _| {
+                for i in 0..7 {
+                    let x = px(7. + 7. * i as f32);
+                    for y in [px(1.), px(58.)] {
+                        for (dx, dy, width, height) in [(x, y, 4., 1.), (y, x, 1., 4.)] {
+                            w.paint_quad(fill(
+                                Bounds::new(b.origin + point(dx, dy), size(px(width), px(height))),
+                                rgb(0x596278),
+                            ))
+                        }
+                    }
+                }
+            },
+        )
+        .absolute()
+        .inset_0(),
+    )
+}
+pub(super) fn input_frame(node: bool, focused: bool, cx: &Context<Studio>) -> Div {
+    div()
+        .relative()
+        .h(px(if node { 116. } else { 94. }))
+        .rounded_xl()
+        .bg(rgb(0x12141a))
+        .border_1()
+        .border_color(rgba(if focused { 0x70c5ff99 } else { 0xffffff12 }))
+        .p_2()
+        .pr_8()
+        .text_sm()
+        .child(
+            button(
+                if node { "node-full" } else { "agent-full" },
+                "",
+                cx,
+                move |s, w, cx| s.full_prompt(node, w, cx),
+            )
+            .absolute()
+            .top_1()
+            .right_1()
+            .px_1()
+            .child(icon("expand-output"))
+            .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("浮起编辑").build(w, cx)),
+        )
+}
+
+pub(super) fn preview(j: usize, a: &Asset, pic: Option<media::Media>) -> Stateful<Div> {
+    let image = agent::thumbnail(pic.clone());
+    let label = format!("图{} · {}", j + 1, a.name);
+    let aspect = a.width.unwrap_or(1).max(1) as f32 / a.height.unwrap_or(1).max(1) as f32;
+    div()
+        .id(("preview-ref", j))
+        .tooltip(move |_, cx| cx.new(|_| Zoom(pic.clone(), label.clone(), aspect)).into())
+        .relative()
+        .size_full()
+        .child(image)
+        .child(badge(j))
 }

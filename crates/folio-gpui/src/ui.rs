@@ -1241,6 +1241,7 @@ impl Studio {
 }
 impl Render for Studio {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prepare_prompt(w, cx);
         self.track_navigation();
         let current = self.selected_asset();
         let mut body = div().flex().flex_1().min_h_0();
@@ -1318,6 +1319,15 @@ impl Render for Studio {
                     w.prevent_default();
                     return;
                 }
+                if s.board.graph.compare.is_some() {
+                    if s.board.close_compare(&e.keystroke.key) {
+                        w.focus(&s.focus);
+                        cx.notify()
+                    }
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    return;
+                }
                 if let Some(view) = s.lightbox.as_mut() {
                     if view.key(&e.keystroke.key) {
                         s.lightbox = None;
@@ -1331,10 +1341,30 @@ impl Render for Studio {
                     cx.stop_propagation();
                     return;
                 }
+                if s.board.graph.expanded.is_some() {
+                    if e.keystroke.key == "escape" {
+                        s.close_prompt(w);
+                        cx.stop_propagation();
+                        w.prevent_default();
+                        cx.notify()
+                    }
+                    return;
+                }
+                if e.keystroke.key == "escape" && s.agent.dismiss_options() {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if e.keystroke.key == "escape"
                     && ((s.settings == Some(5) && s.ai.dismiss_dropdown())
                         || std::mem::take(&mut s.board.category_open))
                 {
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    cx.notify();
+                    return;
+                }
+                if e.keystroke.key == "escape" && s.board.graph.escape_menu() {
                     cx.stop_propagation();
                     w.prevent_default();
                     cx.notify();
@@ -1459,7 +1489,10 @@ impl Render for Studio {
             )
             // Install before the overlay children, even before the first drag frame.
             .when(
-                self.board.active.is_some() && self.lightbox.is_none(),
+                self.board.active.is_some()
+                    && self.lightbox.is_none()
+                    && self.board.graph.compare.is_none()
+                    && self.board.graph.expanded.is_none(),
                 |root| {
                     let motion = cx.listener(Self::capture_board_motion);
                     let release = cx.listener(Self::capture_board_release);
@@ -1571,6 +1604,15 @@ impl Render for Studio {
         }
         if self.board_modal_open() {
             root = root.child(self.board_modal(cx));
+        }
+        if self.board.panel == "参考图" && self.board.active.is_some() {
+            root = root.child(self.reference_picker(cx))
+        }
+        if self.board.graph.expanded.is_some() {
+            root = root.child(self.prompt_overlay(cx))
+        }
+        if self.board.graph.compare.is_some() {
+            root = root.child(self.compare_view(w, cx))
         }
         if self.lightbox.is_some() {
             root = root.child(self.lightbox_view(w, cx))
@@ -1691,6 +1733,7 @@ pub(crate) struct Scrolls {
     pub depth: ScrollHandle,
     pub picker: UniformListScrollHandle,
     pub creation: ScrollHandle,
+    pub prompt: ScrollHandle,
     pub providers: ScrollHandle,
     pub nodes: std::cell::RefCell<HashMap<String, NodeScrolls>>,
 }

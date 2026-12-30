@@ -121,6 +121,12 @@ pub struct UpdateAssetMetaPayload {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Board {
+    #[serde(default)]
+    pub groups: Vec<BoardGroup>,
+    #[serde(default)]
+    pub recipes: Vec<BoardNode>,
+    #[serde(default)]
+    pub defaults: ImageDefaults,
     pub id: String,
     pub name: String,
     pub viewport_json: String,
@@ -132,6 +138,21 @@ pub struct Board {
     pub edges: Vec<BoardEdge>,
 }
 
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BoardGroup {
+    pub id: String,
+    pub name: String,
+    pub members: Vec<String>,
+}
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ImageDefaults {
+    pub provider_id: Option<String>,
+    pub resolution: String,
+    pub aspect_ratio: String,
+    pub quality: String,
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BoardItem {
     pub id: String,

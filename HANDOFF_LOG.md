@@ -1,5 +1,17 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-30] v0.5.4 第二批 — 无限画布生图、连线、分组与卷帘对比
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.5.4-canvas-workflow-and-polish) 在第一批 ae4ef66 上继续，版本保持 0.5.4。冻结 src/、清单、锁文件及 src-tauri/ 未改动。
+
+- Core models.rs、db/boards.rs 扩展 board_graphs，兼容旧版节点与连线数组。新增生成记录、画布级生图偏好与混合分组，纳入保存、历史恢复及删除清理。
+- GPUI board/external.rs、nodes.rs 将节点成图暂存到库外 board-external/，生成后原地转换为未入库图片，多张横排，来源连线复制到各张，已有下游接首张。复用原生画布图片的编辑、全屏及 480/1600/4096 分级解码。满意后手动导入再走同步规则。右侧 Agent 延用原入库行为。
+- 单选成图可编辑提示词并新建继承参数和来源的分支。新空框宽 200，分辨率、比例、画质和接口按画布记忆。agent.rs、mentions.rs、ui.rs 统一参考槽、提示词内框、分组参数和浮起编辑，共用输入状态，支持缩略图悬停和 @图N。
+- 拖线到空地提供按方向新建节点、便签、选图或发给 Agent 的入口。连线可点选、加选、框选、批删与撤销。端口按叠放遮挡和悬停显示，直径 10 至 15 屏幕像素。board/groups.rs、board.rs、main.rs、controls.rs 支持 Ctrl+G 打组、Ctrl+Shift+G 解散、组名双击修改、Alt 或双击穿透。
+- board/compare.rs 支持单图选配对图、双图直开、卷帘与并排、同步缩放平移、交换和 Esc 退出。对比保留画布裁切、翻转、灰度和调色。
+- Linux 加载 /workspace/.folio-dev/env.sh 并复用共享 target。三个 crate 的 rustfmt --check、cargo check 和 cargo test 全通过，零错误零警告。Core 104、GPUI 14 + 125、Tauri 23，共 266 项。新增旧图结构、暂存与分支、解码档位、连线命中及历史、端口遮挡、分组和卷帘状态测试。剪藏回归、三份扩展 JS 语法、三份工作流 YAML 解析（环境无 actionlint）及 git diff --check 通过。
+- 尚未运行 Windows CI、实机、付费生图、真实云端同步或发布。下一步在 Windows 核验多 DPI 下输入法与浮层定位、拖线遮挡与空地落点、组内编辑和撤销、高清卷帘拖动、批量成图重开与导入前后 Drive 行为。未入库成图仅保存在本机外部缓存，请勿清理该目录。
+
 ## [2026-12-30] v0.5.4 第一批 — Drive 传输、CLI 诊断、画布删除保护与界面整理
 
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.5.4-canvas-workflow-and-polish) 从 origin/main `c08e4f7` 切出。六份清单与四份锁文件同步 0.5.4，冻结 `src/` 无变化，Tauri 仅改版本与依赖锁，无 GPUI。

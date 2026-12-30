@@ -391,7 +391,11 @@ impl Panel {
         cx.subscribe(&field, |s, f, event: &InputEvent, cx| {
             match event {
                 InputEvent::Change => s.agent.mentions.update(f.read(cx)),
-                InputEvent::Blur => s.agent.mentions.close(),
+                InputEvent::Focus => s.agent.mentions.focused = true,
+                InputEvent::Blur => {
+                    s.agent.mentions.focused = false;
+                    s.agent.mentions.close()
+                }
                 _ => return,
             }
             cx.notify()
@@ -480,23 +484,24 @@ pub(super) fn params(
     cx: &Context<Studio>,
     select: impl Fn(&mut Studio, usize, &'static str) + Clone + 'static,
 ) -> Div {
-    let mut panel = stack().gap_1().flex_shrink_0();
-    for (g, (name, values)) in [
-        ("质量", &["low", "medium", "high"][..]),
+    let mut panel = stack().gap_3().p_1().flex_shrink_0();
+    for (g, name, values) in [
+        (3, "分辨率", &["1K", "2K", "4K"][..]),
         (
-            "画幅",
+            1,
+            "画幅比例",
             &["auto", "1:1", "16:9", "9:16", "4:3", "3:2", "21:9"][..],
         ),
-        ("张数", &["1", "2", "3", "4"][..]),
-        ("分辨率", &["1K", "2K", "4K"][..]),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut row = bar()
-            .flex_wrap()
-            .child(div().text_color(rgb(0xa1a1aa)).child(name));
+        (0, "画质", &["low", "medium", "high"][..]),
+        (2, "张数", &["1", "2", "3", "4"][..]),
+    ] {
+        panel = panel.child(div().text_xs().text_color(rgb(0xbcc2d2)).child(name));
+        let mut row = bar().gap_1();
         for (i, &value) in values.iter().enumerate() {
+            if i == 4 {
+                panel = panel.child(row);
+                row = bar().gap_1()
+            }
             let action = select.clone();
             let active = match g {
                 0 => quality(q) == quality(value),
@@ -514,14 +519,39 @@ pub(super) fn params(
                         },
                         g * 10 + i,
                     ),
-                    if g == 0 { quality(value) } else { value },
+                    if g == 0 {
+                        quality(value).to_string()
+                    } else if g == 2 {
+                        format!("{value} 张")
+                    } else {
+                        value.into()
+                    },
                     cx,
                     move |s, _, _| action(s, g, value),
                 )
-                .px_1p5()
-                .h(px(25.))
+                .flex_1()
+                .min_w_0()
+                .px_0()
+                .justify_center()
+                .h(px(30.))
+                .rounded_lg()
+                .bg(rgb(0x191c25))
+                .when(g == 1, |d| {
+                    let k = [1., 1., 1.78, 0.56, 1.33, 1.5, 2.33][i] as f32;
+                    d.child(
+                        div()
+                            .border_1()
+                            .rounded_sm()
+                            .border_color(rgb(0x9eb1c4))
+                            .w(px(13. * k.min(1.)))
+                            .h(px(13. / k.max(1.))),
+                    )
+                })
                 .when(active, |d| d.bg(rgb(0x284b65)).text_color(rgb(0x9dddff))),
             )
+        }
+        if g == 1 {
+            row = row.child(div().flex_1())
         }
         panel = panel.child(row)
     }
@@ -832,11 +862,11 @@ impl Studio {
             if !t.refs.is_empty() {
                 user = user.child(bar().flex_wrap().children(t.refs.iter().enumerate().map(
                     |(j, r)| {
-                        div()
-                            .relative()
-                            .size(px(42.))
-                            .child(picture(&mut self.decoder, &r.asset))
-                            .child(mentions::badge(j))
+                        div().relative().size(px(42.)).child(mentions::preview(
+                            j,
+                            &r.asset,
+                            self.decoder.get(&r.asset, false),
+                        ))
                     },
                 )))
             }
@@ -914,26 +944,21 @@ impl Studio {
         }
         let mut composer = stack()
             .rounded_2xl()
-            .bg(rgb(0x22242c))
+            .bg(rgb(0x1c1e26))
             .border_1()
             .border_color(rgba(0xffffff18))
             .p_2()
             .gap_2()
             .flex_shrink_0();
-        if !chat.refs.is_empty() {
-            let mut refs = bar().id("pending-refs").h(px(44.)).w_full();
+        {
+            let mut refs = bar().id("pending-refs").h(px(60.)).w_full();
             for (j, r) in chat.refs.iter().enumerate() {
                 refs = refs.child(
                     div()
                         .relative()
                         .flex_shrink_0()
-                        .size(px(42.))
-                        .child(mentions::tile(
-                            None,
-                            j,
-                            picture(&mut self.decoder, &r.asset),
-                            cx,
-                        ))
+                        .size(px(60.))
+                        .child(mentions::tile(None, j, &r.asset, &mut self.decoder, cx))
                         .child(
                             button(("remove-ref", j), "×", cx, move |s, _, _| {
                                 s.agent.chats[s.agent.current].refs.remove(j);
@@ -951,7 +976,11 @@ impl Studio {
                         ),
                 )
             }
-            composer = composer.child(ui::horizontal(stack().flex_shrink_0(), &p.refs, refs))
+            composer = composer.child(ui::horizontal(
+                mentions::tray(),
+                &p.refs,
+                refs.child(mentions::plus(None, cx)),
+            ))
         }
         let assets = chat
             .refs
@@ -959,8 +988,7 @@ impl Studio {
             .map(|r| r.asset.clone())
             .collect::<Vec<_>>();
         composer = composer.child(mentions::wrap(
-            div()
-                .h(px(86.))
+            mentions::input_frame(false, p.mentions.focused, cx)
                 .capture_action(cx.listener(|s, _: &gpui_component::input::Enter, w, cx| {
                     cx.stop_propagation();
                     s.agent_send(w, cx)
@@ -980,22 +1008,29 @@ impl Studio {
                         }
                     }
                 }))
-                .child(Input::new(&p.field).appearance(false).h_full()),
+                .when(self.board.graph.expanded != Some(false), |d| {
+                    d.child(Input::new(&p.field).appearance(false).h_full())
+                }),
             &p.mentions,
             false,
             &assets,
             &mut self.decoder,
             cx,
         ));
+        let trigger = Region::default();
         let toolbar = bar()
             .gap_0p5()
             .child(tool("attach", "add", cx, Self::attach_images))
-            .child(tool(
-                "presets",
-                if image { "filter" } else { "book" },
-                cx,
-                |s, _, _| s.agent.toggle(Menu::Options),
-            ))
+            .child(
+                tool(
+                    "presets",
+                    if image { "filter" } else { "book" },
+                    cx,
+                    |s, _, _| s.agent.toggle(Menu::Options),
+                )
+                .relative()
+                .child(measure(trigger.clone())),
+            )
             .child(
                 button("switch-agent", "", cx, |s, _, _| {
                     s.agent.toggle(Menu::Modes)
@@ -1190,7 +1225,10 @@ impl Studio {
                 .p_2()
                 .bg(rgb(0x292c36))
                 .occlude()
-                .on_mouse_down_out(cx.listener(|s, _, _, cx| {
+                .on_mouse_down_out(cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                    if trigger.get().contains(&e.position) {
+                        return;
+                    }
                     s.agent.menu = Menu::Closed;
                     cx.notify()
                 }));
@@ -1205,7 +1243,11 @@ impl Studio {
             } else if p.menu == Menu::Modes {
                 popup.child(list)
             } else {
-                popup.child(ui::vertical(stack().max_h(px(224.)), &p.choices, list))
+                popup.child(ui::vertical(
+                    stack().max_h(px(if p.menu == Menu::Options { 425. } else { 224. })),
+                    &p.choices,
+                    list,
+                ))
             };
             if p.menu == Menu::Providers {
                 popup = popup.child(
@@ -1494,4 +1536,30 @@ fn model_modes_filter_and_remember() {
     assert_eq!(m.selected(&list).unwrap().id, "4");
     m.mode = Mode::Agent;
     assert_eq!(m.selected(&list).unwrap().id, "0");
+}
+impl Panel {
+    pub(super) fn add_reference(&mut self, item: BoardItem, asset: Arc<Asset>, gray: bool) {
+        self.chats[self.current]
+            .refs
+            .push(Reference { asset, item, gray })
+    }
+}
+impl Panel {
+    pub(super) fn prompt_data(&self) -> (Entity<InputState>, Vec<Arc<Asset>>) {
+        (
+            self.field.clone(),
+            self.chats[self.current]
+                .refs
+                .iter()
+                .map(|r| r.asset.clone())
+                .collect(),
+        )
+    }
+    pub(crate) fn dismiss_options(&mut self) -> bool {
+        if self.menu == Menu::Closed {
+            return false;
+        }
+        self.menu = Menu::Closed;
+        true
+    }
 }

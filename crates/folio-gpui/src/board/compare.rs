@@ -1,0 +1,211 @@
+use super::*;
+pub(crate) struct Compare {
+    pics: [Arc<Asset>; 2],
+    fx: [media::Effects; 2],
+    split: f32,
+    side: bool,
+    zoom: f32,
+    pan: Point<Pixels>,
+    drag: Option<(bool, Point<Pixels>)>,
+}
+impl Compare {
+    pub(super) fn new(a: Arc<Asset>, b: Arc<Asset>) -> Self {
+        Self {
+            pics: [a, b],
+            fx: Default::default(),
+            split: 0.5,
+            side: false,
+            zoom: 1.,
+            pan: Default::default(),
+            drag: None,
+        }
+    }
+    pub(super) fn edits(mut self, board: &Board, ids: [Option<&str>; 2]) -> Self {
+        for (slot, id) in self.fx.iter_mut().zip(ids) {
+            if let Some(item) = board.items.iter().find(|i| Some(i.id.as_str()) == id) {
+                *slot = media::Effects::from_item(item, board.global_grayscale)
+            }
+        }
+        self
+    }
+    fn swap(&mut self) {
+        self.fx.swap(0, 1);
+        self.pics.swap(0, 1)
+    }
+    fn toggle(&mut self) {
+        self.side ^= true;
+        self.drag = None
+    }
+}
+impl Studio {
+    pub(crate) fn compare_view(&mut self, w: &Window, cx: &Context<Self>) -> Div {
+        let v = self.board.graph.compare.as_ref().unwrap();
+        let size = w.viewport_size();
+        let width = f32::from(size.width).max(1.);
+        let height = f32::from(size.height);
+        let mut root = div()
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x090a0df8))
+            .occlude()
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(v) = &mut s.board.graph.compare {
+                        v.drag = Some((
+                            !v.side && (f32::from(e.position.x) - width * v.split).abs() < 16.,
+                            e.position,
+                        ));
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|s, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(v) = &mut s.board.graph.compare {
+                        v.drag = None
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
+                if let Some(v) = &mut s.board.graph.compare
+                    && let Some((split, last)) = &mut v.drag
+                {
+                    if e.pressed_button != Some(MouseButton::Left) {
+                        v.drag = None;
+                        return;
+                    }
+                    if *split {
+                        v.split = (f32::from(e.position.x) / width).clamp(0.01, 0.99)
+                    } else {
+                        v.pan += e.position - *last
+                    }
+                    *last = e.position;
+                    cx.notify()
+                }
+            }))
+            .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
+                cx.stop_propagation();
+                if let Some(v) = &mut s.board.graph.compare {
+                    v.zoom = (v.zoom * (f32::from(e.delta.pixel_delta(px(20.)).y) * 0.003).exp())
+                        .clamp(0.25, 8.);
+                    cx.notify()
+                }
+            }));
+        let pane = if v.side { width / 2. } else { width };
+        for i in [1, 0] {
+            let mut layer = div()
+                .absolute()
+                .overflow_hidden()
+                .top_0()
+                .bottom_0()
+                .left(px(if v.side && i == 1 { pane } else { 0. }))
+                .w(px(if i == 0 && !v.side {
+                    width * v.split
+                } else {
+                    pane
+                }));
+            if let Some(media::Media::Picture(pic)) =
+                self.decoder
+                    .effects(&v.pics[i], media::Tier::High, v.fx[i].clone())
+            {
+                layer = layer.child(
+                    img(pic)
+                        .absolute()
+                        .object_fit(ObjectFit::Contain)
+                        .w(px(pane * v.zoom))
+                        .h(px(height * v.zoom))
+                        .left(px(pane * (1. - v.zoom) / 2.) + v.pan.x)
+                        .top(px(height * (1. - v.zoom) / 2.) + v.pan.y),
+                )
+            }
+            root = root.child(layer)
+        }
+        if !v.side {
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(width * v.split - 1.))
+                    .w(px(2.))
+                    .h_full()
+                    .bg(rgb(0xbae6fd))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .child(
+                        div()
+                            .absolute()
+                            .top(relative(0.5))
+                            .left(px(-15.))
+                            .rounded_full()
+                            .p_2()
+                            .bg(rgb(0x284b65))
+                            .child("↔"),
+                    ),
+            )
+        }
+        let name = |i: usize| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(v.pics[i].name.clone())
+        };
+        root.child(
+            bar()
+                .absolute()
+                .top_3()
+                .left_3()
+                .right_3()
+                .bg(rgba(0x191b22ec))
+                .rounded_xl()
+                .p_2()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(name(0))
+                .child(button("swap", "左右互换", cx, |s, _, _| {
+                    s.board.graph.compare.as_mut().unwrap().swap()
+                }))
+                .child(button(
+                    "mode",
+                    if v.side { "卷帘" } else { "并排" },
+                    cx,
+                    |s, _, _| s.board.graph.compare.as_mut().unwrap().toggle(),
+                ))
+                .child(name(1))
+                .child(button("dismiss", "×", cx, |s, _, _| {
+                    s.board.graph.compare = None
+                })),
+        )
+    }
+}
+
+impl CanvasState {
+    pub(crate) fn close_compare(&mut self, key: &str) -> bool {
+        key == "escape" && self.graph.compare.take().is_some()
+    }
+}
+#[core::prelude::v1::test]
+fn curtain_and_side_by_side() {
+    let asset = |id: &str| {
+        Arc::new(media::local_record(
+            std::path::Path::new(id),
+            id.into(),
+            "image",
+            "PNG".into(),
+            10,
+        ))
+    };
+    let mut st = CanvasState::default();
+    st.graph.compare = Some(Compare::new(asset("first"), asset("second")));
+    let view = st.graph.compare.as_mut().unwrap();
+    assert!(!view.side);
+    assert_eq!(view.split, 0.5);
+    view.swap();
+    view.toggle();
+    assert_eq!(view.pics[0].name, "second");
+    assert!(view.side);
+    assert!(!st.close_compare("left"));
+    assert!(st.close_compare("escape"));
+    assert!(st.graph.compare.is_none());
+}

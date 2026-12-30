@@ -1,8 +1,10 @@
 pub(crate) mod agent;
 mod collage;
+mod compare;
 mod depth_panel;
 pub(crate) mod external;
 mod grading;
+mod groups;
 mod hud;
 pub(crate) mod layout;
 mod mentions;
@@ -271,6 +273,7 @@ pub struct CanvasState {
     pending_save: bool,
     after_drag: Vec<Completion>,
     node_base: HashSet<String>,
+    pub(crate) naming: Option<String>,
     collapse: Option<(bool, String)>,
     note_bar: ScrollHandle,
     ink_bar: ScrollHandle,
@@ -369,6 +372,9 @@ impl CanvasState {
             b.items = old.items;
             b.nodes = old.nodes;
             b.edges = old.edges;
+            b.groups = old.groups;
+            b.recipes = old.recipes;
+            b.defaults = old.defaults;
             self.graph = Default::default();
             self.checkpoint = Some(b.clone());
             self.selected = Default::default();
@@ -510,6 +516,7 @@ impl CanvasState {
         let (u, v) = self.view.world(self.point);
         self.selected.ids.clone_from(&self.base);
         self.graph.selected.clone_from(&self.node_base);
+        self.edge_marquee((x, y), (u, v));
         if let Some(b) = &self.active {
             for n in &b.nodes {
                 if n.x <= x.max(u)
@@ -538,6 +545,7 @@ impl CanvasState {
                 .find(|i| self.selected.ids.contains(&i.id))
                 .map(|i| i.id.clone());
         }
+        self.expand_groups();
     }
     fn focus_item(&mut self, id: &str) {
         if self.grading.as_deref() != Some(id) {
@@ -643,11 +651,16 @@ impl Studio {
         if let Some((start, id)) = self.board.right.take() {
             let d = e.position - start;
             if f32::from(d.x).hypot(f32::from(d.y)) <= 4. {
-                self.board.graph.dismiss();
+                self.board.graph.close_menus();
                 self.board.point = self.board.local(e.position);
                 self.board.panel = "";
                 self.board.draft = None;
                 if let Some(id) = id {
+                    if !self.board.selected.ids.contains(&id) {
+                        self.board.graph.dismiss();
+                        self.board.focus_item(&id);
+                        self.board.expand_groups();
+                    }
                     self.board.focus_item(&id);
                     self.menu(
                         "画布项",
@@ -658,6 +671,7 @@ impl Studio {
                         cx,
                     )
                 } else {
+                    self.board.graph.dismiss();
                     self.board.selected = Default::default();
                     self.menu("画布", None, String::new(), e.position, w, cx)
                 }
@@ -681,6 +695,8 @@ impl Studio {
             b.items.sort_by_key(|i| i.z_index);
             if let Some(old) = self.board.checkpoint.replace(b.clone())
                 && (old.nodes != b.nodes
+                    || old.recipes != b.recipes
+                    || old.groups != b.groups
                     || old.edges != b.edges
                     || old.items != b.items
                     || old.global_grayscale != b.global_grayscale)
@@ -796,6 +812,14 @@ impl Studio {
         self.edit(String::new(), w, cx);
     }
     pub fn action(&mut self, op: &'static str, w: &mut Window, cx: &mut Context<Self>) {
+        if op.starts_with("卷帘对比") {
+            self.compare_selection(w, cx);
+            return;
+        }
+        if matches!(op, "打组" | "取消打组") {
+            self.group_action(op == "取消打组");
+            return;
+        }
         if op == "发给右侧 Agent" {
             self.attach_images(w, cx);
             return;
@@ -956,6 +980,10 @@ impl Studio {
                 return;
             }
             _ => {
+                if matches!(op, "置顶" | "置底") {
+                    b.nodes
+                        .sort_by_key(|n| state.graph.selected.contains(&n.id) == (op == "置顶"))
+                }
                 let top = b.items.last().map_or(0, |i| i.z_index + 1);
                 let bottom = b.items.first().map_or(0, |i| i.z_index - 1);
                 for i in b
@@ -1235,6 +1263,10 @@ impl Studio {
                         .rev()
                         .find(|i| paint::hit(i, pos, 4. / st.view.k))
                         .map(|i| i.id.clone());
+                    if hit.is_none() && s.board.click_edge(pos, false, true) {
+                        s.menu("连线", None, String::new(), e.position, w, cx);
+                        return;
+                    }
                     s.board.right = Some((e.position, hit));
                 }),
             )
@@ -1277,15 +1309,21 @@ impl Studio {
                             })
                             .map(|i| i.id.clone())
                         {
-                            st.pick_item(id, multi, e.position);
+                            st.pick_member(id, e);
+                            cx.notify();
+                            return;
+                        }
+                        if st.click_edge(st.view.world(st.point), multi, false) {
                             cx.notify();
                             return;
                         }
                         if !multi {
+                            st.graph.edges.clear();
                             st.graph.selected.clear();
                             st.selected = Default::default();
                             st.grading = None;
                         }
+                        st.graph.edge_base = st.graph.edges.clone();
                         st.node_base = st.graph.selected.clone();
                         st.base = st.selected.ids.clone();
                         st.anchor = st.point;
@@ -1314,6 +1352,7 @@ impl Studio {
                     st.hover_ports(w, cx)
                 }
             }));
+        area = self.group_frames(area, cx);
         area = nodes::lines(area, state);
         for i in &b.items {
             let id = i.id.clone();
@@ -1399,7 +1438,7 @@ impl Studio {
                             return;
                         }
                         let multi = e.modifiers.control || e.modifiers.shift;
-                        s.board.pick_item(id.clone(), multi, e.position);
+                        s.board.pick_member(id.clone(), e);
                         if focusable && !multi && e.click_count == 2 {
                             s.board.drag = None;
                             s.board.fit_view(true, Some(&id));
@@ -1449,6 +1488,18 @@ impl Studio {
                 } else {
                     card = card.child(a.name.clone());
                 }
+            }
+            if chosen
+                && state.selected.ids.len() == 1
+                && i.kind == "image"
+                && w >= 90.
+                && h >= 55.
+                && !state.moving()
+                && let Some(a) = external::resolve(i, &self.library)
+            {
+                card = card.child(generation::expand(cx, move |s| {
+                    s.preview_outputs(vec![a.clone()], 0)
+                }))
             }
             if external::external(i) && chosen {
                 card = card.child(
@@ -1594,9 +1645,7 @@ impl Studio {
             );
         }
         let mut panel = stack().flex_1().min_w_0().child(tools);
-        if state.panel == "参考图" {
-            area = area.child(self.reference_picker(cx));
-        }
+
         if state.panel == "搜索" {
             let size = state.region.get().size;
             let width = f32::from(size.width).clamp(240., 370.);
@@ -2065,6 +2114,9 @@ fn marquee_in_world_space_preserves_additive_selection() {
         active: Some(Board {
             nodes: vec![],
             edges: vec![],
+            groups: vec![],
+            recipes: vec![],
+            defaults: Default::default(),
             id: "a".into(),
             name: "demo".into(),
             viewport_json: String::new(),
@@ -2157,6 +2209,9 @@ fn focus_and_restore() {
         active: Some(Board {
             nodes: vec![],
             edges: vec![],
+            groups: vec![],
+            recipes: vec![],
+            defaults: Default::default(),
             id: "b".into(),
             name: "".into(),
             viewport_json: String::new(),

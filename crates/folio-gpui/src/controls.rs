@@ -514,6 +514,14 @@ impl Studio {
     }
     fn execute(&mut self, m: Menu, action: &'static str, w: &mut Window, cx: &mut Context<Self>) {
         self.popup = None;
+        if m.kind == "连线" {
+            if let Some(b) = &mut self.board.active {
+                b.edges.retain(|e| !self.board.graph.edges.contains(&e.id));
+                self.board.graph.edges.clear();
+                self.save_board()
+            }
+            return;
+        }
         if m.kind == "画布管理" {
             if self.board.active.as_ref().is_none_or(|b| b.id != m.path) {
                 self.open_board(m.path.clone())
@@ -827,6 +835,7 @@ impl Studio {
             let mut entries = match m.kind {
                 "画布管理" => vec!["重命名画布", "删除画布"],
                 "分类区" => vec!["新建分类文件夹"],
+                "连线" => vec!["删除连线"],
                 "文件夹" => vec![
                     "修改图标与颜色",
                     "重命名",
@@ -910,6 +919,29 @@ impl Studio {
                 );
             }
             if m.kind == "画布项" {
+                if self.board.graph.selected.is_empty()
+                    && self.board.active.as_ref().is_some_and(|b| {
+                        b.items
+                            .iter()
+                            .filter(|i| {
+                                i.kind == "image" && self.board.selected.ids.contains(&i.id)
+                            })
+                            .count()
+                            == self.board.selected.ids.len()
+                    })
+                {
+                    match self.board.selected.ids.len() {
+                        1 => entries.push("卷帘对比…"),
+                        2 => entries.push("卷帘对比"),
+                        _ => (),
+                    }
+                }
+                if self.board.grouped() {
+                    entries.push("取消打组")
+                }
+                if self.board.selected.ids.len() + self.board.graph.selected.len() >= 2 {
+                    entries.push("打组")
+                }
                 entries = alignment_entries(entries, &q)
             }
             let mut previous = "";
@@ -1502,6 +1534,8 @@ fn board_symbol(label: &str) -> (&'static str, &'static str) {
         "编辑便签" => ("调色与编辑", "note"),
         "画笔标注 (B)" => ("调色与编辑", "brush"),
         "退出画笔 (Esc)" => ("调色与编辑", "brush"),
+        "卷帘对比" | "卷帘对比…" => ("图像", "image"),
+        "打组" | "取消打组" => ("分组", "compact"),
         ALIGN_MENU => ("布局", "compact"),
         "选区紧密排布" => ("排列与对齐", "compact"),
         "横向排成一行" => ("排列与对齐", "arrange-row"),

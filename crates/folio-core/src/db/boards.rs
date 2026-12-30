@@ -1,5 +1,40 @@
 use super::*;
 use crate::models::{Board, BoardItem};
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct Graph {
+    nodes: Vec<crate::models::BoardNode>,
+    edges: Vec<crate::models::BoardEdge>,
+    recipes: Vec<crate::models::BoardNode>,
+    groups: Vec<crate::models::BoardGroup>,
+    defaults: crate::models::ImageDefaults,
+}
+fn encode_graph(board: &Board) -> serde_json::Result<String> {
+    serde_json::to_string(
+        &serde_json::json!({"nodes":board.nodes,"edges":board.edges,"recipes":board.recipes,"groups":board.groups,"defaults":board.defaults}),
+    )
+}
+fn decode_graph(raw: &str) -> serde_json::Result<Graph> {
+    if raw.trim_start().starts_with('[') {
+        let (nodes, edges) = serde_json::from_str(raw)?;
+        Ok(Graph {
+            nodes,
+            edges,
+            ..Default::default()
+        })
+    } else {
+        serde_json::from_str(raw)
+    }
+}
+#[test]
+fn graph_versions() {
+    let old = decode_graph("[[],[]]").unwrap();
+    assert!(old.groups.is_empty() && old.recipes.is_empty());
+    let graph=decode_graph(r#"{"groups":[{"members":["a","b"]}],"recipes":[{"id":"a","prompt":"test"}],"defaults":{"resolution":"4K"}}"#).unwrap();
+    assert_eq!(graph.groups[0].members.len(), 2);
+    assert_eq!(graph.recipes[0].prompt, "test");
+    assert_eq!(graph.defaults.resolution, "4K")
+}
 fn summary(r: &rusqlite::Row) -> rusqlite::Result<Board> {
     Ok(Board {
         id: r.get(0)?,
@@ -9,6 +44,9 @@ fn summary(r: &rusqlite::Row) -> rusqlite::Result<Board> {
         items: vec![],
         nodes: vec![],
         edges: vec![],
+        groups: vec![],
+        recipes: vec![],
+        defaults: Default::default(),
     })
 }
 impl<C: Cleanup> Database<C> {
@@ -85,8 +123,12 @@ impl<C: Cleanup> Database<C> {
             board
                 .edges
                 .retain(|edge| !removed(&edge.from) && !removed(&edge.to));
-            let graph =
-                serde_json::to_string(&(board.nodes, board.edges)).map_err(|e| e.to_string())?;
+            board.recipes.retain(|n| !items.contains(&n.id));
+            for group in &mut board.groups {
+                group.members.retain(|id| !items.contains(id))
+            }
+            board.groups.retain(|g| !g.members.is_empty());
+            let graph = encode_graph(&board).map_err(|e| e.to_string())?;
             self.conn
                 .execute(
                     "UPDATE board_graphs SET graph=? WHERE board_id=?",
@@ -137,13 +179,18 @@ impl<C: Cleanup> Database<C> {
             )
             .optional()?;
         if let Some(raw) = graph {
-            (board.nodes, board.edges) = serde_json::from_str(&raw).map_err(|e| {
+            let graph = decode_graph(&raw).map_err(|e| {
                 rusqlite::Error::FromSqlConversionFailure(
                     0,
                     rusqlite::types::Type::Text,
                     Box::new(e),
                 )
             })?;
+            board.nodes = graph.nodes;
+            board.edges = graph.edges;
+            board.recipes = graph.recipes;
+            board.groups = graph.groups;
+            board.defaults = graph.defaults;
         }
         let mut s=self.conn.prepare("SELECT id,kind,asset_id,x,y,width,height,z_index,flip_x,grayscale,crop_json,note_text,grade_json,depth_json FROM board_items WHERE board_id=? ORDER BY z_index,rowid")?;
         board.items = s
@@ -201,7 +248,7 @@ impl<C: Cleanup> Database<C> {
     }
     pub fn save_board_state(&self, board: Board) -> rusqlite::Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        let graph = serde_json::to_string(&(&board.nodes, &board.edges))
+        let graph = encode_graph(&board)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         tx.execute(
             "INSERT OR REPLACE INTO board_graphs(board_id,graph) VALUES (?,?)",

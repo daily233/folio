@@ -11,6 +11,17 @@ fn uid() -> String {
 }
 #[derive(Default)]
 pub(crate) struct State {
+    pub edges: HashSet<String>,
+    pub(super) edge_base: HashSet<String>,
+    pub expanded: Option<bool>,
+    pub compare: Option<super::compare::Compare>,
+    pub(super) picker_at: Point<Pixels>,
+    agent_pick: bool,
+    compare_from: Option<Arc<Asset>>,
+    owner: Option<String>,
+    pending: Option<(Port, XY)>,
+    drop_at: Option<XY>,
+
     pub selected: HashSet<String>,
     pub(super) mentions: mentions::Menu,
     viewed: HashMap<String, usize>,
@@ -32,9 +43,11 @@ impl State {
     }
     pub fn dismiss(&mut self) {
         self.selected.clear();
+        self.edges.clear();
         self.close_menus();
     }
     pub fn close_menus(&mut self) {
+        self.pending = None;
         self.params = false;
         self.menu = None;
         self.targets.clear();
@@ -51,10 +64,13 @@ fn key(p: &Port) -> (bool, &str) {
     }
 }
 fn node<'a>(b: &'a Board, id: &str) -> Option<&'a Node> {
-    b.nodes.iter().find(|n| n.id == id)
+    b.nodes.iter().chain(&b.recipes).find(|n| n.id == id)
 }
 fn node_mut<'a>(b: &'a mut Board, id: &str) -> Option<&'a mut Node> {
-    b.nodes.iter_mut().find(|n| n.id == id)
+    b.nodes
+        .iter_mut()
+        .chain(&mut b.recipes)
+        .find(|n| n.id == id)
 }
 fn pos(b: &Board, p: &Port) -> Option<XY> {
     let (is_item, id) = key(p);
@@ -106,24 +122,31 @@ fn normalize_wire(b: &Board, a: &Port, c: &Port) -> Option<(Port, Port)> {
     compatible(b, from, &to).then(|| (from.clone(), to))
 }
 fn compatible(b: &Board, from: &Port, to: &Port) -> bool {
-    if let ItemOutput { item_id } = from {
+    let recipe = matches!(to,ItemInput{item_id} if b.recipes.iter().any(|n|&n.id==item_id))
+        && matches!(
+            from,
+            ItemOutput { .. } | NodeImageOut { .. } | NodeTextOut { .. }
+        );
+    if !recipe && let ItemOutput { item_id } = from {
         let note = b.items.iter().any(|i| i.id == *item_id && i.kind == "note");
         if note != matches!(to, NodePromptIn { .. }) {
             return false;
         }
     }
-    if !matches!(
-        (from, to),
-        (ItemOutput { .. }, NodePromptIn { .. })
-            | (NodeImageOut { .. }, NodeRefImageIn { .. })
-            | (ItemOutput { .. }, NodeRefImageIn { .. })
-            | (NodeTextOut { .. }, NodePromptIn { .. })
-            | (NodeImageOut { .. }, ItemInput { .. })
-    ) || pos(b, from).is_none()
+    if !recipe
+        && !matches!(
+            (from, to),
+            (ItemOutput { .. }, NodePromptIn { .. })
+                | (NodeImageOut { .. }, NodeRefImageIn { .. })
+                | (ItemOutput { .. }, NodeRefImageIn { .. })
+                | (NodeTextOut { .. }, NodePromptIn { .. })
+                | (NodeImageOut { .. }, ItemInput { .. })
+        )
+        || pos(b, from).is_none()
         || pos(b, to).is_none()
         || b.edges
             .iter()
-            .any(|e| &e.to == to && (&e.from == from || matches!(to, ItemInput { .. })))
+            .any(|e| &e.to == to && (&e.from == from || !recipe && matches!(to, ItemInput { .. })))
     {
         return false;
     }
@@ -158,7 +181,28 @@ fn connect(b: &mut Board, from: Port, to: Port) -> bool {
 pub(super) fn prune(b: &mut Board) {
     let mut edges = std::mem::take(&mut b.edges);
     edges.retain(|e| pos(b, &e.from).is_some() && pos(b, &e.to).is_some());
+    b.recipes.retain(|n| b.items.iter().any(|i| i.id == n.id));
+    if !b.groups.is_empty() {
+        let ids: HashSet<_> = b
+            .items
+            .iter()
+            .map(|i| &i.id)
+            .chain(b.nodes.iter().map(|n| &n.id))
+            .collect();
+        for group in &mut b.groups {
+            group.members.retain(|id| ids.contains(id))
+        }
+        b.groups.retain(|g| !g.members.is_empty());
+    }
     b.edges = edges
+}
+fn preferences(n: &Node) -> folio_core::models::ImageDefaults {
+    folio_core::models::ImageDefaults {
+        provider_id: n.provider_id.clone(),
+        resolution: n.resolution.clone(),
+        quality: n.quality.clone(),
+        aspect_ratio: n.aspect_ratio.clone(),
+    }
 }
 fn add(b: &mut Board, kind: NodeKind, (x, y): XY) -> String {
     let id = uid();
@@ -170,7 +214,21 @@ fn add(b: &mut Board, kind: NodeKind, (x, y): XY) -> String {
         ..Node::default()
     };
     if kind == ImageGen {
-        set_ratio(&mut n, "auto");
+        n.w = 200.;
+        let d = &b.defaults;
+        n.provider_id = d.provider_id.clone();
+        n.resolution = ai::resolution(&d.resolution).into();
+        if !d.quality.is_empty() {
+            n.quality.clone_from(&d.quality)
+        }
+        set_ratio(
+            &mut n,
+            if d.aspect_ratio.is_empty() {
+                "auto"
+            } else {
+                &d.aspect_ratio
+            },
+        );
     }
     if kind == Agent {
         n.title = "Agent".into();
@@ -278,6 +336,7 @@ impl CanvasState {
             self.graph
                 .viewed
                 .retain(|id, _| !self.graph.selected.contains(id));
+            b.edges.retain(|e| !self.graph.edges.contains(&e.id));
             b.nodes.retain(|n| !self.graph.selected.contains(&n.id));
             b.items.retain(|i| !self.selected.ids.contains(&i.id));
             prune(b);
@@ -292,6 +351,16 @@ impl CanvasState {
         self.collapse = None;
         if self.space {
             self.begin_drag(Gesture::Pan, e.position, MouseButton::Left);
+            return;
+        }
+        let multi = e.modifiers.control || e.modifiers.shift;
+        if !multi {
+            self.graph.edges.clear()
+        }
+        if self.select_group(&id, multi, e.modifiers.alt || e.click_count == 2) {
+            if self.graph.selected.contains(&id) {
+                self.begin_drag(Gesture::Node, e.position, MouseButton::Left)
+            }
             return;
         }
         if e.modifiers.control || e.modifiers.shift {
@@ -366,6 +435,7 @@ impl Studio {
                     .map(|c| c.id.clone())
             }
         }
+        st.graph.edges.clear();
         st.graph.selected = HashSet::from([id]);
         st.reveal_creation();
         self.save_board();
@@ -388,7 +458,12 @@ impl Studio {
         if let Some(n) = self.board.active.as_mut().and_then(|b| node_mut(b, id)) {
             let h = n.h;
             f(n);
-            if n.h != h {
+            let resized = n.h != h;
+            let defaults = preferences(n);
+            if n.kind == ImageGen {
+                self.board.active.as_mut().unwrap().defaults = defaults;
+            }
+            if resized {
                 self.board.reveal_creation()
             }
             self.save_board()
@@ -408,7 +483,7 @@ impl Studio {
             .as_ref()
             .is_some_and(|(current, _)| current == &id);
         if new {
-            self.edit_prompt(id.clone(), w, cx)
+            self.edit_prompt(id.clone(), w, cx, true)
         }
         self.board.graph.mentions.close();
         if let Some((_, f)) = &self.board.graph.editor {
@@ -418,10 +493,26 @@ impl Studio {
             }
         }
     }
-    fn edit_prompt(&mut self, id: String, w: &mut Window, cx: &mut Context<Self>) {
-        if self.board.graph.end_edit() {
-            self.save_board()
+    pub(crate) fn prepare_prompt(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let st = &self.board;
+        if st.graph.selected.len() + st.selected.ids.len() != 1 || st.moving() {
+            return;
         }
+        let Some(id) = st.graph.selected.iter().chain(&st.selected.ids).next() else {
+            return;
+        };
+        if st
+            .active
+            .as_ref()
+            .and_then(|b| node(b, id))
+            .is_some_and(|n| n.kind == ImageGen)
+            && !st.graph.editor.as_ref().is_some_and(|(key, _)| key == id)
+        {
+            self.edit_prompt(id.clone(), w, cx, false)
+        }
+    }
+    fn edit_prompt(&mut self, id: String, w: &mut Window, cx: &mut Context<Self>, focus: bool) {
+        self.board.graph.end_edit();
         let Some(n) = self.board.active.as_ref().and_then(|b| node(b, &id)) else {
             return;
         };
@@ -432,6 +523,7 @@ impl Studio {
                 .placeholder("今天我们要创作什么")
                 .default_value(n.prompt.clone())
         });
+        self.board.graph.mentions = Default::default();
         self.board.graph.editor = Some((id.clone(), field.clone()));
         cx.subscribe(&field, move |s, field, event, cx| {
             if !s
@@ -451,9 +543,21 @@ impl Studio {
                         n.prompt = field.read(cx).value().to_string()
                     }
                 }
+                InputEvent::Focus => {
+                    s.board.graph.mentions.focused = true;
+                    cx.notify()
+                }
                 InputEvent::Blur => {
+                    s.board.graph.mentions.focused = false;
                     s.board.graph.mentions.close();
-                    s.board.graph.editor = None;
+                    if s.board
+                        .active
+                        .as_ref()
+                        .and_then(|b| node(b, &id))
+                        .is_some_and(|n| n.kind != ImageGen)
+                    {
+                        s.board.graph.editor = None;
+                    }
                     s.save_board();
                     cx.notify()
                 }
@@ -461,7 +565,9 @@ impl Studio {
             }
         })
         .detach();
-        field.update(cx, |i, cx| i.focus(w, cx))
+        if focus {
+            field.update(cx, |i, cx| i.focus(w, cx))
+        }
     }
     pub(crate) fn finish_wire(&mut self, p: Point<Pixels>) {
         let st = &mut self.board;
@@ -472,7 +578,13 @@ impl Studio {
         let (x, y) = st.view.world(st.local(p));
         let Some(b) = &mut st.active else { return };
         let Some(to) = near_port(b, (x, y), st.view.k, Some(&source)) else {
-            if near_port(b, (x, y), st.view.k, None).is_some() {
+            if st.region.get().contains(&p)
+                && owner(b, (x, y), 0.).is_none()
+                && near_port(b, (x, y), st.view.k, None).is_none()
+            {
+                st.graph.pending = Some((source, (x, y)));
+                st.graph.target = None;
+            } else if near_port(b, (x, y), st.view.k, None).is_some() {
                 self.error("端口类型不匹配、重复连线或形成循环")
             }
             return;
@@ -483,6 +595,7 @@ impl Studio {
         });
         if connect(b, source, to) {
             if let Some(id) = linked {
+                st.graph.edges.clear();
                 st.selected = Default::default();
                 st.graph.selected = HashSet::from([id]);
                 st.reveal_creation();
@@ -556,12 +669,21 @@ fn line_pairs(st: &CanvasState) -> Vec<(XY, XY)> {
         pairs.extend(
             b.edges
                 .iter()
-                .filter(|e| st.line_mode == LineMode::All || selected(&e.from) || selected(&e.to))
+                .filter(|e| {
+                    st.line_mode == LineMode::All
+                        || st.graph.edges.contains(&e.id)
+                        || selected(&e.from)
+                        || selected(&e.to)
+                })
                 .filter_map(|e| Some((pos(b, &e.from)?, pos(b, &e.to)?))),
         );
     }
     // A live drag is feedback for the current gesture, independent of saved edges.
-    if let Some(p) = &st.graph.wire
+    if let Some(p) = st
+        .graph
+        .wire
+        .as_ref()
+        .or_else(|| st.graph.pending.as_ref().map(|a| &a.0))
         && let Some(start) = pos(b, p)
     {
         let end = st
@@ -571,6 +693,7 @@ fn line_pairs(st: &CanvasState) -> Vec<(XY, XY)> {
             .filter(|t| normalize_wire(b, p, t).is_some())
             .and_then(|t| pos(b, t))
             .unwrap_or_else(|| st.view.world(st.point));
+        let end = st.graph.pending.as_ref().map_or(end, |a| a.1);
         pairs.push(
             if matches!(
                 p,
@@ -588,6 +711,16 @@ fn line_pairs(st: &CanvasState) -> Vec<(XY, XY)> {
 pub(super) fn lines(area: Div, st: &CanvasState) -> Div {
     let v = st.view;
     let pairs = line_pairs(st);
+    let highlighted: Vec<_> = st
+        .active
+        .iter()
+        .flat_map(|b| {
+            b.edges
+                .iter()
+                .filter(|e| st.graph.edges.contains(&e.id))
+                .filter_map(|e| Some((pos(b, &e.from)?, pos(b, &e.to)?)))
+        })
+        .collect();
     if pairs.is_empty() {
         return area;
     }
@@ -604,11 +737,13 @@ pub(super) fn lines(area: Div, st: &CanvasState) -> Div {
                         coord(((end.0 - start.0).abs() * 0.45).max(44.) * v.k),
                         px(0.),
                     );
-                    let mut path = PathBuilder::stroke(px(1.8));
+                    let selected = highlighted.contains(&(start, end));
+                    let mut path = PathBuilder::stroke(px(if selected { 3.5 } else { 1.8 }));
                     path.move_to(a);
                     path.cubic_bezier_to(b, a + offset, b - offset);
                     if let Ok(line) = path.build() {
-                        window.paint_path(line, rgba(0x72bce7ca))
+                        window
+                            .paint_path(line, rgba(if selected { 0x38bdf8ff } else { 0x72bce7ca }))
                     }
                 }
             },
@@ -626,19 +761,110 @@ pub(super) fn reference(a: Arc<Asset>, item: BoardItem, gray: bool) -> Result<Ve
         .map_err(|_| "参考图编码失败")?;
     Ok(png.into_inner())
 }
-fn apply_output(b: &mut Board, id: &str, text: String, assets: Vec<Asset>, ratio: &str) {
-    let Some(n) = node_mut(b, id) else { return };
-    n.output_text = text;
-    n.output_asset_ids
-        .extend(assets.iter().map(|a| a.id.clone()));
-    if ratio == "auto"
-        && n.aspect_ratio == "auto"
-        && let Some((w, h)) = assets.last().and_then(|a| a.width.zip(a.height))
-        && w > 0
-        && h > 0
-    {
-        n.h = 34. + n.w * (h as f64 / w as f64).clamp(0.35, 2.5);
+fn apply_output(
+    b: &mut Board,
+    id: &str,
+    text: String,
+    mut images: Vec<BoardItem>,
+    recipe: &Node,
+) -> Vec<String> {
+    let Some(index) = b.nodes.iter().position(|n| n.id == id) else {
+        return vec![];
+    };
+    if images.is_empty() {
+        b.nodes[index].output_text = text;
+        return vec![];
     }
+    let old = b.nodes.remove(index);
+    let ids: Vec<_> = images.iter().map(|i| i.id.clone()).collect();
+    let mut x = old.x;
+    let mut z = b.items.iter().map(|i| i.z_index).max().unwrap_or_default();
+    for i in &mut images {
+        let ratio = i.height / i.width.max(1.);
+        i.width = old.w.clamp(200., 480.);
+        i.height = i.width * ratio;
+        i.x = x;
+        i.y = old.y;
+        z += 1;
+        i.z_index = z;
+        x += i.width + 32.;
+        let mut meta = recipe.clone();
+        meta.id = i.id.clone();
+        meta.output_asset_ids.clear();
+        meta.output_text.clear();
+        b.recipes.push(meta);
+    }
+    b.items.append(&mut images);
+    for group in &mut b.groups {
+        if group.members.iter().any(|v| v == id) {
+            group.members.retain(|v| v != id);
+            group.members.extend(ids.clone())
+        }
+    }
+    let mut extra = Vec::new();
+    for e in &mut b.edges {
+        if key(&e.to) == (false, id) {
+            e.to = ItemInput {
+                item_id: ids[0].clone(),
+            };
+            for item_id in ids.iter().skip(1) {
+                extra.push(Edge {
+                    id: uid(),
+                    from: e.from.clone(),
+                    to: ItemInput {
+                        item_id: item_id.clone(),
+                    },
+                })
+            }
+        }
+        if key(&e.from) == (false, id) {
+            e.from = ItemOutput {
+                item_id: ids[0].clone(),
+            }
+        }
+    }
+    b.edges.extend(extra);
+    ids
+}
+fn branch(b: &mut Board, id: &str) -> Option<String> {
+    let mut n = b.recipes.iter().find(|r| r.id == id)?.clone();
+    let item = b.items.iter().find(|i| i.id == id)?;
+    n.x = item.x + item.width + 64.;
+    n.y = item.y;
+    n.w = 200.;
+    let r = n.aspect_ratio.clone();
+    set_ratio(&mut n, &r);
+    let overlaps = |x: f64, y: f64, w: f64, h: f64, n: &Node| {
+        x < n.x + n.w + 24. && x + w + 24. > n.x && y < n.y + n.h + 24. && y + h + 24. > n.y
+    };
+    while b
+        .items
+        .iter()
+        .any(|i| overlaps(i.x, i.y, i.width, i.height, &n))
+        || b.nodes.iter().any(|i| overlaps(i.x, i.y, i.w, i.h, &n))
+    {
+        n.x += n.w + 64.
+    }
+    n.id = uid();
+    let next = n.id.clone();
+    let sources: Vec<_> = b
+        .edges
+        .iter()
+        .filter(|e| key(&e.to) == (true, id))
+        .map(|e| e.from.clone())
+        .collect();
+    b.defaults = preferences(&n);
+    b.nodes.push(n);
+    for source in sources {
+        connect(
+            b,
+            source,
+            NodeRefImageIn {
+                node_id: next.clone(),
+            },
+        );
+    }
+    Some(next)
 }
 impl Studio {
     fn run_node(&mut self, id: String) {
@@ -693,7 +919,10 @@ impl Studio {
         } else {
             1
         };
-        let queue = self.services.queue.clone();
+        let recipe = n.clone();
+        if recipe.kind == ImageGen {
+            st.active.as_mut().unwrap().defaults = preferences(&recipe)
+        }
         let root = self.library.root.clone();
         let done = self.done.clone();
         let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -719,7 +948,7 @@ impl Studio {
                         if token.load(std::sync::atomic::Ordering::Acquire) {
                             break;
                         }
-                        assets.push(queue.generated(root.clone(), &prompt, bytes)?);
+                        assets.push(external::generated(&root, &bytes)?);
                         let key = id.clone();
                         let signal = token.clone();
                         let _ = done.send(Box::new(move |s, cx| {
@@ -764,7 +993,17 @@ impl Studio {
                     }
                     if !assets.is_empty() || !text.is_empty() {
                         st.graph.viewed.remove(&id);
-                        apply_output(st.active.as_mut().unwrap(), &id, text, assets, &ratio);
+                        let ids =
+                            apply_output(st.active.as_mut().unwrap(), &id, text, assets, &recipe);
+                        if !ids.is_empty() && st.graph.selected.remove(&id) {
+                            st.selected.current = ids.first().cloned();
+                            st.selected.ids.extend(ids);
+                            st.graph.end_edit();
+                            if st.graph.expanded == Some(true) {
+                                st.graph.expanded = None;
+                            }
+                            st.graph.close_menus();
+                        }
                         s.save_board()
                     }
                 } else if let Some(db) = &s.db
@@ -772,7 +1011,7 @@ impl Studio {
                     && node(&b, &id).is_some()
                 {
                     if !assets.is_empty() || !text.is_empty() {
-                        apply_output(&mut b, &id, text, assets, &ratio);
+                        apply_output(&mut b, &id, text, assets, &recipe);
                         if let Err(e) = db.save_board_state(b) {
                             s.error(e)
                         }
@@ -831,6 +1070,7 @@ impl Studio {
                 continue;
             }
             let id = n.id.clone();
+            let context_id = id.clone();
             let preview_node = n.kind == ImageGen;
             let mut card = stack()
                 .group("node-frame")
@@ -864,7 +1104,20 @@ impl Studio {
                         cx.notify()
                     }),
                 )
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                        cx.stop_propagation();
+                        let st = &mut s.board;
+                        if !st.graph.selected.contains(&context_id) {
+                            st.graph.dismiss();
+                            st.selected = Default::default();
+                            st.graph.selected.insert(context_id.clone());
+                            st.expand_groups();
+                        }
+                        s.menu("画布项", None, String::new(), e.position, w, cx)
+                    }),
+                );
             let k = v.k;
             if n.kind == ImageGen {
                 let busy = ai.running.get(&n.id);
@@ -1123,7 +1376,7 @@ impl Studio {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |s, _: &MouseDownEvent, w, cx| {
-                                s.edit_prompt(id.clone(), w, cx);
+                                s.edit_prompt(id.clone(), w, cx, true);
                                 cx.notify()
                             }),
                         )
@@ -1209,39 +1462,22 @@ impl Studio {
             }
             area = area.child(card);
         }
-        if !b.nodes.is_empty() && st.draft.is_none() && st.ink.tool == Tool::Off {
+        if st.draft.is_none() && st.ink.tool == Tool::Off {
             for port in ports(b) {
-                if let ItemOutput { item_id } | ItemInput { item_id } = &port
-                    && !st.selected.ids.contains(item_id)
+                let linked=b.edges.iter().any(|e|e.from==port || e.to==port || matches!((&e.to,&port),(NodePromptIn{node_id:a},NodeRefImageIn{node_id:b}) if a==b));
+                if !linked
+                    && st.graph.owner.as_deref() != Some(key(&port).1)
                     && !st.graph.targets.contains(&port)
+                    && st.graph.wire.as_ref() != Some(&port)
                     && st.graph.target.as_ref() != Some(&port)
-                    && !b.edges.iter().any(|e| e.from == port || e.to == port)
                 {
                     continue;
                 }
                 let Some((x, y)) = pos(b, &port) else {
                     continue;
                 };
-                if let ItemInput { item_id } = &port
-                    && st.selected.ids.contains(item_id)
-                {
-                    for (i, e) in b.edges.iter().enumerate().filter(|(_, e)| e.to == port) {
-                        let id = e.id.clone();
-                        area = area.child(
-                            button(("detach-output", i), "来源 ×", cx, move |s, _, _| {
-                                if let Some(b) = &mut s.board.active {
-                                    b.edges.retain(|e| e.id != id);
-                                    s.save_board()
-                                }
-                            })
-                            .absolute()
-                            .left(coord(x * v.k + v.x + 8.))
-                            .top(coord(y * v.k + v.y - 13.))
-                            .text_xs()
-                            .bg(rgb(0x202129))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
-                        )
-                    }
+                if !exposed(b, &port, (x, y)) {
+                    continue;
                 }
                 let compatible = st.graph.targets.contains(&port);
                 let text = matches!(port, NodeTextOut { .. } | NodePromptIn { .. });
@@ -1256,8 +1492,8 @@ impl Studio {
                 };
                 let mut dot = div()
                     .absolute()
-                    .left(coord(x * v.k + v.x - 12.))
-                    .top(coord(y * v.k + v.y - 12.))
+                    .left(coord((x * v.k + v.x).round() - 12.))
+                    .top(coord((y * v.k + v.y).round() - 12.))
                     .size(px(24.))
                     .flex()
                     .items_center()
@@ -1275,7 +1511,7 @@ impl Studio {
                                     .size(coord(radius * 2.))
                                     .rounded_full()
                                     .bg(rgb(0x171a21))
-                                    .border(px(1.6))
+                                    .border_2()
                                     .border_color(rgb(color)),
                             ),
                     );
@@ -1303,7 +1539,26 @@ impl Studio {
             }
         }
 
-        area.children(composer)
+        if let Some(item) = st.current().filter(|_| {
+            st.selected.ids.len() == 1
+                && st.graph.edges.is_empty()
+                && st.graph.selected.is_empty()
+                && !st.moving()
+                && st.draft.is_none()
+                && st.grading.is_none()
+                && st.graph.wire.is_none()
+                && st.ink.tool == Tool::Off
+                && matches!(st.panel, "" | "参考图")
+        }) && let Some(meta) = b.recipes.iter().find(|n| n.id == item.id)
+        {
+            let mut n = meta.clone();
+            n.x = item.x;
+            n.y = item.y;
+            n.w = item.width;
+            n.h = item.height;
+            composer = Some(creation(st, &n, ai, bars, library, decoder, cx))
+        }
+        area.children(composer).children(wire_menu(st, cx))
     }
 }
 
@@ -1342,7 +1597,12 @@ mod tests {
             .set(Bounds::new(Point::default(), size(px(800.), px(600.))));
         st.fit_view(true, None);
         let v = st.transition.unwrap().1;
-        assert!(v.x + 910. * v.k <= 800. && v.x + 30. * v.k >= 0. && v.x + 4000. * v.k > 800.);
+        let end = node(st.active.as_ref().unwrap(), &other).unwrap();
+        assert!(
+            v.x + (end.x + end.w) * v.k <= 800.
+                && v.x + 30. * v.k >= 0.
+                && v.x + 4000. * v.k > 800.
+        );
         st.delete_selection();
         let b = st.active.unwrap();
         assert_eq!(b.nodes.len(), 1);
@@ -1403,15 +1663,15 @@ mod tests {
             ..Default::default()
         };
         assert!(s.advance(0.5));
-        assert_eq!(port_radius(1., s.hover[&input]), 5.5);
+        assert_eq!(port_radius(1., s.hover[&input]), 6.5);
         assert!(!s.advance(0.5));
-        assert_eq!(port_radius(1., s.hover[&input]), 7.);
+        assert_eq!(port_radius(1., s.hover[&input]), 7.5);
         s.target = None;
         assert!(s.advance(0.5));
         assert!(!s.advance(0.5));
         assert!(s.hover.is_empty());
-        assert_eq!(port_radius(0.01, 0.), 3.5);
-        assert_eq!(port_radius(50., 0.), 5.5)
+        assert_eq!(port_radius(0.01, 0.), 5.);
+        assert_eq!(port_radius(50., 0.), 5.)
     }
     #[core::prelude::v1::test]
     fn compact_metadata_and_native_aspect() {
@@ -1432,9 +1692,16 @@ mod tests {
         b.items[0].asset_id = None;
         assert!(media_info(&b.items[0], &a).0);
         let id = add(&mut b, ImageGen, (0., 0.));
-        apply_output(&mut b, &id, String::new(), vec![a], "auto");
-        assert_eq!(b.items.len(), 1);
-        assert_eq!(b.nodes[0].h, 34. + b.nodes[0].w * 9. / 16.);
+        let recipe = b.nodes[0].clone();
+        apply_output(
+            &mut b,
+            &id,
+            String::new(),
+            vec![external::item("image", String::new(), 1920., 1080.)],
+            &recipe,
+        );
+        assert_eq!(b.items[1].height, 112.5);
+        assert!(b.nodes.is_empty());
     }
     #[core::prelude::v1::test]
     fn tall_node_keeps_composer_reachable() {
@@ -1450,9 +1717,154 @@ mod tests {
             .set(Bounds::new(Point::default(), size(px(800.), px(600.))));
         st.reveal_creation();
         let n = &st.active.as_ref().unwrap().nodes[0];
-        assert_eq!(n.h, 674.);
+        assert_eq!(n.h, 34. + 200. * 16. / 9.);
         assert_eq!(n.y, 600.);
         assert!(st.view.y + n.y + n.h + 215. <= 600.);
+    }
+    #[core::prelude::v1::test]
+    fn native_generation_branch_and_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("vault");
+        std::fs::create_dir(&root).unwrap();
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(100, 50)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        let images = (0..2)
+            .map(|_| {
+                external::stage_generated(
+                    &tmp.path().join("board-external"),
+                    &root,
+                    bytes.get_ref(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let mut b = old();
+        let id = wired_node(
+            &mut b,
+            ItemOutput {
+                item_id: "photo".into(),
+            },
+            (300., 50.),
+        )
+        .unwrap();
+        let note = external::item("note", "提示".into(), 100., 80.);
+        let item_id = note.id.clone();
+        b.items.push(note);
+        assert!(connect(&mut b, ItemOutput { item_id }, prompt(&id)));
+        let mut recipe = b.nodes[0].clone();
+        recipe.resolution = "4K".into();
+        recipe.aspect_ratio = "16:9".into();
+        recipe.quality = "high".into();
+        recipe.provider_id = Some("model".into());
+        recipe.count = 2;
+        let ids = apply_output(&mut b, &id, String::new(), images, &recipe);
+        assert!(b.nodes.is_empty());
+        assert_eq!(ids.len(), 2);
+        assert_eq!(b.edges.len(), 4);
+        assert_eq!(b.items[2].x, 300.);
+        assert!(b.items[3].x > b.items[2].x + b.items[2].width);
+        assert!(external::external(&b.items[2]));
+        assert!(b.items[2].asset_id.is_none());
+        assert_eq!(b.items[2].width, 2. * b.items[2].height);
+        b.recipes[0].prompt = "修改".into();
+        let next = branch(&mut b, &ids[0]).unwrap();
+        assert_eq!(b.edges.len(), 6);
+        assert_eq!(node(&b, &next).unwrap().prompt, "修改");
+        assert_eq!(b.nodes[0].count, 2);
+        let new = add(&mut b, ImageGen, (0., 0.));
+        let n = node(&b, &new).unwrap();
+        assert_eq!(n.resolution, "4K");
+        assert_eq!(n.aspect_ratio, "16:9");
+        assert_eq!(n.provider_id, recipe.provider_id);
+    }
+    #[core::prelude::v1::test]
+    fn groups_merge_move_and_drill_down() {
+        let mut b = old();
+        let a = add(&mut b, ImageGen, (150., 20.));
+        let c = add(&mut b, ImageGen, (600., 20.));
+        let mut st = CanvasState {
+            active: Some(b),
+            ..Default::default()
+        };
+        st.view.k = 1.;
+        st.selected.select("photo".into(), false);
+        st.graph.selected.insert(a.clone());
+        assert!(st.regroup(false));
+        st.graph.selected = HashSet::from([c]);
+        assert!(st.regroup(false));
+        assert_eq!(st.active.as_ref().unwrap().groups[0].members.len(), 3);
+        st.selected = Default::default();
+        st.graph.dismiss();
+        assert!(st.select_group(&a, false, false));
+        st.move_node(5., 5.);
+        assert_eq!(st.active.as_ref().unwrap().items[0].x, 15.);
+        assert!(!st.select_group("photo", false, true));
+        assert!(st.graph.selected.is_empty());
+        st.selected.select("photo".into(), false);
+        assert!(st.regroup(true));
+        assert!(st.active.as_ref().unwrap().groups.is_empty());
+        assert!(st.regroup(false));
+        st.delete_selection();
+        assert!(st.active.unwrap().groups.is_empty());
+    }
+    #[core::prelude::v1::test]
+    fn covered_ports_and_curves() {
+        let mut b = old();
+        let p = ItemOutput {
+            item_id: "photo".into(),
+        };
+        let at = pos(&b, &p).unwrap();
+        assert!(exposed(&b, &p, at));
+        let mut cover = b.items[0].clone();
+        cover.id = "cover".into();
+        cover.x += 5.;
+        cover.z_index += 1;
+        b.items.push(cover);
+        assert!(!exposed(&b, &p, at));
+        assert!(curve_hit((0., 0.), (100., 100.), (40., 40.), (60., 60.)));
+        assert!(!curve_hit((0., 0.), (100., 100.), (200., 30.), (220., 50.)));
+        assert_eq!(port_radius(0.1, 0.), 5.);
+        assert_eq!(port_radius(5., 1.), 7.5);
+        assert!(matches!(media::Tier::screen(220.), media::Tier::Thumb));
+        assert!(matches!(media::Tier::screen(700.), media::Tier::Medium));
+        assert!(matches!(media::Tier::screen(2000.), media::Tier::High));
+    }
+    #[core::prelude::v1::test]
+    fn loose_wire_menu_selection_and_history() {
+        let mut st = CanvasState {
+            active: Some(old()),
+            ..Default::default()
+        };
+        st.view.k = 1.;
+        let photo = ItemOutput {
+            item_id: "photo".into(),
+        };
+        let at = (350., 40.);
+        st.graph.pending = Some((photo.clone(), at));
+        assert_eq!(line_pairs(&st)[0].1, at);
+        assert!(st.graph.escape_menu());
+        assert!(line_pairs(&st).is_empty());
+        let b = st.active.as_mut().unwrap();
+        let id = wired_node(b, photo, at).unwrap();
+        assert_eq!(key(&b.edges[0].to).1, id);
+        let before = b.clone();
+        st.edge_marquee((160., 0.), (230., 200.));
+        assert_eq!(st.graph.edges.len(), 1);
+        st.undo.push(before);
+        st.delete_selection();
+        assert!(st.active.as_ref().unwrap().edges.is_empty());
+        let lib = Library {
+            root: Default::default(),
+            assets: vec![],
+            folders: vec![],
+            index: vec![],
+        };
+        assert!(st.step_history(false, &lib));
+        assert_eq!(st.active.as_ref().unwrap().edges.len(), 1);
+        assert!(st.step_history(true, &lib));
+        assert!(st.active.unwrap().edges.is_empty());
     }
     fn old() -> Board {
         serde_json::from_value(json!({"id":"legacy","name":"旧画布","viewport_json":"{}","global_grayscale":false,"items":[{"id":"photo","kind":"image","asset_id":"original","x":10.0,"y":20.0,"width":30.0,"height":45.0,"z_index":0,"flip_x":true,"grayscale":true,"note_text":""}]})).unwrap()
@@ -1689,7 +2101,7 @@ mod tests {
         assert_eq!(pixel[0], pixel[1]);
         assert!(pixel[0] > out.get_pixel(1023, 0)[0]);
         let id = add(&mut b, ImageGen, (7., 8.));
-        apply_output(&mut b, &id, String::new(), vec![asset], "16:9");
+        b.nodes[0].output_asset_ids.push(asset.id);
         assert!(b.edges.is_empty());
         assert_eq!(b.nodes[0].output_asset_ids, ["result"]);
         assert_eq!(b.items.len(), 1);
@@ -1749,9 +2161,8 @@ mod tests {
     }
 }
 
-fn port_radius(k: f64, t: f64) -> f64 {
-    let base = (4. * k.sqrt()).clamp(3.5, 5.5);
-    base + (7. - base) * t * t * (3. - 2. * t)
+fn port_radius(_k: f64, t: f64) -> f64 {
+    (10. + 5. * t * t * (3. - 2. * t)).round() / 2.
 }
 // Reject distant ports before allocating IDs or walking graph edges.
 fn near_port(b: &Board, point: XY, k: f64, source: Option<&Port>) -> Option<Port> {
@@ -1766,7 +2177,10 @@ fn near_port(b: &Board, point: XY, k: f64, source: Option<&Port>) -> Option<Port
         }) {
             return;
         }
-        if d < distance && source.is_none_or(|s| normalize_wire(b, s, &p).is_some()) {
+        if d < distance
+            && exposed(b, &p, at)
+            && source.is_none_or(|s| normalize_wire(b, s, &p).is_some())
+        {
             best = Some(p);
             distance = d
         }
@@ -1830,11 +2244,13 @@ fn port_hit(a: XY, b: XY, k: f64) -> bool {
 impl CanvasState {
     pub(super) fn hover_ports(&mut self, w: &Window, cx: &Context<Studio>) {
         let Some(b) = &self.active else { return };
-        if b.nodes.is_empty() {
-            return;
-        }
         let point = self.view.world(self.point);
+        let over = owner(b, point, 24. / self.view.k).map(str::to_owned);
         let target = near_port(b, point, self.view.k, self.graph.wire.as_ref());
+        if over != self.graph.owner {
+            self.graph.owner = over;
+            self.schedule_frame(w, cx);
+        }
         if target != self.graph.target || self.graph.wire.is_some() {
             self.graph.target = target;
             self.graph.last.get_or_insert_with(std::time::Instant::now);
@@ -1880,14 +2296,16 @@ fn show_card(st: &CanvasState, n: &Node) -> bool {
         && st.graph.selected.len() == 1
         && st.graph.selected.contains(&n.id)
         && st.ink.tool == Tool::Off
-        && st.panel.is_empty()
+        && st.graph.edges.is_empty()
+        && matches!(st.panel, "" | "参考图")
 }
 pub(super) fn normalize_previews(b: &mut Board) {
     for n in b
         .nodes
         .iter_mut()
-        .filter(|n| n.kind == ImageGen && n.h == 330. && n.output_asset_ids.is_empty())
+        .filter(|n| n.kind == ImageGen && n.output_asset_ids.is_empty())
     {
+        n.w = 200.;
         set_ratio(n, &n.aspect_ratio.clone())
     }
 }
@@ -1910,9 +2328,9 @@ impl CanvasState {
         let v = &mut self.view;
         let x = (n.x + n.w / 2.) * v.k + v.x;
         let y = (n.y + n.h) * v.k + v.y;
-        let margin = 211_f64.min(w / 2.);
+        let margin = 280_f64.min(w / 2.);
         v.x += x.clamp(margin, w - margin) - x;
-        v.y += y.clamp(20., (h - 220.).max(20.)) - y;
+        v.y += y.clamp(20., (h - 304.).max(20.)) - y;
         self.transition = None;
     }
 }
@@ -1930,7 +2348,45 @@ fn set_ratio(n: &mut Node, r: &str) {
             };
 }
 impl Studio {
-    fn open_refs(&mut self, id: String, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn pick_for_chat(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_refs(String::new(), w, cx);
+        self.board.graph.agent_pick = true
+    }
+    pub(super) fn compare_selection(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(b) = &self.board.active else { return };
+        let pics: Vec<_> = b
+            .items
+            .iter()
+            .filter(|i| self.board.selected.ids.contains(&i.id) && i.kind == "image")
+            .filter_map(|i| external::resolve(i, &self.library))
+            .collect();
+        match &pics[..] {
+            [a, b] => {
+                let board = self.board.active.as_ref().unwrap();
+                let mut ids = board
+                    .items
+                    .iter()
+                    .filter(|i| self.board.selected.ids.contains(&i.id))
+                    .map(|i| i.id.as_str());
+                self.board.graph.compare = Some(
+                    super::compare::Compare::new(a.clone(), b.clone())
+                        .edits(board, [ids.next(), ids.next()]),
+                )
+            }
+            [a] => {
+                self.open_refs(String::new(), w, cx);
+                self.board.graph.compare_from = Some(a.clone());
+                if !has_other_image(
+                    self.board.active.as_ref().unwrap(),
+                    &self.board.selected.ids,
+                ) {
+                    self.board.category = "素材库".into()
+                }
+            }
+            _ => (),
+        }
+    }
+    pub(super) fn open_refs(&mut self, id: String, w: &mut Window, cx: &mut Context<Self>) {
         let Some(b) = &self.board.active else { return };
         self.board.category = if available(b, &id).next().is_some() {
             "画布图片"
@@ -1939,11 +2395,54 @@ impl Studio {
         }
         .into();
         self.board.panel = "参考图";
+        self.board.graph.picker_at = w.mouse_position();
+        self.board.graph.drop_at = None;
+        self.board.graph.compare_from = None;
+        self.board.graph.agent_pick = false;
         self.board.graph.close_menus();
         self.bars.picker = Default::default();
         self.edit(String::new(), w, cx)
     }
-    fn pick_reference(&mut self, id: String, item: Option<String>, asset: &Asset) {
+    fn pick_reference(&mut self, id: String, item: Option<String>, asset: &Arc<Asset>) {
+        if let Some(a) = self.board.graph.compare_from.take() {
+            if let Some(board) = self.board.active.as_ref() {
+                self.board.graph.compare =
+                    Some(super::compare::Compare::new(a, asset.clone()).edits(
+                        board,
+                        [self.board.selected.current.as_deref(), item.as_deref()],
+                    ));
+            }
+            self.board.panel = "";
+            return;
+        }
+        if self.board.graph.agent_pick {
+            let i = item
+                .and_then(|id| {
+                    self.board
+                        .active
+                        .as_ref()?
+                        .items
+                        .iter()
+                        .find(|i| i.id == id)
+                        .cloned()
+                })
+                .unwrap_or_else(|| {
+                    let mut i = external::item("image", String::new(), 220., 160.);
+                    i.asset_id = Some(asset.id.clone());
+                    i
+                });
+            self.agent.add_reference(
+                i,
+                asset.clone(),
+                self.board
+                    .active
+                    .as_ref()
+                    .is_some_and(|b| b.global_grayscale),
+            );
+            self.board.panel = "";
+            return;
+        }
+
         let Some(b) = &mut self.board.active else {
             return;
         };
@@ -1956,7 +2455,17 @@ impl Studio {
                 .zip(asset.height)
                 .map_or(135., |(w, h)| 220. * h as f64 / w.max(1) as f64)
                 .clamp(30., 1600.);
-            let (x, y) = free_spot(b, n, height);
+            let mut source = n.clone();
+            if let Some(image) = b.items.iter().find(|i| i.id == id) {
+                source.x = image.x;
+                source.y = image.y;
+            }
+            let (x, y) = self
+                .board
+                .graph
+                .drop_at
+                .take()
+                .unwrap_or_else(|| free_spot(b, &source, height));
             let uid = uid();
             b.items.push(BoardItem {
                 id: uid.clone(),
@@ -1976,15 +2485,24 @@ impl Studio {
             });
             uid
         };
-        if connect(b, ItemOutput { item_id }, NodeRefImageIn { node_id: id }) {
+        let target = ref_target(b, &id);
+        if connect(b, ItemOutput { item_id }, target) {
             self.board.panel = "";
             self.save_board()
         }
     }
-    pub(super) fn reference_picker(&self, cx: &Context<Self>) -> Div {
+    pub(crate) fn reference_picker(&self, cx: &Context<Self>) -> Div {
         let st = &self.board;
-        let Some(id) = st.graph.selected.iter().next().cloned() else {
-            return div();
+        let id = if st.graph.agent_pick || st.graph.compare_from.is_some() {
+            String::new()
+        } else {
+            st.graph
+                .selected
+                .iter()
+                .chain(&st.selected.ids)
+                .next()
+                .cloned()
+                .unwrap_or_default()
         };
         let b = st.active.as_ref().unwrap();
         let library = st.category == "素材库";
@@ -2011,15 +2529,14 @@ impl Studio {
             }))
             .bg(rgb(0x1d1d22))
             .rounded_2xl()
-            .w(px(418.))
-            .max_w_full()
-            .h(px(410.))
-            .max_h_full()
+            .w(px(350.))
+            .h(px(332.))
+            .shadow_lg()
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(tabs);
         let q = self.value(cx).to_lowercase();
-        let hits: Vec<_> = if library {
+        let mut hits: Vec<_> = if library {
             panel = panel.child(Input::new(&self.field));
             self.library
                 .assets
@@ -2033,6 +2550,12 @@ impl Studio {
                 .filter_map(|i| Some((Some(i.id.clone()), external::resolve(i, &self.library)?)))
                 .collect()
         };
+        if let Some(a) = &st.graph.compare_from {
+            hits.retain(|(item, other)| {
+                item.as_ref()
+                    .map_or_else(|| other.id != a.id, |id| !st.selected.ids.contains(id))
+            })
+        }
         if hits.is_empty() {
             panel = panel.child(ui::heading("没有可添加的图片"))
         } else {
@@ -2079,39 +2602,38 @@ impl Studio {
                 .size_full(),
             ))
         }
-        div()
-            .absolute()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(0x00000050))
-            .occlude()
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|s, _, w, cx| {
-                    cx.stop_propagation();
-                    s.board.panel = "";
-                    w.focus(&s.focus);
-                    cx.notify()
-                }),
-            )
-            .child(panel)
+        div().absolute().child(deferred(
+            anchored()
+                .position(st.graph.picker_at)
+                .snap_to_window_with_margin(px(8.))
+                .child(panel),
+        ))
+    }
+}
+fn has_other_image(b: &Board, selected: &HashSet<String>) -> bool {
+    b.items
+        .iter()
+        .any(|i| i.kind == "image" && !selected.contains(&i.id))
+}
+fn ref_target(b: &Board, id: &str) -> Port {
+    if b.recipes.iter().any(|n| n.id == id) {
+        ItemInput { item_id: id.into() }
+    } else {
+        NodeRefImageIn { node_id: id.into() }
     }
 }
 fn available<'a>(b: &'a Board, id: &'a str) -> impl Iterator<Item = &'a BoardItem> {
-    let target = NodeRefImageIn { node_id: id.into() };
+    let target = ref_target(b, id);
     b.items.iter().filter(move |i| {
         i.kind == "image"
-            && compatible(
-                b,
-                &ItemOutput {
-                    item_id: i.id.clone(),
-                },
-                &target,
-            )
+            && (id.is_empty()
+                || compatible(
+                    b,
+                    &ItemOutput {
+                        item_id: i.id.clone(),
+                    },
+                    &target,
+                ))
     })
 }
 fn free_spot(b: &Board, n: &Node, h: f64) -> XY {
@@ -2153,11 +2675,11 @@ fn creation(
     let v = st.view;
     let b = st.active.as_ref().unwrap();
     let bounds = st.region.get().size;
-    let width = (f32::from(bounds.width) as f64).clamp(1., 402.);
+    let width = (f32::from(bounds.width) as f64).clamp(1., 540.);
     let x = ((n.x + n.w / 2.) * v.k + v.x - width / 2.)
         .clamp(0., (f32::from(bounds.width) as f64 - width).max(0.));
     let y =
-        ((n.y + n.h) * v.k + v.y + 10.).clamp(0., (f32::from(bounds.height) as f64 - 218.).max(0.));
+        ((n.y + n.h) * v.k + v.y + 10.).clamp(0., (f32::from(bounds.height) as f64 - 300.).max(0.));
     let mut card = stack()
         .absolute()
         .left(coord(x))
@@ -2168,32 +2690,31 @@ fn creation(
         .rounded_2xl()
         .border_1()
         .border_color(rgba(0xffffff18))
-        .bg(rgb(0x1f212a))
+        .bg(rgb(0x1c1e26))
         .shadow_sm()
         .text_xs()
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
-    let mut refs = bar().id("creative-refs").h(px(44.)).w_full();
-    let mut linked = false;
+    let mut refs = bar().id("creative-refs").h(px(60.)).w_full();
+    let generated = b.recipes.iter().any(|r| r.id == n.id);
     let mut assets = vec![];
     for (j, e) in b
         .edges
         .iter()
         .enumerate()
-        .filter(|(_, e)| key(&e.to) == (false, &n.id))
+        .filter(|(_, e)| key(&e.to) == (generated, &n.id))
     {
         let edge = e.id.clone();
         let mut tile = div()
             .relative()
-            .size(px(42.))
+            .size(px(60.))
             .rounded_lg()
             .overflow_hidden()
             .flex_shrink_0()
             .bg(rgb(0x313441));
         if let Some(item) = ref_item(b, &e.from, &st.graph) {
-            linked = true;
             if item.kind == "note" {
                 tile = tile
                     .w(px(108.))
@@ -2204,7 +2725,8 @@ fn creation(
                 tile = tile.child(mentions::tile(
                     Some(n.id.clone()),
                     assets.len(),
-                    agent::picture(decoder, &a),
+                    &a,
+                    decoder,
                     cx,
                 ));
                 assets.push(a)
@@ -2235,51 +2757,22 @@ fn creation(
             ),
         )
     }
-    refs = refs.child(
-        chip(
-            n,
-            "attach-ref",
-            if linked { "+" } else { "参考图" },
-            1.,
+    refs = refs.child(mentions::plus(Some(n.id.clone()), cx));
+    card = card.child(ui::horizontal(mentions::tray(), &bars.creation, refs));
+    if let Some((_, field)) = st.graph.editor.as_ref().filter(|(id, _)| id == &n.id) {
+        let frame = mentions::input_frame(true, st.graph.mentions.focused, cx)
+            .when(st.graph.expanded != Some(true), |d| {
+                d.child(Input::new(field).appearance(false).h_full())
+            });
+        card = card.child(mentions::wrap(
+            frame,
+            &st.graph.mentions,
+            true,
+            &assets,
+            decoder,
             cx,
-            |s, id, w, cx| s.open_refs(id, w, cx),
-        )
-        .child(icon("image"))
-        .rounded_lg()
-        .bg(rgb(0x30343e)),
-    );
-    card = card.child(ui::horizontal(stack(), &bars.creation, refs));
-    let prompt = div().h(px(72.)).overflow_hidden().text_sm();
-    card = card.child(
-        if let Some((_, field)) = st.graph.editor.as_ref().filter(|(id, _)| id == &n.id) {
-            mentions::wrap(
-                prompt.child(Input::new(field).appearance(false).h_full()),
-                &st.graph.mentions,
-                true,
-                &assets,
-                decoder,
-                cx,
-            )
-        } else {
-            let id = n.id.clone();
-            prompt
-                .cursor(CursorStyle::IBeam)
-                .when(n.prompt.is_empty(), |d| d.text_color(rgb(0x9498a7)))
-                .child(if n.prompt.is_empty() {
-                    "今天我们要创作什么".into()
-                } else {
-                    n.prompt.clone()
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |s, _: &MouseDownEvent, w, cx| {
-                        cx.stop_propagation();
-                        s.edit_prompt(id.clone(), w, cx);
-                        cx.notify()
-                    }),
-                )
-        },
-    );
+        ))
+    }
     if let Some(err) = st.graph.errors.get(&n.id) {
         card = card.child(div().text_color(rgb(0xfda4af)).child(err.clone()))
     }
@@ -2334,6 +2827,7 @@ fn creation(
         }
         menu = Some(ui::vertical(stack().max_h(px(155.)), &bars.providers, list))
     }
+    let trigger = Region::default();
     let empty = providers.is_empty();
     card = card.child(
         bar()
@@ -2354,6 +2848,8 @@ fn creation(
                         s.board.graph.params ^= true
                     },
                 )
+                .relative()
+                .child(measure(trigger.clone()))
                 .rounded_full()
                 .bg(rgb(0x2d303a)),
             )
@@ -2386,15 +2882,29 @@ fn creation(
                 chip(
                     n,
                     "create",
-                    if busy { "生成中…" } else { "生成" },
+                    if generated {
+                        "新建节点"
+                    } else if busy {
+                        "生成中…"
+                    } else {
+                        "生成"
+                    },
                     1.,
                     cx,
-                    |s, id, _, _| {
+                    move |s, id, _, _| {
                         s.board.graph.close_menus();
-                        s.run_node(id)
+                        if !generated {
+                            s.run_node(id);
+                            return;
+                        }
+                        if let Some(next) = s.board.active.as_mut().and_then(|b| branch(b, &id)) {
+                            s.board.selected = Default::default();
+                            s.board.graph.selected = HashSet::from([next]);
+                            s.board.reveal_creation();
+                            s.save_board()
+                        }
                     },
                 )
-                .child(icon("star"))
                 .rounded_full()
                 .bg(rgb(0xa6dfff))
                 .text_color(rgb(0x102030)),
@@ -2402,17 +2912,361 @@ fn creation(
     );
     if let Some(m) = menu {
         card = card.child(
-            stack()
-                .absolute()
-                .bottom(px(49.))
-                .left_2()
-                .right_2()
-                .p_2()
-                .rounded_xl()
-                .bg(rgb(0x292c36))
-                .occlude()
-                .child(m),
+            div().absolute().bottom(px(49.)).left_2().child(deferred(
+                anchored()
+                    .anchor(Corner::BottomLeft)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        stack()
+                            .w(px(328.))
+                            .p_3()
+                            .rounded_xl()
+                            .bg(rgb(0x242732))
+                            .shadow_lg()
+                            .occlude()
+                            .on_mouse_down_out(cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                                if trigger.get().contains(&e.position) {
+                                    return;
+                                }
+                                s.board.graph.close_menus();
+                                cx.notify()
+                            }))
+                            .child(m),
+                    ),
+            )),
         )
     }
     card
+}
+fn owner(b: &Board, p: XY, pad: f64) -> Option<&str> {
+    let hit = |x: f64, y: f64, w: f64, h: f64| {
+        p.0 >= x - pad && p.0 <= x + w + pad && p.1 >= y && p.1 <= y + h
+    };
+    b.nodes
+        .iter()
+        .rev()
+        .find(|n| hit(n.x, n.y, n.w, n.h))
+        .map(|n| n.id.as_str())
+        .or_else(|| {
+            b.items
+                .iter()
+                .filter(|i| hit(i.x, i.y, i.width, i.height))
+                .max_by_key(|i| i.z_index)
+                .map(|i| i.id.as_str())
+        })
+}
+fn exposed(b: &Board, p: &Port, at: XY) -> bool {
+    owner(b, at, 0.) == Some(key(p).1)
+}
+fn intersects(a: XY, b: XY, p: XY, q: XY) -> bool {
+    let (mut low, mut high) = (0f64, 1f64);
+    for (start, end, min, max) in [
+        (a.0, b.0, p.0.min(q.0), p.0.max(q.0)),
+        (a.1, b.1, p.1.min(q.1), p.1.max(q.1)),
+    ] {
+        let d = end - start;
+        if d.abs() < 1e-9 {
+            if start < min || start > max {
+                return false;
+            }
+            continue;
+        }
+        let l = (min - start) / d;
+        let h = (max - start) / d;
+        low = low.max(l.min(h));
+        high = high.min(l.max(h));
+    }
+    low <= high
+}
+fn curve_hit(a: XY, b: XY, p: XY, q: XY) -> bool {
+    let offset = ((b.0 - a.0).abs() * 0.45).max(44.);
+    let mut prev = a;
+    for step in 1..=48 {
+        let t = step as f64 / 48.;
+        let u = 1. - t;
+        let k = t * t * (3. - 2. * t);
+        let at = (
+            a.0 + (b.0 - a.0) * k + 3. * u * t * (u - t) * offset,
+            a.1 + (b.1 - a.1) * k,
+        );
+        if intersects(prev, at, p, q) {
+            return true;
+        }
+        prev = at;
+    }
+    false
+}
+impl CanvasState {
+    fn hit_edges(&self, p: XY, q: XY) -> Vec<String> {
+        let Some(b) = &self.active else { return vec![] };
+        if self.line_mode == LineMode::Hidden {
+            return vec![];
+        }
+        let selected = |port: &Port| {
+            let (item, id) = key(port);
+            if item {
+                self.selected.ids.contains(id)
+            } else {
+                self.graph.selected.contains(id)
+            }
+        };
+        b.edges
+            .iter()
+            .filter(|e| {
+                self.line_mode == LineMode::All
+                    || selected(&e.from)
+                    || selected(&e.to)
+                    || self.graph.edges.contains(&e.id)
+            })
+            .filter_map(|e| curve_hit(pos(b, &e.from)?, pos(b, &e.to)?, p, q).then(|| e.id.clone()))
+            .collect()
+    }
+    pub(super) fn edge_marquee(&mut self, p: XY, q: XY) {
+        let hits = self.hit_edges(p, q);
+        self.graph.edges.clone_from(&self.graph.edge_base);
+        self.graph.edges.extend(hits);
+    }
+    pub(super) fn click_edge(&mut self, p: XY, multi: bool, right: bool) -> bool {
+        let r = 5. / self.view.k;
+        let Some(id) = self.hit_edges((p.0 - r, p.1 - r), (p.0 + r, p.1 + r)).pop() else {
+            return false;
+        };
+        if right && self.graph.edges.contains(&id) {
+            return true;
+        }
+        if !multi {
+            self.selected = Default::default();
+            self.graph.dismiss()
+        }
+        if !self.graph.edges.insert(id.clone()) {
+            self.graph.edges.remove(&id);
+        }
+        true
+    }
+}
+impl State {
+    pub(crate) fn escape_menu(&mut self) -> bool {
+        if self.pending.is_some() || self.wire.is_some() || self.params || self.menu.is_some() {
+            self.close_menus();
+            true
+        } else {
+            false
+        }
+    }
+}
+fn wired_node(b: &mut Board, port: Port, at: XY) -> Option<String> {
+    let id = add(b, ImageGen, at);
+    let other = if matches!(port, NodeRefImageIn { .. } | ItemInput { .. }) {
+        NodeImageOut {
+            node_id: id.clone(),
+        }
+    } else {
+        NodeRefImageIn {
+            node_id: id.clone(),
+        }
+    };
+    if connect(b, port, other) {
+        Some(id)
+    } else {
+        b.nodes.pop();
+        None
+    }
+}
+fn wire_menu(st: &CanvasState, cx: &Context<Studio>) -> Option<Div> {
+    let (source, at) = st.graph.pending.as_ref()?;
+    let b = st.active.as_ref()?;
+    let size = st.region.get().size;
+    let x = (at.0 * st.view.k + st.view.x).clamp(0., (f32::from(size.width) as f64 - 202.).max(0.));
+    let y =
+        (at.1 * st.view.k + st.view.y).clamp(0., (f32::from(size.height) as f64 - 112.).max(0.));
+    let mut menu = ui::inset()
+        .absolute()
+        .left(coord(x))
+        .top(coord(y))
+        .w(px(200.))
+        .p_2()
+        .gap_1()
+        .shadow_lg()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down_out(cx.listener(|s, _, _, cx| {
+            s.board.graph.pending = None;
+            cx.notify()
+        }));
+    let choices = match source {
+        NodeRefImageIn { .. } | NodePromptIn { .. } => vec![
+            "新建便签（提示词）",
+            "从素材库添加参考图",
+            "新建上游 AI 生图节点",
+        ],
+        ItemInput { .. } => vec!["新建上游 AI 生图节点"],
+        ItemOutput { item_id }
+            if b.items
+                .iter()
+                .any(|i| i.id == *item_id && i.kind == "image") =>
+        {
+            vec!["新建 AI 生图节点", "发给右侧 Agent"]
+        }
+        _ => vec!["新建 AI 生图节点"],
+    };
+    for action in choices {
+        menu = menu.child(button(action, action, cx, move |s, w, cx| {
+            let Some((port, at)) = s.board.graph.pending.take() else {
+                return;
+            };
+            s.board.graph.dismiss();
+            s.board.selected = Default::default();
+            let Some(b) = s.board.active.as_mut() else {
+                return;
+            };
+            match action {
+                "发给右侧 Agent" => {
+                    s.board.selected.select(key(&port).1.into(), false);
+                    s.attach_images(w, cx);
+                    return;
+                }
+                "从素材库添加参考图" => {
+                    let id = key(&port).1.to_owned();
+                    s.board.graph.selected.insert(id.clone());
+                    s.open_refs(id, w, cx);
+                    s.board.category = "素材库".into();
+                    s.board.graph.drop_at = Some(at);
+                    return;
+                }
+                "新建便签（提示词）" => {
+                    let mut note = external::item("note", String::new(), 200., 110.);
+                    note.x = at.0;
+                    note.y = at.1;
+                    note.z_index = b.items.last().map_or(0, |i| i.z_index + 1);
+                    let item_id = note.id.clone();
+                    b.items.push(note);
+                    connect(
+                        b,
+                        ItemOutput {
+                            item_id: item_id.clone(),
+                        },
+                        port,
+                    );
+                    s.board.selected.select(item_id, false);
+                    s.start_note(w, cx)
+                }
+                _ => {
+                    if let Some(id) = wired_node(b, port, at) {
+                        if let Some(n) = node_mut(b, &id)
+                            && n.provider_id.is_none()
+                        {
+                            n.provider_id =
+                                s.ai.providers
+                                    .iter()
+                                    .find(|p| p.enabled && p.kind.image())
+                                    .map(|p| p.id.clone())
+                        }
+                        s.board.graph.selected.insert(id);
+                        s.board.reveal_creation()
+                    }
+                }
+            }
+            s.save_board()
+        }))
+    }
+    Some(menu)
+}
+
+impl Studio {
+    pub(super) fn full_prompt(&mut self, node: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let field = if node {
+            self.board.graph.editor.as_ref().map(|(_, f)| f.clone())
+        } else {
+            Some(self.agent.prompt_data().0)
+        };
+        if let Some(f) = field {
+            self.board.graph.expanded = Some(node);
+            f.update(cx, |i, cx| i.focus(w, cx));
+        }
+    }
+    pub(crate) fn close_prompt(&mut self, w: &mut Window) {
+        self.board.graph.expanded = None;
+        w.focus(&self.focus)
+    }
+    pub(crate) fn prompt_overlay(&mut self, cx: &Context<Self>) -> Div {
+        let st = &self.board;
+        let node = st.graph.expanded.unwrap();
+        let (field, assets, id) = if node {
+            let Some((id, f)) = &st.graph.editor else {
+                return div();
+            };
+            let Some(b) = &st.active else { return div() };
+            let pics = b
+                .edges
+                .iter()
+                .filter(|e| key(&e.to).1 == id)
+                .filter_map(|e| ref_item(b, &e.from, &st.graph))
+                .filter(|i| i.kind == "image")
+                .filter_map(|i| external::resolve(&i, &self.library))
+                .collect();
+            (f.clone(), pics, Some(id.clone()))
+        } else {
+            let (f, pics) = self.agent.prompt_data();
+            (f, pics, None)
+        };
+        let menu = if node {
+            &st.graph.mentions
+        } else {
+            &self.agent.mentions
+        };
+        let mut refs = bar().id("prompt-refs").h(px(60.)).w_full();
+        for (j, a) in assets.iter().enumerate() {
+            refs = refs.child(div().size(px(60.)).flex_shrink_0().child(mentions::tile(
+                id.clone(),
+                j,
+                a,
+                &mut self.decoder,
+                cx,
+            )))
+        }
+        let input = mentions::wrap(
+            ui::fill()
+                .rounded_xl()
+                .p_3()
+                .bg(rgb(0x12141a))
+                .text_lg()
+                .child(Input::new(&field).appearance(false).h_full()),
+            menu,
+            node,
+            &assets,
+            &mut self.decoder,
+            cx,
+        );
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x000000c8))
+            .occlude()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(
+                stack()
+                    .w(px(680.))
+                    .max_w_full()
+                    .h(px(440.))
+                    .max_h_full()
+                    .p_4()
+                    .gap_3()
+                    .rounded_2xl()
+                    .bg(rgb(0x1c1e26))
+                    .when(!assets.is_empty(), |d| {
+                        d.child(ui::horizontal(mentions::tray(), &self.bars.prompt, refs))
+                    })
+                    .child(input)
+                    .child(
+                        bar().justify_end().child(
+                            button("prompt-done", "完成", cx, |s, w, _| s.close_prompt(w))
+                                .bg(rgb(0xa6dfff))
+                                .text_color(rgb(0x102030)),
+                        ),
+                    ),
+            )
+    }
 }

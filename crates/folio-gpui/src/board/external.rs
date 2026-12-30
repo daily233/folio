@@ -496,3 +496,29 @@ fn staged_media_roundtrip_and_import() {
     );
     assert_eq!(db.list_assets().unwrap().len(), 2);
 }
+
+pub(super) fn generated(root: &Path, bytes: &[u8]) -> Result<BoardItem, String> {
+    let dir = directory().ok_or("画布缓存目录不可用")?;
+    stage_generated(&dir, root, bytes).map_err(|e| format!("暂存成图失败：{e}"))
+}
+pub(super) fn stage_generated(dir: &Path, root: &Path, bytes: &[u8]) -> Result<BoardItem> {
+    use std::io::Write;
+    fs::create_dir_all(dir)?;
+    ensure!(
+        !dir.canonicalize()?.starts_with(root.canonicalize()?),
+        "画布缓存不能位于素材库内"
+    );
+    let format = image::guess_format(bytes)?;
+    let ext = format.extensions_str().first().context("图片格式未知")?;
+    let name = format!(
+        "Folio-{}-{}.{}",
+        chrono::Local::now().format("%Y%m%d-%H%M%S"),
+        &uuid::Uuid::new_v4().to_string()[..6],
+        ext
+    );
+    stage(dir, name, |out| {
+        out.write_all(bytes)?;
+        out.sync_all()?;
+        Ok(())
+    })
+}

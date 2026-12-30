@@ -146,6 +146,11 @@ impl Studio {
         .detach();
         let field = cx.new(|cx| InputState::new(w, cx).placeholder("输入关键词"));
         cx.subscribe(&field, |s, _, e: &InputEvent, cx| {
+            if s.board.naming.is_some()
+                && matches!(e, InputEvent::PressEnter { .. } | InputEvent::Blur)
+            {
+                s.finish_group_name(cx);
+            }
             if matches!(e, InputEvent::Change) && matches!(s.board.panel, "搜索" | "参考图") {
                 s.bars.picker = Default::default();
             }
@@ -667,6 +672,9 @@ impl Studio {
         })
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.board.graph.expanded.is_some() || self.board.graph.compare.is_some() {
+            return;
+        }
         if e.keystroke.key == "escape" {
             if self.board.cancel_numeric() {
                 w.focus(&self.focus);
@@ -720,6 +728,14 @@ impl Studio {
             return;
         }
         let board = self.board.active.is_some();
+        if board && e.keystroke.modifiers.control && e.keystroke.key == "g" {
+            if !e.is_held {
+                self.group_action(e.keystroke.modifiers.shift)
+            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if board && !self.board.panel.is_empty() {
             return;
         }
@@ -774,7 +790,9 @@ impl Studio {
                 }
                 "refresh" => self.send(Command::Scan),
                 "delete" if board => {
-                    if !self.board.graph.selected.is_empty() || !self.board.selected.ids.is_empty()
+                    if !self.board.graph.edges.is_empty()
+                        || !self.board.graph.selected.is_empty()
+                        || !self.board.selected.ids.is_empty()
                     {
                         self.action("移除", w, cx)
                     }
