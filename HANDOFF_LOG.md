@@ -2,6 +2,8 @@
 
 ## [2026-12-30] v0.6.0 汇总 — 画布、剪藏、Agent 与素材库
 
+- **正式发布（已完成）**：合并提交 `fb1d11f6`（含 Part 1 `5e0b608a` + Part 2 `7366dde6`，7 大功能一次全绿合入） · Tag `v0.6.0` · https://github.com/daily233/folio/releases/tag/v0.6.0 · 单次快速发布通道 `Folio GPUI Windows`（Run `52803847955`，总耗时 10 分 08 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `52803846964`，2 分 38 秒）双绿通过；已发布 `Folio_0.6.0_x64-setup.exe`（17.46 MB，`sha256:b3da9e931df6cc1c8484df79c7a295ccff2f6fd276c1e7e559d666a31982b4ed`）与 `Folio-Clipper-Extension_0.6.0.zip`（0.02 MB，`sha256:3a1b684c69308d62a63086f249670c549024e9de767f9c31c2277cd80b06f639`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。
+
 [第二段功能分支](https://github.com/daily233/folio/tree/codex/v0.6.0-part2-export-dedup-palette) 基于已合并第一段的 origin/main `5e0b608a`。六份版本清单、四份锁文件和通过 CARGO_PKG_VERSION 生成的 UA 同步至 0.6.0。冻结的 src/ 未改，src-tauri/ 仅更新版本及锁文件。
 
 1. 视频深度提速。GPUI depth/ 和播放面板移除 Base，旧模型按媒体类型迁移。图片默认 Large，视频默认 SmallFp16 + Fast。播放、暂停和拖动统一短边 224 单次预览，待处理帧只保留最新一张。导出按精度独立推理，显示 DirectML 回退原因，CPU 最多 8 线程。
