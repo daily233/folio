@@ -1071,8 +1071,13 @@ fn comfy(
         .ok_or("工作流提交失败，请检查节点和模型")?;
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(300) {
-        std::thread::sleep(Duration::from_secs(1));
-        check_stop(stop)?;
+        for _ in 0..5 {
+            if let Err(err) = check_stop(stop) {
+                cancel_comfy(client, c, id);
+                return Err(err);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
         let v = request(
             client
                 .get(c.url(&format!("history/{id}")))
@@ -1108,7 +1113,20 @@ fn comfy(
             return Err("工作流未输出图片".into());
         }
     }
+    cancel_comfy(client, c, id);
     Err("ComfyUI 等待超时".into())
+}
+fn cancel_comfy(client: &Client, c: &ApiProviderConfig, id: &str) {
+    let _ = client
+        .post(c.url("queue"))
+        .timeout(Duration::from_secs(3))
+        .json(&json!({"delete": [id]}))
+        .send();
+    let _ = client
+        .post(c.url("interrupt"))
+        .timeout(Duration::from_secs(3))
+        .json(&json!({"prompt_id": id}))
+        .send();
 }
 pub fn run(c: &ApiProviderConfig, prompt: &str, refs: &[Vec<u8>], ratio: &str) -> Result<Output> {
     run_with_quality(c, prompt, refs, ratio, "medium")
