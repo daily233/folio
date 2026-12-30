@@ -162,6 +162,7 @@ fn canvas_drag_does_not_queue_decodes() {
         0,
     ));
     for _ in 0..20 {
+        assert!(decoder.cached(&asset).is_none());
         let _ = decoder.get(&asset, false);
     }
     assert!(decoder.pending.is_empty());
@@ -281,6 +282,20 @@ impl Decoder {
             }
         }
         changed
+    }
+    pub fn cached(&self, a: &Asset) -> Option<Media> {
+        for (tier, cache) in [
+            (Tier::Thumb, &self.small),
+            (Tier::High, &self.large),
+            (Tier::Medium, &self.medium),
+        ] {
+            if let Some(pic @ Media::Picture(_)) =
+                cache.peek(&Self::key(a, tier, &Effects::default()))
+            {
+                return Some(pic.clone());
+            }
+        }
+        None
     }
     pub fn get(&mut self, a: &Arc<Asset>, large: bool) -> Option<Media> {
         self.effects(

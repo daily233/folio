@@ -7,6 +7,7 @@ mod crop;
 mod drag_out;
 mod drawer;
 mod icons;
+mod ime;
 #[cfg(windows)]
 mod mf;
 mod updater;
@@ -27,6 +28,7 @@ use folio_core::db::VaultDb;
 use gpui_component::input::Input;
 use ui::{bar, button, stack};
 
+mod generation;
 mod ui;
 use folio_core::{delete::LocalDeleteMode, import::ImportMode, models::Asset};
 use folio_gpui::{backend::*, *};
@@ -43,6 +45,7 @@ use std::{
 };
 
 struct Studio {
+    lightbox: Option<generation::Lightbox>,
     nav_back: Vec<NavSnapshot>,
     nav_forward: Vec<NavSnapshot>,
     nav_current: Option<NavSnapshot>,
@@ -419,6 +422,7 @@ impl Studio {
             services: cloud::Panel::new(done.clone(), w, cx),
             keys: shortcuts::Keys::load(),
             settings: None,
+            lightbox: None,
             agent: board::agent::Panel::new(w, cx),
             ai: settings_ai::Panel::new(done.clone(), w, cx),
             zoom_step: 0,
@@ -808,6 +812,8 @@ fn main() {
                 ..Default::default()
             },
             |w, cx| {
+                #[cfg(windows)]
+                ime::install(w);
                 let view = cx.new(|cx| Studio::new(w, cx));
                 cx.new(|cx| Root::new(view, w, cx))
             },

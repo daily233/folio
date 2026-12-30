@@ -120,7 +120,7 @@ impl Filters {
             && (self.tag.is_empty() || a.tags.contains(&self.tag))
     }
 }
-fn copy(paths: Vec<String>, image: bool, fx: media::Effects) -> anyhow::Result<()> {
+pub(crate) fn copy(paths: Vec<String>, image: bool, fx: media::Effects) -> anyhow::Result<()> {
     let pixels = if image {
         Some(fx.original(&paths[0])?)
     } else {
@@ -1108,7 +1108,10 @@ impl Studio {
                             .w_full()
                             .min_w_0()
                             .child(icon("folder"))
-                            .child(div().w_full().min_w_0().flex_1().truncate().child(label)),
+                            .h_auto()
+                            .min_h(px(30.))
+                            .py_1()
+                            .child(div().min_w_0().flex_1().whitespace_normal().child(label)),
                         );
                     }
                 }
@@ -1129,7 +1132,8 @@ impl Studio {
                                 div()
                                     .w_full()
                                     .min_w_0()
-                                    .truncate()
+                                    .whitespace_normal()
+                                    .text_sm()
                                     .child(self.library.root.display().to_string()),
                             )
                             .child(

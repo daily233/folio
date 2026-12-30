@@ -1022,7 +1022,7 @@ mod tests {
     }
 }
 
-pub use web::{BiliStream, bili_progressive, bili_video};
+pub use web::{bili_progressive, bili_video, BiliStream};
 fn full_cover(raw: &str) -> String {
     let url = raw.split('@').next().unwrap_or_default();
     if url.starts_with("//") {

@@ -150,15 +150,21 @@ impl<C: Cleanup> Database<C> {
             )
             .map_err(|e| format!("init schema: {e}"))?;
         for column in ["grade_json", "depth_json"] {
-            let exists: bool = self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('board_items') WHERE name=?1)",
-                [column],
-                |row| row.get(0),
-            ).map_err(|e| e.to_string())?;
+            let exists: bool = self
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('board_items') WHERE name=?1)",
+                    [column],
+                    |row| row.get(0),
+                )
+                .map_err(|e| e.to_string())?;
             if !exists {
-                self.conn.execute(
-                    &format!("ALTER TABLE board_items ADD COLUMN {column} TEXT"), []
-                ).map_err(|e| e.to_string())?;
+                self.conn
+                    .execute(
+                        &format!("ALTER TABLE board_items ADD COLUMN {column} TEXT"),
+                        [],
+                    )
+                    .map_err(|e| e.to_string())?;
             }
         }
         let has_created: bool = self
@@ -1206,16 +1212,23 @@ fn migrate_v043_preserves_grading_and_depth_on_reopen() {
     let path = temp.path().join("v043.db");
     let db = Database::<()>::open(&path).unwrap();
     let id = db.create_board("Depth".into()).unwrap();
-    db.conn.execute("ALTER TABLE board_items DROP COLUMN depth_json", []).unwrap();
-    db.conn.execute(
-        "INSERT INTO board_items(id,board_id,kind,x,y,width,height,z_index,grade_json)
+    db.conn
+        .execute("ALTER TABLE board_items DROP COLUMN depth_json", [])
+        .unwrap();
+    db.conn
+        .execute(
+            "INSERT INTO board_items(id,board_id,kind,x,y,width,height,z_index,grade_json)
          VALUES ('still',?1,'image',1,2,3,4,5,?2)",
-        [id.as_str(), r#"{"exposure":1}"#],
-    ).unwrap();
+            [id.as_str(), r#"{"exposure":1}"#],
+        )
+        .unwrap();
     drop(db);
     let db = Database::<()>::open(&path).unwrap();
     let mut board = db.get_board_detail(id.clone()).unwrap();
-    assert_eq!(board.items[0].grade_json.as_deref(), Some(r#"{"exposure":1}"#));
+    assert_eq!(
+        board.items[0].grade_json.as_deref(),
+        Some(r#"{"exposure":1}"#)
+    );
     assert!(board.items[0].depth_json.is_none());
     board.items[0].depth_json = Some(r#"{"enabled":true,"gamma":2}"#.into());
     db.save_board_state(board.clone()).unwrap();

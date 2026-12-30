@@ -206,6 +206,9 @@ impl Studio {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if ime::marked(w, cx) {
+            return;
+        }
         let menu = self.mention_menu(node);
         match key {
             "escape" => menu.close(),
@@ -217,6 +220,10 @@ impl Studio {
 }
 #[core::prelude::v1::test]
 fn completion_cursor_and_wrap() {
+    for key in ["enter", "tab", "up", "down", "escape", "backspace"] {
+        assert!(ime::owns(key, true));
+        assert!(!ime::owns(key, false))
+    }
     assert!(triggered("图@后", 4));
     assert!(!triggered("@图1 ", 6));
     let mut m = Menu::default();

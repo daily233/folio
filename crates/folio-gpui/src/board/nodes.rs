@@ -13,6 +13,7 @@ fn uid() -> String {
 pub(crate) struct State {
     pub selected: HashSet<String>,
     pub(super) mentions: mentions::Menu,
+    viewed: HashMap<String, usize>,
     params: bool,
     hover: HashMap<Port, f64>,
     target: Option<Port>,
@@ -200,33 +201,42 @@ fn route(b: &mut Board, source: Port, kind: NodeKind, at: XY) -> String {
     connect(b, source, to);
     id
 }
-fn ref_item<'a>(b: &'a Board, port: &Port) -> Option<&'a BoardItem> {
+fn output_index(n: &Node, state: &State) -> usize {
+    state
+        .viewed
+        .get(&n.id)
+        .copied()
+        .filter(|i| *i < n.output_asset_ids.len())
+        .unwrap_or_else(|| n.output_asset_ids.len().saturating_sub(1))
+}
+fn ref_item(b: &Board, port: &Port, state: &State) -> Option<BoardItem> {
     match port {
-        ItemOutput { item_id } => b.items.iter().find(|i| i.id == *item_id),
+        ItemOutput { item_id } => b.items.iter().find(|i| i.id == *item_id).cloned(),
         NodeImageOut { node_id } => {
-            let asset = node(b, node_id)?.output_asset_ids.last()?;
-            b.items
-                .iter()
-                .rev()
-                .find(|i| i.asset_id.as_ref() == Some(asset))
+            let n = node(b, node_id)?;
+            let asset = n.output_asset_ids.get(output_index(n, state))?;
+            // Transient source for the shared reference pipeline, never added to the board.
+            let mut item = external::item("image", String::new(), n.w, n.h - 34.);
+            item.asset_id = Some(asset.clone());
+            Some(item)
         }
         _ => None,
     }
 }
-fn inputs<'a>(b: &'a Board, n: &Node) -> (String, Vec<&'a BoardItem>) {
+fn inputs(b: &Board, n: &Node, state: &State) -> (String, Vec<BoardItem>) {
     let mut text = vec![];
     let mut images = vec![];
     for e in b.edges.iter().filter(|e| key(&e.to) == (false, &n.id)) {
         match &e.from {
             NodeTextOut { node_id } => {
                 if let Some(a) = node(b, node_id).filter(|a| !a.output_text.trim().is_empty()) {
-                    text.push(a.output_text.as_str())
+                    text.push(a.output_text.clone())
                 }
             }
             ItemOutput { .. } | NodeImageOut { .. } => {
-                if let Some(i) = ref_item(b, &e.from) {
+                if let Some(i) = ref_item(b, &e.from, state) {
                     if i.kind == "note" {
-                        text.push(i.note_text.trim())
+                        text.push(i.note_text.trim().to_string())
                     } else {
                         images.push(i)
                     }
@@ -235,7 +245,7 @@ fn inputs<'a>(b: &'a Board, n: &Node) -> (String, Vec<&'a BoardItem>) {
             _ => (),
         }
     }
-    text.push(n.prompt.trim());
+    text.push(n.prompt.trim().to_string());
     (text.join("\n\n").trim().to_string(), images)
 }
 impl CanvasState {
@@ -265,6 +275,9 @@ impl CanvasState {
     }
     pub(super) fn delete_selection(&mut self) {
         if let Some(b) = &mut self.active {
+            self.graph
+                .viewed
+                .retain(|id, _| !self.graph.selected.contains(id));
             b.nodes.retain(|n| !self.graph.selected.contains(&n.id));
             b.items.retain(|i| !self.selected.ids.contains(&i.id));
             prune(b);
@@ -278,7 +291,7 @@ impl CanvasState {
         self.grading = None;
         self.collapse = None;
         if self.space {
-            self.drag = Some((Gesture::Pan, e.position));
+            self.begin_drag(Gesture::Pan, e.position, MouseButton::Left);
             return;
         }
         if e.modifiers.control || e.modifiers.shift {
@@ -292,7 +305,7 @@ impl CanvasState {
             self.selected = Default::default();
             self.graph.selected = HashSet::from([id]);
         }
-        self.drag = Some((Gesture::Node, e.position))
+        self.begin_drag(Gesture::Node, e.position, MouseButton::Left)
     }
 }
 impl Studio {
@@ -360,7 +373,10 @@ impl Studio {
     }
     fn remove_node(&mut self, id: String) {
         self.board.graph.selected.remove(&id);
-        self.ai.running.remove(&id);
+        if let Some(job) = self.ai.running.remove(&id) {
+            job.cancel()
+        }
+        self.board.graph.viewed.remove(&id);
         self.board.graph.errors.remove(&id);
         if let Some(b) = &mut self.board.active {
             b.nodes.retain(|n| n.id != id);
@@ -615,61 +631,13 @@ fn apply_output(b: &mut Board, id: &str, text: String, assets: Vec<Asset>, ratio
     n.output_text = text;
     n.output_asset_ids
         .extend(assets.iter().map(|a| a.id.clone()));
-    let x = n.x + n.w + 82.;
-    let mut y = n.y;
-    for edge in &b.edges {
-        if let (NodeImageOut { node_id }, ItemInput { item_id }) = (&edge.from, &edge.to)
-            && node_id == id
-            && let Some(i) = b.items.iter().find(|i| &i.id == item_id)
-            && (i.x - x).abs() < 220.
-        {
-            y = y.max(i.y + i.height + 24.)
-        }
-    }
-    for a in assets {
-        let item_id = uid();
-        // Keep the full native file. Some services support only square, portrait or landscape.
-        let aspect = match ratio {
-            "auto" => a
-                .width
-                .zip(a.height)
-                .map_or(1., |(w, h)| w.max(1) as f64 / h.max(1) as f64),
-            "16:9" => 16. / 9.,
-            "9:16" => 9. / 16.,
-            "4:3" => 4. / 3.,
-            "3:2" => 1.5,
-            _ => 1.,
-        };
-        let height = 220. / aspect;
-        let crop_json = a.width.zip(a.height).and_then(|(w, h)| {
-            let native = w.max(1) as f64 / h.max(1) as f64;
-            let cw = (aspect / native).min(1.);
-            let ch = (native / aspect).min(1.);
-            ((native - aspect).abs() > 0.001)
-                .then(|| json!({"x":(1.-cw)/2.,"y":(1.-ch)/2.,"w":cw,"h":ch}).to_string())
-        });
-        b.items.push(BoardItem {
-            id: item_id.clone(),
-            kind: "image".into(),
-            asset_id: Some(a.id),
-            x,
-            y,
-            width: 220.,
-            height,
-            z_index: b.items.last().map_or(0, |i| i.z_index + 1),
-            flip_x: false,
-            grayscale: false,
-            crop_json,
-            depth_json: None,
-            grade_json: None,
-            note_text: String::new(),
-        });
-        connect(
-            b,
-            NodeImageOut { node_id: id.into() },
-            ItemInput { item_id },
-        );
-        y += height + 24.;
+    if ratio == "auto"
+        && n.aspect_ratio == "auto"
+        && let Some((w, h)) = assets.last().and_then(|a| a.width.zip(a.height))
+        && w > 0
+        && h > 0
+    {
+        n.h = 34. + n.w * (h as f64 / w as f64).clamp(0.35, 2.5);
     }
 }
 impl Studio {
@@ -697,14 +665,14 @@ impl Studio {
         if b.edges.iter().any(|e| {
             key(&e.to) == (false, &id)
                 && matches!(e.from, NodeImageOut { .. })
-                && ref_item(b, &e.from).is_none()
+                && ref_item(b, &e.from, &st.graph).is_none()
         }) {
             st.graph
                 .errors
                 .insert(id, "上游节点尚无可用图片，请先生成或断开连线".into());
             return;
         }
-        let (prompt, items) = inputs(b, n);
+        let (prompt, items) = inputs(b, n, &st.graph);
         if items.is_empty() && prompt.is_empty() {
             st.graph
                 .errors
@@ -713,11 +681,12 @@ impl Studio {
         }
         let refs = items
             .into_iter()
-            .map(|i| (external::resolve(i, &self.library), i.clone()))
+            .map(|i| (external::resolve(&i, &self.library), i))
             .collect::<Vec<_>>();
         let gray = b.global_grayscale;
         let board_id = b.id.clone();
         let quality = n.quality.clone();
+        let resolution = ai::resolution(&n.resolution);
         let ratio = n.aspect_ratio.clone();
         let count = if n.kind == ImageGen {
             n.count.clamp(1, 4)
@@ -727,8 +696,10 @@ impl Studio {
         let queue = self.services.queue.clone();
         let root = self.library.root.clone();
         let done = self.done.clone();
-        let token = uid();
-        self.ai.running.insert(id.clone(), token.clone());
+        let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.ai
+            .running
+            .insert(id.clone(), generation::Job::new(token.clone(), 0, count));
         st.graph.errors.remove(&id);
         std::thread::spawn(move || {
             let mut assets = vec![];
@@ -739,20 +710,47 @@ impl Studio {
                     .map(|(a, i)| reference(a.ok_or("找不到参考图原文件")?, i, gray))
                     .collect::<Result<Vec<_>, String>>()?;
                 for _ in 0..count {
-                    let out = ai::run_with_quality(&c, &prompt, &refs, &ratio, &quality)?;
+                    let out = ai::run_with_options(
+                        &c, &prompt, &refs, &ratio, &quality, resolution, &token,
+                    )?;
                     text.push_str(&out.text);
                     if c.kind.image() {
                         let bytes = out.images.into_iter().next().ok_or("未返回图片")?;
-                        assets.push(queue.generated(root.clone(), &prompt, bytes)?)
+                        if token.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                        assets.push(queue.generated(root.clone(), &prompt, bytes)?);
+                        let key = id.clone();
+                        let signal = token.clone();
+                        let _ = done.send(Box::new(move |s, cx| {
+                            if let Some(job) =
+                                s.ai.running
+                                    .get_mut(&key)
+                                    .filter(|j| Arc::ptr_eq(&j.stop, &signal))
+                            {
+                                job.advance();
+                                cx.notify()
+                            }
+                        }));
                     }
                 }
                 Ok(())
             })();
             let task: Completion = Box::new(move |s, _| {
-                if s.ai.running.get(&id) != Some(&token) {
+                if !s
+                    .ai
+                    .running
+                    .get(&id)
+                    .is_some_and(|j| Arc::ptr_eq(&j.stop, &token))
+                {
                     return;
                 }
                 s.ai.running.remove(&id);
+                let result = if token.load(std::sync::atomic::Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    result
+                };
                 if s.library.root != root {
                     return;
                 }
@@ -765,6 +763,7 @@ impl Studio {
                         st.graph.errors.insert(id.clone(), e);
                     }
                     if !assets.is_empty() || !text.is_empty() {
+                        st.graph.viewed.remove(&id);
                         apply_output(st.active.as_mut().unwrap(), &id, text, assets, &ratio);
                         s.save_board()
                     }
@@ -849,7 +848,6 @@ impl Studio {
                 } else {
                     0x414450
                 }))
-                .occlude()
                 .overflow_hidden()
                 .text_size(coord(12. * v.k))
                 .line_height(coord(17. * v.k))
@@ -869,14 +867,14 @@ impl Studio {
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
             let k = v.k;
             if n.kind == ImageGen {
-                let busy = ai.running.contains_key(&n.id);
+                let busy = ai.running.get(&n.id);
                 let mut head = bar()
                     .h(coord(34. * k))
                     .px_2()
                     .flex_shrink_0()
                     .child(icon("image"))
                     .child(div().flex_1().truncate().child(n.title.clone()));
-                if st.drag.is_none() {
+                if !st.moving() {
                     head = head.child(
                         chip(n, "remove", "×", k, cx, |s, id, _, _| s.remove_node(id))
                             .when(!st.graph.selected.contains(&n.id), |d| {
@@ -893,25 +891,85 @@ impl Studio {
                     .overflow_hidden()
                     .justify_center()
                     .items_center();
+                let current = output_index(n, &st.graph);
                 if let Some(asset) = n
                     .output_asset_ids
-                    .last()
+                    .get(current)
                     .and_then(|id| library.assets.iter().find(|a| a.id == *id))
                 {
-                    preview = preview.child(agent::picture(decoder, asset))
+                    preview = preview.child(if st.moving() {
+                        agent::thumbnail(decoder.cached(asset))
+                    } else {
+                        agent::picture(decoder, asset)
+                    })
                 } else {
                     preview =
                         preview.child(icon("image").size(coord(44. * k)).text_color(rgb(0x505363)))
                 }
-                if busy {
+                if let Some(job) = busy {
+                    let key = n.id.clone();
                     preview = preview.child(
-                        div()
+                        stack()
                             .absolute()
-                            .rounded_full()
-                            .bg(rgb(0x22242c))
-                            .p_2()
-                            .child("生成中…"),
-                    )
+                            .inset_0()
+                            .justify_center()
+                            .bg(rgba(0x10101499))
+                            .child(job.view(cx, move |s| {
+                                if let Some(j) = s.ai.running.get(&key) {
+                                    j.cancel();
+                                }
+                            })),
+                    );
+                } else if !st.moving() && !n.output_asset_ids.is_empty() {
+                    let hidden = !st.graph.selected.contains(&n.id);
+                    let node_id = n.id.clone();
+                    preview = preview.child(
+                        generation::expand(cx, move |s| {
+                            if let Some(n) = s.board.active.as_ref().and_then(|b| node(b, &node_id))
+                            {
+                                let images: Vec<_> = n
+                                    .output_asset_ids
+                                    .iter()
+                                    .filter_map(|id| {
+                                        s.library.assets.iter().find(|a| &a.id == id).cloned()
+                                    })
+                                    .collect();
+                                if let Some(selected) = n.output_asset_ids.get(current)
+                                    && let Some(index) =
+                                        images.iter().position(|a| &a.id == selected)
+                                {
+                                    s.preview_outputs(images, index)
+                                }
+                            }
+                        })
+                        .when(hidden, |d| {
+                            d.invisible().group_hover("node-frame", |d| d.visible())
+                        }),
+                    );
+                    let len = n.output_asset_ids.len();
+                    if len > 1 {
+                        let step = |key, label, next| {
+                            chip(n, key, label, 1., cx, move |s, id, _, _| {
+                                s.board.graph.viewed.insert(id, next);
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        };
+                        preview = preview.child(
+                            bar()
+                                .absolute()
+                                .bottom_2()
+                                .rounded_full()
+                                .bg(rgba(0x101018cf))
+                                .text_xs()
+                                .when(hidden, |d| {
+                                    d.invisible().group_hover("node-frame", |d| d.visible())
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(step("older", "‹", (current + len - 1) % len))
+                                .child(format!("{} / {}", current + 1, len))
+                                .child(step("newer", "›", (current + 1) % len)),
+                        );
+                    }
                 }
                 area = area.child(
                     card.cursor(CursorStyle::OpenHand)
@@ -1302,8 +1360,14 @@ mod tests {
         assert!(!show_card(&st, &n));
         let mut e = MouseDownEvent::default();
         st.pick_node(id.clone(), &e);
+        assert!(show_card(&st, &n));
+        assert!(!st.advance_drag(point(px(3.), px(0.))));
+        assert!(st.take_commit().is_none());
+        st.pick_node(id.clone(), &e);
+        assert!(st.advance_drag(point(px(3.), px(1.))));
         assert!(!show_card(&st, &n));
-        st.drag = None;
+        assert!(matches!(st.take_commit(), Some(Gesture::Node)));
+        assert!(st.take_commit().is_none());
         assert!(show_card(&st, &n));
         st.pick_item("photo".into(), true, e.position);
         st.drag = None;
@@ -1369,9 +1433,8 @@ mod tests {
         assert!(media_info(&b.items[0], &a).0);
         let id = add(&mut b, ImageGen, (0., 0.));
         apply_output(&mut b, &id, String::new(), vec![a], "auto");
-        let i = b.items.last().unwrap();
-        assert!(i.crop_json.is_none());
-        assert_eq!(i.height, 123.75)
+        assert_eq!(b.items.len(), 1);
+        assert_eq!(b.nodes[0].h, 34. + b.nodes[0].w * 9. / 16.);
     }
     #[core::prelude::v1::test]
     fn tall_node_keeps_composer_reachable() {
@@ -1448,8 +1511,14 @@ mod tests {
         assert_eq!(st.line_mode, LineMode::Hidden);
         assert!(line_pairs(&st).is_empty());
         let board = st.active.as_ref().unwrap();
-        assert_eq!(inputs(board, node(board, &first).unwrap()).1[0].id, "photo");
-        assert_eq!(inputs(board, node(board, &last).unwrap()).0, "上游文本");
+        assert_eq!(
+            inputs(board, node(board, &first).unwrap(), &State::default()).1[0].id,
+            "photo"
+        );
+        assert_eq!(
+            inputs(board, node(board, &last).unwrap(), &State::default()).0,
+            "上游文本"
+        );
         st.line_mode = st.line_mode.next();
         assert_eq!(st.line_mode, LineMode::All);
         assert_eq!(line_pairs(&st), all);
@@ -1559,7 +1628,10 @@ mod tests {
         let target = near_port(&b, (110., 40.), 1., Some(&input)).unwrap();
         assert!(connect(&mut b, input.clone(), target.clone()));
         assert!(!connect(&mut b, target, input.clone()));
-        assert_eq!(inputs(&b, node(&b, &a).unwrap()).0, "风景");
+        assert_eq!(
+            inputs(&b, node(&b, &a).unwrap(), &State::default()).0,
+            "风景"
+        );
         assert!(connect(
             &mut b,
             NodeRefImageIn { node_id: z.clone() },
@@ -1618,10 +1690,9 @@ mod tests {
         assert!(pixel[0] > out.get_pixel(1023, 0)[0]);
         let id = add(&mut b, ImageGen, (7., 8.));
         apply_output(&mut b, &id, String::new(), vec![asset], "16:9");
-        assert_eq!(b.edges.len(), 1);
+        assert!(b.edges.is_empty());
         assert_eq!(b.nodes[0].output_asset_ids, ["result"]);
-        assert_eq!(b.items[1].width / b.items[1].height, 16. / 9.);
-        assert!(b.items[1].crop_json.is_some());
+        assert_eq!(b.items.len(), 1);
         let next = add(&mut b, ImageGen, (600., 0.));
         assert!(connect(
             &mut b,
@@ -1631,9 +1702,20 @@ mod tests {
             }
         ));
         assert_eq!(
-            inputs(&b, node(&b, &next).unwrap()).1[0]
+            inputs(&b, node(&b, &next).unwrap(), &State::default()).1[0]
                 .asset_id
                 .as_deref(),
+            Some("result")
+        );
+        b.nodes[0].output_asset_ids.push("second".into());
+        let mut state = State::default();
+        assert_eq!(
+            inputs(&b, &b.nodes[1], &state).1[0].asset_id.as_deref(),
+            Some("second")
+        );
+        state.viewed.insert(b.nodes[0].id.clone(), 0);
+        assert_eq!(
+            inputs(&b, &b.nodes[1], &state).1[0].asset_id.as_deref(),
             Some("result")
         );
     }
@@ -1655,12 +1737,15 @@ mod tests {
             ),
             d
         );
-        let (s, refs) = inputs(&b, node(&b, &d).unwrap());
+        let (s, refs) = inputs(&b, node(&b, &d).unwrap(), &State::default());
         assert_eq!(s, "构图\n\n光线");
         assert_eq!(refs[0].id, "photo");
         assert!(refs[0].flip_x);
         b.edges.clear();
-        assert_eq!(inputs(&b, node(&b, &d).unwrap()), ("光线".into(), vec![]))
+        assert_eq!(
+            inputs(&b, node(&b, &d).unwrap(), &State::default()),
+            ("光线".into(), vec![])
+        )
     }
 }
 
@@ -1790,7 +1875,7 @@ impl State {
 fn show_card(st: &CanvasState, n: &Node) -> bool {
     n.kind == ImageGen
         && st.graph.wire.is_none()
-        && st.drag.is_none()
+        && !st.moving()
         && st.selected.ids.is_empty()
         && st.graph.selected.len() == 1
         && st.graph.selected.contains(&n.id)
@@ -1801,7 +1886,7 @@ pub(super) fn normalize_previews(b: &mut Board) {
     for n in b
         .nodes
         .iter_mut()
-        .filter(|n| n.kind == ImageGen && n.h == 330.)
+        .filter(|n| n.kind == ImageGen && n.h == 330. && n.output_asset_ids.is_empty())
     {
         set_ratio(n, &n.aspect_ratio.clone())
     }
@@ -1840,6 +1925,7 @@ fn set_ratio(n: &mut Node, r: &str) {
                 "9:16" => 16. / 9.,
                 "4:3" => 0.75,
                 "3:2" => 2. / 3.,
+                "21:9" => 9. / 21.,
                 _ => 1.,
             };
 }
@@ -2066,13 +2152,17 @@ fn creation(
 ) -> Div {
     let v = st.view;
     let b = st.active.as_ref().unwrap();
-    let x = (n.x + n.w / 2.) * v.k + v.x - 201.;
-    let y = (n.y + n.h) * v.k + v.y + 10.;
+    let bounds = st.region.get().size;
+    let width = (f32::from(bounds.width) as f64).clamp(1., 402.);
+    let x = ((n.x + n.w / 2.) * v.k + v.x - width / 2.)
+        .clamp(0., (f32::from(bounds.width) as f64 - width).max(0.));
+    let y =
+        ((n.y + n.h) * v.k + v.y + 10.).clamp(0., (f32::from(bounds.height) as f64 - 218.).max(0.));
     let mut card = stack()
         .absolute()
         .left(coord(x))
         .top(coord(y))
-        .w(px(402.))
+        .w(coord(width))
         .p_3()
         .gap_2()
         .rounded_2xl()
@@ -2102,7 +2192,7 @@ fn creation(
             .overflow_hidden()
             .flex_shrink_0()
             .bg(rgb(0x313441));
-        if let Some(item) = ref_item(b, &e.from) {
+        if let Some(item) = ref_item(b, &e.from, &st.graph) {
             linked = true;
             if item.kind == "note" {
                 tile = tile
@@ -2110,7 +2200,7 @@ fn creation(
                     .p_1()
                     .child(icon("note"))
                     .child(div().truncate().child(item.note_text.clone()))
-            } else if let Some(a) = external::resolve(item, lib) {
+            } else if let Some(a) = external::resolve(&item, lib) {
                 tile = tile.child(mentions::tile(
                     Some(n.id.clone()),
                     assets.len(),
@@ -2215,13 +2305,16 @@ fn creation(
         let id = n.id.clone();
         menu = Some(agent::params(
             &n.quality,
+            &n.resolution,
             &n.aspect_ratio,
             n.count,
+            true,
             cx,
             move |s, group, val| {
                 s.change_node(&id, |n| match group {
                     0 => n.quality = val.into(),
                     1 => set_ratio(n, val),
+                    3 => n.resolution = val.into(),
                     _ => n.count = val.parse().unwrap_or(1),
                 })
             },
@@ -2255,7 +2348,7 @@ fn creation(
                     "options",
                     format!(
                         "{} · {} · {} 张 ▾",
-                        agent::quality(&n.quality),
+                        ai::resolution(&n.resolution),
                         n.aspect_ratio,
                         n.count
                     ),

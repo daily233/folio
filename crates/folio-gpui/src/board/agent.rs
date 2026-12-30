@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Clone)]
 struct Options {
     quality: String,
+    resolution: String,
     ratio: String,
     count: u8,
     place: bool,
@@ -13,6 +14,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             quality: "medium".into(),
+            resolution: "2K".into(),
             ratio: "auto".into(),
             count: 1,
             place: true,
@@ -25,7 +27,209 @@ struct Reference {
     item: BoardItem,
     gray: bool,
 }
+struct Progress {
+    done: u8,
+    total: u8,
+    text: String,
+    meta: String,
+    status: String,
+}
+impl Turn {
+    fn finish(&mut self, result: Result<String, String>, images: Vec<Arc<Asset>>) {
+        self.busy = false;
+        self.job = None;
+        self.images = images;
+        match result {
+            Ok(text) => self.text = text,
+            Err(error) => {
+                if !self.text.is_empty() {
+                    self.text.push('\n')
+                }
+                self.text.push_str(&error)
+            }
+        }
+    }
+
+    fn progress(&mut self, stop: &Arc<AtomicBool>, p: Progress) {
+        if self.busy && Arc::ptr_eq(&self.stop, stop) && !stop.load(Ordering::Acquire) {
+            self.text = p.text;
+            self.meta = p.meta;
+            self.job = Some(generation::Job::new(stop.clone(), p.done, p.total));
+            self.status = p.status;
+        }
+    }
+}
+impl Options {
+    fn requested(&self, call: &ai::ImageToolCall) -> Self {
+        let mut opts = self.clone();
+        if let Some(r @ ("auto" | "1:1" | "16:9" | "9:16" | "3:2" | "4:3" | "21:9")) =
+            call.aspect_ratio.as_deref()
+        {
+            opts.ratio = r.into()
+        }
+        if let Some(r @ ("1K" | "2K" | "4K")) = call.resolution.as_deref() {
+            opts.resolution = r.into()
+        }
+        opts.count = call.count.unwrap_or(self.count).clamp(1, 4);
+        opts
+    }
+}
+fn select_refs<'a>(
+    refs: &'a [Vec<u8>],
+    call: &ai::ImageToolCall,
+) -> Result<std::borrow::Cow<'a, [Vec<u8>]>, String> {
+    let Some(indices) = &call.use_refs else {
+        return Ok(std::borrow::Cow::Borrowed(refs));
+    };
+    let mut selected = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for &i in indices {
+        if !seen.insert(i) {
+            continue;
+        }
+        let Some(r) = i.checked_sub(1).and_then(|j| refs.get(j)) else {
+            return Err(format!("找不到本轮参考图 @图{i}"));
+        };
+        selected.push(r.clone())
+    }
+    Ok(std::borrow::Cow::Owned(selected))
+}
+// Keep original @图 numbers unambiguous when the controller selects a subset.
+fn remap_prompt(call: &ai::ImageToolCall) -> String {
+    let Some(ids) = &call.use_refs else {
+        return call.prompt.clone();
+    };
+    let mut unique = vec![];
+    for i in ids {
+        if !unique.contains(i) {
+            unique.push(*i)
+        }
+    }
+    let mut parts = call.prompt.split("@图");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let len = part.bytes().take_while(u8::is_ascii_digit).count();
+        if let Some(j) = part[..len]
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| unique.iter().position(|i| *i == n))
+        {
+            out.push_str(&format!("@图{}{}", j + 1, &part[len..]))
+        } else {
+            out.push_str("@图");
+            out.push_str(part)
+        }
+    }
+    out
+}
+fn execute(
+    controller: &Provider,
+    providers: &[Provider],
+    models: &Models,
+    input: &str,
+    refs: &[Vec<u8>],
+    opts: &Options,
+    stop: &AtomicBool,
+    mut run: impl FnMut(&Provider, &str, &[Vec<u8>], &Options) -> Result<ai::Output, String>,
+    mut progress: impl FnMut(Progress),
+    mut save: impl FnMut(&str, Vec<u8>) -> Result<(), String>,
+) -> Result<String, String> {
+    let cancelled = || stop.load(Ordering::Acquire);
+    if cancelled() {
+        return Ok(String::new());
+    }
+    let (text, calls) = if controller.kind.image() {
+        (
+            String::new(),
+            vec![ai::ImageToolCall {
+                provider: controller.id.clone(),
+                prompt: input.into(),
+                ..Default::default()
+            }],
+        )
+    } else {
+        let mut agent = controller.clone();
+        agent.system_prompt.push_str("\n\n");
+        agent.system_prompt.push_str(&ai::agent_image_tool_prompt(
+            providers,
+            refs.len(),
+            &opts.resolution,
+            &opts.ratio,
+            opts.count,
+        ));
+        agent.system_prompt.push_str(
+            "\n用户未指定生图接口时请省略 provider 字段，Folio 会使用用户选择的默认生图模型。",
+        );
+        let attachments = if agent.kind == ai::ProviderKind::CustomCli {
+            &[][..]
+        } else {
+            refs
+        };
+        let out = run(&agent, input, attachments, opts)?;
+        ai::parse_image_tool_calls(&out.text)
+    };
+    if calls.is_empty() && text.is_empty() {
+        return Err("未收到可用回复，请重试".into());
+    }
+    let mut chain = provider_label(controller);
+    let total = calls
+        .iter()
+        .fold(0u8, |sum, c| sum.saturating_add(opts.requested(c).count));
+    let mut done = 0u8;
+    for call in calls {
+        if cancelled() {
+            break;
+        }
+        let tool = if controller.kind.image() {
+            controller
+        } else {
+            let Some(tool) = models.image_tool(providers, &call.provider) else {
+                return Ok(format!("{text}\n{}", ai::NO_IMAGE_TOOL).trim().to_owned());
+            };
+            tool
+        };
+        let settings = opts.requested(&call);
+        if !controller.kind.image() {
+            chain.push_str(&format!(" → {}", tool.name))
+        }
+        chain.push_str(&format!(
+            " · {} · {} · {} 张",
+            settings.resolution, settings.ratio, settings.count
+        ));
+        if cancelled() {
+            break;
+        }
+        let selected = select_refs(refs, &call)?;
+        let prompt = remap_prompt(&call);
+        for _ in 0..settings.count {
+            if cancelled() {
+                break;
+            }
+            progress(Progress {
+                done,
+                total,
+                text: text.clone(),
+                meta: chain.clone(),
+                status: format!("正在调用 {} 生图…", tool.name),
+            });
+            if cancelled() {
+                break;
+            }
+            let result = run(tool, &prompt, &selected, &settings)?;
+            if cancelled() {
+                break;
+            }
+            let bytes = result.images.into_iter().next().ok_or("未返回图片")?;
+            save(&prompt, bytes)?;
+            done = done.saturating_add(1);
+        }
+    }
+    Ok(text)
+}
+
 struct Turn {
+    job: Option<generation::Job>,
+    status: String,
     prompt: String,
     refs: Vec<Reference>,
     provider: String,
@@ -41,6 +245,7 @@ struct Chat {
     turns: Vec<Turn>,
     refs: Vec<Reference>,
     draft: String,
+    settings: Options,
 }
 impl Chat {
     fn title(&self) -> String {
@@ -69,6 +274,7 @@ impl Chat {
         if let Some(t) = self.turns.last_mut().filter(|t| t.busy) {
             t.stop.store(true, Ordering::Release);
             t.busy = false;
+            t.job = None;
             t.text = "已停止".into()
         }
     }
@@ -94,12 +300,72 @@ enum Menu {
     History,
     Options,
     Providers,
+    Modes,
 }
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum Mode {
+    #[default]
+    Agent,
+    Image,
+}
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Agent => "Agent",
+            Self::Image => "图片生成",
+        }
+    }
+    fn providers(self, list: &[Provider]) -> impl Iterator<Item = &Provider> {
+        list.iter()
+            .filter(move |p| p.enabled && p.kind.image() == (self == Self::Image))
+    }
+}
+#[derive(Default, Clone)]
+struct Models {
+    mode: Mode,
+    agent_provider: String,
+    image_provider: String,
+}
+impl Models {
+    fn selected<'a>(&self, list: &'a [Provider]) -> Option<&'a Provider> {
+        let id = match self.mode {
+            Mode::Agent => &self.agent_provider,
+            Mode::Image => &self.image_provider,
+        };
+        self.mode
+            .providers(list)
+            .find(|p| &p.id == id)
+            .or_else(|| self.mode.providers(list).next())
+    }
+    fn choose(&mut self, p: &Provider) {
+        if !p.enabled {
+            return;
+        }
+        self.mode = if p.kind.image() {
+            self.image_provider.clone_from(&p.id);
+            Mode::Image
+        } else {
+            self.agent_provider.clone_from(&p.id);
+            Mode::Agent
+        };
+    }
+    fn image_tool<'a>(&self, list: &'a [Provider], requested: &str) -> Option<&'a Provider> {
+        if requested.trim().is_empty() {
+            return Mode::Image
+                .providers(list)
+                .find(|p| p.id == self.image_provider)
+                .or_else(|| Mode::Image.providers(list).next());
+        }
+        ai::match_image_provider(list, requested)
+    }
+}
+
 pub(crate) struct Panel {
     chats: Vec<Chat>,
     current: usize,
     field: Entity<InputState>,
-    provider: String,
+    models: Models,
     options: Options,
     menu: Menu,
     scroll: ScrollHandle,
@@ -108,6 +374,13 @@ pub(crate) struct Panel {
     pub(super) mentions: mentions::Menu,
 }
 impl Panel {
+    pub(crate) fn generating(&self) -> bool {
+        self.chat()
+            .turns
+            .last()
+            .is_some_and(|t| t.busy && t.job.is_some())
+    }
+
     pub(crate) fn new(w: &mut Window, cx: &mut Context<Studio>) -> Self {
         let field = cx.new(|cx| {
             InputState::new(w, cx)
@@ -129,7 +402,7 @@ impl Panel {
             current: 0,
             field,
             mentions: Default::default(),
-            provider: String::new(),
+            models: Models::default(),
             options: Default::default(),
             menu: Menu::Closed,
             scroll: Default::default(),
@@ -143,6 +416,7 @@ impl Panel {
             c.stop()
         }
         self.chats = vec![Chat::default()];
+        self.options = Options::default();
         self.current = 0;
         self.menu = Menu::Closed;
         self.scroll = Default::default();
@@ -161,6 +435,8 @@ impl Panel {
         if index == self.chats.len() {
             self.chats.push(Chat::default())
         }
+        self.chats[self.current].settings = self.options.clone();
+        self.options = self.chats[index].settings.clone();
         self.current = index;
         self.menu = Menu::Closed;
         self.scroll = Default::default();
@@ -171,21 +447,17 @@ impl Panel {
         self.choices = Default::default();
         self.menu = if self.menu == m { Menu::Closed } else { m }
     }
-    fn selected<'a>(&self, list: &'a [Provider]) -> Option<&'a Provider> {
-        list.iter()
-            .filter(|c| c.enabled)
-            .find(|c| c.id == self.provider)
-            .or_else(|| list.iter().find(|p| p.enabled && !p.kind.image()))
-            .or_else(|| list.iter().find(|p| p.enabled))
-    }
 }
 pub(super) fn picture(decoder: &mut Decoder, a: &Arc<Asset>) -> Div {
+    thumbnail(decoder.get(a, false))
+}
+pub(super) fn thumbnail(pic: Option<media::Media>) -> Div {
     let d = div()
         .size_full()
         .overflow_hidden()
         .rounded_lg()
         .bg(rgb(0x30323a));
-    match decoder.get(a, false) {
+    match pic {
         Some(media::Media::Picture(pic)) => {
             d.child(img(pic).size_full().object_fit(ObjectFit::Contain))
         }
@@ -208,16 +480,22 @@ pub(super) fn quality(q: &str) -> &'static str {
 }
 pub(super) fn params(
     q: &str,
+    res: &str,
     r: &str,
     count: u8,
+    node_menu: bool,
     cx: &Context<Studio>,
     select: impl Fn(&mut Studio, usize, &'static str) + Clone + 'static,
 ) -> Div {
-    let mut panel = stack().gap_1();
+    let mut panel = stack().gap_1().flex_shrink_0();
     for (g, (name, values)) in [
         ("质量", &["low", "medium", "high"][..]),
-        ("画幅", &["auto", "1:1", "16:9", "9:16", "4:3", "3:2"][..]),
+        (
+            "画幅",
+            &["auto", "1:1", "16:9", "9:16", "4:3", "3:2", "21:9"][..],
+        ),
         ("张数", &["1", "2", "3", "4"][..]),
+        ("分辨率", &["1K", "2K", "4K"][..]),
     ]
     .into_iter()
     .enumerate()
@@ -230,11 +508,19 @@ pub(super) fn params(
             let active = match g {
                 0 => quality(q) == quality(value),
                 1 => r == value,
+                3 => ai::resolution(res) == value,
                 _ => i + 1 == count as usize,
             };
             row = row.child(
                 button(
-                    ("option", g * 10 + i),
+                    (
+                        if node_menu {
+                            "node-option"
+                        } else {
+                            "agent-option"
+                        },
+                        g * 10 + i,
+                    ),
                     if g == 0 { quality(value) } else { value },
                     cx,
                     move |s, _, _| action(s, g, value),
@@ -279,7 +565,12 @@ impl Studio {
         self.agent.field.update(cx, |f, cx| f.focus(w, cx));
         cx.notify()
     }
-    fn place_results(&mut self, images: &[Arc<Asset>]) {
+    fn preview_turn(&mut self, turn: usize, image: usize) {
+        if let Some(t) = self.agent.chat().turns.get(turn) {
+            self.preview_outputs(t.images.clone(), image)
+        }
+    }
+    pub(crate) fn place_results(&mut self, images: &[Arc<Asset>]) {
         if images.is_empty() {
             return;
         }
@@ -301,12 +592,15 @@ impl Studio {
         mentions::insert(&self.agent.field, j, false, w, cx)
     }
     fn agent_send(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if ime::marked(w, cx) {
+            return;
+        }
         let p = &mut self.agent;
         let index = p.current;
         if p.chat().busy() {
             return;
         }
-        let Some(c) = p.selected(&self.ai.providers).cloned() else {
+        let Some(c) = p.models.selected(&self.ai.providers).cloned() else {
             self.settings_tab(5, w, cx);
             return;
         };
@@ -315,18 +609,11 @@ impl Studio {
             self.error("请输入你的设计需求");
             return;
         }
-        let mut opts = p.options.clone();
-        let mut meta = provider_label(&c);
+        let opts = p.options.clone();
+        let meta = provider_label(&c);
         let input = if c.kind.image() {
-            meta.push_str(&format!(
-                " · {} · {} · {} 张",
-                quality(&opts.quality),
-                opts.ratio,
-                opts.count
-            ));
             prompt.clone()
         } else {
-            opts.count = 1;
             let history = p.chat().context(&c.id);
             if history.is_empty() {
                 prompt.clone()
@@ -337,6 +624,8 @@ impl Studio {
         let stop = Arc::new(AtomicBool::new(false));
         let refs = std::mem::take(&mut p.chats[index].refs);
         p.chats[index].turns.push(Turn {
+            job: None,
+            status: "正在处理…".into(),
             prompt: prompt.clone(),
             refs: refs.clone(),
             provider: c.id.clone(),
@@ -351,34 +640,69 @@ impl Studio {
         p.write(String::new(), w, cx);
         p.scroll.scroll_to_bottom();
         cx.notify();
+        let models = p.models.clone();
+        let providers = self
+            .ai
+            .providers
+            .iter()
+            .filter(|p| p.enabled && p.kind.image())
+            .cloned()
+            .collect::<Vec<_>>();
         let queue = self.services.queue.clone();
         let root = self.library.root.clone();
         let board = self.board.active.as_ref().map(|b| b.id.clone());
         let done = self.done.clone();
         std::thread::spawn(move || {
-            let mut text = String::new();
             let mut images = vec![];
-            let result = (|| -> Result<(), String> {
-                let refs = refs
-                    .into_iter()
-                    .map(|r| nodes::reference(r.asset, r.item, r.gray))
-                    .collect::<Result<Vec<_>, _>>()?;
-                for _ in 0..opts.count {
+            let result = (|| -> Result<String, String> {
+                let mut prepared = vec![];
+                for r in refs {
                     if stop.load(Ordering::Acquire) {
-                        break;
+                        return Ok(String::new());
                     }
-                    let out =
-                        ai::run_cancellable(&c, &input, &refs, &opts.ratio, &opts.quality, &stop)?;
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    text.push_str(&out.text);
-                    if c.kind.image() {
-                        let bytes = out.images.into_iter().next().ok_or("未返回图片")?;
-                        images.push(Arc::new(queue.generated(root.clone(), &prompt, bytes)?));
-                    }
+                    prepared.push(nodes::reference(r.asset, r.item, r.gray)?)
                 }
-                Ok(())
+                execute(
+                    &c,
+                    &providers,
+                    &models,
+                    &input,
+                    &prepared,
+                    &opts,
+                    &stop,
+                    |p, text, refs, o| {
+                        ai::run_with_options(
+                            p,
+                            text,
+                            refs,
+                            &o.ratio,
+                            &o.quality,
+                            &o.resolution,
+                            &stop,
+                        )
+                    },
+                    |progress| {
+                        let token = stop.clone();
+                        let _ = done.send(Box::new(move |s, cx| {
+                            if let Some(t) = s
+                                .agent
+                                .chats
+                                .get_mut(index)
+                                .and_then(|c| c.turns.last_mut())
+                            {
+                                t.progress(&token, progress);
+                                if index == s.agent.current {
+                                    s.agent.scroll.scroll_to_bottom()
+                                }
+                                cx.notify()
+                            }
+                        }));
+                    },
+                    |prompt, bytes| {
+                        images.push(Arc::new(queue.generated(root.clone(), prompt, bytes)?));
+                        Ok(())
+                    },
+                )
             })();
             let task: Completion = Box::new(move |s, cx| {
                 if stop.load(Ordering::Acquire) || s.library.root != root {
@@ -393,9 +717,7 @@ impl Studio {
                 else {
                     return;
                 };
-                t.busy = false;
-                t.images = images.clone();
-                t.text = result.err().unwrap_or(text);
+                t.finish(result, images.clone());
                 if p.current == index {
                     p.scroll.scroll_to_bottom()
                 }
@@ -423,11 +745,13 @@ impl Studio {
             t.options.clone(),
             t.provider.clone(),
         );
-        if !self.ai.providers.iter().any(|c| c.enabled && c.id == id) {
+        if let Some(original) = self.ai.providers.iter().find(|c| c.enabled && c.id == id) {
+            p.models.choose(original)
+        } else {
             self.error("原接口已停用或删除");
             return;
         }
-        p.provider = id;
+
         p.options = options;
         p.chats[p.current].refs = refs;
         p.write(prompt, w, cx);
@@ -454,8 +778,16 @@ impl Studio {
     pub(crate) fn agent_panel(&mut self, cx: &Context<Self>) -> Div {
         let p = &self.agent;
         let chat = p.chat();
-        let provider = p.selected(&self.ai.providers);
-        let image = provider.is_some_and(|c| c.kind.image());
+        let provider = p.models.selected(&self.ai.providers);
+        let mode = p.models.mode;
+        let image = mode == Mode::Image;
+        let tip = format!(
+            "当前{}：{}",
+            if image { "生图模型" } else { "Agent" },
+            provider
+                .map(provider_label)
+                .unwrap_or_else(|| "未配置".into())
+        );
         let busy = chat.busy();
         let header = bar()
             .h(px(42.))
@@ -524,38 +856,29 @@ impl Studio {
                         .child(div().flex_1().whitespace_normal().child(t.meta.clone())),
                 );
             if t.busy {
-                turn = turn.child(div().text_color(rgb(0x8ad5ff)).child("正在处理…"))
+                turn = turn.child(div().text_color(rgb(0x8ad5ff)).child(t.status.clone()));
+                if let Some(job) = &t.job {
+                    turn = turn.child(job.view(cx, |s| s.agent.chats[s.agent.current].stop()))
+                }
             }
             if !t.text.is_empty() {
                 turn = turn.child(div().text_sm().whitespace_normal().child(t.text.clone()))
             }
             for (j, a) in t.images.iter().enumerate() {
-                let asset = a.clone();
                 turn = turn.child(
-                    button(("render", j), "", cx, move |s, _, _| {
-                        let existing = s
-                            .board
-                            .active
-                            .as_ref()
-                            .and_then(|b| {
-                                b.items
-                                    .iter()
-                                    .rev()
-                                    .find(|i| i.asset_id.as_ref() == Some(&asset.id))
-                            })
-                            .map(|i| i.id.clone());
-                        if let Some(id) = existing {
-                            s.board.graph.dismiss();
-                            s.board.selected.select(id, false);
-                            s.board.fit_view(true, None)
-                        } else {
-                            s.place_results(std::slice::from_ref(&asset))
-                        }
-                    })
-                    .w_full()
-                    .px_0()
-                    .h(px(168.))
-                    .child(picture(&mut self.decoder, a)),
+                    div()
+                        .id(("result-frame", j))
+                        .relative()
+                        .w_full()
+                        .flex_shrink_0()
+                        .child(
+                            button(("render", j), "", cx, move |s, _, _| s.preview_turn(i, j))
+                                .w_full()
+                                .px_0()
+                                .h(px(168.))
+                                .child(picture(&mut self.decoder, a)),
+                        )
+                        .child(generation::expand(cx, move |s| s.preview_turn(i, j))),
                 )
             }
             if !t.busy {
@@ -640,6 +963,10 @@ impl Studio {
                     s.agent_send(w, cx)
                 }))
                 .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                    if e.keystroke.key == "enter" && ime::owns("enter", ime::marked(w, cx)) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if e.keystroke.key == "enter" {
                         cx.stop_propagation();
                         w.prevent_default();
@@ -667,51 +994,40 @@ impl Studio {
                 |s, _, _| s.agent.toggle(Menu::Options),
             ))
             .child(
-                button("switch-agent", "", cx, |s, w, cx| {
-                    if s.ai.providers.iter().any(|c| c.enabled) {
-                        s.agent.toggle(Menu::Providers)
-                    } else {
-                        s.settings_tab(5, w, cx)
-                    }
+                button("switch-agent", "", cx, |s, _, _| {
+                    s.agent.toggle(Menu::Modes)
                 })
-                .flex_1()
-                .min_w_0()
-                .px_1()
-                .gap_1()
                 .rounded_full()
                 .bg(rgb(0x30333e))
-                .child(icon("nodes").size(px(14.)))
-                .child(
-                    div()
-                        .flex_1()
-                        .truncate()
-                        .child(provider.map_or_else(|| "去配置接口".into(), |c| c.name.clone())),
-                )
+                .gap_1()
+                .child(icon(if image { "image" } else { "nodes" }).size(px(14.)))
+                .child(mode.label())
                 .child("▾"),
             )
+            .child(div().flex_1())
             .child(
                 tool("auto-place", "lamp", cx, move |s, _, _| {
-                    let msg = if image {
-                        s.agent.options.place ^= true;
-                        if s.agent.options.place {
-                            "生成后自动放到画布"
-                        } else {
-                            "仅入库，手动放到画布"
-                        }
+                    s.agent.options.place ^= true;
+                    let msg = if s.agent.options.place {
+                        "生成后自动放到画布"
                     } else {
-                        "快捷模式 · 点击书本选择提示词模板"
+                        "仅入库，手动放到画布"
                     };
                     s.toast = Some((msg.into(), std::time::Instant::now()))
                 })
-                .when(image && p.options.place, |d| {
+                .when(p.options.place, |d| {
                     d.text_color(rgb(0x80ceff)).bg(rgb(0x28445d))
                 }),
             )
             .child(
-                tool("agent-settings", "cube3d", cx, |s, w, cx| {
-                    s.settings_tab(5, w, cx)
+                tool("agent-models", "cube3d", cx, |s, _, _| {
+                    s.agent.toggle(Menu::Providers)
                 })
-                .bg(rgb(0x333743)),
+                .tooltip(move |w, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                })
+                .text_color(rgb(0x92d4ff))
+                .bg(rgb(0x264b6b)),
             )
             .child(
                 button(
@@ -766,88 +1082,149 @@ impl Studio {
                             let p = &mut s.agent;
                             p.chats[p.current].stop();
                             p.chats[p.current] = Chat::default();
+                            p.options = Options::default();
                             p.menu = Menu::Closed;
                             p.write(String::new(), w, cx)
                         },
                     ))
                 }
+                Menu::Modes => {
+                    for (j, m) in [Mode::Agent, Mode::Image].into_iter().enumerate() {
+                        list = list.child(
+                            button(("agent-mode", j), m.label(), cx, move |s, _, _| {
+                                s.agent.models.mode = m;
+                                s.agent.menu = Menu::Closed
+                            })
+                            .child(div().flex_1())
+                            .child(div().text_color(rgb(0xacbac9)).child(if m == Mode::Agent {
+                                "对话 / CLI / 自动编排生图"
+                            } else {
+                                "直接生图"
+                            }))
+                            .when(mode == m, |d| d.bg(rgb(0x264b6b))),
+                        )
+                    }
+                }
                 Menu::Providers => {
-                    for (j, c) in self.ai.providers.iter().filter(|p| p.enabled).enumerate() {
+                    for (j, c) in mode.providers(&self.ai.providers).enumerate() {
                         let id = c.id.clone();
                         list = list.child(
-                            button(
-                                ("agent-provider", j),
-                                format!(
-                                    "{} · {}",
-                                    if c.kind.image() { "生图" } else { "对话" },
-                                    provider_label(c)
-                                ),
-                                cx,
-                                move |s, _, _| {
-                                    s.agent.provider = id.clone();
-                                    s.agent.menu = Menu::Closed
-                                },
-                            )
-                            .truncate()
+                            button(("agent-provider", j), "", cx, move |s, _, _| {
+                                if let Some(c) =
+                                    mode.providers(&s.ai.providers).find(|c| c.id == id)
+                                {
+                                    s.agent.models.choose(c)
+                                }
+                                s.agent.menu = Menu::Closed
+                            })
+                            .flex_shrink_0()
+                            .child(div().flex_1().min_w_0().truncate().child(provider_label(c)))
                             .when(provider.is_some_and(|p| p.id == c.id), |d| {
-                                d.bg(rgb(0x264b6b))
+                                d.bg(rgb(0x264b6b)).child("✓")
                             }),
                         )
                     }
                 }
-                Menu::Options if image => {
+                Menu::Options => {
                     list = list.child(params(
                         &p.options.quality,
+                        &p.options.resolution,
                         &p.options.ratio,
                         p.options.count,
+                        false,
                         cx,
                         |s, g, v| {
                             let o = &mut s.agent.options;
                             match g {
                                 0 => o.quality = v.into(),
                                 1 => o.ratio = v.into(),
+                                3 => o.resolution = v.into(),
                                 _ => o.count = v.parse().unwrap_or(1),
                             }
                         },
-                    ))
-                }
-                Menu::Options => {
-                    for (j, text) in [
-                        "反推参考图的构图、光线、材质与生成提示词",
-                        "分析视觉层次，给出三个设计改进方案",
-                        "提取配色并说明各色的使用比例",
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        list = list.child(
-                            button(("template", j), text, cx, move |s, w, cx| {
-                                s.agent.menu = Menu::Closed;
-                                s.agent.write(text.into(), w, cx)
-                            })
-                            .truncate(),
+                    ));
+                    list = list.child(
+                        button(
+                            "place-after",
+                            if p.options.place {
+                                "✓ 自动放到画布"
+                            } else {
+                                "自动放到画布 · 关"
+                            },
+                            cx,
+                            |s, _, _| s.agent.options.place ^= true,
                         )
+                        .when(p.options.place, |d| d.text_color(rgb(0x80ceff))),
+                    );
+                    if !image {
+                        for (j, text) in [
+                            "反推参考图的构图、光线、材质与生成提示词",
+                            "分析视觉层次，给出三个设计改进方案",
+                            "提取配色并说明各色的使用比例",
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            list = list.child(
+                                button(("template", j), text, cx, move |s, w, cx| {
+                                    s.agent.menu = Menu::Closed;
+                                    s.agent.write(text.into(), w, cx)
+                                })
+                                .truncate(),
+                            )
+                        }
                     }
                 }
                 _ => (),
             }
-            panel = panel.child(
-                stack()
-                    .absolute()
-                    .left_2()
-                    .right_2()
-                    .when(p.menu == Menu::History, |d| d.top(px(42.)))
-                    .when(p.menu != Menu::History, |d| d.bottom(px(58.)))
-                    .rounded_xl()
-                    .p_2()
-                    .bg(rgb(0x292c36))
-                    .occlude()
-                    .on_mouse_down_out(cx.listener(|s, _, _, cx| {
-                        s.agent.menu = Menu::Closed;
-                        cx.notify()
-                    }))
-                    .child(ui::vertical(stack().max_h(px(224.)), &p.choices, list)),
-            )
+            let mut popup = stack()
+                .absolute()
+                .when(p.menu == Menu::Modes, |d| d.left(px(64.)).w(px(248.)))
+                .when(p.menu != Menu::Modes, |d| d.left_2().right_2())
+                .when(p.menu == Menu::History, |d| d.top(px(42.)))
+                .when(p.menu != Menu::History, |d| d.bottom(px(58.)))
+                .rounded_xl()
+                .p_2()
+                .bg(rgb(0x292c36))
+                .occlude()
+                .on_mouse_down_out(cx.listener(|s, _, _, cx| {
+                    s.agent.menu = Menu::Closed;
+                    cx.notify()
+                }));
+            let empty = p.menu == Menu::Providers && provider.is_none();
+            popup = if empty {
+                popup.child(
+                    div()
+                        .p_2()
+                        .text_color(rgb(0xacbac9))
+                        .child(format!("暂无已启用的{}模型", mode.label())),
+                )
+            } else if p.menu == Menu::Modes {
+                popup.child(list)
+            } else {
+                popup.child(ui::vertical(stack().max_h(px(224.)), &p.choices, list))
+            };
+            if p.menu == Menu::Providers {
+                popup = popup.child(
+                    button(
+                        "manage-models",
+                        if empty {
+                            "去配置模型"
+                        } else {
+                            "管理模型…"
+                        },
+                        cx,
+                        |s, w, cx| {
+                            s.agent.menu = Menu::Closed;
+                            s.settings_tab(5, w, cx)
+                        },
+                    )
+                    .mt_1()
+                    .flex_shrink_0()
+                    .text_color(rgb(0x92d4ff)),
+                )
+            }
+            panel = panel.child(popup)
         }
         panel
     }
@@ -859,6 +1236,8 @@ fn chat_title_context_and_stop() {
     assert_eq!(chat.title(), "新对话");
     let stop = Arc::new(AtomicBool::new(false));
     let turn = |flag| Turn {
+        job: None,
+        status: String::new(),
         prompt: "请根据这张插画设计一套完整的包装方案".into(),
         refs: vec![],
         provider: "one".into(),
@@ -885,4 +1264,231 @@ fn chat_title_context_and_stop() {
     let another = Chat::default();
     assert_eq!(another.title(), "新对话");
     assert_eq!(chat.turns.len(), 2)
+}
+
+#[core::prelude::v1::test]
+fn ime_confirm_is_not_send() {
+    assert!(ime::owns("enter", true));
+    assert!(!ime::owns("enter", false));
+    assert!(!ime::owns("backspace", false));
+}
+#[core::prelude::v1::test]
+fn controller_and_image_turn() {
+    let mut controller = Provider::new(ai::ProviderKind::CodexCli);
+    controller.system_prompt = "原系统".into();
+    let mut tool = ai::CATALOG[1].config(0);
+    tool.name = "香蕉".into();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut turn = Turn {
+        job: None,
+        status: String::new(),
+        prompt: "重绘".into(),
+        refs: vec![],
+        provider: controller.id.clone(),
+        meta: String::new(),
+        options: Default::default(),
+        text: String::new(),
+        images: vec![],
+        stop: stop.clone(),
+        busy: true,
+    };
+    let opts = Options {
+        quality: "high".into(),
+        count: 2,
+        ..Default::default()
+    };
+    let refs = vec![vec![1], vec![2]];
+    let mut saved = vec![];
+    let result = execute(
+        &controller,
+        &[tool],
+        &Models::default(),
+        "历史\n用户：重绘",
+        &refs,
+        &opts,
+        &stop,
+        |p, prompt, images, o| {
+            if !p.kind.image() {
+                assert!(p.system_prompt.starts_with("原系统"));
+                assert!(p.system_prompt.contains("香蕉"));
+                assert!(prompt.contains("历史"));
+                assert_eq!(images, refs);
+                return Ok(ai::Output{text:r#"正在绘制[[FOLIO_GENERATE_IMAGE]]{"provider":"banana","prompt":"重绘@图2","use_refs":[2],"resolution":"4K","aspect_ratio":"21:9"}[[/FOLIO_GENERATE_IMAGE]]"#.into(),images:vec![]});
+            }
+            assert_eq!(prompt, "重绘@图1");
+            assert_eq!(images, [vec![2]]);
+            assert_eq!(o.quality, "high");
+            assert_eq!(o.resolution, "4K");
+            assert_eq!(o.ratio, "21:9");
+            Ok(ai::Output {
+                text: String::new(),
+                images: vec![vec![7]],
+            })
+        },
+        |p| turn.progress(&stop, p),
+        |_, data| {
+            saved.push(data);
+            Ok(())
+        },
+    );
+    assert_eq!(saved, [vec![7], vec![7]]);
+    assert!(turn.meta.contains("→ 香蕉 · 4K · 21:9"));
+    assert!(turn.status.contains("调用 香蕉"));
+    assert!(turn.busy);
+    assert_eq!(turn.text, "正在绘制");
+    turn.finish(result, vec![]);
+    assert!(!turn.busy);
+    assert_eq!(turn.text, "正在绘制");
+    let call = ai::ImageToolCall::default();
+    assert_eq!(select_refs(&refs, &call).unwrap().as_ref(), refs);
+    assert!(
+        select_refs(
+            &refs,
+            &ai::ImageToolCall {
+                use_refs: Some(vec![0]),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+}
+#[core::prelude::v1::test]
+fn tool_unavailable_and_stop() {
+    let controller = Provider::new(ai::ProviderKind::CustomCli);
+    let tool = ai::CATALOG[2].config(0);
+    for available in [false, true] {
+        let stop = AtomicBool::new(false);
+        let list = if available {
+            std::slice::from_ref(&tool)
+        } else {
+            &[]
+        };
+        let out = execute(
+            &controller,
+            list,
+            &Models::default(),
+            "生图",
+            &[vec![1]],
+            &Options::default(),
+            &stop,
+            |c, _, refs, _| {
+                assert!(!c.kind.image());
+                assert!(refs.is_empty());
+                Ok(ai::Output {
+                    text: r#"[[FOLIO_GENERATE_IMAGE]]{"prompt":"树"}[[/FOLIO_GENERATE_IMAGE]]"#
+                        .into(),
+                    images: vec![],
+                })
+            },
+            |_| stop.store(true, Ordering::Release),
+            |_, _| panic!("stopped before save"),
+        )
+        .unwrap();
+        if available {
+            assert!(stop.load(Ordering::Acquire))
+        } else {
+            assert!(out.contains(ai::NO_IMAGE_TOOL))
+        }
+    }
+}
+
+#[core::prelude::v1::test]
+fn plain_chat_and_multiple_image_steps() {
+    let controller = Provider::new(ai::ProviderKind::OpenAiChat);
+    let tools = [ai::CATALOG[2].config(0), ai::CATALOG[1].config(0)];
+    let calls = r#"[[FOLIO_GENERATE_IMAGE]]{"provider":"banana","prompt":"草地","count":1}[[/FOLIO_GENERATE_IMAGE]]
+[[FOLIO_GENERATE_IMAGE]]{"provider":"即梦","prompt":"星空","use_refs":[],"count":1}[[/FOLIO_GENERATE_IMAGE]]"#;
+    for raw in ["你好".to_string(), format!("你好{calls}")] {
+        let mut invoked = vec![];
+        let mut saved = vec![];
+        let mut steps = vec![];
+        let result = execute(
+            &controller,
+            &tools,
+            &Models::default(),
+            "hello",
+            &[vec![1]],
+            &Options::default(),
+            &AtomicBool::new(false),
+            |p, _, r, _| {
+                if !p.kind.image() {
+                    return Ok(ai::Output {
+                        text: raw.clone(),
+                        images: vec![],
+                    });
+                }
+                invoked.push((p.id.clone(), r.len()));
+                Ok(ai::Output {
+                    text: String::new(),
+                    images: vec![vec![1]],
+                })
+            },
+            |p| steps.push((p.done, p.total)),
+            |prompt, _| {
+                saved.push(prompt.to_owned());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(result, "你好");
+        assert_eq!(
+            steps,
+            if invoked.is_empty() {
+                vec![]
+            } else {
+                vec![(0, 2), (1, 2)]
+            }
+        );
+        if raw == "你好" {
+            assert!(invoked.is_empty() && saved.is_empty())
+        } else {
+            assert_eq!(
+                invoked,
+                [(tools[1].id.clone(), 1), (tools[0].id.clone(), 0)]
+            );
+            assert_eq!(saved, ["草地", "星空"])
+        }
+    }
+}
+
+#[core::prelude::v1::test]
+fn model_modes_filter_and_remember() {
+    use ai::ProviderKind::*;
+    let mut list = [
+        CodexCli,
+        CustomCli,
+        OpenAiChat,
+        GeminiChat,
+        OpenAiImage,
+        GeminiImage,
+        ComfyUi,
+    ]
+    .map(Provider::new);
+    for (i, p) in list.iter_mut().enumerate() {
+        p.id = i.to_string();
+        p.enabled = true;
+    }
+    let mut m = Models::default();
+    assert_eq!(m.mode, Mode::Agent);
+    assert_eq!(m.mode.providers(&list).count(), 4);
+    assert!(m.mode.providers(&list).all(|p| !p.kind.image()));
+    assert_eq!(Mode::Image.providers(&list).count(), 3);
+    assert!(Mode::Image.providers(&list).all(|p| p.kind.image()));
+    assert!(m.selected(&list[4..]).is_none());
+    m.choose(&list[2]);
+    m.choose(&list[5]);
+    assert_eq!(m.selected(&list).unwrap().id, "5");
+    m.mode = Mode::Agent;
+    assert_eq!(m.selected(&list).unwrap().id, "2");
+    assert_eq!(m.image_tool(&list, "").unwrap().id, "5");
+    assert_eq!(m.image_tool(&list, "6").unwrap().id, "6");
+    m.mode = Mode::Image;
+    assert_eq!(m.selected(&list).unwrap().id, "5");
+    assert!(m.selected(&list[..4]).is_none());
+    list[5].enabled = false;
+    list[2].enabled = false;
+    assert_eq!(m.image_tool(&list, " ").unwrap().id, "4");
+    assert_eq!(m.selected(&list).unwrap().id, "4");
+    m.mode = Mode::Agent;
+    assert_eq!(m.selected(&list).unwrap().id, "0");
 }

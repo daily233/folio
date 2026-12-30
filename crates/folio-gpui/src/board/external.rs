@@ -91,7 +91,7 @@ fn clipboard() -> Result<Input> {
         .context("剪贴板没有图片、视频或文字")?;
     Ok(Input::Text(text))
 }
-fn item(kind: &str, text: String, width: f64, height: f64) -> BoardItem {
+pub(super) fn item(kind: &str, text: String, width: f64, height: f64) -> BoardItem {
     BoardItem {
         id: uuid::Uuid::new_v4().to_string(),
         kind: kind.into(),

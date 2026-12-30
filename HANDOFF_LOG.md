@@ -1,5 +1,40 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-30] v0.5.3 — 画布节点点击与拖动、生图分辨率
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.5.3-node-drag-perf-resolution) 基于 origin/main `e936231`。六份清单和四份锁文件已同步 0.5.3。冻结的 `src/` 未动，Tauri 只同步版本与依赖锁，未引入 GPUI。
+
+**发版前打磨 · 接续 `2baa5b2`，保持 0.5.3**
+
+- 常规设置的当前与最近资产库路径移除 truncate，允许换行，最近目录按钮高度随文本增长。核对存储、剪藏与 Drive 路径展示。
+- 节点成图正常入库并追加输出 ID，默认预览最新结果，auto 按原图比例调整高度。多图翻页仅记在内存中，下游按当前显示结果读取原图。停止自动创建重复画布项与输出边，保留历史画布项。
+- 节点与 Agent 共用窗口顶层预览。支持滚轮 50%–500%、双击原始像素与适窗切换、方向键翻页、Esc 优先关闭、独立复制原图和手动放到画布。
+- 两处生图共用可取消进度条。百分比按实际完成张数及当前张耗时估算，非服务端实时百分比。Agent 多工具调用合并计数，结束后停止刷新。
+- Linux 复用预热缓存。三个 crate 的 cargo check、cargo test、cargo fmt --check 通过，零错误、零警告。Core 102、GPUI 14 + 119、Tauri 23，共 258 项。覆盖节点输出、自动比例、翻页串联、预览状态、进度边界及多工具阶段。剪藏回归、三份扩展 JS 语法、三份工作流 YAML 解析（无 actionlint）和 git diff --check 通过。版本、锁文件、冻结 src/ 和 Tauri 未改动。
+- 待 Windows CI 与实机确认长路径折行、高 DPI 全屏图标与缩放、Esc 和鼠标事件隔离、原图剪贴板、多张生成取消及跨节点取图。本轮未调用付费服务，未打包或发布。
+
+**工具栏批次 · 接续 `1145523`，保持 0.5.3**
+
+- 画布 Agent 左侧短胶囊切换 Agent 与图片生成，右侧蓝色立方体显示当前模型提示，点击仅列出本类已启用接口。浮层可滚动，底部固定模型管理入口，空分类引导配置。
+- 两类选择独立保存在面板内存中，失效时回落同类首项。历史重试恢复原接口与模式。发送时记录生图偏好，工具指令未指定接口时优先用已选生图模型，显式指定时沿用原匹配规则。
+- Linux 复验三个 crate 的 cargo check、cargo test、cargo fmt --check 均通过，零错误、零警告。Core 102、GPUI 14 + 117、Tauri 23，共 256 项，含分类、切换记忆、禁用回退和工具调度回归。剪藏、三个 JS 语法、三份工作流 YAML 解析（无 actionlint）和 git diff --check 通过。另单独提交 Core 三个文件已有的 rustfmt 差异。
+- 待 Windows CI 与实机确认高 DPI 工具栏、长列表滚动与固定入口、空分类跳转、切换模式与真实 Agent 调度。未调用付费模型，未发布。
+
+**追加批次 · 接续 `b19ebab`，保持 0.5.3**
+
+- 核查 Cargo 缓存的 GPUI 0.2.2 `platform/windows/events.rs` 与 gpui-component 0.5.1 `input/state.rs`。GPUI 在 marked range 存在时会翻译消息并跳过动作，但也会把 VK_PROCESSKEY 还原为实际键。若输入法已接管按键而组合范围尚不可见，动作仍可能进入应用。组件 Backspace 在无标记、空选区时向前选一个字符再删除。组合更新只通知重绘，未发出 Change，没有发现 Agent 的 Change 订阅主动清空组合范围。以上是源码识别的风险路径，未采集 Windows 实机消息轨迹。
+- 新增 `ime.rs`，由 `main.rs` 为 Folio 窗口安装子类回调。IME 接管的按键沿原始消息翻译，组合与提交消息继续交 GPUI 处理，失焦清除状态，窗口销毁时移除回调。`ui.rs` 在根视图按焦点输入框的组合范围保护退格、删除、回车、方向键、Esc 和 Tab，Agent 及 `board/mentions.rs` 额外保护发送、换行与补全。未修改 Cargo 缓存或引入 vendor 补丁。
+- Core `ai/image_tool.rs` 和 GPUI `board/agent.rs` 支持对话接口及 CLI 调度已启用生图接口。工具目录仅列 ID、名称和模型。保留原系统提示和最近六轮同接口上下文，处理多指令、别名回退、参数继承与参考图重排。自定义 CLI 只接收文本及附件编号说明，实际图片由 Folio 转给生图接口。按轮次显示清理后的回复、当前调用状态、链路和生成图。复用原入库队列与自动放置开关。停止会忽略迟到结果并阻止后续任务，不能撤回服务端已接收的请求、费用或已完成入库。
+- Linux stable 最终复验三个 crate 的 cargo check 与 cargo test 零错误、零警告。Core 102、GPUI 14 + 116、Tauri 23，共 255 项。新增 IME 按键判定、指令解析、别名匹配、普通对话、多阶段调度、参考图重排、结果应用、缺失接口和停止测试。剪藏回归、三个 JS 语法、三份工作流 YAML 解析（无 actionlint）、改动文件 rustfmt 与 git diff --check 通过。版本清单、锁文件、冻结的 `src/` 与 Tauri 均未改动。
+- 未打包、未打标签，未运行 Windows 构建或付费服务。待 Windows 实机用微软拼音等测试未上屏退格、回车确认、候选导航、普通退格和 Shift+Enter，覆盖 Agent、节点、设置与搜索。待以真实 Codex 和对话模型验证指令遵循、跨接口生图、云盘优先、阶段停止及画布放置。
+
+**首批 · `b19ebab`**
+
+- `ui.rs` 在窗口捕获阶段接收画布手势的移动和松手，覆盖顶栏、浮层与侧栏。`board.rs`、`board/nodes.rs` 移除预览卡片的鼠标遮挡，单选在按下时即显示创作卡片。节点、素材、缩放手柄和平移超过 3 px 才启动，未移动不提交该手势，保留画笔点按及待保存的独立变更。移动时按帧合并重绘，`media.rs`、`lib.rs` 提供只读预览缓存。
+- `models.rs`、`ai.rs`、`board/agent.rs` 与 `board/nodes.rs` 支持 1K、2K、4K 和 21:9，旧节点缺失或空值按 2K 处理。参数保存在节点及内存会话，保留原调用入口。Gemini 使用 imageSize，Seedream 按档位与画幅选尺寸，ComfyUI 数值型 EmptyLatentImage 尺寸就近对齐 64。OpenAI 使用各模型允许的质量及尺寸，Imagen 4 非 Fast 的独立预测接口最多请求 2K。界面显示选定档位，实际输出由服务决定。
+- Linux stable 加载预热环境后复用共享构建目录。因磁盘不足清理旧版 Folio 自身增量缓存、测试和链接产物，保留依赖。最终三个 crate 均通过 cargo check 和 cargo test，Core 100、GPUI 14 + 111、Tauri 23，共 248 项，零错误、零警告。覆盖按下可见性、阈值与提交判定、缓存、旧 JSON、分辨率和各协议尺寸。剪藏回归、三个 JS 语法、三份工作流 YAML 解析（无 actionlint）、改动文件 rustfmt 和 git diff --check 通过。
+- 未打包、未打标签、未触发 Windows 发布流程。Windows 实机待测高回报率鼠标在卡片内拖动、跨侧栏及顶栏松手、拖线吸附、点击写盘与撤销、多 DPI 参数浮层、切换会话和重开旧库。未实测帧率或调用付费模型，需核验真实输出尺寸和服务限制。维护者审核后再合并发布。
+
 ## [2026-12-30] v0.5.2 — 即梦、CLI 与画布参考图交互
 
 - **正式发布（已完成）**：合并提交 `fbe9e2d` · Tag `v0.5.2` · https://github.com/daily233/folio/releases/tag/v0.5.2 · 单次快速发布通道 `Folio GPUI Windows`（Run `52664921556`，总耗时 11 分 5 秒，含 `--release` 复用测试）与 `CI`（Run `52664906941`）全绿通过；已发布 `Folio_0.5.2_x64-setup.exe`（16.62 MB，`sha256:d1d3f0f4475f9b290c1054082f4cca0a4d615da46fdd06844f7fb71efec7ec74`）与 `Folio-Clipper-Extension_0.5.2.zip`（`sha256:3d4d6add75830e815fb2aa4c942549f6ce6fc896384a49565268da41e8bb06da`），已更新清爽中文 Release Notes。

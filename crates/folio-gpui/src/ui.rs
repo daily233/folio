@@ -644,7 +644,7 @@ impl Studio {
                     cx.stop_propagation();
                     s.external = None;
                     if s.board.active.is_some() {
-                        if !s.board_modal_open() {
+                        if s.lightbox.is_none() && !s.board_modal_open() {
                             s.stage_board(Some(paths.paths().to_vec()), w);
                         }
                     } else {
@@ -1309,6 +1309,19 @@ impl Render for Studio {
             .text_size(px(13.))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                if let Some(view) = s.lightbox.as_mut() {
+                    if view.key(&e.keystroke.key) {
+                        s.lightbox = None;
+                    }
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    cx.notify();
+                    return;
+                }
+                if ime::owns(&e.keystroke.key, ime::marked(w, cx)) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if !s.board.conflicts.is_empty() {
                     if e.keystroke.key == "escape" && !e.is_held {
                         s.resolve_conflict(None);
@@ -1326,7 +1339,7 @@ impl Render for Studio {
                     cx.notify();
                     return;
                 }
-                if s.board_modal_open() {
+                if s.lightbox.is_some() || s.board_modal_open() {
                     match e.keystroke.key.as_str() {
                         "escape" => s.board.panel = "",
                         "enter" if !e.is_held => s.submit_board(cx),
@@ -1393,7 +1406,6 @@ impl Render for Studio {
                 cx.listener(|s, e: &MouseUpEvent, _, cx| {
                     s.scrub_board(e.position.x, true, cx);
                     s.player.motion(e.position, true, cx);
-                    s.finish_wire(e.position);
                     s.end_drag();
                     cx.notify()
                 }),
@@ -1426,6 +1438,33 @@ impl Render for Studio {
                     s.end_drag();
                     cx.notify()
                 }),
+            )
+            // Install before the overlay children, even before the first drag frame.
+            .when(
+                self.board.active.is_some() && self.lightbox.is_none(),
+                |root| {
+                    let motion = cx.listener(Self::capture_board_motion);
+                    let release = cx.listener(Self::capture_board_release);
+                    root.child(
+                        canvas(
+                            |_, _, _| (),
+                            move |_, _, w, _| {
+                                w.on_mouse_event(move |e: &MouseMoveEvent, phase, w, cx| {
+                                    if phase.capture() {
+                                        motion(e, w, cx)
+                                    }
+                                });
+                                w.on_mouse_event(move |e: &MouseUpEvent, phase, w, cx| {
+                                    if phase.capture() {
+                                        release(e, w, cx)
+                                    }
+                                });
+                            },
+                        )
+                        .absolute()
+                        .size_0(),
+                    )
+                },
             )
             .child(self.header(w, cx))
             .when(
@@ -1531,7 +1570,26 @@ impl Render for Studio {
         if self.board_modal_open() {
             root = root.child(self.board_modal(cx));
         }
-        root
+        if self.lightbox.is_some() {
+            root = root.child(self.lightbox_view(w, cx))
+        } else if let Some(board) = &self.board.active
+            && ((!self.ai.running.is_empty()
+                && board.nodes.iter().any(|node| {
+                    node.kind == folio_core::models::NodeKind::ImageGen
+                        && self
+                            .ai
+                            .running
+                            .get(&node.id)
+                            .is_some_and(|job| !job.cancelled())
+                }))
+                || (self.right
+                    && self.cg.detail.is_none()
+                    && !self.board.workbench()
+                    && self.agent.generating()))
+        {
+            w.request_animation_frame();
+        }
+        ime::guard(root, cx)
     }
 }
 

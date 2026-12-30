@@ -136,6 +136,9 @@ impl<T> Cache<T> {
     pub fn new(limit: usize) -> Self {
         Self(VecDeque::new(), limit)
     }
+    pub fn peek(&self, key: &str) -> Option<&T> {
+        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
     pub fn get(&mut self, key: &str) -> Option<&T> {
         let i = self.0.iter().position(|(k, _)| k == key)?;
         let pair = self.0.remove(i)?;
