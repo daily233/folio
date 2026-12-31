@@ -1,17 +1,18 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
-## [2027-01-01 · 待开发] v0.6.10 已记录需求与问题清单（下次新开干净 Codex 线程推进）
+## [2027-01-01] v0.6.10 — 主界面框选多选、评分星星交互修复与剪藏抗谷歌翻译
 
-1. **浏览器插件抗谷歌自动翻译（保留原文提示词 / 标题 / 标签，避免备注变中文）**
-   - **现象与根因**：Chrome 开启自带「谷歌自动翻译」后，浏览器会直接改写当前页面 DOM 文本节点（往文字外包 `<font>` 标签，并在 `<html>` 挂载 `translated-ltr` / `translated-rtl` 类）。当前 `extensions/folio-clipper/content.js` 直接读取活 DOM 的 `innerText` / `textContent`，导致两类问题：
-     1. 网页上的英文标题、提示词（prompt）、标签被翻译成中文后直接写入剪藏结果与 Folio 备注；
-     2. Midlibrary 详情页 `copyButton(img)` 通过英文按钮文案正则 `/copy\s+(prompt|sref\s+code)/i` 匹配 `button.sp-action`，且 `copyStyle` / `cleanPrompt` 用 `/copied!/i`、`[click to copy]` 判断状态与清洗文本——翻译成「复制提示词 / 已复制！」后会导致按钮匹配失败、回退到被翻译的 DOM 文本。
-   - **解决方案**：
-     1. **自动识别已翻译页面**：检测 `document.documentElement` 是否含 `translated-ltr` / `translated-rtl`、`<html lang>` 与原始语言不一致、或正文存在 Chrome 翻译插入的 `<font>` 节点。
-     2. **拉取同源未翻译原始 HTML 解析**：检测到页面已被翻译（或 Midlibrary 详情页需要原始元信息）时，用 `fetch(targetUrl, { credentials: "include", cache: "force-cache" })` + `DOMParser` 解析未经过 Chrome 翻译改写的原始 HTML，从中提取原始 `title`、`prompt`、`negativePrompt`、`author`、`tags`、`palette`（同时缓存同一 URL 避免重复请求；对纯 SPA 动态内容回退到未翻译的 `meta[property="og:*"]`、JSON-LD、`data-*` 属性与捕获前的原始值）。
-     3. **Midlibrary 复制按钮去文案依赖**：`copyButton(img)` 改为按稳定 DOM 结构/类名/属性定位（`button.cp-prompt`、`button.ml-style-copy-prompt-link`、`button.sp-action` 排除点赞/分享/外链等按钮），不再只靠英文文案匹配；点击网站原生复制按钮直接从站点 JS 内存拿到原始未翻译提示词与 `--sref`；`copyStyle` 优先靠剪贴板内容变化与 `.answer-done` 可见性判断成功，`cleanPrompt` 同步兼容多语言占位/复制反馈文本。
-     4. **插件自身 UI 防翻译**：给注入的悬浮按钮 `button` 与提示条 `toast` 加上 `translate = false` 与 `className = "notranslate"`，防止「＋ Folio」与提示条被谷歌翻译改坏。
-     5. **回归测试**：在 `tests/clipper.mjs` 补充「已开启 Google Translate（含 `translated-ltr`、`<font>` 包裹中文按钮文案与中文提示词）」的 Midlibrary 与通用站点回归用例，验证仍能稳定拿到英文原文。
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.10-marquee-stars-translate) 基于 origin/main 的 34944cd9。六份清单、四份锁文件与 CARGO_PKG_VERSION 派生 UA 同步到 0.6.10。未改冻结的 src/，src-tauri/ 仅同步版本与锁文件，未新增 Cargo 依赖。
+
+1. 主素材区。crates/folio-gpui/src/{ui,main,marquee,interaction}.rs 在小网格、大网格和列表共用真实视口测量与内容坐标。左键从空白或卡片间隙拖动超过 4px 开始框选，按住 Ctrl 或 Shift 从起始集合追加。空白单击清空，修饰键单击保留，双击导入。命中跳过文件夹，保留卡片点击和拖放。选框沿用画布配色并裁切，12ms 循环按边缘距离滚动，处理 Esc、界面切换、失焦与 Windows 窗口外松键。
+2. 评分。drawer.rs 的透明评分条按真实宽度分五槽，左 42% 半星，中心和右侧整星。预览与按下使用同一命中函数，数字同步，活跃星暖金呼吸，移出恢复，再点同分清零。main.rs 与 backend.rs 按素材跟踪待写评分，最后一笔完成前保持最新值，失败后恢复后台快照。controls.rs 的 1+ 到 5+ 筛选统一暖金悬停。
+3. 剪藏。extensions/folio-clipper/content.js 为悬浮按钮和提示条禁用翻译。翻译态与 Midlibrary 详情用 2.5 秒超时同源抓取，按 URL 缓存 30 秒，最多四页。优先使用原文和原生复制结果，动态页补取 data 属性、meta 和 JSON-LD。Midlibrary 按卡片、当前平台与复制特征定位，清洗中英文反馈及占位。悬浮、右键、直投和图片重试共用处理。原生复制会改变系统剪贴板。若页面没有原文来源且剪贴板不可读，部分字段可能为空。
+
+本地验证与后续
+
+- 加载 /workspace/.folio-dev/env.sh 后仍无共享 CARGO_TARGET_DIR，缺 ALSA 和 xkbcommon-x11 开发库。按旧快照策略跳过 Linux 冷编译，未跑完整 cargo check/test。补齐 rustfmt 和锁定依赖缓存后，三个项目 cargo fmt --check、cargo metadata --offline --locked（含依赖）均通过。独立 rustc --edition=2024 --test -D warnings 运行 interaction.rs 五项测试通过，覆盖多列、列表、滚动、内边距、文件夹排除、追加和替换、半星边界、第四星中心、动画与连续评分清零。
+- node tests/clipper.mjs 通过，含翻译态 Midlibrary、通用 HTML 和动态元数据回退。三个扩展脚本 node --check 通过。104 个 SVG 解析通过，103 个 GPUI 图标与注册逐一匹配。无 actionlint，三个工作流 YAML 解析通过。版本与变更范围核对、git diff --check 通过。
+- 未打包、打标签或发布。待 Windows 编译与实机验证三视图跨屏滚动框选、窗口外释放、卡片拖放、连续半星点击与移出。真实 Chrome 需重载扩展、刷新页面，验证自动翻译、剪贴板权限、平台切换、图片直投和 403 重试。
 
 ## [2027-01-01] v0.6.9 — Midlibrary 提示词与八色板、灯箱剪藏、全屏编辑和半星评分
 

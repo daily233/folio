@@ -1,5 +1,6 @@
 use super::*;
 use folio_core::models::FolderNode;
+use interaction::{click_rating, rating_at_x, tick_star};
 
 fn star_icon(rating: u8, n: u8) -> &'static str {
     if rating >= n * 2 {
@@ -10,10 +11,6 @@ fn star_icon(rating: u8, n: u8) -> &'static str {
         "star"
     }
 }
-fn click_rating(current: u8, target: u8) -> u8 {
-    if current == target { 0 } else { target }
-}
-
 #[core::prelude::v1::test]
 fn half_stars() {
     let row = |rating| [1, 2, 3, 4, 5].map(|n| star_icon(rating, n));
@@ -381,57 +378,85 @@ impl Studio {
                 );
             }
         }
-        let mut stars = bar().gap_0();
+        let id = a.id.clone();
+        let saved = self.pending_ratings.get(&id).map_or(a.rating, |p| p.value);
+        let preview = self.details.star_hover.unwrap_or(saved);
+        let mut strip = div()
+            .id("rating-stars")
+            .flex()
+            .relative()
+            .cursor_pointer()
+            .w(px(120.))
+            .h(px(28.))
+            .flex_shrink_0()
+            .child(board::measure(self.details.star_region.clone()))
+            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                let hover = s.details.rating_at(e.position);
+                if s.details.star_hover != hover {
+                    s.details.star_hover = hover;
+                    cx.notify();
+                }
+            }))
+            .on_hover(cx.listener(|s, inside: &bool, _, cx| {
+                if !inside {
+                    s.details.star_hover = None;
+                    s.details.star_phase = 0.;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let Some(target) = s.details.rating_at(e.position) else {
+                        return;
+                    };
+                    let current = s.pending_ratings.get(&id).map_or(saved, |p| p.value);
+                    let rating = click_rating(current, target);
+                    s.details.star_hover = None;
+                    s.details.star_phase = 0.;
+                    if s.tx
+                        .send(Command::Meta(id.clone(), None, None, Some(rating)))
+                        .is_ok()
+                    {
+                        s.pending_ratings
+                            .entry(id.clone())
+                            .or_default()
+                            .push(rating);
+                    } else {
+                        s.error("资产库不可用");
+                    }
+                    cx.notify();
+                }),
+            );
         for n in 1u8..=5 {
-            let glyph = star_icon(a.rating, n);
-            let mut halves = bar().absolute().inset_0().gap_0();
-            for target in [n * 2 - 1, n * 2] {
-                let id = a.id.clone();
-                let rating = click_rating(a.rating, target);
-                halves = halves.child(
-                    button(
-                        ("rate-star", usize::from(target)),
-                        "",
-                        cx,
-                        move |s, _, _| s.send(Command::Meta(id.clone(), None, None, Some(rating))),
-                    )
-                    .px_0()
-                    .w(px(12.))
-                    .h_full()
-                    .rounded_none()
-                    .hover(|b| b.bg(rgba(0xfbbf2420)))
-                    .tooltip(move |w, cx| {
-                        gpui_component::tooltip::Tooltip::new(format!(
-                            "{} 星",
-                            f32::from(target) / 2.
-                        ))
-                        .build(w, cx)
-                    }),
-                );
-            }
-            stars = stars.child(
-                bar()
-                    .relative()
-                    .w(px(24.))
-                    .h(px(28.))
-                    .justify_center()
-                    .child(
-                        icon(glyph)
-                            .size(px(18.))
-                            .text_color(rgb(if glyph == "star" { 0x868691 } else { 0xfbbf24 })),
-                    )
-                    .child(halves),
+            let glyph = star_icon(preview, n);
+            let pulse = if self.details.star_hover.is_some_and(|v| v.div_ceil(2) == n) {
+                (1. - self.details.star_phase.cos()) * 0.5
+            } else {
+                0.
+            };
+            let gold = 0xfbbf24
+                + (((3. * pulse).round() as u32) << 16)
+                + (((49. * pulse).round() as u32) << 8)
+                + (102. * pulse).round() as u32;
+            strip = strip.child(
+                bar().w(px(24.)).h_full().justify_center().child(
+                    icon(glyph)
+                        .size(px(18. + 1.5 * pulse))
+                        .text_color(rgb(if glyph == "star" { 0x868691 } else { gold })),
+                ),
             );
         }
-        if a.rating > 0 {
-            stars = stars.child(
+        let stars = bar().child(strip).when(preview > 0, |row| {
+            row.child(
                 div()
                     .ml_1()
                     .text_xs()
                     .text_color(rgb(0xf5d692))
-                    .child(format!("{:.1}", f32::from(a.rating) / 2.)),
-            );
-        }
+                    .child(format!("{:.1}", f32::from(preview) / 2.)),
+            )
+        });
         let pin = a.clone();
         let folder = a.clone();
         panel = panel
@@ -743,6 +768,9 @@ fn footer(
 
 #[derive(Default)]
 pub(crate) struct Details {
+    star_region: board::Region,
+    star_hover: Option<u8>,
+    star_phase: f32,
     region: board::Region,
     width: f32,
     elapsed: f32,
@@ -780,7 +808,15 @@ fn finish_rename(active: &mut bool, commit: bool) -> bool {
     std::mem::take(active) && commit
 }
 impl Details {
+    fn rating_at(&self, p: Point<Pixels>) -> Option<u8> {
+        let bounds = self.star_region.get();
+        rating_at_x((p.x - bounds.origin.x).into(), bounds.size.width.into())
+    }
     pub fn tick(&mut self) -> bool {
+        let animate = tick_star(self.star_hover, &mut self.star_phase);
+        self.tick_filename() || animate
+    }
+    fn tick_filename(&mut self) -> bool {
         let visible = f32::from(self.region.get().size.width);
         let distance = self.width - visible;
         if self.renaming || self.expanded || visible <= 0. || distance <= 0. {

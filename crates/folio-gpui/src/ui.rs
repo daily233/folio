@@ -633,6 +633,7 @@ impl Studio {
         let nav = if let Some((glyph, tint)) = card {
             self.folder_tile(title, glyph, tint, count)
                 .id(id)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .hover(|d| d.bg(rgb(0x292931)).border_color(rgb(0x525461)))
                 .on_click(cx.listener(move |s, _, w, cx| {
                     cx.stop_propagation();
@@ -1169,6 +1170,9 @@ impl Studio {
                     w.focus(&s.focus);
                     if e.click_count == 2 {
                         s.choose(s.filter.target(), cx)
+                    } else {
+                        s.begin_marquee(e, w);
+                        cx.notify();
                     }
                 }),
             );
@@ -1251,7 +1255,11 @@ impl Studio {
         )
         .track_scroll(self.scroll.clone())
         .size_full();
-        center.child(overlay(fill(), &self.scroll, list))
+        center.child(
+            overlay(fill(), &self.scroll, list)
+                .child(board::measure(self.asset_region.clone()))
+                .children(self.marquee_box()),
+        )
     }
 }
 impl Render for Studio {
@@ -1584,6 +1592,43 @@ impl Render for Studio {
                     cx.notify()
                 }),
             )
+            .child({
+                let motion = cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                    if s.marquee.is_some() {
+                        if e.pressed_button != Some(MouseButton::Left) {
+                            s.marquee = None;
+                            cx.notify();
+                        } else if s.update_marquee(e.position, false) {
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }
+                });
+                let release = cx.listener(|s, e: &MouseUpEvent, _, cx| {
+                    if e.button == MouseButton::Left && s.marquee.is_some() {
+                        s.finish_marquee(e.position);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                });
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, w, _| {
+                        w.on_mouse_event(move |e: &MouseMoveEvent, phase, w, cx| {
+                            if phase.capture() {
+                                motion(e, w, cx)
+                            }
+                        });
+                        w.on_mouse_event(move |e: &MouseUpEvent, phase, w, cx| {
+                            if phase.capture() {
+                                release(e, w, cx)
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_0()
+            })
             // Install before the overlay children, even before the first drag frame.
             .when(
                 self.agent.resizing()

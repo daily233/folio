@@ -19,16 +19,16 @@ function clip(host, src, alt = "", srcset = "", retry, fixture) {
   const document = {
     title: "Study",
     body: { innerText: "Blender Unreal Engine 5" },
-    createElement: () => ({ style: {}, remove() {},
+    createElement: () => ({ setAttribute() {}, style: {}, remove() {},
       getContext: () => ({ drawImage() {} }),
       toBlob: (cb) => cb({ size: 6, data: "canvas" }),
     }),
     querySelector: selector => fixture?.document?.querySelector(selector) || null,
-    querySelectorAll: () => [],
+    querySelectorAll: selector => fixture?.document?.querySelectorAll?.(selector) || [],
     addEventListener(k, fn) {
       if (k === "contextmenu") context = fn;
     },
-    documentElement: { append(el) {
+    documentElement: { className: fixture?.translated ? "translated-ltr" : "", append(el) {
       if (retry) retry.toast = el.textContent;
       if (fixture) fixture.toast = el.textContent;
     } },
@@ -60,6 +60,7 @@ function clip(host, src, alt = "", srcset = "", retry, fixture) {
     fetch: async (url, options) => {
       if (fixture) {
         fixture.request = [url, options.credentials];
+        fixture.options = options;
         return { ok: true, text: async () => "detail" };
       }
       retry.credentials = options.credentials;
@@ -331,6 +332,61 @@ for (const [path, container, result] of [
 }
 console.log("MidLibrary detail/list and extension reload passed");
 
+for (const mode of ["mid", "generic", "spa"]) {
+  const mid = mode === "mid";
+  const spa = mode === "spa";
+  let copied = false;
+  const translated = card({ ".sp-prompt": "蓝色的海洋 --sref [点击复制]" });
+  const font = { tagName: "FONT", textContent: "蓝色的海洋" };
+  const action = {
+    textContent: "复制提示词", closest: () => null,
+    querySelector: sel => sel === ".answer-done" ? { getClientRects: () => copied ? [{}] : [] } : null,
+    click() { copied = true; },
+  };
+  const original = card({
+    "h1,h2,figcaption": "Blue Sea",
+    ".ml-style-name": "Blue Sea",
+    ".sp-prompt": "partial --sref [click to copy]",
+    '[data-testid="prompt"],[class*="promptText"],[data-prompt]': "ocean --sref 987",
+    '[class*="negativePrompt"]': "blur",
+  });
+  original.querySelectorAll = sel => sel.includes("[rel=tag]") ? [{ textContent: "Seascape" }] : [];
+  const fixture = {
+    translated: !spa,
+    detail: spa ? card({}) : original,
+    closest: sel => mid && sel.includes(".sp-hero") ? translated : null,
+    clipboard: { async readText() { return copied ? "ocean --sref 987 提示词已复制！" : "private"; } },
+    document: {
+      querySelector(sel) {
+        if (sel.startsWith("font > font") || sel.includes("promptText")) return font;
+        if (sel.startsWith("h1")) return { textContent: "蓝色海洋" };
+        if (spa && sel.includes("og:title")) return { content: "Blue Sea" };
+        if (spa && sel === "[data-prompt]") return { getAttribute: () => "ocean --sref 987" };
+      },
+      querySelectorAll(sel) {
+        if (sel.includes("[rel=tag]")) return [{ innerText: "海景" }];
+        if (sel.includes("ld+json")) return [{ textContent: '{"keywords":"Seascape","negativePrompt":"blur"}' }];
+        if (sel === "button.sp-action") return [
+          { closest: s => s.includes(".sp-like") ? {} : null, click() { throw Error("like"); } }, action,
+        ];
+        return [];
+      },
+    },
+  };
+  clip(mid ? "midlibrary.io/library/sea" : "example.org/sea", "https://cdn.example.org/sea.jpg", "", "", null, fixture);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(fixture.options.mode, "same-origin");
+  assert.equal(fixture.options.cache, "force-cache");
+  assert.equal(copied, mid);
+  assert.equal(fixture.saved.title, "Blue Sea");
+  assert.equal(fixture.saved.prompt, "ocean --sref 987");
+  assert.equal(fixture.saved.sref, "987");
+  assert.equal(fixture.saved.negativePrompt, "blur");
+  assert.ok(fixture.saved.tags.includes("Seascape"));
+  assert.ok(!fixture.saved.tags.includes("海景"));
+}
+console.log("Translated MidLibrary, generic HTML and dynamic metadata passed");
+
 // Exercise video selection behind player overlays and context invalidation in the real script.
 function videoPage({ stale, cors, shadow, mediaKeys, qqTitle, seconds = 135, host = "www.bilibili.com/video/BV123?p=2", src = "blob:test" } = {}) {
   let message, menu, focus, removed = 0, sent = 0;
@@ -361,7 +417,7 @@ function videoPage({ stale, cors, shadow, mediaKeys, qqTitle, seconds = 135, hos
     querySelectorAll: selector => selector === "video" ? [other, video] : [],
     elementsFromPoint: () => [{ tagName: "DIV" }],
     addEventListener(name, fn) { if (name === "contextmenu") menu = fn; },
-    createElement: () => ({
+    createElement: () => ({ setAttribute() {},
       style: {}, remove() { removed++; },
       getContext: () => ({ drawImage(el, x, y) { assert.equal(el, video); assert.equal(x + y, 0); } }),
       toDataURL(type) {
