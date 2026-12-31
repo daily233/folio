@@ -711,8 +711,7 @@ impl Panel {
 
     pub(crate) fn new(w: &mut Window, cx: &mut Context<Studio>) -> Self {
         let field = cx.new(|cx| {
-            InputState::new(w, cx)
-                .multi_line(true)
+            mentions::prompt_state(w, cx)
                 .rows(4)
                 .placeholder("请输入你的设计需求")
         });
@@ -720,10 +719,7 @@ impl Panel {
             match event {
                 InputEvent::Change => s.agent.mentions.update(f.read(cx)),
                 InputEvent::Focus => s.agent.mentions.focused = true,
-                InputEvent::Blur => {
-                    s.agent.mentions.focused = false;
-                    s.agent.mentions.close()
-                }
+                InputEvent::Blur => s.agent.mentions.blur(),
                 _ => return,
             }
             cx.notify()
@@ -1141,7 +1137,7 @@ impl Studio {
         self.agent.mentions.close();
         mentions::insert(&self.agent.field, j, false, w, cx)
     }
-    fn agent_send(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn agent_send(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.start_agent(None, w, cx)
     }
     fn start_agent(&mut self, fill: Option<String>, w: &mut Window, cx: &mut Context<Self>) {
@@ -1976,32 +1972,11 @@ impl Studio {
                 .filter(|r| r.image())
                 .map(Reference::preview)
                 .collect::<Vec<_>>();
-            composer = composer.child(mentions::wrap(
-                mentions::input_frame(false, p.mentions.focused, &p.field, cx)
-                    .capture_action(cx.listener(|s, _: &gpui_component::input::Enter, w, cx| {
-                        cx.stop_propagation();
-                        s.agent_send(w, cx)
-                    }))
-                    .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
-                        if e.keystroke.key == "enter" && ime::owns("enter", ime::marked(w, cx)) {
-                            cx.stop_propagation();
-                            return;
-                        }
-                        if e.keystroke.key == "enter" {
-                            cx.stop_propagation();
-                            w.prevent_default();
-                            if e.keystroke.modifiers.shift {
-                                s.agent.field.update(cx, |f, cx| f.insert("\n", w, cx))
-                            } else if !e.is_held {
-                                s.agent_send(w, cx)
-                            }
-                        }
-                    }))
-                    .when(self.board.graph.expanded != Some(false), |d| {
-                        d.child(Input::new(&p.field).appearance(false).h_full())
-                    }),
+            composer = composer.child(mentions::input_frame(
+                mentions::Editor::Agent,
                 &p.mentions,
-                false,
+                &p.field,
+                self.board.graph.expanded != Some(false),
                 &assets,
                 &mut self.decoder,
                 cx,

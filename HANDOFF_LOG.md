@@ -1,16 +1,17 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
-## [2026-12-31] v0.6.1 — Agent 读文档、便签直发与模型思考等级
+## [2026-12-31] v0.6.1 — Agent 读文档、便签直发、模型思考等级与提示词输入修复
 
-[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.1-agent-docs-and-notes) 基于 origin/main 的 92b99866，第二项改动追加在 [文档与便签提交 20124baa](https://github.com/daily233/folio/commit/20124baaee47627148746d6cdee5553311c8764b) 之上。已同步六份清单、四份锁文件与版本派生 UA。无新增 Cargo 依赖，冻结 src/ 未改，src-tauri/ 仅同步版本。
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.1-agent-docs-and-notes) 基于 origin/main 的 92b99866，第二项改动追加在 [文档与便签提交 20124baa](https://github.com/daily233/folio/commit/20124baaee47627148746d6cdee5553311c8764b) 之上。第三项基于 [思考等级提交 9b828419](https://github.com/daily233/folio/commit/9b82841944a003e4ee1e216db7bee703962fa1ab)。已同步六份清单、四份锁文件与版本派生 UA。无新增 Cargo 依赖，冻结 src/ 未改，src-tauri/ 仅同步版本。
 
 - folio-core 的 documents.rs、ai.rs 在后台提取 Office、表格、文本和 PDF，单份 4 万字，单次附件及历史片段共 8 万字。保留现有 Office 单 XML 8 MiB 保护，XLSX 每表最多分配 200 万个单元格。PDF 有效字符少于 40 且有页面时按扫描件处理，极短的文字 PDF 也可能触发此规则。GPUI pdf.rs 在 Windows MTA 线程渲染前 6 页，最长边 1536。DeepSeek 和自定义 CLI 遇到扫描件会提示切换接口。
 - controls、board、nodes、agent、mentions 统一画布右键、顶栏 +、拖线到空地、附件区画布与素材库搜索、草稿及气泡预览。新建对话改用独立图标。挂载文档或便签时切回 Agent。生图、放大、对比、@图编号、故事板配图及工具引用只使用图片。
 - agent/persistence 兼容旧会话，便签直接使用画布正文，发送时刷新，删除后回退草稿快照，历史复用固定发送时正文。文档保存引用和简短片段，重发需要源文件可用。新增格式提取、视觉能力、菜单、图号、便签快照和旧会话恢复测试。
 - Core ai.rs 与 ai/discovery.rs 统一判断支持的思考档位。Codex CLI 按本机模型缓存或内置列表传参，OpenAI 对话传 reasoning_effort，Gemini 3 使用 thinkingLevel，2.5 使用 thinkingBudget，Pro 排除零预算。默认、越界、DeepSeek、旧 Gemini、GPT-3/4 系列、自定义 CLI、生图及 ComfyUI 不额外传参。
 - GPUI ui.rs 复用 studio_panel 滑轨和 Region 实测宽度，设置页和 Agent 工具栏共用点击、拖动吸附和中文刻度。settings_ai 后台载入 Codex 缓存，识别模型不会把 CLI 默认值写成显式覆盖。agent 与 persistence 保存会话及轮次选项，空档沿用接口设置，切换模型、恢复或重发时校验。新增协议、缓存、滑块、会话覆盖与旧 JSON 兼容测试。
-- Linux 已加载环境脚本，按锁文件补齐 Cargo 缓存，三 crate 的 cargo fmt --check、cargo metadata --offline --locked、剪藏回归、三个 JS 语法、98 个 SVG、三个工作流 YAML 解析（无 actionlint）、版本及 git diff --check 通过。无共享目标缓存，缺 ALSA 与 xkbcommon-x11 开发包，按授权跳过冷编译。已人工复核 Rust 类型、借用、回调、两平台分支及测试签名，未运行 cargo check/test。第二项另用 rustc --test 单独提取无外部依赖的逻辑（移除序列化标注），档位判定、Codex 缓存与设置过滤、滑块吸附 3 项测试通过。请求体、CLI 和会话持久化等完整测试待 CI。
-- 未打包、打标签或发布。待 CI 编译和运行 Rust 测试，Windows 实机重点检查扫描页渲染、真实多模态与纯文本接口、混合引用生图、窄栏滚轮、重启恢复、思考浮层互斥与拖动、切换模型回退及真实后端参数。
+- mentions、agent、nodes 共用全宽软换行编辑区和框内 22px 右对齐底栏，Agent 框高 108px，生图节点 124px。浮起编辑和已生成图片的只读提示词也把复制移到底部。Shift+Enter 换行，普通 Enter 在 Agent 发送、节点生成、浮起编辑换行。输入法组词、@ 选词及按住回车时防误发，补全菜单避开节点裁切。
+- Linux 已加载环境脚本，按锁文件补齐 Cargo 缓存，三 crate 的 cargo fmt --check、cargo metadata --offline --locked、剪藏回归、三个 JS 语法、98 个 SVG、三个工作流 YAML 解析（无 actionlint）、版本及 git diff --check 通过。无共享目标缓存，缺 ALSA 与 xkbcommon-x11 开发包，按授权跳过冷编译。已人工复核 Rust 类型、借用、回调、两平台分支及测试签名，未运行 cargo check/test。第二项另用 rustc --test 单独提取无外部依赖的逻辑（移除序列化标注），档位判定、Codex 缓存与设置过滤、滑块吸附 3 项测试通过。请求体、CLI 和会话持久化等完整测试待 CI。第三项核对 gpui-component 0.5.1 的 soft_wrap、size_full 和事件 API，独立 rustc --test 回车优先级测试通过，新增布局测试待 CI。
+- 未打包、打标签或发布。待 CI 编译和运行 Rust 测试，Windows 实机重点检查扫描页渲染、真实多模态与纯文本接口、混合引用生图、窄栏滚轮、重启恢复、思考浮层互斥与拖动、切换模型回退及真实后端参数。复测中英文长文滚动、输入法选词、@ 补全、浮起编辑与节点生成快捷键。
 
 ## [2026-12-30] v0.6.0 汇总 — 画布、剪藏、Agent 与素材库
 

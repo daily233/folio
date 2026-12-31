@@ -533,8 +533,7 @@ impl Studio {
             return;
         }
         let field = cx.new(|cx| {
-            InputState::new(w, cx)
-                .multi_line(true)
+            mentions::prompt_state(w, cx)
                 .rows(3)
                 .placeholder("今天我们要创作什么")
                 .default_value(n.prompt.clone())
@@ -564,8 +563,7 @@ impl Studio {
                     cx.notify()
                 }
                 InputEvent::Blur => {
-                    s.board.graph.mentions.focused = false;
-                    s.board.graph.mentions.close();
+                    s.board.graph.mentions.blur();
                     if s.board
                         .active
                         .as_ref()
@@ -880,6 +878,15 @@ fn branch(b: &mut Board, id: &str) -> Option<String> {
     Some(next)
 }
 impl Studio {
+    pub(super) fn submit_node_prompt(&mut self) {
+        if let Some((id, _)) = &self.board.graph.editor {
+            self.generate_from_prompt(id.clone());
+        }
+    }
+    fn generate_from_prompt(&mut self, id: String) {
+        self.board.graph.close_menus();
+        self.run_node(id);
+    }
     fn run_node(&mut self, id: String) {
         let st = &mut self.board;
         if self.ai.running.contains_key(&id) {
@@ -1393,7 +1400,7 @@ impl Studio {
                 .overflow_hidden();
             content = content.child(
                 if let Some((_, field)) = st.graph.editor.as_ref().filter(|(id, _)| id == &n.id) {
-                    prompt.child(Input::new(field).h_full())
+                    prompt.child(Input::new(field).size_full())
                 } else {
                     let id = n.id.clone();
                     prompt
@@ -3034,18 +3041,11 @@ fn creation(
             div()
         } else {
             let prompt = copy_text(&n.prompt, true, None);
-            div()
-                .relative()
-                .rounded_xl()
-                .bg(rgb(0x12141a))
-                .p_2()
-                .pr(px(36.))
-                .min_h(px(38.))
-                .overflow_hidden()
-                .min_w_0()
+            mentions::prompt_frame(false)
                 .child(
                     div()
                         .id("recipe-text")
+                        .w_full()
                         .max_h(px(112.))
                         .min_h_0()
                         .min_w_0()
@@ -3060,12 +3060,11 @@ fn creation(
                             cx,
                         )),
                 )
-                .child(
-                    mentions::copy_button("recipe-copy", move |_| prompt.clone(), cx)
-                        .absolute()
-                        .top_1()
-                        .right_1(),
-                )
+                .child(mentions::prompt_tools().child(mentions::copy_button(
+                    "recipe-copy",
+                    move |_| prompt.clone(),
+                    cx,
+                )))
         };
         let (label, key) = model_info(n, &ai.providers);
         let details = upscale
@@ -3119,14 +3118,11 @@ fn creation(
             cx,
         ))
     } else if let Some((_, field)) = st.graph.editor.as_ref().filter(|(id, _)| id == &n.id) {
-        let frame = mentions::input_frame(true, st.graph.mentions.focused, field, cx)
-            .when(st.graph.expanded != Some(true), |d| {
-                d.child(Input::new(field).appearance(false).h_full())
-            });
-        card = card.child(mentions::wrap(
-            frame,
+        card = card.child(mentions::input_frame(
+            mentions::Editor::Node,
             &st.graph.mentions,
-            true,
+            field,
+            st.graph.expanded != Some(true),
             &assets,
             decoder,
             cx,
@@ -3250,10 +3246,7 @@ fn creation(
                     },
                     1.,
                     cx,
-                    move |s, id, _, _| {
-                        s.board.graph.close_menus();
-                        s.run_node(id);
-                    },
+                    |s, id, _, _| s.generate_from_prompt(id),
                 )
                 .rounded_full()
                 .bg(rgb(0xa6dfff))
@@ -3601,23 +3594,11 @@ impl Studio {
                 cx,
             )))
         }
-        let input = mentions::wrap(
-            ui::fill()
-                .rounded_xl()
-                .p_3()
-                .bg(rgb(0x12141a))
-                .text_lg()
-                .relative()
-                .pr(px(40.))
-                .child(
-                    mentions::field_copy("expanded-copy", &field, cx)
-                        .absolute()
-                        .top_1()
-                        .right_1(),
-                )
-                .child(Input::new(&field).appearance(false).h_full()),
+        let input = mentions::input_frame(
+            mentions::Editor::Expanded(node),
             menu,
-            node,
+            &field,
+            true,
             &assets,
             &mut self.decoder,
             cx,
@@ -3625,6 +3606,17 @@ impl Studio {
         div()
             .absolute()
             .inset_0()
+            .overflow_hidden()
+            .min_w_0()
+            .min_h_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, _, w, cx| {
+                    cx.stop_propagation();
+                    s.close_prompt(w);
+                    cx.notify();
+                }),
+            )
             .flex()
             .items_center()
             .justify_center()
@@ -3633,6 +3625,11 @@ impl Studio {
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(
                 stack()
+                    .overflow_hidden()
+                    .min_w_0()
+                    .min_h_0()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                     .w(px(680.))
                     .max_w_full()
                     .h(px(440.))

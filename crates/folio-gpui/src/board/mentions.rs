@@ -5,6 +5,7 @@ use gpui_component::input::{Enter, Escape, IndentInline, MoveDown, MoveUp, Posit
 pub(super) struct Menu {
     pub(super) focused: bool,
     active: Option<usize>,
+    enter_down: bool,
     scroll: ScrollHandle,
 }
 fn triggered(text: &str, cursor: usize) -> bool {
@@ -14,6 +15,11 @@ impl Menu {
     pub(super) fn update(&mut self, f: &InputState) {
         self.active = triggered(&f.value(), f.cursor()).then_some(0);
         self.scroll = Default::default()
+    }
+    pub(super) fn blur(&mut self) {
+        self.focused = false;
+        self.enter_down = false;
+        self.close();
     }
     pub(super) fn close(&mut self) {
         self.active = None
@@ -107,15 +113,118 @@ pub(super) fn tile(
         }),
     )
 }
-pub(super) fn wrap(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnterIntent {
+    Ignore,
+    Newline,
+    Complete(usize),
+    Submit,
+}
+fn enter_intent(
+    composing: bool,
+    shift: bool,
+    held: bool,
+    selected: Option<usize>,
+    expanded: bool,
+) -> EnterIntent {
+    if composing || held {
+        EnterIntent::Ignore
+    } else if shift {
+        EnterIntent::Newline
+    } else if let Some(index) = selected {
+        EnterIntent::Complete(index)
+    } else if expanded {
+        EnterIntent::Newline
+    } else {
+        EnterIntent::Submit
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Editor {
+    Agent,
+    Node,
+    Expanded(bool),
+}
+impl Editor {
+    fn node(self) -> bool {
+        matches!(self, Self::Node | Self::Expanded(true))
+    }
+    fn expanded(self) -> bool {
+        matches!(self, Self::Expanded(_))
+    }
+}
+
+// GPUI dispatches bound actions before falling back to raw key events.
+// Both paths must decide about composition and Shift before accepting a mention.
+fn prompt_keys(
+    inner: Div,
+    editor: Editor,
+    field: &Entity<InputState>,
+    len: usize,
+    cx: &Context<Studio>,
+) -> Div {
+    let field = field.clone();
+    let enter =
+        move |s: &mut Studio, shift: bool, held: bool, w: &mut Window, cx: &mut Context<Studio>| {
+            cx.stop_propagation();
+            let node = editor.node();
+            // A bound Enter action carries no repeat flag. Do not let a held
+            // confirmation become a submission after the popup disappears.
+            let menu = s.mention_menu(node);
+            let repeated = std::mem::replace(&mut menu.enter_down, true);
+            let selected = menu.active.filter(|_| len > 0).map(|i| i.min(len - 1));
+            let intent = enter_intent(
+                ime::marked(w, cx),
+                shift,
+                held || repeated,
+                selected,
+                editor.expanded(),
+            );
+            if intent != EnterIntent::Ignore {
+                w.prevent_default();
+            }
+            match intent {
+                EnterIntent::Newline => {
+                    s.mention_menu(node).close();
+                    field.update(cx, |f, cx| f.replace("\n", w, cx));
+                }
+                EnterIntent::Complete(j) => s.choose_mention(node, j, w, cx),
+                EnterIntent::Submit if node => s.submit_node_prompt(),
+                EnterIntent::Submit => s.agent_send(w, cx),
+                EnterIntent::Ignore => return,
+            }
+            cx.notify();
+        };
+    let action = enter.clone();
+    inner
+        .capture_action(cx.listener(move |s, e: &Enter, w, cx| {
+            action(s, e.secondary || w.modifiers().shift, false, w, cx);
+        }))
+        .capture_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
+            if e.keystroke.key == "enter" {
+                enter(s, e.keystroke.modifiers.shift, e.is_held, w, cx);
+            }
+        }))
+        .capture_key_up(cx.listener(move |s, e: &KeyUpEvent, _, _| {
+            if e.keystroke.key == "enter" {
+                s.mention_menu(editor.node()).enter_down = false;
+            }
+        }))
+}
+
+fn wrap(
     inner: Div,
     menu: &Menu,
-    node: bool,
+    editor: Editor,
+    field: &Entity<InputState>,
     assets: &[Preview],
     decoder: &mut Decoder,
     cx: &Context<Studio>,
 ) -> Div {
+    let node = editor.node();
     let len = assets.len();
+    let inner = prompt_keys(inner, editor, field, len, cx);
     let Some(current) = menu.active.filter(|_| len > 0) else {
         return inner;
     };
@@ -166,8 +275,11 @@ pub(super) fn wrap(
         .overflow_hidden()
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .absolute()
-        .bottom_full()
+        .on_mouse_down_out(cx.listener(move |s, _, _, cx| {
+            s.mention_menu(node).close();
+            cx.notify();
+        }))
+        .w(px(256.))
         .p_2()
         .gap_1()
         .bg(rgb(0x18181d))
@@ -178,7 +290,27 @@ pub(super) fn wrap(
             &menu.scroll,
             rows,
         ));
-    let mut wrapper = div().relative().child(inner).child(popup);
+    let mut wrapper = div()
+        .relative()
+        .min_h_0()
+        .min_w_0()
+        .w_full()
+        .when(editor.expanded(), |d| d.flex().flex_col().flex_1())
+        .child(inner)
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .size_0()
+                .when(editor.expanded(), |d| d.bottom(px(32.)))
+                .when(!editor.expanded(), |d| d.top_0())
+                .child(deferred(
+                    anchored()
+                        .anchor(Corner::BottomLeft)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(popup),
+                )),
+        );
     macro_rules! bind {
         ($ty:ty,$key:expr) => {
             wrapper = wrapper.capture_action(cx.listener(move |s, _: &$ty, w, cx| {
@@ -190,11 +322,10 @@ pub(super) fn wrap(
     bind!(MoveUp, "up");
     bind!(MoveDown, "down");
     bind!(Escape, "escape");
-    bind!(Enter, "enter");
     bind!(IndentInline, "tab");
     wrapper.capture_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
         let key = e.keystroke.key.as_str();
-        if matches!(key, "up" | "down" | "escape" | "enter" | "tab") {
+        if matches!(key, "up" | "down" | "escape" | "tab") {
             cx.stop_propagation();
             w.prevent_default();
             s.mention_key(node, key, len, current, w, cx)
@@ -262,7 +393,10 @@ fn completion_cursor_and_wrap() {
     m.step(3, false);
     assert_eq!(m.active, Some(0));
     m.close();
-    assert!(m.active.is_none())
+    assert!(m.active.is_none());
+    m.enter_down = true;
+    m.blur();
+    assert!(!m.enter_down);
 }
 
 pub(super) fn picker_row(d: Stateful<Div>, a: &Asset, pic: Option<media::Media>) -> Stateful<Div> {
@@ -438,7 +572,7 @@ pub(super) fn copy_button(
             cx.notify();
         }))
         .child(icon("copy"))
-        .size(px(26.))
+        .size(px(TOOL_SIDE))
         .px_0()
         .justify_center()
         .on_mouse_down(MouseButton::Left, |_, w, cx| {
@@ -447,11 +581,7 @@ pub(super) fn copy_button(
         })
         .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("复制提示词").build(w, cx))
 }
-pub(super) fn field_copy(
-    id: &'static str,
-    field: &Entity<InputState>,
-    cx: &Context<Studio>,
-) -> Stateful<Div> {
+fn field_copy(id: &'static str, field: &Entity<InputState>, cx: &Context<Studio>) -> Stateful<Div> {
     let field = field.clone();
     copy_button(
         id,
@@ -459,51 +589,132 @@ pub(super) fn field_copy(
         cx,
     )
 }
-pub(super) fn input_frame(
-    node: bool,
-    focused: bool,
-    field: &Entity<InputState>,
-    cx: &Context<Studio>,
-) -> Div {
-    div()
-        .relative()
-        .h(px(if node { 116. } else { 94. }))
+const TOOL_SIDE: f32 = 22.;
+const SOFT_WRAP: bool = true;
+pub(super) fn prompt_state(w: &mut Window, cx: &mut Context<InputState>) -> InputState {
+    InputState::new(w, cx).multi_line(true).soft_wrap(SOFT_WRAP)
+}
+pub(super) fn prompt_frame(focused: bool) -> Div {
+    stack()
+        .w_full()
+        .overflow_hidden()
+        .min_w_0()
+        .min_h_0()
         .rounded_xl()
         .bg(rgb(0x12141a))
         .border_1()
         .border_color(rgba(if focused { 0x70c5ff99 } else { 0xffffff12 }))
-        .p_2()
-        .pr(px(64.))
-        .text_sm()
-        .child(
-            bar()
-                .absolute()
-                .top_1()
-                .right_1()
-                .gap_0()
-                .child(field_copy(
-                    if node { "node-copy" } else { "agent-copy" },
-                    field,
-                    cx,
-                ))
-                .child(
+        .px_2()
+        .pt_2()
+        .pb_1()
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+pub(super) fn prompt_tools() -> Div {
+    bar()
+        .w_full()
+        .h(px(TOOL_SIDE))
+        .justify_end()
+        .gap_0p5()
+        .flex_shrink_0()
+}
+fn text_slot() -> Div {
+    div()
+        .flex_1()
+        .w_full()
+        .min_h_0()
+        .min_w_0()
+        .overflow_hidden()
+}
+pub(super) fn input_frame(
+    editor: Editor,
+    menu: &Menu,
+    field: &Entity<InputState>,
+    visible: bool,
+    assets: &[Preview],
+    decoder: &mut Decoder,
+    cx: &Context<Studio>,
+) -> Div {
+    let node = editor.node();
+    let copy_id = match editor {
+        Editor::Agent => "agent-copy",
+        Editor::Node => "node-copy",
+        Editor::Expanded(_) => "expanded-copy",
+    };
+    let tools =
+        prompt_tools()
+            .child(field_copy(copy_id, field, cx))
+            .when(!editor.expanded(), |d| {
+                d.child(
                     button(
                         if node { "node-full" } else { "agent-full" },
                         "",
                         cx,
                         move |s, w, cx| s.full_prompt(node, w, cx),
                     )
-                    .size(px(26.))
+                    .size(px(TOOL_SIDE))
                     .px_0()
                     .justify_center()
                     .child(icon("expand-output"))
                     .tooltip(|w, cx| {
                         gpui_component::tooltip::Tooltip::new("浮起编辑").build(w, cx)
                     }),
-                ),
-        )
+                )
+            });
+    let frame = prompt_frame(menu.focused);
+    let frame = match editor {
+        Editor::Expanded(_) => frame.flex_1().text_lg(),
+        _ => frame
+            .h(px(if node { 124. } else { 108. }))
+            .flex_shrink_0()
+            .text_sm(),
+    };
+    // The expanded editor owns the same field, so never mount a second
+    // input, completion menu or key handler behind it.
+    if !visible {
+        return frame;
+    }
+    let input = Input::new(field).appearance(false).p_0().size_full();
+    let frame = frame.child(text_slot().child(input)).child(tools);
+    wrap(frame, menu, editor, field, assets, decoder, cx)
 }
-
+#[core::prelude::v1::test]
+fn prompt_layout() {
+    let mut frame = prompt_frame(false);
+    let padding = &frame.style().padding;
+    assert_eq!(padding.left, padding.right);
+    assert_eq!(padding.right, div().px_2().style().padding.right);
+    assert_eq!(
+        text_slot().style().size.width,
+        div().w_full().style().size.width
+    );
+    assert_eq!(
+        prompt_tools().style().size.height,
+        div().h(px(22.)).style().size.height
+    );
+    assert!(SOFT_WRAP);
+}
+#[core::prelude::v1::test]
+fn prompt_enter_priority() {
+    use EnterIntent::*;
+    for expanded in [false, true] {
+        for selected in [None, Some(2)] {
+            assert_eq!(enter_intent(true, false, false, selected, expanded), Ignore);
+            assert_eq!(enter_intent(true, true, false, selected, expanded), Ignore);
+            assert_eq!(
+                enter_intent(false, true, false, selected, expanded),
+                Newline
+            );
+            assert_eq!(enter_intent(false, false, true, selected, expanded), Ignore);
+        }
+        assert_eq!(
+            enter_intent(false, false, false, Some(2), expanded),
+            Complete(2)
+        );
+    }
+    assert_eq!(enter_intent(false, false, false, None, false), Submit);
+    assert_eq!(enter_intent(false, false, false, None, true), Newline);
+}
 pub(super) fn preview(j: usize, a: &Asset, pic: Option<media::Media>) -> Stateful<Div> {
     let image = agent::thumbnail(pic.clone());
     let label = format!("图{} · {}", j + 1, a.name);
