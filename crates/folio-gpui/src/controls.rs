@@ -82,7 +82,6 @@ use search::Index;
 use std::path::Path;
 #[derive(Clone)]
 pub struct Menu {
-    align_y: Option<Pixels>,
     pub kind: &'static str,
     asset: Option<Arc<Asset>>,
     path: String,
@@ -484,7 +483,6 @@ impl Studio {
             .filter(|_| kind == "预览素材")
             .and_then(|a| self.player.frame(&a.id));
         self.popup = Some(Menu {
-            align_y: None,
             ids: Arc::new(ids),
             frame,
             kind,
@@ -645,27 +643,6 @@ impl Studio {
     }
     pub fn context_menu(&mut self, m: &Menu, w: &Window, cx: &Context<Self>) -> Div {
         let size = w.viewport_size();
-        let origin = m.pos.x.min(size.width - px(270.)).max(px(0.));
-        let sub_height = px(288.).min(size.height - px(12.));
-        let sub = m
-            .align_y
-            .filter(|_| self.find.read(cx).value().is_empty())
-            .map(|y| {
-                let x = if origin + px(450.) > size.width {
-                    (origin - px(184.)).max(px(0.))
-                } else {
-                    origin + px(264.)
-                };
-                Bounds::new(
-                    point(
-                        x,
-                        (y - px(20.))
-                            .min(size.height - sub_height - px(6.))
-                            .max(px(2.)),
-                    ),
-                    gpui::size(px(185.), sub_height),
-                )
-            });
         let mut menu = stack()
             .absolute()
             .left(m.pos.x.min(size.width - px(270.)).max(px(0.)))
@@ -683,10 +660,7 @@ impl Studio {
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down_out(cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-                if sub.is_some_and(|b| b.contains(&e.position)) {
-                    return;
-                }
+            .on_mouse_down_out(cx.listener(move |s, _: &MouseDownEvent, w, cx| {
                 cx.stop_propagation();
                 w.focus(&s.focus);
                 s.popup = None;
@@ -974,16 +948,9 @@ impl Studio {
                         entries.insert(pos, "对比画面");
                     }
                 }
-                if self.board.grouped() {
-                    entries.push("取消打组")
-                }
-                if self.board.selected.ids.len() + self.board.graph.selected.len() >= 2 {
-                    entries.push("打组")
-                }
                 if !q.is_empty() {
                     entries.extend(quick.iter().map(|&(name, _)| name));
                 }
-                entries = alignment_entries(entries, &q)
             }
             let mut previous = "";
             let mut any = false;
@@ -1076,26 +1043,8 @@ impl Studio {
                 let menu = m.clone();
                 rows = rows.child(
                     button(("entry", n), "", cx, move |s, w, cx| {
-                        if label == ALIGN_MENU {
-                            if let Some(m) = &mut s.popup {
-                                m.align_y = Some(w.mouse_position().y)
-                            }
-                        } else {
-                            s.execute(menu.clone(), label, w, cx)
-                        }
+                        s.execute(menu.clone(), label, w, cx)
                     })
-                    .on_hover(cx.listener(move |s, hover: &bool, w, cx| {
-                        if *hover
-                            && let Some(m) = &mut s.popup
-                            && m.kind == "画布项"
-                        {
-                            let next = (label == ALIGN_MENU).then(|| w.mouse_position().y);
-                            if next != m.align_y {
-                                m.align_y = next;
-                                cx.notify()
-                            }
-                        }
-                    }))
                     .h(px(32.))
                     .gap_2()
                     .child(
@@ -1123,50 +1072,17 @@ impl Studio {
             rows = rows.child(div().p_2().child(ui::heading("无匹配操作")));
             height += 36.
         }
-        let menu = menu
-            .top(
-                m.pos
-                    .y
-                    .min(size.height - px(height.min(max_rows + base) + 6.))
-                    .max(px(0.)),
-            )
-            .child(ui::vertical(
-                stack().max_h(px(max_rows)),
-                &self.bars.menu,
-                rows,
-            ));
-        if let Some(bounds) = sub {
-            let mut actions = stack().id("alignment-list").size_full();
-            for label in board::layout::ACTIONS {
-                let old = m.clone();
-                actions = actions.child(
-                    button(label, "", cx, move |s, w, cx| {
-                        s.execute(old.clone(), label, w, cx)
-                    })
-                    .child(icon(board_symbol(label).1))
-                    .child(label),
-                )
-            }
-            let side = stack()
-                .absolute()
-                .left(bounds.origin.x)
-                .top(bounds.origin.y)
-                .w(bounds.size.width)
-                .h(bounds.size.height)
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .bg(rgb(0x23232a))
-                .border_1()
-                .border_color(rgba(0xffffff20))
-                .rounded_lg()
-                .shadow_lg()
-                .p_1()
-                .child(ui::vertical(ui::fill(), &self.bars.alignment, actions));
-            div().absolute().inset_0().child(menu).child(side)
-        } else {
-            menu
-        }
+        menu.top(
+            m.pos
+                .y
+                .min(size.height - px(height.min(max_rows + base) + 6.))
+                .max(px(0.)),
+        )
+        .child(ui::vertical(
+            stack().max_h(px(max_rows)),
+            &self.bars.menu,
+            rows,
+        ))
     }
     pub fn filter_bar(&self, cx: &Context<Self>) -> Div {
         let mut d = bar()
@@ -1492,15 +1408,6 @@ fn filter_threshold_and_toggle() {
     assert!(!filters.active() && filters.accepts(&a));
 }
 
-const ALIGN_MENU: &str = "排列与对齐 ▸";
-fn alignment_entries(mut entries: Vec<&'static str>, query: &str) -> Vec<&'static str> {
-    if !query.is_empty()
-        && let Some(at) = entries.iter().position(|s| *s == ALIGN_MENU)
-    {
-        entries.splice(at..=at, board::layout::ACTIONS);
-    }
-    entries
-}
 fn board_quick(
     selected: &[&folio_core::models::BoardItem],
     has_nodes: bool,
@@ -1588,9 +1495,6 @@ fn board_entries(
             _ => (),
         }
     }
-    if selected.len() > 1 {
-        entries.push(ALIGN_MENU)
-    }
     if selected.len() == 1 && asset {
         entries.push("在资源管理器定位")
     }
@@ -1637,7 +1541,6 @@ pub(crate) fn board_symbol(label: &str) -> (&'static str, &'static str) {
         "退出画笔 (Esc)" => ("调色与编辑", "brush"),
         "对比画面" => ("导出与入库", "image"),
         "打组" | "取消打组" => ("分组", "group"),
-        ALIGN_MENU => ("布局", "compact"),
         "选区紧密排布" => ("排列与对齐", "compact"),
         "横向排成一行" => ("排列与对齐", "arrange-row"),
         "竖向排成一列" => ("排列与对齐", "arrange-col"),
@@ -1688,11 +1591,9 @@ fn board_menu_groups() {
             ["导入到素材库", "导出拼图 PNG…", "复制原图", "复制文件"]
         );
         assert!(!labels.contains(&"适应全部") && !labels.contains(&"重置视图"));
-        assert!(labels.contains(&ALIGN_MENU));
+        assert!(!labels.contains(&"排列与对齐 ▸"));
         assert!(!labels.contains(&"左对齐"));
-        let labels = alignment_entries(labels, "左对齐");
-        assert!(labels.contains(&"导出拼图 PNG…"));
-        assert!(board::layout::ACTIONS.iter().all(|a| labels.contains(a)));
+        assert!(!labels.contains(&"打组") && !labels.contains(&"取消打组"));
     }
     let single = board_entries("画布项", &[&photo], true, Some(&photo), true, false);
     assert!(single.contains(&"新建便签"));
