@@ -1,6 +1,6 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
-## [2026-12-31] v0.6.6 — 便签扩框稳定性、画布拖动层级、分组、视觉行排布与画布点选
+## [2026-12-31] v0.6.6 — 便签扩框稳定性、画布拖动层级、分组、视觉行排布、画布点选与多选 HUD
 
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.6-canvas-ux-and-notes) 基于 origin/main 的 0575e975。六份版本清单、四份锁文件及由 CARGO_PKG_VERSION 派生的 UA 同步至 0.6.6。未改冻结的 src/，src-tauri/ 只同步版本和锁文件，未新增 Cargo 依赖。
 
@@ -11,8 +11,10 @@
 - 第六项在同分支 999133c0d2 上追加，版本保持 0.6.6。board/nodes.rs 统一保存对比基准图与画布项 ID、节点 ID 或 Agent 目标。对比画面第二张图、AI 生图与放大节点添加参考图、右侧 Agent 的 + 共用原搜索框，Input::suffix 仅加入 icons.rs 注册的 1.5px 镂空 cursor.svg 和中文提示。普通素材搜索不变。
 - board/picking.rs、board.rs、ui.rs 仅在画布视口覆盖暗罩、顶部提示与亮蓝高亮框。悬停与单击均按当前视口转换世界坐标，取可解析合法项中 z_index 最高者，同层取后绘制者。点选期间保留滚轮缩放、中键和空格拖动平移，隔离底层编辑、框选和移动。Esc、右键、空白点击、点击视口外、切换画布和打开其他面板退出。
 - board/compare.rs 保留两张画布图各自的裁切、调色、翻转和全局灰度，按画布项 ID 排除基准图。节点复用列表的兼容性检查和 connect，跳过重复及循环连线。board/agent.rs 复用 attachment_asset、add_reference 和草稿保存，支持图片、视频、文档、便签，非图片切换到 Agent 模式。
-- 旧快照缺共享 CARGO_TARGET_DIR、alsa 和 xkbcommon-x11，按授权跳过冷编译。补齐 rustfmt 与锁定源码缓存。三项目 cargo fmt --check、cargo metadata --offline --locked 通过。独立 rustc --test 使用简化模型和实际函数，便签尺寸、边缘吸附与混合组、层级、视觉行及两种排布 5 项复跑通过。新增模式过滤与 Esc 清理、重叠图命中及双图效果、重复连线 3 项通过，合计 8 项。剪藏回归、扩展 JS 语法、99 个 SVG（含 GPUI 图标目录 98 个，全部注册）、3 份工作流 YAML 与 git diff --check 通过。
-- 已增加仓库测试，尚未执行完整 cargo check/test、Windows CI 或实机交互验证。未打包、打标签或发布。下一步在 Windows 核对连续中英文输入、临界换行、长文本粘贴、选字、字号与缩放切换、分组空白拖动和故事板叠图撤销，并实测三个点选入口的悬停、缩放平移、取消、连线和草稿刷新，审核后按仓库单次发布流程处理。
+- 第七项在 2bb5914baf 上追加。board/hud.rs 和 board.rs 在画布底部居中显示多选计数、排列素材与打组切换，按画布项和节点合计，画布项不足两件时隐藏排列按钮。复用 toolbar、divider、active 和 grid 图标，新增 1.5px 组合方框 group.svg，icons.rs 注册，右键打组入口同步图标。多选条与便签工具栏互斥，拖动、编辑、画笔、点选、对比、裁切、连线和弹窗期间隐藏。
+- 排列菜单以按钮实测中心为锚点向上展开，按画布视口限宽限高，短视口使用 ui::vertical 内部滚动，拦截鼠标按下与滚轮。三项排列和六项对齐共用 layout::ACTIONS、controls.rs 的图标映射与原 action 路径。「宫格排列」对应「选区紧密排布」。board/groups.rs 复用 group_action，排列和打组沿用原保存与撤销快照。ui.rs 优先处理 Esc 收起菜单并保留选区，换选、外部按下、右键、执行操作及离开画布均收起菜单。
+- 旧快照缺共享 CARGO_TARGET_DIR、alsa 和 xkbcommon-x11，按授权跳过冷编译。三项目 cargo fmt --check、cargo metadata --offline --locked 通过。独立 rustc --test 使用简化模型和实际函数，前五项需求的 5 项、画布点选的 3 项、多选 HUD 的 3 项均通过（去重后 11 项）。HUD 覆盖显示互斥、同数量换选、Esc 优先、九项排列与打组切换。剪藏回归、扩展 JS 语法、100 个 SVG（GPUI 图标目录 99 个全部注册）、3 份工作流 YAML 与 git diff --check 通过。
+- 已增加仓库测试，尚未执行完整 cargo check/test、Windows CI 或实机交互验证。未打包、打标签或发布。下一步在 Windows 核对连续中英文输入、临界换行、长文本粘贴、选字、字号与缩放切换、分组空白拖动和故事板叠图撤销，并实测三个点选入口的悬停、缩放平移、取消、连线和草稿刷新。复核多选 HUD 的窄视口滚动隔离、菜单定位、分组状态及排列撤销，审核后按仓库单次发布流程处理。
 
 ## [2026-12-31] v0.6.5 — 大图剪贴板、窄便签防抖与故事板分层导出
 

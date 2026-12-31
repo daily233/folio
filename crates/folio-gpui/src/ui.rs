@@ -1341,6 +1341,12 @@ impl Render for Studio {
             .text_size(px(13.))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                if s.board.escape_arrange_menu(&e.keystroke.key) {
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    cx.notify();
+                    return;
+                }
                 if s.board.picking() {
                     if s.board.escape_canvas_pick(&e.keystroke.key) {
                         s.end_drag();

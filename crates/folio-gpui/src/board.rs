@@ -356,6 +356,7 @@ enum Gesture {
 #[derive(Default)]
 pub struct CanvasState {
     canvas_pick: Option<CanvasPick>,
+    arrange_menu: Option<hud::ArrangeMenu>,
     guides: [Option<Guide>; 2],
     drag_origin: Point<Pixels>,
     drag_moved: bool,
@@ -725,6 +726,7 @@ impl Studio {
     }
     pub fn leave(&mut self) {
         self.board.cancel_canvas_pick();
+        self.board.arrange_menu = None;
         if self.board.graph.end_edit() {
             self.save_board()
         }
@@ -966,6 +968,11 @@ impl Studio {
             self.compare_selection(w, cx);
             return;
         }
+        if layout::ACTIONS.contains(&op) {
+            self.board.arrange_selection(op);
+            self.save_board();
+            return;
+        }
         if matches!(op, "打组" | "取消打组") {
             self.group_action(op == "取消打组");
             return;
@@ -1090,9 +1097,6 @@ impl Studio {
                 return;
             }
             "紧密排布" => pack(&mut b.items, &HashSet::new()),
-            op if layout::ACTIONS.contains(&op) => {
-                layout::arrange(&mut b.items, &state.selected.ids, op)
-            }
             "自动排布" => pack(&mut b.items, &state.selected.ids),
             "裁切" if state.selected.ids.len() == 1 => {
                 if let Some(i) = b.items.iter_mut().find(|i| {
@@ -1368,6 +1372,12 @@ impl Studio {
     }
     pub fn board_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         self.board.sync_font_menu();
+        let show_selection = self.board.sync_selection_hud(
+            self.popup.is_some()
+                || self.settings.is_some()
+                || self.confirm.is_some()
+                || self.lightbox.is_some(),
+        );
         let scale = window.scale_factor();
         let state = &self.board;
         self.decoder.cache_only = state.moving() || self.agent.resizing();
@@ -1866,7 +1876,9 @@ impl Studio {
                 }
             }
         }
-        if let Some(item) = state.note_hud() {
+        if show_selection {
+            area = hud::selection(area, state, cx);
+        } else if let Some(item) = state.note_hud() {
             area = notes::toolbar(area, item, state, cx)
         }
         if matches!(state.drag, Some((Gesture::Marquee, _))) {

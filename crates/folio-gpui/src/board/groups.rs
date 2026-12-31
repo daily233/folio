@@ -158,6 +158,7 @@ impl CanvasState {
 }
 impl Studio {
     pub(crate) fn group_action(&mut self, split: bool) {
+        self.board.arrange_menu = None;
         if self.board.regroup(split) {
             self.save_board()
         }

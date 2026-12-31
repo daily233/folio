@@ -1619,7 +1619,7 @@ fn single_story_export() {
     }
     assert_eq!(board_symbol(SHEET), ("导出与入库", "collage"));
 }
-fn board_symbol(label: &str) -> (&'static str, &'static str) {
+pub(crate) fn board_symbol(label: &str) -> (&'static str, &'static str) {
     match label {
         "导入到素材库" => ("导出与入库", "import"),
         SHEET | "导出画布全景图 PNG…" | "导出拼图 PNG…" => ("导出与入库", "collage"),
@@ -1636,7 +1636,7 @@ fn board_symbol(label: &str) -> (&'static str, &'static str) {
         "画笔标注 (B)" => ("调色与编辑", "brush"),
         "退出画笔 (Esc)" => ("调色与编辑", "brush"),
         "对比画面" => ("导出与入库", "image"),
-        "打组" | "取消打组" => ("分组", "compact"),
+        "打组" | "取消打组" => ("分组", "group"),
         ALIGN_MENU => ("布局", "compact"),
         "选区紧密排布" => ("排列与对齐", "compact"),
         "横向排成一行" => ("排列与对齐", "arrange-row"),
