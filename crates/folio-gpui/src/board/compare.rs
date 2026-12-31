@@ -188,6 +188,11 @@ impl Studio {
 }
 
 impl CanvasState {
+    pub(super) fn compare_pair(&mut self, a: Arc<Asset>, b: Arc<Asset>, ids: [Option<&str>; 2]) {
+        if let Some(board) = self.active.as_ref() {
+            self.graph.compare = Some(Compare::new(a, b).edits(board, ids));
+        }
+    }
     pub(crate) fn close_compare(&mut self, key: &str) -> bool {
         key == "escape" && self.graph.compare.take().is_some()
     }
@@ -231,4 +236,84 @@ fn curtain_and_side_by_side() {
     assert!(!st.close_compare("left"));
     assert!(st.close_compare("escape"));
     assert!(st.graph.compare.is_none());
+}
+
+#[core::prelude::v1::test]
+fn canvas_pick_preserves_both_edits() {
+    let mut b: Board = serde_json::from_value(
+        json!({"id":"b","name":"test","viewport_json":"{}","global_grayscale":true,"items":[]}),
+    )
+    .unwrap();
+    let mut lib = Library {
+        root: Default::default(),
+        assets: vec![],
+        folders: vec![],
+        index: vec![],
+    };
+    for (name, z) in [
+        ("base", 12),
+        ("under", 2),
+        ("top", 9),
+        ("behind", 3),
+        ("missing", 10),
+    ] {
+        let mut i = external::item("image", String::new(), 80., 60.);
+        i.id = name.into();
+        i.asset_id = Some(name.into());
+        i.z_index = z;
+        i.flip_x = name == "base";
+        i.flip_y = name == "top";
+        i.crop_json = Some(format!("crop-{name}"));
+        i.grade_json = Some(format!("grade-{name}"));
+        b.items.push(i);
+        if name != "missing" {
+            lib.assets.push(Arc::new(media::local_record(
+                std::path::Path::new(name),
+                name.into(),
+                "image",
+                "PNG".into(),
+                0,
+            )));
+        }
+    }
+    let expected = [
+        media::Effects::from_item(&b.items[0], true),
+        media::Effects::from_item(&b.items[2], true),
+    ];
+    let mut st = CanvasState {
+        active: Some(b),
+        ..Default::default()
+    };
+    let target = CanvasPick::Compare {
+        first_id: "base".into(),
+        first_asset: lib.assets[0].clone(),
+    };
+    st.graph.picker = Some(target.clone());
+    st.start_canvas_pick();
+    assert!(st.take_pick(&lib, (81., 30.)).is_none());
+    assert!(!st.picking());
+    st.graph.picker = Some(target);
+    st.start_canvas_pick();
+    let Some((
+        CanvasPick::Compare {
+            first_id,
+            first_asset,
+        },
+        second_id,
+        second_asset,
+    )) = st.take_pick(&lib, (15., 30.))
+    else {
+        panic!("missing comparison target")
+    };
+    assert!(!st.picking());
+    assert_eq!(second_id, "top");
+    st.compare_pair(
+        first_asset,
+        second_asset,
+        [Some(&first_id), Some(&second_id)],
+    );
+    let view = st.graph.compare.unwrap();
+    assert_eq!(view.pics[0].id, "base");
+    assert_eq!(view.pics[1].id, "top");
+    assert_eq!(view.fx, expected);
 }

@@ -12,11 +12,13 @@ pub(crate) mod mentions;
 mod nodes;
 mod notes;
 mod paint;
+mod picking;
 mod playback;
 mod studio_panel;
 use super::*;
 use folio_core::models::{Board, BoardItem};
 pub(crate) use paint::Tool;
+use picking::CanvasPick;
 use serde_json::{Value, json};
 use std::{cell::Cell, rc::Rc};
 pub(crate) use studio_panel::track;
@@ -353,6 +355,7 @@ enum Gesture {
 }
 #[derive(Default)]
 pub struct CanvasState {
+    canvas_pick: Option<CanvasPick>,
     guides: [Option<Guide>; 2],
     drag_origin: Point<Pixels>,
     drag_moved: bool,
@@ -721,6 +724,7 @@ impl Studio {
         }
     }
     pub fn leave(&mut self) {
+        self.board.cancel_canvas_pick();
         if self.board.graph.end_edit() {
             self.save_board()
         }
@@ -1351,6 +1355,17 @@ impl Studio {
         }
         self.board.panel = "";
     }
+    fn zoom_canvas(&mut self, e: &ScrollWheelEvent, w: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        let p = self.board.local(e.position);
+        let delta = f32::from(e.delta.pixel_delta(px(20.)).y);
+        self.board.stop_focus();
+        let v = &mut self.board.view;
+        v.zoom(p, v.k * (delta as f64 * 0.002).exp());
+        self.reset_note_scroll(w, cx);
+        self.board.dirty = Some(std::time::Instant::now());
+        cx.notify();
+    }
     pub fn board_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         self.board.sync_font_menu();
         let scale = window.scale_factor();
@@ -1511,16 +1526,7 @@ impl Studio {
                     cx.notify();
                 }),
             )
-            .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, w, cx| {
-                let p = s.board.local(e.position);
-                let delta = f32::from(e.delta.pixel_delta(px(20.)).y);
-                s.board.stop_focus();
-                let v = &mut s.board.view;
-                v.zoom(p, v.k * (delta as f64 * 0.002).exp());
-                s.reset_note_scroll(w, cx);
-                s.board.dirty = Some(std::time::Instant::now());
-                cx.notify();
-            }))
+            .on_scroll_wheel(cx.listener(Self::zoom_canvas))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, w, cx| {
                 let st = &mut s.board;
                 if st.drag.is_none()
@@ -2054,6 +2060,9 @@ impl Studio {
                 ));
             }
             area = area.child(edit);
+        }
+        if let Some(target) = &state.canvas_pick {
+            area = area.child(self.pick_layer(target, window, cx));
         }
         let mut row = div().flex().flex_1().min_h_0().min_w_0().child(area);
         if let Some(i) = state.current().filter(|_| state.workbench()) {

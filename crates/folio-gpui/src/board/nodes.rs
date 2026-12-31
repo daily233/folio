@@ -16,8 +16,7 @@ pub(crate) struct State {
     pub expanded: Option<bool>,
     pub compare: Option<super::compare::Compare>,
     pub(super) picker_at: Point<Pixels>,
-    agent_pick: bool,
-    compare_from: Option<Arc<Asset>>,
+    pub(super) picker: Option<CanvasPick>,
     owner: Option<String>,
     pending: Option<(Port, XY)>,
     drop_at: Option<XY>,
@@ -1994,6 +1993,20 @@ mod tests {
         assert_eq!(st.graph.selected, HashSet::from([a]));
     }
     #[core::prelude::v1::test]
+    fn canvas_reference_rejects_duplicate_wire() {
+        let mut b = old();
+        let id = add(&mut b, ImageGen, (200., 20.));
+        assert!(can_reference(&b, &id, &b.items[0]));
+        let from = ItemOutput {
+            item_id: "photo".into(),
+        };
+        let to = ref_target(&b, &id);
+        assert!(connect(&mut b, from.clone(), to.clone()));
+        assert!(!can_reference(&b, &id, &b.items[0]));
+        assert!(!connect(&mut b, from, to));
+        assert_eq!(b.edges.len(), 1);
+    }
+    #[core::prelude::v1::test]
     fn groups_merge_move_and_drill_down() {
         let mut b = old();
         let a = add(&mut b, ImageGen, (150., 20.));
@@ -2529,7 +2542,7 @@ impl State {
     }
 }
 fn composer_visible(st: &CanvasState) -> bool {
-    !st.moving() || matches!(st.drag, Some((Gesture::Pan, _)))
+    !st.picking() && (!st.moving() || matches!(st.drag, Some((Gesture::Pan, _))))
 }
 fn show_card(st: &CanvasState, n: &Node) -> bool {
     n.kind == ImageGen
@@ -2591,17 +2604,7 @@ fn set_ratio(n: &mut Node, r: &str) {
 }
 impl Studio {
     pub(super) fn pick_for_chat(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.open_refs(String::new(), w, cx);
-        self.board.graph.agent_pick = true;
-        if self.agent.dialogue()
-            && self
-                .board
-                .active
-                .as_ref()
-                .is_some_and(|b| b.items.iter().any(|i| agent::attachable(&i.kind)))
-        {
-            self.board.category = "画布素材".into();
-        }
+        self.open_reference_picker(CanvasPick::AgentRef, w, cx);
     }
     pub(super) fn compare_selection(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(b) = &self.board.active else { return };
@@ -2609,99 +2612,113 @@ impl Studio {
             .items
             .iter()
             .filter(|i| self.board.selected.ids.contains(&i.id) && i.kind == "image")
-            .filter_map(|i| external::resolve(i, &self.library))
+            .filter_map(|i| Some((i.id.clone(), external::resolve(i, &self.library)?)))
             .collect();
         match &pics[..] {
-            [a, b] => {
-                let board = self.board.active.as_ref().unwrap();
-                let mut ids = board
-                    .items
-                    .iter()
-                    .filter(|i| self.board.selected.ids.contains(&i.id))
-                    .map(|i| i.id.as_str());
-                self.board.graph.compare = Some(
-                    super::compare::Compare::new(a.clone(), b.clone())
-                        .edits(board, [ids.next(), ids.next()]),
-                )
+            [(first, a), (second, other)] => {
+                self.board
+                    .compare_pair(a.clone(), other.clone(), [Some(first), Some(second)]);
             }
-            [a] => {
-                self.open_refs(String::new(), w, cx);
-                self.board.graph.compare_from = Some(a.clone());
-                if !has_other_image(
-                    self.board.active.as_ref().unwrap(),
-                    &self.board.selected.ids,
-                ) {
-                    self.board.category = "素材库".into()
-                }
+            [(first, a)] => {
+                let target = CanvasPick::Compare {
+                    first_id: first.clone(),
+                    first_asset: a.clone(),
+                };
+                self.open_reference_picker(target, w, cx);
             }
             _ => (),
         }
     }
     pub(super) fn open_refs(&mut self, id: String, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_reference_picker(CanvasPick::NodeRef { node_id: id }, w, cx);
+    }
+    fn open_reference_picker(
+        &mut self,
+        target: CanvasPick,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(b) = &self.board.active else { return };
-        self.board.category = if available(b, &id).next().is_some() {
-            "画布图片"
-        } else {
-            "素材库"
+        self.board.category = match &target {
+            CanvasPick::AgentRef
+                if self.agent.dialogue() && b.items.iter().any(|i| agent::attachable(&i.kind)) =>
+            {
+                "画布素材"
+            }
+            CanvasPick::NodeRef { node_id } if available(b, node_id).next().is_some() => "画布图片",
+            CanvasPick::AgentRef | CanvasPick::Compare { .. }
+                if b.items
+                    .iter()
+                    .any(|i| i.kind == "image" && target.accepts(i)) =>
+            {
+                "画布图片"
+            }
+            _ => "素材库",
         }
         .into();
         self.board.panel = "参考图";
         self.board.graph.picker_at = w.mouse_position();
         self.board.graph.drop_at = None;
-        self.board.graph.compare_from = None;
-        self.board.graph.agent_pick = false;
+        self.board.graph.picker = Some(target);
         self.board.graph.close_menus();
         self.bars.picker = Default::default();
         self.edit(String::new(), w, cx)
     }
-    fn pick_reference(&mut self, id: String, item: Option<String>, asset: &Arc<Asset>) {
+    pub(super) fn pick_reference(
+        &mut self,
+        target: CanvasPick,
+        item: Option<String>,
+        asset: &Arc<Asset>,
+    ) {
         if asset.file_type != "image"
-            && !(self.board.graph.agent_pick
-                && self.board.graph.compare_from.is_none()
-                && self.agent.dialogue()
-                && agent::attachable(&asset.file_type))
+            && !(matches!(target, CanvasPick::AgentRef) && agent::attachable(&asset.file_type))
         {
             return;
         }
-        if let Some(a) = self.board.graph.compare_from.take() {
-            if let Some(board) = self.board.active.as_ref() {
-                self.board.graph.compare = Some(
-                    super::compare::Compare::new(a, asset.clone())
-                        .edits(board, [self.board.first_selected(), item.as_deref()]),
+        let id = match target {
+            CanvasPick::NodeRef { node_id } => node_id,
+            CanvasPick::Compare {
+                first_id,
+                first_asset,
+            } => {
+                self.board.compare_pair(
+                    first_asset,
+                    asset.clone(),
+                    [Some(&first_id), item.as_deref()],
                 );
+                self.board.panel = "";
+                return;
             }
-            self.board.panel = "";
-            return;
-        }
-        if self.board.graph.agent_pick {
-            let i = item
-                .and_then(|id| {
+            CanvasPick::AgentRef => {
+                let i = item
+                    .and_then(|id| {
+                        self.board
+                            .active
+                            .as_ref()?
+                            .items
+                            .iter()
+                            .find(|i| i.id == id)
+                            .cloned()
+                    })
+                    .unwrap_or_else(|| {
+                        let (width, height) = initial_size(asset);
+                        let mut i = external::item(&asset.file_type, String::new(), width, height);
+                        i.asset_id = Some(asset.id.clone());
+                        i
+                    });
+                self.agent.add_reference(
+                    i,
+                    asset.clone(),
                     self.board
                         .active
-                        .as_ref()?
-                        .items
-                        .iter()
-                        .find(|i| i.id == id)
-                        .cloned()
-                })
-                .unwrap_or_else(|| {
-                    let (width, height) = initial_size(asset);
-                    let mut i = external::item(&asset.file_type, String::new(), width, height);
-                    i.asset_id = Some(asset.id.clone());
-                    i
-                });
-            self.agent.add_reference(
-                i,
-                asset.clone(),
-                self.board
-                    .active
-                    .as_ref()
-                    .is_some_and(|b| b.global_grayscale),
-            );
-            self.board.panel = "";
-            self.save_agent();
-            return;
-        }
+                        .as_ref()
+                        .is_some_and(|b| b.global_grayscale),
+                );
+                self.board.panel = "";
+                self.save_agent();
+                return;
+            }
+        };
 
         let Some(b) = &mut self.board.active else {
             return;
@@ -2750,22 +2767,17 @@ impl Studio {
     }
     pub(crate) fn reference_picker(&self, cx: &Context<Self>) -> Div {
         let st = &self.board;
-        let id = if st.graph.agent_pick || st.graph.compare_from.is_some() {
-            String::new()
-        } else {
-            st.graph
-                .selected
-                .iter()
-                .chain(&st.selected.ids)
-                .next()
-                .cloned()
-                .unwrap_or_default()
+        let Some(target) = st.graph.picker.clone() else {
+            return div();
+        };
+        let id = match &target {
+            CanvasPick::NodeRef { node_id } => node_id.as_str(),
+            _ => "",
         };
         let b = st.active.as_ref().unwrap();
         let library = st.category == "素材库";
         let mut tabs = bar();
-        let dialogue =
-            st.graph.agent_pick && st.graph.compare_from.is_none() && self.agent.dialogue();
+        let dialogue = matches!(target, CanvasPick::AgentRef) && self.agent.dialogue();
         for (j, label) in [
             if dialogue {
                 "画布素材"
@@ -2789,7 +2801,7 @@ impl Studio {
                 .when(st.category == label, |v| v.bg(rgb(0x334355))),
             )
         }
-        let comparing = st.graph.compare_from.is_some();
+        let comparing = matches!(target, CanvasPick::Compare { .. });
         let mut panel = ui::inset()
             .overflow_hidden()
             .min_h_0()
@@ -2816,7 +2828,28 @@ impl Studio {
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(tabs)
-            .child(Input::new(&self.field));
+            .child(
+                Input::new(&self.field).suffix(
+                    button("canvas-pick", "", cx, |s, w, cx| {
+                        s.finish_note();
+                        s.end_drag();
+                        s.board.start_canvas_pick();
+                        w.focus(&s.focus);
+                    })
+                    .size(px(22.))
+                    .p_0()
+                    .justify_center()
+                    .child(icon("cursor"))
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(if comparing {
+                            "从画布点选对比图"
+                        } else {
+                            "从画布点选参考素材"
+                        })
+                        .build(w, cx)
+                    }),
+                ),
+            );
         let q = self.value(cx).to_lowercase();
         let mut hits: Vec<_> = if library {
             self.library
@@ -2832,7 +2865,7 @@ impl Studio {
                 .map(|(_, a)| (None, a.clone()))
                 .collect()
         } else {
-            available(b, &id)
+            available(b, id)
                 .chain(
                     b.items
                         .iter()
@@ -2847,10 +2880,14 @@ impl Studio {
                 .filter(|(_, a)| matches_image(a, &q))
                 .collect()
         };
-        if let Some(a) = &st.graph.compare_from {
+        if let CanvasPick::Compare {
+            first_id,
+            first_asset: a,
+        } = &target
+        {
             hits.retain(|(item, other)| {
                 item.as_ref()
-                    .map_or_else(|| other.id != a.id, |id| !st.selected.ids.contains(id))
+                    .map_or_else(|| other.id != a.id, |id| id != first_id)
             })
         }
         if hits.is_empty() {
@@ -2881,7 +2918,7 @@ impl Studio {
                                     Some(media::Effects::from_item(i, board.global_grayscale))
                                 })
                                 .unwrap_or_default();
-                            let target = id.clone();
+                            let target = target.clone();
                             let selected = a.clone();
                             let d = button(("ref-pick", k), "", cx, move |s, _, _| {
                                 s.pick_reference(target.clone(), item.clone(), &selected)
@@ -2928,11 +2965,6 @@ impl CanvasState {
             .or_else(|| self.selected.ids.iter().next().map(String::as_str))
     }
 }
-fn has_other_image(b: &Board, selected: &HashSet<String>) -> bool {
-    b.items
-        .iter()
-        .any(|i| i.kind == "image" && !selected.contains(&i.id))
-}
 fn ref_target(b: &Board, id: &str) -> Port {
     if b.recipes.iter().any(|n| n.id == id) {
         ItemInput { item_id: id.into() }
@@ -2940,19 +2972,19 @@ fn ref_target(b: &Board, id: &str) -> Port {
         NodeRefImageIn { node_id: id.into() }
     }
 }
+pub(super) fn can_reference(b: &Board, id: &str, i: &BoardItem) -> bool {
+    i.kind == "image"
+        && (id.is_empty()
+            || compatible(
+                b,
+                &ItemOutput {
+                    item_id: i.id.clone(),
+                },
+                &ref_target(b, id),
+            ))
+}
 fn available<'a>(b: &'a Board, id: &'a str) -> impl Iterator<Item = &'a BoardItem> {
-    let target = ref_target(b, id);
-    b.items.iter().filter(move |i| {
-        i.kind == "image"
-            && (id.is_empty()
-                || compatible(
-                    b,
-                    &ItemOutput {
-                        item_id: i.id.clone(),
-                    },
-                    &target,
-                ))
-    })
+    b.items.iter().filter(move |i| can_reference(b, id, i))
 }
 pub(super) fn free_spot(b: &Board, n: &Node, w: f64, h: f64) -> XY {
     vacant(b, n.x - w - 84., n.y, w, h)

@@ -1256,6 +1256,19 @@ impl Studio {
 }
 impl Render for Studio {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.board.picking()
+            && (!self.board.panel.is_empty()
+                || self.popup.is_some()
+                || self.settings.is_some()
+                || self.confirm.is_some()
+                || self.lightbox.is_some()
+                || self.board.graph.expanded.is_some()
+                || self.board.graph.compare.is_some()
+                || !self.board.conflicts.is_empty())
+        {
+            self.board.cancel_canvas_pick();
+            self.end_drag();
+        }
         selectable::begin(cx);
         self.agent.restore_field(w, cx);
         self.prepare_prompt(w, cx);
@@ -1328,6 +1341,17 @@ impl Render for Studio {
             .text_size(px(13.))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                if s.board.picking() {
+                    if s.board.escape_canvas_pick(&e.keystroke.key) {
+                        s.end_drag();
+                    } else if e.keystroke.key == "space" || s.keys.is_preview_key(&e.keystroke) {
+                        s.board.space = true;
+                    }
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    cx.notify();
+                    return;
+                }
                 if selectable::key(e, cx) {
                     w.prevent_default();
                     return;
@@ -1469,9 +1493,12 @@ impl Render for Studio {
                     cx.stop_propagation()
                 }
             }))
-            .capture_key_up(cx.listener(|s, e: &KeyUpEvent, _, _| {
-                if s.board.space && s.keys.is_preview_key(&e.keystroke) {
-                    s.board.space = false
+            .capture_key_up(cx.listener(|s, e: &KeyUpEvent, _, cx| {
+                if s.board.space
+                    && (e.keystroke.key == "space" || s.keys.is_preview_key(&e.keystroke))
+                {
+                    s.board.space = false;
+                    cx.notify()
                 }
             }))
             .on_key_down(cx.listener(Self::key))
