@@ -12,11 +12,13 @@ pub(crate) mod mentions;
 mod nodes;
 mod notes;
 mod paint;
+mod picking;
 mod playback;
 mod studio_panel;
 use super::*;
 use folio_core::models::{Board, BoardItem};
 pub(crate) use paint::Tool;
+use picking::CanvasPick;
 use serde_json::{Value, json};
 use std::{cell::Cell, rc::Rc};
 pub(crate) use studio_panel::track;
@@ -353,6 +355,8 @@ enum Gesture {
 }
 #[derive(Default)]
 pub struct CanvasState {
+    canvas_pick: Option<CanvasPick>,
+    arrange_menu: Option<hud::ArrangeMenu>,
     guides: [Option<Guide>; 2],
     drag_origin: Point<Pixels>,
     drag_moved: bool,
@@ -459,6 +463,13 @@ impl CanvasState {
             && f32::from(delta.x).hypot(f32::from(delta.y)) <= 3.
         {
             return false;
+        }
+        // try_save_board holds the pre-gesture checkpoint until take_commit.
+        if !self.drag_moved
+            && matches!(mode, Gesture::Move | Gesture::Node)
+            && let Some(b) = &mut self.active
+        {
+            raise_selection(&mut b.items, &self.selected.ids);
         }
         self.drag_moved = true;
         true
@@ -714,6 +725,8 @@ impl Studio {
         }
     }
     pub fn leave(&mut self) {
+        self.board.cancel_canvas_pick();
+        self.board.arrange_menu = None;
         if self.board.graph.end_edit() {
             self.save_board()
         }
@@ -955,6 +968,11 @@ impl Studio {
             self.compare_selection(w, cx);
             return;
         }
+        if layout::ACTIONS.contains(&op) {
+            self.board.arrange_selection(op);
+            self.save_board();
+            return;
+        }
         if matches!(op, "打组" | "取消打组") {
             self.group_action(op == "取消打组");
             return;
@@ -1079,9 +1097,6 @@ impl Studio {
                 return;
             }
             "紧密排布" => pack(&mut b.items, &HashSet::new()),
-            op if layout::ACTIONS.contains(&op) => {
-                layout::arrange(&mut b.items, &state.selected.ids, op)
-            }
             "自动排布" => pack(&mut b.items, &state.selected.ids),
             "裁切" if state.selected.ids.len() == 1 => {
                 if let Some(i) = b.items.iter_mut().find(|i| {
@@ -1344,8 +1359,25 @@ impl Studio {
         }
         self.board.panel = "";
     }
+    fn zoom_canvas(&mut self, e: &ScrollWheelEvent, w: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        let p = self.board.local(e.position);
+        let delta = f32::from(e.delta.pixel_delta(px(20.)).y);
+        self.board.stop_focus();
+        let v = &mut self.board.view;
+        v.zoom(p, v.k * (delta as f64 * 0.002).exp());
+        self.reset_note_scroll(w, cx);
+        self.board.dirty = Some(std::time::Instant::now());
+        cx.notify();
+    }
     pub fn board_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         self.board.sync_font_menu();
+        let show_selection = self.board.sync_selection_hud(
+            self.popup.is_some()
+                || self.settings.is_some()
+                || self.confirm.is_some()
+                || self.lightbox.is_some(),
+        );
         let scale = window.scale_factor();
         let state = &self.board;
         self.decoder.cache_only = state.moving() || self.agent.resizing();
@@ -1504,15 +1536,7 @@ impl Studio {
                     cx.notify();
                 }),
             )
-            .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
-                let p = s.board.local(e.position);
-                let delta = f32::from(e.delta.pixel_delta(px(20.)).y);
-                s.board.stop_focus();
-                let v = &mut s.board.view;
-                v.zoom(p, v.k * (delta as f64 * 0.002).exp());
-                s.board.dirty = Some(std::time::Instant::now());
-                cx.notify();
-            }))
+            .on_scroll_wheel(cx.listener(Self::zoom_canvas))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, w, cx| {
                 let st = &mut s.board;
                 if st.drag.is_none()
@@ -1529,6 +1553,17 @@ impl Studio {
         for i in &b.items {
             let id = i.id.clone();
             let editing = state.editing.as_deref() == Some(&i.id);
+            // Measure current composition and zoom before Input prepaint.
+            // Never persist provisional IME text or zoom-only dimensions.
+            let mut preview;
+            let i = if editing {
+                preview = i.clone();
+                preview.note_text = self.note_input.read(cx).value().to_string();
+                notes::fit(&mut preview, v.k, Some(window), cx);
+                &preview
+            } else {
+                i
+            };
             let chosen = state.selected.ids.contains(&id);
             let (x, y, w, h) = (
                 i.x * v.k + v.x,
@@ -1841,7 +1876,9 @@ impl Studio {
                 }
             }
         }
-        if let Some(item) = state.note_hud() {
+        if show_selection {
+            area = hud::selection(area, state, cx);
+        } else if let Some(item) = state.note_hud() {
             area = notes::toolbar(area, item, state, cx)
         }
         if matches!(state.drag, Some((Gesture::Marquee, _))) {
@@ -2035,6 +2072,9 @@ impl Studio {
                 ));
             }
             area = area.child(edit);
+        }
+        if let Some(target) = &state.canvas_pick {
+            area = area.child(self.pick_layer(target, window, cx));
         }
         let mut row = div().flex().flex_1().min_h_0().min_w_0().child(area);
         if let Some(i) = state.current().filter(|_| state.workbench()) {
@@ -2748,8 +2788,7 @@ impl CanvasState {
         {
             for (_, target) in rects.filter(|r| !r.0) {
                 for axis in 0..2 {
-                    let anchors =
-                        |a: [f64; 4]| [a[axis], (a[axis] + a[axis + 2]) / 2., a[axis + 2]];
+                    let anchors = |a: [f64; 4]| [a[axis], a[axis + 2]];
                     for origin in anchors(selection) {
                         for at in anchors(target) {
                             let offset = at - (origin + delta[axis]);
@@ -2767,5 +2806,38 @@ impl CanvasState {
             *d += g.map_or(0., |g| g.offset);
         }
         self.move_node(delta[0] * k, delta[1] * k);
+    }
+}
+
+// Stable sorting keeps equal-z layers in their original painting order.
+fn raise_selection(items: &mut [BoardItem], ids: &HashSet<String>) {
+    if ids.is_empty() {
+        return;
+    }
+    let selected = |i: &BoardItem| ids.contains(&i.id);
+    let Some(base) = items
+        .iter()
+        .filter(|i| !selected(i))
+        .map(|i| i.z_index)
+        .max()
+    else {
+        return;
+    };
+    if items
+        .iter()
+        .filter(|i| selected(i))
+        .all(|i| i.z_index > base)
+    {
+        return;
+    }
+    items.sort_by_key(|i| (selected(i), i.z_index));
+    if base.checked_add(ids.len() as i64).is_none() {
+        for (j, i) in items.iter_mut().enumerate() {
+            i.z_index = j as i64;
+        }
+    } else {
+        for (j, i) in items.iter_mut().filter(|i| selected(i)).enumerate() {
+            i.z_index = base + 1 + j as i64;
+        }
     }
 }

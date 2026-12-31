@@ -77,9 +77,10 @@ const LEADING: f32 = 1.35;
 fn padding(width: f64, height: f64) -> f64 {
     8_f64.min(width.min(height) * 0.2)
 }
-// Input 0.5.1 reserves this inside the viewport. Keep its absolute
-// scrollbar in that gutter, outside the clipped text column.
+// gpui-component 0.5.1: TextElement subtracts RIGHT_MARGIN, while
+// render_editor extends the absolute scrollbar into the right padding.
 const INPUT_MARGIN: f32 = 10.;
+const SCROLLBAR_GUTTER: f32 = 16.;
 fn minimum_width(size: f32, k: f64) -> f64 {
     (16. + (size as f64 + 5.) / k).ceil()
 }
@@ -221,32 +222,49 @@ pub(super) fn card(
     let width = px(wrap_width(i.width.max(minimum_width(size, k)), k));
     let column = div()
         .relative()
-        .w(width)
+        .w(width + px(2.))
         .h_full()
         .flex_shrink_0()
         .overflow_hidden()
         .min_w_0()
         .min_h_0();
     let column = if let Some(input) = editor {
-        column.child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .w(width + px(INPUT_MARGIN))
-                .h_full()
-                .child(
-                    style.format(
-                        Input::new(input)
-                            .appearance(false)
-                            .bordered(false)
-                            .focus_bordered(false)
-                            .p_0()
-                            .size_full(),
-                        k,
+        let paste = input.clone();
+        // Input subtracts RIGHT_MARGIN for wrapping. Keep the caret inside
+        // the clip and the vertical scrollbar outside it. An extra line
+        // below the clip absorbs cursor tracking during a wrap transition.
+        let height = px((i.height * k) as f32 + (size * LEADING).ceil() + 4.);
+        column
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .capture_action(move |_: &gpui_component::input::Paste, w, cx| {
+                // Built-in paste also calls scroll_to against the previous layout.
+                // replace uses the same selection-aware edit without that scroll.
+                cx.stop_propagation();
+                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    paste.update(cx, |state, cx| state.replace(text, w, cx));
+                }
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(width + px(INPUT_MARGIN + SCROLLBAR_GUTTER))
+                    .h(height)
+                    .child(
+                        style.format(
+                            Input::new(input)
+                                .appearance(false)
+                                .bordered(false)
+                                .focus_bordered(false)
+                                .p_0()
+                                .pr(px(SCROLLBAR_GUTTER))
+                                .size_full()
+                                .h_full(),
+                            k,
+                        ),
                     ),
-                ),
-        )
+            )
     } else {
         column.child(
             style
@@ -277,6 +295,15 @@ impl Studio {
             state.set_value(text, w, cx);
             state.focus(w, cx)
         });
+    }
+    // set_soft_wrap also clears scroll_handle.x without touching the
+    // selection, undo history or marked range. AutoGrow and the oversized
+    // viewport keep the vertical scroll range empty during paint.
+    pub(crate) fn reset_note_scroll(&self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.board.editing.is_some() {
+            self.note_input
+                .update(cx, |state, cx| state.set_soft_wrap(true, w, cx));
+        }
     }
     pub(crate) fn finish_note(&mut self) {
         self.board.font_menu = None;
@@ -354,6 +381,7 @@ pub(super) fn toolbar(area: Div, i: &BoardItem, st: &CanvasState, cx: &Context<S
                     cx.stop_propagation();
                     w.prevent_default();
                     s.board.format_note(edit);
+                    s.reset_note_scroll(w, cx);
                     let k = s.board.view.k;
                     if let Some(i) = s.board.current_mut().filter(|i| i.kind == "note") {
                         fit(i, k, Some(w), cx);

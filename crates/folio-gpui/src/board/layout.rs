@@ -19,6 +19,55 @@ pub(super) struct Placement {
     pub k: f64,
 }
 
+// Keep the common band of each row so a tall image cannot bridge two rows.
+fn reading_order<T>(items: &mut [T], rect: impl Fn(&T) -> (f64, f64, f64)) {
+    items.sort_by(|a, b| rect(a).1.total_cmp(&rect(b).1));
+    let mut rest = items;
+    while let Some(first) = rest.first() {
+        let (_, mut top, h) = rect(first);
+        let mut bottom = top + h;
+        let mut n = 1;
+        for item in &rest[1..] {
+            let (_, y, height) = rect(item);
+            let end = bottom.min(y + height);
+            if end - y < 0.5 * height.min(bottom - top) {
+                break;
+            }
+            top = y;
+            bottom = end;
+            n += 1;
+        }
+        let (row, tail) = rest.split_at_mut(n);
+        // Stable sort preserves y and then original order for ties.
+        row.sort_by(|a, b| rect(a).0.total_cmp(&rect(b).0));
+        rest = tail;
+    }
+}
+
+#[core::prelude::v1::test]
+fn visual_reading_order() {
+    for mut items in [
+        vec![(3, 200., 0., 100.), (1, 0., 20., 100.), (2, 100., 5., 100.)],
+        vec![
+            (4, 0., 130., 100.),
+            (3, 200., 0., 100.),
+            (1, 2., 20., 100.),
+            (6, 198., 139., 100.),
+            (2, 100., 5., 100.),
+            (5, 99., 125., 100.),
+        ],
+        vec![
+            (4, 110., 160., 80.),
+            (2, 100., 0., 210.),
+            (3, 0., 150., 90.),
+            (1, 0., 50., 60.),
+        ],
+    ] {
+        reading_order(&mut items, |&(_, x, y, h)| (x, y, h));
+        assert!(items.iter().enumerate().all(|(j, i)| i.0 == j + 1));
+    }
+}
+
 // Justified shelves. Each row's height is linear in the available width,
 // so we can solve for an exact output long edge with fixed pixel gutters.
 pub(super) fn shelves(
@@ -31,12 +80,7 @@ pub(super) fn shelves(
         return None;
     }
     let mut order: Vec<_> = (0..n).collect();
-    order.sort_by(|&a, &b| {
-        items[a]
-            .y
-            .total_cmp(&items[b].y)
-            .then(items[a].x.total_cmp(&items[b].x))
-    });
+    reading_order(&mut order, |&j| (items[j].x, items[j].y, items[j].height));
     let rows = ((n as f64).sqrt().round() as usize).max(1);
     let mut slope = 0.;
     let mut offset = (rows - 1) as f64 * gap;
@@ -104,7 +148,7 @@ pub(super) fn arrange(items: &mut [BoardItem], ids: &HashSet<String>, op: &str) 
     let mut y = top;
     let mut packed = vec![];
     match op {
-        "横向排成一行" => selected.sort_by(|a, b| a.x.total_cmp(&b.x)),
+        "横向排成一行" => reading_order(&mut selected, |i| (i.x, i.y, i.height)),
         "竖向排成一列" => selected.sort_by(|a, b| a.y.total_cmp(&b.y)),
         "选区紧密排布" => {
             let refs: Vec<_> = selected.iter().map(|i| &**i).collect();
@@ -181,6 +225,31 @@ fn scoped_layouts() {
         note_text: String::new(),
     };
 
+    for op in ["横向排成一行", "选区紧密排布"] {
+        let mut grid: Vec<_> = [
+            (2., 15.),
+            (50., 0.),
+            (101., 10.),
+            (0., 115.),
+            (52., 100.),
+            (99., 110.),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(j, (x, y))| {
+            let mut i = item(&j.to_string(), x, "image");
+            i.y = y;
+            i.height = 60.;
+            i
+        })
+        .collect();
+        let ids = grid.iter().map(|i| i.id.clone()).collect();
+        arrange(&mut grid, &ids, op);
+        assert!(
+            grid.windows(2)
+                .all(|p| p[0].y < p[1].y || (p[0].y == p[1].y && p[0].x < p[1].x))
+        );
+    }
     let mut ink = item("ink", 0., "stroke");
     ink.note_text =
         json!({"tool":"Pen","color":0xff0000,"width":2.,"points":[[0.,10.],[20.,30.]]}).to_string();

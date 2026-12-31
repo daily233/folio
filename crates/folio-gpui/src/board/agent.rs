@@ -1156,9 +1156,6 @@ impl Studio {
             .filter(|i| self.board.selected.ids.contains(&i.id))
         {
             if let Some(asset) = attachment_asset(i, &self.library) {
-                if i.kind != "image" {
-                    self.agent.models.mode = Mode::Agent;
-                }
                 self.agent
                     .add_reference(i.clone(), asset, b.global_grayscale);
                 found = true;
@@ -2839,6 +2836,9 @@ impl Panel {
         self.models.mode == Mode::Agent
     }
     pub(super) fn add_reference(&mut self, item: BoardItem, asset: Arc<Asset>, gray: bool) {
+        if item.kind != "image" {
+            self.models.mode = Mode::Agent;
+        }
         let refs = &mut self.chats[self.current].refs;
         let r = Reference {
             asset,

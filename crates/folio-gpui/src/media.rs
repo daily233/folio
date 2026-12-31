@@ -10,6 +10,7 @@ use std::{
 };
 
 #[derive(Default, Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct Effects {
     flip_x: bool,
     flip_y: bool,
