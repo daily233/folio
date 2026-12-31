@@ -6,6 +6,8 @@ impl AssetSource for Icons {
     }
     fn load(&self, path: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
         let data: &'static [u8] = match path {
+            "send" => include_bytes!("../icons/send.svg"),
+            "stop" => include_bytes!("../icons/stop.svg"),
             "cursor" => include_bytes!("../icons/cursor.svg"),
             "group" => include_bytes!("../icons/group.svg"),
             "usage" => include_bytes!("../icons/usage.svg"),
@@ -397,5 +399,14 @@ fn brand_versions() {
         assert_eq!(friendly_model_name(&p), label);
         assert_eq!(brand_key(&p), key);
         assert!(Icons.load(key).unwrap().is_some());
+    }
+}
+
+#[core::prelude::v1::test]
+fn studio_action_icons() {
+    for key in ["send", "stop", "cursor"] {
+        let bytes = Icons.load(key).unwrap().unwrap();
+        let svg = std::str::from_utf8(&bytes).unwrap();
+        assert!(svg.contains("fill=\"none\"") && svg.contains("stroke=\"white\""));
     }
 }

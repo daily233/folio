@@ -1167,7 +1167,7 @@ fn comfy(
     if refs.len() > slots.len() {
         return Err("请在 ComfyUI 工作流中为每张参考图配置 LoadImage 节点".into());
     }
-    comfy_runtime::ensure_comfy_running(client, c, providers, stop, on_stage)?;
+    let _lease = comfy_runtime::ensure_comfy_running(client, c, providers, stop, on_stage)?;
     check_stop(stop)?;
     for (slot, png) in slots.into_iter().zip(refs) {
         let part = multipart::Part::bytes(png.clone())

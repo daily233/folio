@@ -299,6 +299,7 @@ impl Studio {
                         }
                         changed |= s.player.poll(cx);
                         changed |= s.board.animate_view();
+                        changed |= s.board.animate_pick();
                         if s.board
                             .dirty
                             .is_some_and(|i| i.elapsed() > Duration::from_millis(300))
@@ -443,6 +444,12 @@ impl Studio {
                                 Event::Progress(label, n, total) => {
                                     s.notice = None;
                                     s.status = Some((label, n, total))
+                                }
+                                Event::Analyzed => {
+                                    s.toast = Some((
+                                        "已更新图片 AI 标签与摘要",
+                                        std::time::Instant::now(),
+                                    ))
                                 }
                                 Event::Error(msg) => s.error(msg),
                                 Event::BoardImported(id, links) => s.imported_board(id, links),

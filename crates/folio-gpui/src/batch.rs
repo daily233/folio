@@ -28,13 +28,23 @@ impl Panel {
 }
 
 fn vision(p: &ai::ApiProviderConfig) -> bool {
-    p.enabled
-        && matches!(
-            p.kind,
-            ai::ProviderKind::OpenAiChat
-                | ai::ProviderKind::GeminiChat
-                | ai::ProviderKind::CodexCli
-        )
+    p.enabled && ai::supports_vision(p)
+}
+#[derive(Default)]
+struct Failures {
+    count: usize,
+    first: Option<String>,
+}
+impl Failures {
+    fn record(&mut self, error: impl std::fmt::Display) {
+        self.count += 1;
+        self.first.get_or_insert_with(|| error.to_string());
+    }
+    fn message(&self) -> Option<String> {
+        self.first
+            .as_ref()
+            .map(|reason| format!("{} 张分析失败 · {reason}", self.count))
+    }
 }
 fn analyze(p: &ai::ApiProviderConfig, a: &Asset, stop: &AtomicBool) -> anyhow::Result<Analysis> {
     let img = image::ImageReader::open(&a.abs_path)?
@@ -163,6 +173,9 @@ impl Studio {
         if p.running || p.items.is_empty() {
             return;
         }
+        p.message.clear();
+        p.done = 0;
+        p.progress.store(0, Relaxed);
         p.running = true;
         let root = self.library.root.clone();
         let items = p.items.clone();
@@ -172,7 +185,7 @@ impl Studio {
         self.background(
             move || {
                 let mut results = vec![];
-                let mut failed = 0;
+                let mut failed = Failures::default();
                 for a in items {
                     if stop.load(Relaxed) {
                         break;
@@ -183,7 +196,7 @@ impl Studio {
                     }
                     match result {
                         Ok(v) => results.push((a.id.clone(), v)),
-                        Err(_) => failed += 1,
+                        Err(e) => failed.record(e),
                     }
                     progress.fetch_add(1, Relaxed);
                 }
@@ -193,19 +206,22 @@ impl Studio {
                 if s.library.root != root {
                     return;
                 }
-                if s.batch
-                    .as_ref()
-                    .is_some_and(|p| Arc::ptr_eq(&p.stop, &token))
-                {
-                    s.batch = None
+                let error = failed.message();
+                if let Some(panel) = s.batch.as_mut().filter(|p| Arc::ptr_eq(&p.stop, &token)) {
+                    if results.is_empty()
+                        && let Some(reason) = &error
+                    {
+                        panel.running = false;
+                        panel.message = reason.clone();
+                    } else {
+                        s.batch = None;
+                    }
                 }
                 if !results.is_empty() {
                     s.send(Command::Analyze(root, results))
                 }
-                if failed > 0 {
-                    s.error(format!(
-                        "{failed} 张分析失败，请检查接口的图像能力和 JSON 响应"
-                    ))
+                if let Some(reason) = error {
+                    s.error(reason)
                 }
             },
         );
@@ -465,6 +481,26 @@ impl Studio {
                         .text_color(rgb(0xb6bed0))
                         .child("缩放后的图片将发送至所选接口，请确认模型支持图片。"),
                 )
+                .when(!p.message.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .id("batch-error")
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .max_h(px(55.))
+                            .text_xs()
+                            .text_color(rgb(0xfda4af))
+                            .child(p.message.clone())
+                            .tooltip({
+                                let reason = p.message.clone();
+                                move |w, cx| {
+                                    gpui_component::tooltip::Tooltip::new(reason.clone())
+                                        .build(w, cx)
+                                }
+                            }),
+                    )
+                })
                 .child(ui::vertical(ui::fill(), &p.models, models));
         }
         stack()
@@ -490,4 +526,25 @@ impl Studio {
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(card.child(actions))
     }
+}
+
+#[core::prelude::v1::test]
+fn batch_vision_and_failures() {
+    use ai::ProviderKind::*;
+    for kind in [OpenAiChat, GeminiChat, CodexCli] {
+        let mut p = ai::ApiProviderConfig::new(kind);
+        p.enabled = true;
+        p.model = "GPT".into();
+        assert!(vision(&p));
+        p.enabled = false;
+        assert!(!vision(&p));
+    }
+    let mut p = ai::ApiProviderConfig::new(OpenAiChat);
+    p.enabled = true;
+    p.model = "DeepSeek-chat".into();
+    assert!(!vision(&p));
+    let mut failed = Failures::default();
+    failed.record("无权访问");
+    failed.record("超时");
+    assert_eq!(failed.message().as_deref(), Some("2 张分析失败 · 无权访问"));
 }

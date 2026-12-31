@@ -241,6 +241,7 @@ pub struct Library {
     pub index: Vec<Index>,
 }
 pub enum Event {
+    Analyzed,
     BoardImported(String, Vec<(String, String)>),
     Mirror(PathBuf, folio_core::drive::Mirror),
     Changed(PathBuf, folio_core::watcher::Changes),
@@ -405,6 +406,7 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
                     if vault != root {
                         return Err("素材库已切换".into());
                     }
+                    let mut updated = false;
                     for (id, result) in results {
                         if let Some(a) = db.get_asset(&id)? {
                             let (tags, note) = result.merge(a.tags, &a.note);
@@ -418,7 +420,13 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
                                 None,
                                 None,
                             )?;
+                            updated = true;
                         }
+                    }
+                    if updated {
+                        let _ = out.send(Event::Analyzed);
+                    } else {
+                        return Err("图片已移除，未写入分析结果".into());
                     }
                 }
                 Command::Meta(id, tags, note, rating) => db.update_asset_meta(

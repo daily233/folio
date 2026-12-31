@@ -44,7 +44,18 @@ impl CanvasPick {
 }
 
 impl CanvasState {
+    pub(crate) fn animate_pick(&mut self) -> bool {
+        let old = self.pick_light;
+        self.pick_light = if self.pick_hover && self.panel == "参考图" {
+            (old + 0.1).min(1.)
+        } else {
+            (old - 0.1).max(0.)
+        };
+        old != self.pick_light || (self.canvas_pick.is_some() && self.pick_glow.borrow().is_some())
+    }
     pub(super) fn start_canvas_pick(&mut self) {
+        self.pick_glow.get_mut().take();
+        self.pick_hover = false;
         self.canvas_pick = self.graph.picker.take();
         self.graph.close_menus();
         self.panel = "";
@@ -103,6 +114,14 @@ impl Studio {
             .filter(|_| st.region.get().contains(&pos) && !st.space && st.drag.is_none())
             .and_then(|b| target.hit(b, &self.library, v.world(st.local(pos))));
         let hovered = hit.as_ref().map(|(i, _)| i.id.clone());
+        let mut glow = st.pick_glow.borrow_mut();
+        if glow.as_ref().map(|(id, _)| id) != hovered.as_ref() {
+            *glow = hovered.clone().map(|id| (id, std::time::Instant::now()));
+        }
+        let seconds = glow
+            .as_ref()
+            .map_or(0., |(_, start)| start.elapsed().as_secs_f32());
+        let light = (seconds / 0.14).min(1.) * (0.93 + 0.07 * (seconds * 3.).sin());
         let hint = match target {
             CanvasPick::Compare { .. } => "点击画布图片进入对比 · Esc 取消",
             CanvasPick::NodeRef { .. } => "点击画布图片添加为参考 · Esc 取消",
@@ -159,9 +178,8 @@ impl Studio {
                                 .w(coord(i.width * v.k))
                                 .h(coord(i.height * v.k))
                                 .border_2()
-                                .border_color(rgb(0x38bdf8))
-                                .bg(rgba(0x90dcff38))
-                                .shadow_lg(),
+                                .border_color(rgba(0x38bdf800 | (255. * light) as u32))
+                                .bg(rgba(0x90dcff00 | (56. * light) as u32)),
                         )
                     })
                     .child(
