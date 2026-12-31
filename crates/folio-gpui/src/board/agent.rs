@@ -1686,7 +1686,7 @@ impl Studio {
             cx.notify();
         }
     }
-    pub(crate) fn agent_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn agent_panel(&mut self, cx: &mut Context<Self>) -> Div {
         let p = &self.agent;
         let chat = p.chat();
         let provider = p.models.selected(&self.ai.providers);
@@ -1859,9 +1859,7 @@ impl Studio {
             }
             turn = turn
                 .child(user.when(!t.prompt.is_empty(), |d| {
-                    d.child(
-                        selectable(format!("user-{}-{i}", p.current), &t.prompt, w, cx).text_sm(),
-                    )
+                    d.child(selectable(format!("user-{}-{i}", p.current), &t.prompt, cx).text_sm())
                 }))
                 .child(
                     bar()
@@ -1898,8 +1896,7 @@ impl Studio {
                         .border_color(rgba(0xffffff0f))
                         .p_3()
                         .child(
-                            selectable(format!("answer-{}-{i}", p.current), &t.text, w, cx)
-                                .text_sm(),
+                            selectable(format!("answer-{}-{i}", p.current), &t.text, cx).text_sm(),
                         ),
                 )
             }

@@ -1256,6 +1256,13 @@ impl Studio {
 }
 impl Render for Studio {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self
+            .readonly_selection
+            .as_ref()
+            .is_some_and(selectable::Selection::expired)
+        {
+            self.readonly_selection = None;
+        }
         self.agent.restore_field(w, cx);
         self.prepare_prompt(w, cx);
         self.track_navigation();
@@ -1284,7 +1291,7 @@ impl Render for Studio {
             if self.board.active.is_none() {
                 body = body.child(self.inspector(current.as_ref(), w, cx))
             } else if !self.board.workbench() {
-                body = body.child(self.agent_panel(w, cx))
+                body = body.child(self.agent_panel(cx))
             }
         }
         self.decoder.scale_factor = w.scale_factor();
@@ -1326,6 +1333,12 @@ impl Render for Studio {
             .text_color(rgb(0xe4e4ed))
             .text_size(px(13.))
             .track_focus(&self.focus)
+            .child(selectable::capture(cx))
+            // Input actions run before KeyDown even if the read-only view
+            // deliberately leaves keyboard focus in the composer.
+            .capture_action(cx.listener(|s, _: &gpui_component::input::Copy, w, cx| {
+                s.copy_selection(w, cx);
+            }))
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
                 if s.batch.is_some() {
                     if e.keystroke.key == "escape" {
@@ -1365,6 +1378,14 @@ impl Render for Studio {
                 }
                 if ime::owns(&e.keystroke.key, ime::marked(w, cx)) {
                     cx.stop_propagation();
+                    return;
+                }
+                if e.keystroke.key == "c"
+                    && e.keystroke.modifiers.control
+                    && !e.keystroke.modifiers.shift
+                    && !e.keystroke.modifiers.alt
+                    && s.copy_selection(w, cx)
+                {
                     return;
                 }
                 if s.board.graph.expanded.is_some() {

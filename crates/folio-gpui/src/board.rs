@@ -1,3 +1,4 @@
+use crate::selectable::selectable;
 pub(crate) mod agent;
 mod collage;
 mod compare;
@@ -1753,7 +1754,6 @@ impl Studio {
             area = area.child(card).children(handles);
         }
         area = Self::node_layer(
-            window,
             area,
             scale,
             state,
@@ -2673,22 +2673,4 @@ impl CanvasState {
         }
         self.move_node(delta[0] * k, delta[1] * k);
     }
-}
-
-fn selectable(id: String, text: &str, w: &mut Window, cx: &mut Context<Studio>) -> Div {
-    div()
-        .min_w_0()
-        .whitespace_normal()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
-            gpui_component::text::TextView::html(
-                SharedString::from(id),
-                crate::pdf::escaped(text),
-                w,
-                cx,
-            )
-            .selectable(true)
-            .w_full()
-            .h_auto(),
-        )
 }

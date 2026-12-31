@@ -7,7 +7,6 @@ pub struct Reader {
     slides: HashMap<usize, ScrollHandle>,
     viewport: String,
     key: String,
-    plain: Option<Entity<InputState>>,
     data: Option<Arc<DocumentPreview>>,
     sheet: usize,
     page: usize,
@@ -117,13 +116,7 @@ fn raster(path: String, index: usize) -> anyhow::Result<(usize, Arc<RenderImage>
 fn raster(_: String, _: usize) -> anyhow::Result<(usize, Arc<RenderImage>)> {
     anyhow::bail!("当前平台仅支持正文")
 }
-// Only generated structural markup reaches TextView. Never render document links or embeds.
-pub(crate) fn escaped(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('\n', "<br>")
-}
+use crate::selectable::Book;
 fn column(mut n: usize) -> String {
     let mut label = String::new();
     n += 1;
@@ -134,19 +127,37 @@ fn column(mut n: usize) -> String {
     }
     label
 }
-fn table_row(html: &mut String, values: &[String], cols: usize) {
-    html.push_str("<tr>");
+fn table_row(book: &Book, values: &[String], cols: usize, cx: &mut Context<Studio>) -> Div {
+    let mut row = div().flex().w_full().flex_shrink_0();
     for i in 0..cols {
-        html.push_str("<td>");
-        if let Some(v) = values.get(i) {
-            html.push_str(&escaped(v))
-        }
-        html.push_str("</td>");
+        let value = values.get(i).map_or("", String::as_str);
+        row = row.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .p_2()
+                .border_1()
+                .border_color(rgb(0x404047))
+                .child(book.part(if i == 0 { "\n" } else { "\t" }, value, cx)),
+        );
     }
-    html.push_str("</tr>")
+    row
 }
-fn word_html(d: &DocumentPreview, filter: &str) -> (String, usize) {
-    let mut html = String::new();
+fn paragraph(book: &Book, text: &str, level: usize, cx: &mut Context<Studio>) -> Div {
+    book.part("\n", text, cx)
+        .flex_shrink_0()
+        .when(level > 0, |d| {
+            d.font_weight(FontWeight::BOLD)
+                .text_size(px(24. - level.min(6) as f32 * 1.5))
+        })
+}
+fn word_body(
+    book: &Book,
+    d: &DocumentPreview,
+    filter: &str,
+    cx: &mut Context<Studio>,
+) -> (Div, usize) {
+    let mut body = stack().w_full().gap_2();
     let mut paragraphs = d.paragraphs.iter().peekable();
     let mut widest = 0;
     while let Some(p) = paragraphs.next() {
@@ -173,22 +184,17 @@ fn word_html(d: &DocumentPreview, filter: &str) -> (String, usize) {
             }
             if let Some(cols) = rows.iter().map(Vec::len).max() {
                 widest = widest.max(cols);
-                html.push_str("<table>");
+                let mut table = stack().w_full().flex_shrink_0();
                 for values in rows {
-                    table_row(&mut html, &values, cols)
+                    table = table.child(table_row(book, &values, cols, cx));
                 }
-                html.push_str("</table>");
+                body = body.child(table);
             }
         } else if p.text.to_lowercase().contains(filter) {
-            let tag = if p.level == 0 {
-                "p".into()
-            } else {
-                format!("h{}", p.level.min(6))
-            };
-            html.push_str(&format!("<{tag}>{}</{tag}>", escaped(&p.text)));
+            body = body.child(paragraph(book, &p.text, p.level as usize, cx));
         }
     }
-    (html, widest)
+    (body, widest)
 }
 impl Studio {
     pub fn document(&mut self, a: &Arc<Asset>, w: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -285,17 +291,6 @@ impl Studio {
             .track_scroll(&self.reader.scroll)
             .p_2();
         let doc_id = format!("doc-{}-{}", self.reader.key, self.reader.sheet);
-        let rich = |id: usize, html: String, w: &mut Window, cx: &mut Context<Self>| {
-            gpui_component::text::TextView::html(
-                SharedString::from(format!("{doc_id}-{id}")),
-                html,
-                w,
-                cx,
-            )
-            .selectable(true)
-            .w_full()
-            .h_auto()
-        };
         if pdf && !self.reader.text {
             let i = self.reader.page;
             for (name, delta) in [("上一页", -1), ("下一页", 1)] {
@@ -390,12 +385,14 @@ impl Studio {
                 if sheet.truncated { "已截断" } else { "" }
             ));
             let cols = sheet.rows.iter().map(Vec::len).max().unwrap_or(0);
-            let mut html = String::from("<table>");
-            table_row(&mut html, &(0..cols).map(column).collect::<Vec<_>>(), cols);
+            let book = Book::new(doc_id);
+            let mut table = stack().w_full().child(
+                table_row(&book, &(0..cols).map(column).collect::<Vec<_>>(), cols, cx)
+                    .bg(rgb(0x30303a)),
+            );
             for row in &sheet.rows {
-                table_row(&mut html, row, cols)
+                table = table.child(table_row(&book, row, cols, cx));
             }
-            html.push_str("</table>");
             let data = d.clone();
             let n = self.reader.sheet;
             tools = tools.child(button("copy-sheet", "复制正文", cx, move |_, _, cx| {
@@ -412,7 +409,7 @@ impl Studio {
                     .flex_shrink_0()
                     .w_full()
                     .min_w(px(cols as f32 * 120.))
-                    .child(rich(0, html, w, cx)),
+                    .child(table),
             );
         } else {
             let copy = d.clone();
@@ -422,7 +419,7 @@ impl Studio {
             if d.kind == "docx" {
                 tools = tools.child(div().w(px(150.)).child(Input::new(&self.doc_filter)));
                 let filter = self.doc_filter.read(cx).value().to_lowercase();
-                let (html, cols) = word_html(&d, &filter);
+                let (content, cols) = word_body(&Book::new(doc_id), &d, &filter, cx);
                 body = body.child(
                     div()
                         .w_full()
@@ -430,7 +427,7 @@ impl Studio {
                         .flex_shrink_0()
                         .max_w(px(960.))
                         .min_w(px(cols as f32 * 120.))
-                        .child(rich(0, html, w, cx)),
+                        .child(content),
                 );
             } else if !d.slides.is_empty() {
                 let width = (f32::from(w.viewport_size().width)
@@ -439,9 +436,15 @@ impl Studio {
                     - if self.right { 268. } else { 0. })
                 .clamp(220., 960.);
                 for slide in &d.slides {
-                    let mut html = format!("<h2>{}　{}</h2>", slide.index, escaped(&slide.title));
+                    let book = Book::new(format!("{doc_id}-{}", slide.index));
+                    let mut content = stack().w_full().gap_2().child(paragraph(
+                        &book,
+                        &format!("{}　{}", slide.index, slide.title),
+                        2,
+                        cx,
+                    ));
                     for text in &slide.texts {
-                        html.push_str(&format!("<p>• {}</p>", escaped(text)))
+                        content = content.child(paragraph(&book, &format!("• {text}"), 0, cx));
                     }
                     body = body.child(
                         stack()
@@ -463,29 +466,22 @@ impl Studio {
                                     .p_4()
                                     .rounded_lg()
                                     .bg(rgb(0x282831))
-                                    .child(rich(slide.index, html, w, cx)),
+                                    .child(content),
                             )),
                     );
                 }
             } else if d.text_content.is_empty() {
                 body = body.child(ui::fallback(a, 0, cx))
             } else {
-                // Disabled Input keeps selection & copy handlers, but removes editing actions.
-                let input = self.reader.plain.get_or_insert_with(|| {
-                    cx.new(|cx| {
-                        InputState::new(w, cx)
-                            .multi_line(true)
-                            .default_value(d.text_content.clone())
-                    })
-                });
-                body = body.child(
-                    div().w_full().max_w(px(960.)).mx_auto().h_full().child(
-                        Input::new(input)
-                            .disabled(true)
-                            .appearance(false)
-                            .size_full(),
-                    ),
-                );
+                let book = Book::new(doc_id);
+                // Bound the linear logical-line lookup cost of GPUI TextLayout.
+                let mut content = stack().w_full().max_w(px(960.)).mx_auto().flex_shrink_0();
+                let mut lines = d.text_content.split('\n').peekable();
+                while lines.peek().is_some() {
+                    let chunk = lines.by_ref().take(128).collect::<Vec<_>>().join("\n");
+                    content = content.child(book.part("\n", &chunk, cx).flex_shrink_0());
+                }
+                body = body.child(content);
             }
         }
         panel = panel.child(tools).child(
@@ -505,10 +501,7 @@ fn pagination() {
 }
 
 #[core::prelude::v1::test]
-fn document_markup() {
+fn column_labels() {
     assert_eq!(column(0), "A");
     assert_eq!(column(26), "AA");
-    let mut html = String::new();
-    table_row(&mut html, &["<img> &\nA".into()], 2);
-    assert_eq!(html, "<tr><td>&lt;img&gt; &amp;<br>A</td><td></td></tr>");
 }

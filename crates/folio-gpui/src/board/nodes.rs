@@ -1098,7 +1098,6 @@ fn chip(
 }
 impl Studio {
     pub(super) fn node_layer(
-        window: &mut Window,
         mut area: Div,
         scale: f32,
         st: &CanvasState,
@@ -1121,7 +1120,7 @@ impl Studio {
             let y = n.y * v.k + v.y;
             let size = st.region.get().size;
             if show_card(st, n) {
-                composer = Some(creation(window, st, n, ai, bars, library, decoder, cx));
+                composer = Some(creation(st, n, ai, bars, library, decoder, cx));
             }
             if x + n.w * v.k < 0.
                 || y + n.h * v.k < 0.
@@ -1620,7 +1619,7 @@ impl Studio {
             n.y = item.y;
             n.w = item.width;
             n.h = item.height;
-            composer = Some(creation(window, st, &n, ai, bars, library, decoder, cx))
+            composer = Some(creation(st, &n, ai, bars, library, decoder, cx))
         }
         area.children(composer).children(wire_menu(st, cx))
     }
@@ -2936,7 +2935,6 @@ fn model_info(n: &Node, providers: &[ai::ApiProviderConfig]) -> (String, String)
     (label, key)
 }
 fn creation(
-    window: &mut Window,
     st: &CanvasState,
     n: &Node,
     ai: &settings_ai::Panel,
@@ -3106,12 +3104,7 @@ fn creation(
                         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                         .whitespace_normal()
                         .text_color(rgb(0xb0b4bf))
-                        .child(selectable(
-                            format!("recipe-{}", n.id),
-                            &n.prompt,
-                            window,
-                            cx,
-                        )),
+                        .child(selectable(format!("recipe-{}", n.id), &n.prompt, cx)),
                 )
                 .child(mentions::prompt_tools().child(mentions::copy_button(
                     "recipe-copy",

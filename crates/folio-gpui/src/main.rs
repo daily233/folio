@@ -23,6 +23,7 @@ mod discover_ui;
 mod grade;
 mod media;
 mod pdf;
+mod selectable;
 mod video;
 type Completion = Box<dyn FnOnce(&mut Studio, &mut Context<Studio>) + Send>;
 use folio_core::db::VaultDb;
@@ -52,6 +53,7 @@ struct PendingDelete {
     boards: usize,
 }
 struct Studio {
+    readonly_selection: Option<selectable::Selection>,
     effort_drag: Option<ui::EffortDrag>,
     batch: Option<batch::Panel>,
     lightbox: Option<generation::Lightbox>,
@@ -475,6 +477,7 @@ impl Studio {
             board_name: cx.new(|cx| InputState::new(w, cx).placeholder("画布名称")),
             board: Default::default(),
             reader: Default::default(),
+            readonly_selection: None,
             player: Default::default(),
             cg: Default::default(),
             field,

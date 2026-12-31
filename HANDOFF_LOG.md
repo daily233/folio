@@ -1,5 +1,16 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-31] v0.6.4 — Agent 聊天及只读文本反向退选跳行修复
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.4-fix-agent-text-selection) 基于 origin/main 的 efa7974d。六份清单与四份锁文件同步到 0.6.4，UA 随包版本更新。无新增依赖，src/ 冻结，src-tauri/ 仅同步版本。
+
+- 本机 Cargo 源码核查。gpui-component 0.5.1 的 text/text_view.rs 用局部坐标记录两端，selection_bounds 分别取 x、y 极值。上行右侧与下行左侧的端点因此错配。text/inline.rs 的 point_in_text_selection 按拖动高度不超过行高判定单行，跨行缝的窄矩形会同时命中两行，行底恰等于上边界也未被排除。layout_selections 再把首末命中字节连成连续区间，导致回拖突然包含上一行。探测字符宽度用 offset + 1，对多字节字符不能保证是下一字符边界。GPUI 0.2.2 的 position_for_index 还将折行共享字节映射到前行末尾。
+- HTML 的 br 解析为 Break。普通拖选走逐字几何判断，链接命中的 index_for_position 和 closest_index_for_position 均非该拖选路径。TextView 按 ID 复用状态，按当帧原点转换坐标，尺寸改变清选区。各实例分别监听窗口事件和外部按下，未发现重复构建或滚动原点是本次跳行的必要条件。
+- GPUI selectable.rs 复用 StyledText 的 TextLayout、实际字形位置与折行边界。按当帧 bounds 和行高先选视觉行，再在该行按字形中点选 UTF-8 字节边界，折行处保留两侧光标位置。固定 anchor，移动 head，高亮与复制共用有序区间。main.rs、ui.rs 维护唯一只读选区，按下清旧，捕获拖动与释放，支持双击词或连续汉字、三击视觉行。保留输入焦点，同时处理输入框 Copy 动作及 Ctrl+C，无选文沿用原快捷键。
+- board.rs、board/agent.rs、board/nodes.rs 覆盖用户提问、助手回复和已生成图片的暗态提示词。pdf.rs 覆盖纯文本、PDF 提取文字、DOCX 段落及表格、工作表和幻灯片。直接绘制原文，保留标题、单元格、筛选及复制正文，跨段复制保留换行、跨单元格使用制表符。PDF 光栅页保持原样。
+- Linux 加载环境脚本，补齐 ALSA、XKB 开发库和 rustfmt，共享临时构建目录。三 crate 的 cargo check/test --locked、cargo fmt --check 及 Linux 目标离线锁定 metadata 最终通过，无编译警告。Core 126 项通过、1 项按原标记忽略，GPUI 16 + 171 项通过，Tauri 23 项通过。新增 6 项选区测试覆盖折行退选、行缝、滚动偏移、跨锚点反选、越界、空行、emoji、段落和表格边界、双三击、切换气泡与复制片段。剪藏回归、3 份 JS 语法、98 个 SVG、3 份工作流 YAML 解析（无 actionlint）、版本和 git diff --check 通过。
+- 未运行 Windows CI 或实机，未打包、打标签或发布。下一步在 Windows 不同 DPI 下复测窄栏中文折行、滚动后反拖、输入框保留焦点时的系统剪贴板、画布原图复制回退和文档跨段划选。
+
 ## [2026-12-31] v0.6.3 — 右侧 Agent 栏拉宽优化与视频解析
 
 - **正式发布（已完成）**：合并提交 `8dbc810c`（含 `b3ac8205` 右侧 Agent 捕获层顺滑拉宽去蓝条 + `198d8355` 视频多帧 Agent 解析全入口打通，一次全绿合入） · Tag `v0.6.3` · https://github.com/daily233/folio/releases/tag/v0.6.3 · 单次快速发布通道 `Folio GPUI Windows`（Run `52906332024`，总耗时 12 分 18 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `52906317176`，2 分 30 秒）双绿通过；已发布 `Folio_0.6.3_x64-setup.exe`（17.67 MB，`sha256:9464a59b6ae706e0b7fdc0e01619d9772041db3131b09e2e4f8fa80e9daf721e`）与 `Folio-Clipper-Extension_0.6.3.zip`（0.02 MB，`sha256:48003fe97359c211e6d3f7335b87ed923ed9653dbf66d90c7146a205dbfa1f6e`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。
