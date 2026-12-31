@@ -2,6 +2,8 @@
 
 ## [2027-01-01] v0.6.10 — 主界面框选多选、评分星星交互修复与剪藏抗谷歌翻译
 
+- **正式发布（已完成）**：合并提交 `0de70877`（含主界面网格/大网格/列表鼠标框选多选及增量/边缘自动滚动、右侧评分星星去除黄框并加入暖金呼吸闪烁/第4星中心精准命中/连续点击防回跳及顶部筛选暖金呼应、浏览器剪藏抗谷歌自动翻译抓取同源原文 HTML 与 Midlibrary 去文案依赖原生复制，一次全绿合入） · Tag `v0.6.10` · https://github.com/daily233/folio/releases/tag/v0.6.10 · 单次快速发布通道 `Folio GPUI Windows`（Run `53018509838`，总耗时 13 分 59 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `53018509732`，2 分 54 秒）双绿通过；已发布 `Folio_0.6.10_x64-setup.exe`（17.85 MB，`sha256:8934297713a37b38d292a0df82867428172deade9231184a6e4ee49de89867df`）与 `Folio-Clipper-Extension_0.6.10.zip`（0.02 MB，`sha256:1f542592f239d1e62fd1ee9344e8e8336bf530582b0b07f164d70b511e193305`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.10-marquee-stars-translate) 基于 origin/main 的 34944cd9。六份清单、四份锁文件与 CARGO_PKG_VERSION 派生 UA 同步到 0.6.10。未改冻结的 src/，src-tauri/ 仅同步版本与锁文件，未新增 Cargo 依赖。
 
 1. 主素材区。crates/folio-gpui/src/{ui,main,marquee,interaction}.rs 在小网格、大网格和列表共用真实视口测量与内容坐标。左键从空白或卡片间隙拖动超过 4px 开始框选，按住 Ctrl 或 Shift 从起始集合追加。空白单击清空，修饰键单击保留，双击导入。命中跳过文件夹，保留卡片点击和拖放。选框沿用画布配色并裁切，12ms 循环按边缘距离滚动，处理 Esc、界面切换、失焦与 Windows 窗口外松键。
