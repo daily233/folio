@@ -2,6 +2,8 @@
 
 ## [2027-01-01] v0.6.9 — Midlibrary 提示词与八色板、灯箱剪藏、全屏编辑和半星评分
 
+- **正式发布（已完成）**：合并提交 `1d1c1b7c`（含 Midlibrary 自动代点公开复制收提示词/SREF 与官方色板沿用、全库提色升级 8 色、穿透灯箱遮罩收录大图与非视频页隐藏视频菜单、备注/提示词/Agent 独立全屏状态防消失防跳动并向右扩满黑边、实心金星与 0.5–5.0 半星评分及旧库一次性迁移，一次全绿合入） · Tag `v0.6.9` · https://github.com/daily233/folio/releases/tag/v0.6.9 · 单次快速发布通道 `Folio GPUI Windows`（Run `53013329806`，总耗时 10 分 11 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `53013330067`，2 分 50 秒）双绿通过；已发布 `Folio_0.6.9_x64-setup.exe`（17.77 MB，`sha256:5dfb6b9fd3079c229e62be8877e710ebb53dff14466fa84fa526daea1b7a8d3b`）与 `Folio-Clipper-Extension_0.6.9.zip`（0.02 MB，`sha256:ae6e905c17d84f5f1906e3db40137f14c17f83ee4dda25f01eb4d2f3bd34b88b`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.9-midlibrary-prompt-and-palette) 基于 origin/main 的 bcd71100。六份清单、四份锁文件与 CARGO_PKG_VERSION 派生 UA 同步至 0.6.9。冻结的 src/ 未改动，src-tauri/ 仅同步版本及锁文件，无新增 Cargo 依赖。 第四、五项从 bf50469e 继续，未调整版本或兼容层。
 
 1. manifest.json 增加 clipboardRead。content.js 仅在 Midlibrary 显式收录且定位到公开按钮时读取基线并代点。覆盖列表、分类、SREF、相关推荐、当前平台顶图和各示例图，保留悬浮收录、右键入库、直投当前画布及 403 重试。短轮询等待文本变化或成功状态，剔除占位符，超时或受限回退 DOM。网站复制会改变系统剪贴板。详情页和同源抓取页优先按可见平台的 sp-colour 顺序取前八个不同颜色。
