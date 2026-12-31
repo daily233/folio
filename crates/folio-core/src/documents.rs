@@ -249,7 +249,7 @@ fn paragraph(node: Node<'_, '_>) -> String {
     }
     s
 }
-fn word(zip: &mut Archive, p: &mut DocumentPreview) -> Result<()> {
+fn word(zip: &mut Archive, p: &mut DocumentPreview, mut ai: Option<&mut Body>) -> Result<()> {
     p.kind = "docx";
     let raw = xml(zip, "word/document.xml")?;
     let doc = Document::parse(&raw).map_err(err)?;
@@ -276,6 +276,15 @@ fn word(zip: &mut Archive, p: &mut DocumentPreview) -> Result<()> {
         } else {
             0
         };
+        if let Some(body) = ai.as_deref_mut() {
+            if level > 0 {
+                body.push(&"#".repeat(level as usize));
+                body.push(" ");
+            }
+            body.push(&s);
+            body.push("\n\n");
+            continue;
+        }
         let text = p.append(&s);
         p.paragraphs.push(Paragraph {
             level,
@@ -296,7 +305,11 @@ fn word(zip: &mut Archive, p: &mut DocumentPreview) -> Result<()> {
     }
     Ok(())
 }
-fn presentation(zip: &mut Archive, p: &mut DocumentPreview) -> Result<()> {
+fn presentation(
+    zip: &mut Archive,
+    p: &mut DocumentPreview,
+    mut ai: Option<&mut Body>,
+) -> Result<()> {
     p.kind = "pptx";
     let mut ids: Vec<usize> = zip
         .file_names()
@@ -348,9 +361,27 @@ fn presentation(zip: &mut Archive, p: &mut DocumentPreview) -> Result<()> {
     }
     p.page_count = Some(ids.len());
     p.truncated = ids.len() > 300;
-    for (i, id) in ids.into_iter().take(300).enumerate() {
+    for (i, id) in ids
+        .into_iter()
+        .take(if ai.is_some() { usize::MAX } else { 300 })
+        .enumerate()
+    {
         let raw = xml(zip, &format!("ppt/slides/slide{id}.xml"))?;
         let doc = Document::parse(&raw).map_err(err)?;
+        if let Some(body) = ai.as_deref_mut() {
+            body.push(&format!("--- 第 {} 页 ---\n", i + 1));
+            let mut first = true;
+            for n in doc.descendants().filter(|n| n.tag_name().name() == "p") {
+                let text = paragraph(n);
+                if !text.trim().is_empty() {
+                    body.push(if first { "## " } else { "- " });
+                    body.push(&text);
+                    body.push("\n");
+                    first = false;
+                }
+            }
+            continue;
+        }
         let mut texts = Vec::new();
         for node in doc.descendants().filter(|n| n.tag_name().name() == "p") {
             let s = paragraph(node);
@@ -512,9 +543,9 @@ pub fn preview(path: &Path) -> Result<DocumentPreview> {
             let mut zip = ZipArchive::new(BufReader::new(file)).map_err(err)?;
             metadata(&mut zip, &mut p);
             if ext == "docx" {
-                word(&mut zip, &mut p)?
+                word(&mut zip, &mut p, None)?
             } else {
-                presentation(&mut zip, &mut p)?
+                presentation(&mut zip, &mut p, None)?
             }
         }
         "xlsx" | "xls" | "ods" => table(path, &mut p)?,
@@ -610,6 +641,15 @@ mod tests {
             zip.write_all(value.as_bytes()).unwrap();
         }
         zip.finish().unwrap();
+        let doc = extract_for_ai(&path, AI_LIMIT).unwrap();
+        match ext {
+            "docx" => assert!(doc.text.contains("## 测试\n\nA & B")),
+            "pptx" => assert!(doc
+                .text
+                .contains("--- 第 1 页 ---\n## 首页\n- 要点\n--- 第 2 页 ---\n## 第二页")),
+            "xlsx" => assert!(doc.text.contains("## 统计\n| 价格 | 42 |\n| --- | --- |")),
+            _ => unreachable!(),
+        }
         preview(&path).unwrap()
     }
 
@@ -784,4 +824,238 @@ mod tests {
             .unwrap();
         assert_eq!(preview(&path).unwrap().file_size, 300 * MB as u64);
     }
+}
+
+pub const AI_LIMIT: usize = 40_000;
+pub const REQUEST_LIMIT: usize = 80_000;
+#[derive(Debug, Default)]
+pub struct AiDocument {
+    pub text: String,
+    pub total_chars: usize,
+    pub truncated: bool,
+    pub page_count: usize,
+    pub scanned_pdf: bool,
+}
+
+// Keep only the requested prefix while counting the full structured output.
+struct Body {
+    doc: AiDocument,
+    limit: usize,
+}
+impl Body {
+    fn push(&mut self, value: &str) {
+        let left = self.limit.saturating_sub(self.doc.total_chars);
+        self.doc.text.extend(value.chars().take(left));
+        self.doc.total_chars += value.chars().count();
+    }
+    fn finish(mut self) -> AiDocument {
+        let total = self.doc.total_chars;
+        if total > self.limit {
+            self.doc.truncated = true;
+            self.doc.text.push_str(&format!(
+                "\n（原文共 {total} 字，已截取前 {} 字）",
+                self.limit
+            ));
+        }
+        self.doc
+    }
+    fn sheet(&mut self, name: &str, cols: usize, rows: impl Iterator<Item = Vec<String>>) {
+        self.doc.page_count += 1;
+        self.push(&format!("\n## {name}\n"));
+        for (i, row) in rows.enumerate() {
+            self.table_row(i, cols, &row);
+        }
+    }
+    fn table_row(&mut self, i: usize, cols: usize, row: &[String]) {
+        self.push("|");
+        for cell in row {
+            self.push(" ");
+            self.push(&cell.replace('|', "\\|").replace(['\r', '\n'], "<br>"));
+            self.push(" |");
+        }
+        self.repeat("  |", cols.saturating_sub(row.len()));
+        self.push("\n");
+        if i == 0 {
+            self.push("|");
+            self.repeat(" --- |", cols);
+            self.push("\n");
+        }
+    }
+    fn repeat(&mut self, s: &str, count: usize) {
+        let visible = count.min(self.limit.saturating_sub(self.doc.total_chars));
+        self.push(&s.repeat(visible));
+        self.doc.total_chars += (count - visible) * s.len();
+    }
+}
+pub fn note_for_ai(text: &str, max_chars: usize) -> AiDocument {
+    let mut body = Body {
+        doc: Default::default(),
+        limit: max_chars,
+    };
+    body.push(text);
+    body.finish()
+}
+
+pub fn extract_for_ai(path: &Path, max_chars: usize) -> Result<AiDocument> {
+    let mut body = Body {
+        doc: Default::default(),
+        limit: max_chars,
+    };
+    let ext = path
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "pdf" => {
+            let doc = lopdf::Document::load(path).map_err(err)?;
+            if doc.trailer.has(b"Encrypt") || doc.is_encrypted() {
+                return Err("加密 PDF 请先解密后再读取".into());
+            }
+            let pages = doc.get_pages();
+            body.doc.page_count = pages.len();
+            let mut effective = 0;
+            for n in pages.keys() {
+                let raw = doc.extract_text(&[*n]).unwrap_or_default();
+                effective += raw.chars().filter(|c| !c.is_whitespace()).count();
+                body.push(&format!("--- 第 {n} 页 ---\n"));
+                for line in raw.lines().filter(|s| !s.trim().is_empty()) {
+                    body.push(&line.split_whitespace().collect::<Vec<_>>().join(" "));
+                    body.push("\n");
+                }
+            }
+            body.doc.scanned_pdf = !pages.is_empty() && effective < 40;
+        }
+        "docx" | "pptx" => {
+            let mut zip =
+                ZipArchive::new(BufReader::new(File::open(path).map_err(err)?)).map_err(err)?;
+            let mut p = DocumentPreview::default();
+            if ext == "docx" {
+                word(&mut zip, &mut p, Some(&mut body))?
+            } else {
+                presentation(&mut zip, &mut p, Some(&mut body))?
+            }
+            body.doc.page_count = p.page_count.unwrap_or_default();
+        }
+        "csv" => {
+            let mut csv = csv::ReaderBuilder::new()
+                .has_headers(false)
+                .flexible(true)
+                .from_path(path)
+                .map_err(err)?;
+            // Determine width first so even ragged rows retain their column positions.
+            let mut width = 0;
+            for row in csv.byte_records() {
+                width = width.max(row.map_err(err)?.len());
+            }
+            csv.seek(csv::Position::new()).map_err(err)?;
+            body.doc.page_count = 1;
+            body.push("## CSV\n");
+            for (i, row) in csv.byte_records().enumerate() {
+                let cells = row.map_err(err)?.iter().map(decode).collect::<Vec<_>>();
+                body.table_row(i, width, &cells);
+            }
+        }
+        "xlsx" | "xls" | "ods" => {
+            let mut book = calamine::open_workbook_auto(path).map_err(err)?;
+            for name in book.sheet_names() {
+                if let calamine::Sheets::Xlsx(xlsx) = &mut book {
+                    let mut reader = xlsx.worksheet_cells_reader(&name).map_err(err)?;
+                    let mut rows = std::collections::BTreeMap::<u32, Vec<String>>::new();
+                    let mut cols = 0;
+                    let mut allocated = 0;
+                    while let Some(cell) = reader.next_cell().map_err(err)? {
+                        let (r, c) = cell.get_position();
+                        let row = rows.entry(r).or_default();
+                        let end = c as usize + 1;
+                        if end > row.len() {
+                            allocated += end - row.len();
+                            if allocated > 2_000_000 {
+                                return Err("工作表过大".into());
+                            }
+                            row.resize_with(end, String::new);
+                        }
+                        cols = cols.max(end);
+                        row[end - 1] = calamine::Data::from(cell.get_value().clone()).to_string();
+                    }
+                    body.sheet(&name, cols, rows.into_values());
+                } else {
+                    let range = book.worksheet_range(&name).map_err(err)?;
+                    body.sheet(
+                        &name,
+                        range.width(),
+                        range
+                            .rows()
+                            .map(|row| row.iter().map(ToString::to_string).collect()),
+                    );
+                }
+            }
+        }
+        _ => {
+            let bytes = std::fs::read(path).map_err(err)?;
+            let raw =
+                String::from_utf8_lossy(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes));
+            if ext == "rtf" {
+                body.push(&rtf_text(&raw))
+            } else {
+                body.push(&raw)
+            }
+        }
+    }
+    Ok(body.finish())
+}
+
+#[test]
+fn ai_text_and_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    for ext in ["txt", "md"] {
+        let path = dir.path().join(format!("test.{ext}"));
+        std::fs::write(&path, "甲😀乙").unwrap();
+        let d = extract_for_ai(&path, 2).unwrap();
+        assert!(
+            d.truncated
+                && d.text.starts_with("甲😀\n")
+                && d.text.contains("共 3 字，已截取前 2 字")
+        );
+    }
+    let path = dir.path().join("test.csv");
+    std::fs::write(&path, "A,B,C\n1,,3\nx|y,2\n").unwrap();
+    assert!(extract_for_ai(&path, AI_LIMIT)
+        .unwrap()
+        .text
+        .contains("| A | B | C |\n| --- | --- | --- |\n| 1 |  | 3 |\n| x\\|y | 2 |  |"));
+}
+#[test]
+fn ai_pdf() {
+    use lopdf::{dictionary, Stream};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.pdf");
+    let mut pdf = lopdf::Document::with_version("1.5");
+    let pages = pdf.new_object_id();
+    let font=pdf.add_object(dictionary!{"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Helvetica","Encoding"=>"WinAnsiEncoding"});
+    let page=pdf.add_object(dictionary!{"Type"=>"Page","Parent"=>pages,"Resources"=>dictionary!{"Font"=>dictionary!{"F1"=>font}},"MediaBox"=>vec![0.into(),0.into(),300.into(),400.into()]});
+    pdf.objects.insert(
+        pages,
+        dictionary! {"Type"=>"Pages","Kids"=>vec![page.into()],"Count"=>1}.into(),
+    );
+    let catalog = pdf.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
+    pdf.trailer.set("Root", catalog);
+    pdf.save(&path).unwrap();
+    assert!(extract_for_ai(&path, AI_LIMIT).unwrap().scanned_pdf);
+    let contents=pdf.add_object(Stream::new(dictionary!{},b"BT /F1 12 Tf (Folio    reads this document with more than forty letters on one page) Tj ET".to_vec()));
+    pdf.get_object_mut(page)
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .set("Contents", contents);
+    pdf.save(&path).unwrap();
+    let d = extract_for_ai(&path, AI_LIMIT).unwrap();
+    assert!(!d.scanned_pdf && d.text.contains("--- 第 1 页 ---\nFolio reads"));
+    let encrypted = pdf.add_object(dictionary! {"Filter"=>"Standard"});
+    pdf.trailer.set("Encrypt", encrypted);
+    pdf.save(&path).unwrap();
+    assert_eq!(
+        extract_for_ai(&path, AI_LIMIT).unwrap_err(),
+        "加密 PDF 请先解密后再读取"
+    );
 }

@@ -1565,7 +1565,10 @@ fn board_entries(
         entries.push("复制文件")
     }
     if image {
-        entries.extend(["作为参考图发到 AI 生图节点", "发给右侧 Agent"])
+        entries.push("作为参考图发到 AI 生图节点")
+    }
+    if selected.iter().any(|i| board::agent::attachable(&i.kind)) {
+        entries.push("发给右侧 Agent")
     }
     if let [i] = selected {
         match i.kind.as_str() {
@@ -1679,6 +1682,13 @@ fn board_menu_groups() {
     video.kind = "video".into();
     video.flip_y = true;
     video.crop_json = Some("{}".into());
+    for kind in ["note", "doc"] {
+        let mut doc = photo.clone();
+        doc.kind = kind.into();
+        let menu = board_entries("画布项", &[&video, &doc, &photo], false, None, false, false);
+        assert!(menu.contains(&"发给右侧 Agent"));
+        assert!(!menu.contains(&"作为参考图发到 AI 生图节点"));
+    }
     let video_actions = board_quick(&[&video], false);
     assert!(video_actions.contains(&("还原裁切", true)));
     assert!(video_actions.contains(&("垂直翻转", true)));

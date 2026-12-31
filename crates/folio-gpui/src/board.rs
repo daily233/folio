@@ -874,7 +874,7 @@ impl Studio {
             return;
         }
         if op == "发给右侧 Agent" {
-            self.attach_images(w, cx);
+            self.attach_selected(w, cx);
             return;
         }
         if self.node_action(op) {

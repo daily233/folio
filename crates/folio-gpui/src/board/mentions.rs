@@ -356,7 +356,7 @@ fn centered_dashes() {
         assert!(xs.windows(2).all(|p| p[1] - p[0] == 7.));
     }
 }
-pub(super) fn plus(id: Option<String>, cx: &Context<Studio>) -> Stateful<Div> {
+pub(super) fn plus(id: Option<String>, dialogue: bool, cx: &Context<Studio>) -> Stateful<Div> {
     let area = Region::default();
     let anchor = area.clone();
     let side = tile_side(id.is_some());
@@ -391,7 +391,14 @@ pub(super) fn plus(id: Option<String>, cx: &Context<Studio>) -> Stateful<Div> {
     .rounded_xl()
     .bg(rgb(0x212530))
     .hover(|d| d.text_color(rgb(0x7dd3fc)).bg(rgb(0x26364a)))
-    .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("添加参考图").build(w, cx))
+    .tooltip(move |w, cx| {
+        gpui_component::tooltip::Tooltip::new(if dialogue {
+            "添加参考素材"
+        } else {
+            "添加参考图"
+        })
+        .build(w, cx)
+    })
     .child(
         canvas(
             |_, _, _| (),
@@ -508,4 +515,115 @@ pub(super) fn preview(j: usize, a: &Asset, pic: Option<media::Media>) -> Statefu
         .size_full()
         .child(image)
         .child(badge(j))
+}
+
+struct DocumentTip(String, String, String);
+impl Render for DocumentTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        stack()
+            .w(px(256.))
+            .max_h(px(208.))
+            .p_2()
+            .gap_1()
+            .rounded_xl()
+            .shadow_lg()
+            .bg(rgb(0x1c1e26))
+            .overflow_hidden()
+            .min_h_0()
+            .min_w_0()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().truncate().child(self.0.clone()))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x93d7ff))
+                    .child(self.1.clone()),
+            )
+            .child(div().text_xs().child(self.2.clone()))
+    }
+}
+pub(super) fn document_row(d: Stateful<Div>, a: &Asset, picker: bool) -> Stateful<Div> {
+    let note = a.file_type == "note";
+    let title = a.name.clone();
+    let format = a.format.clone();
+    let path = a.abs_path.clone();
+    let preview = a.note.clone();
+    let label = div()
+        .text_xs()
+        .text_color(rgb(0x93d7ff))
+        .truncate()
+        .child(format.clone());
+    let name = div().min_w_0().truncate().child(title.clone());
+    let d = d
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .w_full()
+        .h(px(if picker { 52. } else { COMPACT }))
+        .overflow_hidden()
+        .min_h_0()
+        .min_w_0()
+        .rounded_lg()
+        .bg(rgb(0x252832))
+        .hover(|d| d.bg(rgb(0x333945)))
+        .child(
+            icon(if note { "note" } else { "doc" })
+                .size(px(17.))
+                .flex_shrink_0(),
+        );
+    let d = if picker {
+        d.child(name.flex_1()).child(label)
+    } else {
+        d.child(
+            stack()
+                .flex_1()
+                .min_w_0()
+                .pr_2()
+                .text_xs()
+                .child(name)
+                .child(label),
+        )
+    };
+    d.tooltip(move |_, cx| {
+        cx.new(|cx: &mut Context<DocumentTip>| {
+            if !note {
+                let path = path.clone();
+                cx.spawn(async move |view, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            folio_core::documents::extract_for_ai(std::path::Path::new(&path), 160)
+                        })
+                        .await;
+                    let _ = view.update(cx, |tip, cx| {
+                        match result {
+                            Ok(doc) => {
+                                tip.1.push_str(&format!(" · {} 字", doc.total_chars));
+                                tip.2 = if doc.scanned_pdf {
+                                    format!("扫描版 PDF · {} 页", doc.page_count)
+                                } else {
+                                    doc.text.chars().take(160).collect()
+                                };
+                            }
+                            Err(e) => tip.2 = e,
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            DocumentTip(
+                title.clone(),
+                format.clone(),
+                if note {
+                    preview.clone()
+                } else {
+                    "正在读取…".into()
+                },
+            )
+        })
+        .into()
+    })
 }

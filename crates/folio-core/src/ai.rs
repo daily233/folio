@@ -999,6 +999,9 @@ fn image_body(
             json!({"model":model,"prompt":prompt,"size":size,"quality":quality}),
         )),
         OpenAiChat => {
+            if !refs.is_empty() && !supports_vision(c) {
+                return Err("当前纯文本接口无法识别图片".into());
+            }
             let mut messages = vec![];
             if !system.is_empty() {
                 messages.push(json!({"role":"system","content":system}))
@@ -1304,6 +1307,34 @@ pub fn run_with_runtime(
     providers: &[ApiProviderConfig],
     on_stage: impl FnMut(Option<&'static str>),
 ) -> Result<Output> {
+    run_with_document_pages(
+        c,
+        prompt,
+        refs,
+        vec![],
+        ratio,
+        quality,
+        res,
+        stop,
+        options,
+        providers,
+        on_stage,
+    )
+}
+/// Document page images are visible to the controller but never receive an @图 number.
+pub fn run_with_document_pages(
+    c: &ApiProviderConfig,
+    prompt: &str,
+    refs: &[Vec<u8>],
+    mut pages: Vec<Vec<u8>>,
+    ratio: &str,
+    quality: &str,
+    res: &str,
+    stop: &AtomicBool,
+    options: Option<ComfyUpscaleOptions>,
+    providers: &[ApiProviderConfig],
+    on_stage: impl FnMut(Option<&'static str>),
+) -> Result<Output> {
     check_stop(stop)?;
     if !c.enabled {
         return Err("接口已停用".into());
@@ -1320,6 +1351,17 @@ pub fn run_with_runtime(
         &mapped
     } else {
         prompt
+    };
+    let mut combined;
+    let refs = if pages.is_empty() {
+        refs
+    } else {
+        if !supports_vision(c) {
+            return Err("当前接口无法读取扫描页".into());
+        }
+        combined = refs.to_vec();
+        combined.append(&mut pages);
+        combined.as_slice()
     };
     if c.kind.cli() {
         return Ok(Output {
@@ -2235,4 +2277,48 @@ fn response_usage() {
             estimated: true
         }
     );
+}
+
+pub fn supports_vision(c: &ApiProviderConfig) -> bool {
+    match c.kind {
+        OpenAiChat => {
+            !c.base_url.to_ascii_lowercase().contains("deepseek.com")
+                && !c.model.to_ascii_lowercase().contains("deepseek")
+        }
+        GeminiChat | CodexCli => true,
+        _ => false,
+    }
+}
+#[test]
+fn chat_vision() {
+    for (kind, url, model, expected) in [
+        (OpenAiChat, "", "GPT", true),
+        (GeminiChat, "", "", true),
+        (CodexCli, "", "", true),
+        (CustomCli, "", "", false),
+        (OpenAiChat, "https://api.DeepSeek.com", "", false),
+        (OpenAiChat, "", "vendor/DeepSeek-chat", false),
+    ] {
+        assert_eq!(
+            supports_vision(&ApiProviderConfig {
+                kind,
+                base_url: url.into(),
+                model: model.into(),
+                ..Default::default()
+            }),
+            expected
+        );
+    }
+}
+
+#[test]
+fn deepseek_text_content() {
+    let c = ApiProviderConfig {
+        kind: OpenAiChat,
+        model: "DeepSeek".into(),
+        ..Default::default()
+    };
+    let (_, request) = body(&c, "文档正文", &[], "").unwrap();
+    assert_eq!(request["messages"][0]["content"], "文档正文");
+    assert!(body(&c, "扫描图", &[vec![1]], "").is_err());
 }

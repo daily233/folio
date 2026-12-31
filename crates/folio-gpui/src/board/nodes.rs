@@ -77,7 +77,8 @@ fn pos(b: &Board, p: &Port) -> Option<XY> {
     if is_item {
         let i = b.items.iter().find(|i| {
             i.id == id
-                && (i.kind == "image" || (i.kind == "note" && matches!(p, ItemOutput { .. })))
+                && (i.kind == "image"
+                    || (agent::attachable(&i.kind) && matches!(p, ItemOutput { .. })))
         })?;
         return Some((
             if matches!(p, ItemOutput { .. }) {
@@ -122,6 +123,10 @@ fn normalize_wire(b: &Board, a: &Port, c: &Port) -> Option<(Port, Port)> {
     compatible(b, from, &to).then(|| (from.clone(), to))
 }
 fn compatible(b: &Board, from: &Port, to: &Port) -> bool {
+    if matches!(from,ItemOutput{item_id} if b.items.iter().any(|i|&i.id==item_id && i.kind=="doc"))
+    {
+        return false;
+    }
     let recipe = matches!(to,ItemInput{item_id} if b.recipes.iter().any(|n|&n.id==item_id))
         && matches!(
             from,
@@ -300,7 +305,7 @@ fn inputs(b: &Board, n: &Node, state: &State) -> (String, Vec<BoardItem>) {
                 if let Some(i) = ref_item(b, &e.from, state) {
                     if i.kind == "note" {
                         text.push(i.note_text.trim().to_string())
-                    } else {
+                    } else if i.kind == "image" {
                         images.push(i)
                     }
                 }
@@ -618,15 +623,11 @@ impl Studio {
 }
 fn ports(b: &Board) -> Vec<Port> {
     let mut out = vec![];
-    for i in b
-        .items
-        .iter()
-        .filter(|i| matches!(i.kind.as_str(), "image" | "note"))
-    {
+    for i in b.items.iter().filter(|i| agent::attachable(&i.kind)) {
         out.push(ItemOutput {
             item_id: i.id.clone(),
         });
-        if i.kind == "note" {
+        if i.kind != "image" {
             continue;
         }
         out.push(ItemInput {
@@ -2298,7 +2299,7 @@ fn near_port(b: &Board, point: XY, k: f64, source: Option<&Port>) -> Option<Port
         (x..=x + w).contains(&point.0) && (y..=y + h).contains(&point.1)
     };
     for i in &b.items {
-        if !matches!(i.kind.as_str(), "image" | "note") {
+        if !agent::attachable(&i.kind) {
             continue;
         }
         let at = i.y + i.height / 2.;
@@ -2461,7 +2462,16 @@ fn set_ratio(n: &mut Node, r: &str) {
 impl Studio {
     pub(super) fn pick_for_chat(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.open_refs(String::new(), w, cx);
-        self.board.graph.agent_pick = true
+        self.board.graph.agent_pick = true;
+        if self.agent.dialogue()
+            && self
+                .board
+                .active
+                .as_ref()
+                .is_some_and(|b| b.items.iter().any(|i| agent::attachable(&i.kind)))
+        {
+            self.board.category = "画布素材".into();
+        }
     }
     pub(super) fn compare_selection(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(b) = &self.board.active else { return };
@@ -2538,7 +2548,7 @@ impl Studio {
                 })
                 .unwrap_or_else(|| {
                     let (width, height) = initial_size(asset);
-                    let mut i = external::item("image", String::new(), width, height);
+                    let mut i = external::item(&asset.file_type, String::new(), width, height);
                     i.asset_id = Some(asset.id.clone());
                     i
                 });
@@ -2551,6 +2561,7 @@ impl Studio {
                     .is_some_and(|b| b.global_grayscale),
             );
             self.board.panel = "";
+            self.save_agent();
             return;
         }
 
@@ -2615,7 +2626,18 @@ impl Studio {
         let b = st.active.as_ref().unwrap();
         let library = st.category == "素材库";
         let mut tabs = bar();
-        for (j, label) in ["画布图片", "素材库"].into_iter().enumerate() {
+        let dialogue = st.graph.agent_pick && self.agent.dialogue();
+        for (j, label) in [
+            if dialogue {
+                "画布素材"
+            } else {
+                "画布图片"
+            },
+            "素材库",
+        ]
+        .into_iter()
+        .enumerate()
+        {
             tabs = tabs.child(
                 button(("refs-source", j), label, cx, move |s, w, cx| {
                     s.board.category = label.into();
@@ -2637,7 +2659,11 @@ impl Studio {
             .child(ui::heading(if comparing {
                 "选择对比图片"
             } else {
-                "选择参考图"
+                if dialogue {
+                    "添加参考素材"
+                } else {
+                    "选择参考图"
+                }
             }))
             .on_mouse_down_out(cx.listener(|s, _, _, cx| {
                 s.board.panel = "";
@@ -2658,12 +2684,27 @@ impl Studio {
                 .assets
                 .iter()
                 .enumerate()
-                .filter(|(i, a)| a.file_type == "image" && self.library.index[*i].matches(&q))
+                .filter(|(i, a)| {
+                    (a.file_type == "image" || (dialogue && a.file_type == "doc"))
+                        && (self.library.index[*i].matches(&q)
+                            || a.relative_path.to_lowercase().contains(&q)
+                            || a.abs_path.to_lowercase().contains(&q))
+                })
                 .map(|(_, a)| (None, a.clone()))
                 .collect()
         } else {
             available(b, &id)
-                .filter_map(|i| Some((Some(i.id.clone()), external::resolve(i, &self.library)?)))
+                .chain(
+                    b.items
+                        .iter()
+                        .filter(|i| dialogue && matches!(i.kind.as_str(), "doc" | "note")),
+                )
+                .filter_map(|i| {
+                    Some((
+                        Some(i.id.clone()),
+                        agent::attachment_asset(i, &self.library)?,
+                    ))
+                })
                 .filter(|(_, a)| matches_image(a, &q))
                 .collect()
         };
@@ -2677,7 +2718,11 @@ impl Studio {
             panel = panel.child(ui::heading(if comparing {
                 "没有匹配的对比图片"
             } else {
-                "没有匹配的参考图"
+                if dialogue {
+                    "没有匹配的参考素材"
+                } else {
+                    "没有匹配的参考图"
+                }
             }))
         } else {
             panel = panel.child(ui::overlay(
@@ -2702,6 +2747,9 @@ impl Studio {
                             let d = button(("ref-pick", k), "", cx, move |s, _, _| {
                                 s.pick_reference(target.clone(), item.clone(), &selected)
                             });
+                            if a.file_type != "image" {
+                                return mentions::document_row(d, &a, true);
+                            }
                             mentions::picker_row(
                                 d,
                                 &a,
@@ -2949,7 +2997,7 @@ fn creation(
         )
     }
     if !generated {
-        refs = refs.child(mentions::plus(Some(n.id.clone()), cx));
+        refs = refs.child(mentions::plus(Some(n.id.clone()), false, cx));
     }
     if let Some(kind) = upscale {
         let mut opts = n.upscale;
@@ -3379,6 +3427,24 @@ fn wired_node(b: &mut Board, port: Port, at: XY) -> Option<String> {
         None
     }
 }
+fn wire_actions(kind: &str) -> Vec<&'static str> {
+    let mut choices = vec![];
+    if kind != "doc" {
+        choices.push("新建 AI 生图节点");
+    }
+    if agent::attachable(kind) {
+        choices.push("发给右侧 Agent");
+    }
+    choices
+}
+#[core::prelude::v1::test]
+fn agent_wire_choices() {
+    for kind in ["note", "doc", "image"] {
+        assert!(wire_actions(kind).contains(&"发给右侧 Agent"));
+    }
+    assert_eq!(wire_actions("doc").len(), 1);
+    assert_eq!(wire_actions("note").len(), 2);
+}
 fn wire_menu(st: &CanvasState, cx: &Context<Studio>) -> Option<Div> {
     let (source, at) = st.graph.pending.as_ref()?;
     let b = st.active.as_ref()?;
@@ -3387,6 +3453,10 @@ fn wire_menu(st: &CanvasState, cx: &Context<Studio>) -> Option<Div> {
     let y =
         (at.1 * st.view.k + st.view.y).clamp(0., (f32::from(size.height) as f64 - 112.).max(0.));
     let mut menu = ui::inset()
+        .overflow_hidden()
+        .min_h_0()
+        .min_w_0()
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .absolute()
         .left(coord(x))
         .top(coord(y))
@@ -3407,13 +3477,7 @@ fn wire_menu(st: &CanvasState, cx: &Context<Studio>) -> Option<Div> {
             "新建上游 AI 生图节点",
         ],
         ItemInput { .. } => vec!["新建上游 AI 生图节点"],
-        ItemOutput { item_id }
-            if b.items
-                .iter()
-                .any(|i| i.id == *item_id && i.kind == "image") =>
-        {
-            vec!["新建 AI 生图节点", "发给右侧 Agent"]
-        }
+        ItemOutput { item_id } => wire_actions(&b.items.iter().find(|i| &i.id == item_id)?.kind),
         _ => vec!["新建 AI 生图节点"],
     };
     for action in choices {
@@ -3429,7 +3493,7 @@ fn wire_menu(st: &CanvasState, cx: &Context<Studio>) -> Option<Div> {
             match action {
                 "发给右侧 Agent" => {
                     s.board.selected.select(key(&port).1.into(), false);
-                    s.attach_images(w, cx);
+                    s.attach_selected(w, cx);
                     return;
                 }
                 "从素材库添加参考图" => {

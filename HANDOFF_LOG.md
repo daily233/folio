@@ -1,4 +1,13 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
+## [2026-12-31] v0.6.1 — 右侧 Agent 读文档与便签直发
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.1-agent-docs-and-notes) 基于 origin/main 的 92b99866。已同步六份清单、四份锁文件与版本派生 UA。无新增 Cargo 依赖，冻结 src/ 未改，src-tauri/ 仅同步版本。
+
+- folio-core 的 documents.rs、ai.rs 在后台提取 Office、表格、文本和 PDF，单份 4 万字，单次附件及历史片段共 8 万字。保留现有 Office 单 XML 8 MiB 保护，XLSX 每表最多分配 200 万个单元格。PDF 有效字符少于 40 且有页面时按扫描件处理，极短的文字 PDF 也可能触发此规则。GPUI pdf.rs 在 Windows MTA 线程渲染前 6 页，最长边 1536。DeepSeek 和自定义 CLI 遇到扫描件会提示切换接口。
+- controls、board、nodes、agent、mentions 统一画布右键、顶栏 +、拖线到空地、附件区画布与素材库搜索、草稿及气泡预览。新建对话改用独立图标。挂载文档或便签时切回 Agent。生图、放大、对比、@图编号、故事板配图及工具引用只使用图片。
+- agent/persistence 兼容旧会话，便签直接使用画布正文，发送时刷新，删除后回退草稿快照，历史复用固定发送时正文。文档保存引用和简短片段，重发需要源文件可用。新增格式提取、视觉能力、菜单、图号、便签快照和旧会话恢复测试。
+- Linux 已加载环境脚本，按锁文件补齐 Cargo 缓存，三 crate 的 cargo fmt --check、cargo metadata --offline --locked、剪藏回归、三个 JS 语法、98 个 SVG、三个工作流 YAML 解析（无 actionlint）、版本及 git diff --check 通过。无共享目标缓存，缺 ALSA 与 xkbcommon-x11 开发包，按授权跳过冷编译。已人工复核 Rust 类型、借用、回调、两平台分支及测试签名，未运行 cargo check/test。
+- 未打包、打标签或发布。待 CI 编译和运行 Rust 测试，Windows 实机重点检查扫描页渲染、真实多模态与纯文本接口、混合引用生图、窄栏滚轮和重启恢复。
 
 ## [2026-12-30] v0.6.0 汇总 — 画布、剪藏、Agent 与素材库
 
