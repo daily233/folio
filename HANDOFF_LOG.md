@@ -1,13 +1,16 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
-## [2026-12-31] v0.6.3 — 右侧 Agent 栏拖动跟手与透明边缘
+## [2026-12-31] v0.6.3 — 右侧 Agent 栏拉宽优化与视频解析
 
-[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.3-agent-resize-smooth) 基于 origin/main 的 ad85d84b。六份清单、四份锁文件同步到 0.6.3，UA 随包版本更新。未新增依赖，src/ 冻结，src-tauri/ 仅同步版本。
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.3-agent-resize-smooth) 基于 origin/main 的 ad85d84b。第一项提交 b3ac820530，视频解析在其上追加，版本保持 0.6.3。六份清单、四份锁文件同步到 0.6.3，UA 随包版本更新。未新增依赖，src/ 冻结，src-tauri/ 仅同步版本。
 
 - GPUI board/agent.rs 保留左缘 6px 透明热区和双向光标，按下记录横坐标和原宽。按总位移计算宽度，过滤小于 0.5px 的变化，复用画布帧调度。
 - ui.rs 与 board.rs 将移动、左键释放移到窗口捕获阶段，拖动时保持监听并阻止传播，覆盖消息、选文、输入框、按钮和画布。移动发现左键已松开也结束手势。拖动期间画布只查解码缓存，结束通知重绘。
-- Linux 加载环境脚本并按锁文件补齐依赖缓存。三 crate 的 cargo fmt --check、cargo metadata --offline --locked、剪藏回归、三份 JS 语法、98 个 SVG、三份工作流 YAML 解析（无 actionlint）、版本核对和 git diff --check 通过。逐行复核 Rust 改动，独立 rustc --test 运行实际拖动状态和计算代码，锚点与阈值、视口上下限与回拖、释放与漏收松键三项通过。
-- 缺共享目标缓存和 ALSA、xkbcommon-x11 开发库，按授权跳过冷编译，未运行完整 cargo check/test。未打包、打标签或发布。待 CI 编译测试，Windows 实机复测高频鼠标跨控件拖动、菜单打开时松键和大图画布松手补刷。
+- controls.rs、board.rs、board/agent.rs 与 board/nodes.rs 共用附件类型判断。视频支持画布右键混选、顶栏 +、输出端口拖至空地以及对话附件区画布素材和素材库搜索。库内视频直接附加，生图、放大、卷帘对比只选图片，禁止视频直连生图节点。board/mentions.rs 复用单列选材与悬停预览，草稿和气泡显示 44px 封面或图标、文件名及时间。
+- video.rs 后台探测本地视频，按时长等距采样，FFmpeg 管道输出最长边 1024px 的 PNG，失败时 Windows 用 Media Foundation 取帧，最后回退封面并提示模型只描述封面。抽帧间检查取消，运行中的 FFmpeg 可终止。单视频最多 10 帧，多视频共 12 帧，每个至少分配 2 帧，超过 6 个提示分批。短片或解码失败时实际帧数可更少。
+- board/agent.rs 在抽帧前拦截 DeepSeek 等纯文本接口。视频时间轴与扫描页按附件顺序走 scans，参考图、@图编号、工具和故事板 use_refs 只计图片。支持无文字发送与视频文档混合总结。agent/persistence.rs 沿用原 SavedRef 结构，库内按 ID、外部按 board-external 来源恢复，历史保留摘要，重发依赖本地文件。
+- Linux 加载环境脚本，在临时目录补齐开发库和共享编译目录。Core 与 GPUI 的 cargo check/test、Tauri cargo check 通过，核心 126 项通过、1 项按原标记忽略，GPUI 16 + 165 项通过，包含 video/mov_tests.rs 竖屏 MOV 抽帧、封面回退、取消、预算、能力拦截、图号、菜单、拖线、会话往返与侧栏拉宽。三 crate 的 cargo fmt --check、cargo metadata --offline --locked、剪藏回归、三份 JS 语法、98 个 SVG、三份工作流 YAML 解析（无 actionlint）和 git diff --check 通过。
+- 逐行复核 Rust 与平台分支。独立 rustc 测试覆盖拉宽、时间轴、预算与默认提问，真实 FFmpeg 从合成 MP4 提取 6 张 1024×576 PNG，模拟 MF 回调验证首帧、通道转换、缩放和取消。未运行 Windows CI、实机或真实模型请求，未打包、打标签或发布。下一步在 Windows 复测跨控件快速拉宽、菜单打开时松键、大图补刷、窄栏滚动与拖线、无 FFmpeg 时 MF 解码、视频混合角色图生成故事板及纯文本提示。
 
 ## [2026-12-31] v0.6.2 — 画布边缘缩放与便签标注
 

@@ -7,6 +7,7 @@ pub(crate) use probe::{Info, probe, purge_probe};
 use std::{
     io::Read,
     process::Stdio,
+    sync::atomic::{AtomicBool, Ordering},
     sync::mpsc::{self, Receiver, TryRecvError},
     time::Instant,
 };
@@ -82,13 +83,18 @@ impl Frame {
             .map_err(|_| "原分辨率截帧失败".to_owned())
     }
     pub(crate) fn rgba(&self) -> Result<image::RgbaImage, String> {
-        let mut bytes = self.pic.as_bytes(0).ok_or("没有可用画面")?.to_vec();
-        for pixel in bytes.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-        }
-        image::RgbaImage::from_raw(self.w, self.h, bytes).ok_or_else(|| "画面尺寸错误".into())
+        let bytes = self.pic.as_bytes(0).ok_or("没有可用画面")?.to_vec();
+        from_bgra(self.w, self.h, bytes).ok_or_else(|| "画面尺寸错误".into())
     }
 }
+
+fn from_bgra(w: u32, h: u32, mut bytes: Vec<u8>) -> Option<image::RgbaImage> {
+    for pixel in bytes.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    image::RgbaImage::from_raw(w, h, bytes)
+}
+
 enum FrameResult {
     Cancelled,
     Copied,
@@ -103,6 +109,214 @@ pub fn poster(a: Arc<Asset>) -> Option<image::DynamicImage> {
         .ok()
         .map(image::DynamicImage::ImageRgba8)
 }
+
+pub(crate) struct VideoSamples {
+    pub duration: Option<f64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: Option<f64>,
+    pub frames: Vec<(f64, Vec<u8>)>,
+    pub fallback_cover: bool,
+}
+
+pub(crate) fn sample_timestamps(duration: Option<f64>, limit: usize) -> Vec<f64> {
+    if limit == 0 {
+        return vec![];
+    }
+    let Some(d) = duration.filter(|d| d.is_finite() && *d >= 0.) else {
+        return [0., 2., 5.].into_iter().take(limit).collect();
+    };
+    if d < 0.5 {
+        return vec![0.];
+    }
+    let n = limit.min(if d <= 10. {
+        6
+    } else if d <= 60. {
+        8
+    } else {
+        10
+    });
+    if n == 1 {
+        return vec![d * 0.5];
+    }
+    (0..n)
+        .map(|i| d * (0.05 + 0.9 * i as f64 / (n - 1) as f64))
+        .collect()
+}
+
+pub(crate) fn format_ts(sec: f64) -> String {
+    let t = sec.round() as u64;
+    if t >= 3600 {
+        format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
+    } else {
+        format!("{:02}:{:02}", t / 60, t % 60)
+    }
+}
+
+fn sample_png(pic: image::DynamicImage, side: u32) -> Option<Vec<u8>> {
+    let pic = if pic.width().max(pic.height()) > side {
+        pic.resize(side, side, image::imageops::FilterType::Triangle)
+    } else {
+        pic
+    };
+    let mut out = std::io::Cursor::new(Vec::new());
+    pic.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
+fn ffmpeg_sample(
+    bin: &std::path::Path,
+    path: &str,
+    t: f64,
+    side: u32,
+    stop: &AtomicBool,
+) -> Option<Vec<u8>> {
+    let mut cmd = command(bin);
+    input_options(&mut cmd, path);
+    let scale =
+        format!("scale='min(iw,{side})':'min(ih,{side})':force_original_aspect_ratio=decrease");
+    let mut child = cmd
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-ss",
+            &format!("{t:.6}"),
+            "-i",
+            path,
+            "-frames:v",
+            "1",
+            "-vf",
+            &scale,
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut pipe = child.stdout.take()?;
+    // Drain stdout concurrently so large PNGs cannot block the child while we poll cancellation.
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let start = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break,
+                Ok(Some(_)) => return None,
+                Ok(None)
+                    if !stop.load(Ordering::Acquire)
+                        && start.elapsed() < Duration::from_secs(15) =>
+                {
+                    std::thread::sleep(Duration::from_millis(15))
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+        let bytes = reader.join().ok()?.ok()?;
+        bytes.starts_with(b"\x89PNG\r\n\x1a\n").then_some(bytes)
+    })
+}
+
+#[cfg(windows)]
+fn native_sample(path: &str, t: f64, side: u32, stop: &AtomicBool) -> Option<Vec<u8>> {
+    let mut png = None;
+    if !stop.load(Ordering::Acquire) {
+        let _ = crate::mf::stream(path, t, |w, h, bytes, _, _| {
+            if !stop.load(Ordering::Acquire)
+                && let Some(pic) = from_bgra(w, h, bytes)
+            {
+                png = sample_png(image::DynamicImage::ImageRgba8(pic), side);
+            }
+            false
+        });
+    }
+    png
+}
+
+pub(crate) fn sample_frames_png(
+    a: &Asset,
+    max_frames: usize,
+    max_side: u32,
+    stop: &AtomicBool,
+) -> Result<VideoSamples, String> {
+    let check = || {
+        if stop.load(Ordering::Acquire) {
+            Err("已取消")
+        } else {
+            Ok(())
+        }
+    };
+    check()?;
+    if max_frames == 0 || max_side == 0 {
+        return Err("视频抽帧参数无效".into());
+    }
+    // Agent attachments are local files. Never pass arbitrary URLs to Media Foundation.
+    let local = std::path::Path::new(&a.abs_path).is_file();
+    let info = if local { probe(&a.abs_path) } else { None };
+    let dims = info.as_ref().map(|i| i.dimensions(false));
+    let duration = info
+        .as_ref()
+        .and_then(|i| i.duration)
+        .or(a.duration_sec)
+        .filter(|d| d.is_finite() && *d > 0.);
+    let fps = info
+        .as_ref()
+        .and_then(Info::fps)
+        .or_else(|| probe::parse_rate(a.fps.as_deref()?.split_whitespace().next()?));
+    let bin = find_ffmpeg();
+    let mut frames = vec![];
+    for t in sample_timestamps(duration, if local { max_frames } else { 0 }) {
+        check()?;
+        let png = bin
+            .as_ref()
+            .and_then(|bin| ffmpeg_sample(bin, &a.abs_path, t, max_side, stop));
+        #[cfg(windows)]
+        let png = png.or_else(|| native_sample(&a.abs_path, t, max_side, stop));
+        if let Some(bytes) = png {
+            frames.push((t, bytes));
+        }
+    }
+    check()?;
+    let fallback_cover = frames.is_empty();
+    if fallback_cover {
+        let cover = a
+            .cover_path
+            .as_ref()
+            .and_then(|path| {
+                let mut reader = image::ImageReader::open(path)
+                    .ok()?
+                    .with_guessed_format()
+                    .ok()?;
+                let mut limits = image::Limits::default();
+                limits.max_alloc = Some(256 << 20);
+                reader.limits(limits);
+                sample_png(reader.decode().ok()?, max_side)
+            })
+            .ok_or("无法提取该视频画面，请确认文件未损坏或已安装 FFmpeg")?;
+        frames.push((0., cover));
+    }
+    check()?;
+    Ok(VideoSamples {
+        duration,
+        width: dims.map(|d| d.0).or(a.width),
+        height: dims.map(|d| d.1).or(a.height),
+        fps,
+        frames,
+        fallback_cover,
+    })
+}
+
 pub(crate) fn fps(a: &Asset) -> f64 {
     a.fps
         .as_deref()
@@ -1382,3 +1596,63 @@ fn media_bounds_and_timecode() {
 
 #[cfg(test)]
 mod mov_tests;
+
+#[core::prelude::v1::test]
+fn video_sampling_timeline() {
+    assert_eq!(sample_timestamps(Some(0.49), 10), [0.]);
+    assert_eq!(sample_timestamps(None, 10), [0., 2., 5.]);
+    assert_eq!(sample_timestamps(None, 2), [0., 2.]);
+    assert!(sample_timestamps(Some(18.), 0).is_empty());
+    assert_eq!(sample_timestamps(Some(18.), 1), [9.]);
+    for (d, limit, n) in [
+        (0.5, 10, 6),
+        (10., 10, 6),
+        (18., 10, 8),
+        (60., 10, 8),
+        (61., 20, 10),
+        (120., 4, 4),
+    ] {
+        let times = sample_timestamps(Some(d), limit);
+        assert_eq!(times.len(), n);
+        for (i, t) in times.iter().enumerate() {
+            assert!((t - (0.05 * d + i as f64 * 0.9 * d / (n - 1) as f64)).abs() < 1e-8);
+        }
+    }
+    assert_eq!(format_ts(0.9), "00:01");
+    assert_eq!(format_ts(78.), "01:18");
+    assert_eq!(format_ts(3723.), "01:02:03");
+}
+
+#[core::prelude::v1::test]
+fn video_cover_and_cancellation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut asset = media::local_record(
+        &dir.path().join("missing.mp4"),
+        "missing.mp4".into(),
+        "video",
+        "MP4".into(),
+        0,
+    );
+    let stop = AtomicBool::new(false);
+    assert_eq!(
+        sample_frames_png(&asset, 10, 1024, &stop).err().unwrap(),
+        "无法提取该视频画面，请确认文件未损坏或已安装 FFmpeg"
+    );
+    let path = dir.path().join("poster.png");
+    image::RgbaImage::new(80, 160).save(&path).unwrap();
+    asset.cover_path = Some(path.to_string_lossy().into_owned());
+    asset.duration_sec = Some(30.);
+    asset.fps = Some("24 fps".into());
+    let sample = sample_frames_png(&asset, 10, 64, &stop).unwrap();
+    assert!(sample.fallback_cover);
+    assert_eq!(sample.duration, Some(30.));
+    assert_eq!(sample.fps, Some(24.));
+    assert_eq!(sample.frames.len(), 1);
+    let pic = image::load_from_memory(&sample.frames[0].1).unwrap();
+    assert_eq!((pic.width(), pic.height()), (32, 64));
+    stop.store(true, Ordering::Release);
+    assert_eq!(
+        sample_frames_png(&asset, 10, 64, &stop).err().unwrap(),
+        "已取消"
+    );
+}

@@ -48,6 +48,18 @@ fn mov_prores_alpha_roundtrip() {
     assert_eq!(info.fps(), Some(5.));
     assert!(info.alpha);
     assert!((info.duration.unwrap() - 0.6).abs() < 0.001);
+    let samples = sample_frames_png(&a, 1, 48, &AtomicBool::new(false)).unwrap();
+    assert_eq!((samples.width, samples.height), (Some(64), Some(96)));
+    assert_eq!(samples.duration, info.duration);
+    assert_eq!(samples.fps, Some(5.));
+    assert!(!samples.fallback_cover);
+    assert_eq!(samples.frames.len(), 1);
+    let frame = image::load_from_memory(&samples.frames[0].1)
+        .unwrap()
+        .into_rgba8();
+    assert_eq!(frame.dimensions(), (32, 48));
+    let pixel = frame[(10, 10)];
+    assert!(pixel[0] > 200 && pixel[2] < 50);
     let pcm = audio::decode_pcm(&a.abs_path, 0.2)
         .unwrap()
         .wait_with_output()
