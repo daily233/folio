@@ -211,7 +211,7 @@ impl Story {
                 } else {
                     &shot.note
                 };
-                let mut n = external::fixed_note(format!("{title}\n{body}"), 256);
+                let mut n = external::note(format!("{title}\n{body}"));
                 init(&mut n);
                 n.id = note_item_id.clone();
                 n.x = x;
@@ -290,7 +290,7 @@ fn paired_rows() {
         if !direct {
             s.place(&mut b, &outputs, (0., 0.));
             assert_eq!(b.items.len(), 2);
-            assert!(b.items.iter().all(|i| i.kind == "note" && i.width == 280.));
+            assert!(b.items.iter().all(|i| i.kind == "note" && i.width == 320.));
             b.items[0].x += 31.;
             let mut fill = StoryTask {
                 previous: Some(s.clone()),

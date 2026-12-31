@@ -128,25 +128,9 @@ pub(super) fn item(kind: &str, text: String, width: f64, height: f64) -> BoardIt
         note_text: text,
     }
 }
-fn note(text: String) -> BoardItem {
-    sized_note(text, None)
-}
-pub(super) fn fixed_note(text: String, width: usize) -> BoardItem {
-    sized_note(text, Some(width))
-}
-fn sized_note(text: String, width: Option<usize>) -> BoardItem {
-    let widths: Vec<usize> = text
-        .lines()
-        .map(|l| l.chars().map(|c| if c.is_ascii() { 10 } else { 18 }).sum())
-        .collect();
-    let w = width.unwrap_or_else(|| widths.iter().copied().max().unwrap_or(0).clamp(200, 540));
-    let rows: usize = widths.iter().map(|n| n.div_ceil(w).max(1)).sum();
-    item(
-        "note",
-        text,
-        (w + 24) as f64,
-        (rows * 24 + 24).clamp(96, if width.is_some() { usize::MAX } else { 960 }) as f64,
-    )
+pub(super) fn note(text: String) -> BoardItem {
+    let (width, height) = super::notes::initial_size(&text);
+    item("note", text, width, height)
 }
 fn stage(
     dir: &Path,
@@ -375,12 +359,15 @@ impl Studio {
                 s.board.graph.dismiss();
                 s.board.selected = Default::default();
                 s.board.grading = None;
+                let mut items = items;
+                for i in &mut items {
+                    super::notes::inherit(i, s.note_style.as_deref());
+                    super::notes::fit(i, s.board.view.k, None, cx);
+                }
                 let mut left = row_start(x, items.iter().map(|i| i.width));
                 for mut i in items {
                     i.x = left;
                     i.y = y - i.height / 2.;
-                    super::notes::inherit(&mut i, s.note_style.as_deref());
-                    super::notes::fit(&mut i, s.board.view.k, None, cx);
                     left += i.width + 24.;
                     i.z_index = b.items.last().map_or(0, |v| v.z_index + 1);
                     s.board.selected.ids.insert(i.id.clone());

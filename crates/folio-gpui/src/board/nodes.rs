@@ -3556,7 +3556,7 @@ fn wire_menu(st: &CanvasState, cx: &Context<Studio>) -> Option<Div> {
                     return;
                 }
                 "新建便签（提示词）" => {
-                    let mut note = external::item("note", String::new(), 200., 110.);
+                    let mut note = external::note(String::new());
                     notes::inherit(&mut note, s.note_style.as_deref());
                     note.x = at.0;
                     note.y = at.1;

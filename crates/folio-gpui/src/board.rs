@@ -180,15 +180,16 @@ fn insert_item(
     cursor: (f64, f64),
     a: Option<&Asset>,
 ) -> String {
-    let (width, height) = a
-        .filter(|a| matches!(a.file_type.as_str(), "image" | "video"))
-        .map_or((220., 135.), initial_size);
-    let mut item = external::item(
-        a.map_or("note", |a| &a.file_type),
-        String::new(),
-        width,
-        height,
-    );
+    let mut item = if let Some(asset) = a {
+        let (width, height) = if matches!(asset.file_type.as_str(), "image" | "video") {
+            initial_size(asset)
+        } else {
+            (220., 135.)
+        };
+        external::item(&asset.file_type, String::new(), width, height)
+    } else {
+        external::note(String::new())
+    };
     item.asset_id = a.map(|a| a.id.clone());
     (item.x, item.y) = if a.is_none() {
         b.items
@@ -231,6 +232,9 @@ fn resize(i: &mut BoardItem, dx: f64, dy: f64, x: i8, y: i8) {
     };
     i.x += (w - nw) * (1. - u) / 2.;
     i.y += (h - nh) * (1. - v) / 2.;
+    if i.kind == "note" && (w != nw || h != nh) {
+        notes::fix_width(i);
+    }
     i.width = nw;
     i.height = nh;
 }
@@ -557,6 +561,21 @@ impl CanvasState {
     pub(crate) fn current(&self) -> Option<&BoardItem> {
         let id = self.selected.current.as_ref()?;
         self.active.as_ref()?.items.iter().find(|i| &i.id == id)
+    }
+    fn note_hud(&self) -> Option<&BoardItem> {
+        if self.selected.ids.len() != 1 || !self.graph.selected.is_empty() || !self.panel.is_empty()
+        {
+            return None;
+        }
+        self.current()
+            .filter(|i| i.kind == "note" && self.selected.ids.contains(&i.id))
+    }
+    fn sync_font_menu(&mut self) {
+        if self.font_menu.is_some()
+            && self.font_menu.as_deref() != self.note_hud().map(|i| i.id.as_str())
+        {
+            self.font_menu = None;
+        }
     }
     fn current_mut(&mut self) -> Option<&mut BoardItem> {
         let id = self.selected.current.as_ref()?;
@@ -1192,7 +1211,16 @@ impl Studio {
             .shadow_lg()
             .child(ui::heading(self.board.panel));
         if collage {
-            box_ = box_.child(self.collage_options(cx));
+            box_ = box_
+                .overflow_hidden()
+                .min_h_0()
+                .min_w_0()
+                .on_mouse_down_out(cx.listener(|s, _, _, cx| {
+                    s.board.panel = "";
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .child(self.collage_options(cx));
         } else if remove {
             box_ = box_.child("将移除画布和便签，保留原素材。");
         } else {
@@ -1292,6 +1320,7 @@ impl Studio {
         self.board.panel = "";
     }
     pub fn board_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        self.board.sync_font_menu();
         let scale = window.scale_factor();
         let state = &self.board;
         self.decoder.cache_only = state.moving() || self.agent.resizing();
@@ -1787,9 +1816,7 @@ impl Studio {
                 }
             }
         }
-        if let Some(item) = state.current().filter(|i| i.kind == "note")
-            && state.panel.is_empty()
-        {
+        if let Some(item) = state.note_hud() {
             area = notes::toolbar(area, item, state, cx)
         }
         if matches!(state.drag, Some((Gesture::Marquee, _))) {
@@ -2085,7 +2112,13 @@ impl Studio {
                         .iter_mut()
                         .filter(|i| st.resize_rects.contains_key(&i.id))
                     {
-                        notes::fit(item, st.view.k, Some(w), cx);
+                        if item.kind == "note" {
+                            let requested = item.height;
+                            notes::fit(item, st.view.k, Some(w), cx);
+                            if y != 0 {
+                                item.height = item.height.max(requested);
+                            }
+                        }
                     }
                 }
             } else if let Some(b) = &mut st.active {
@@ -2431,6 +2464,29 @@ fn photo_state() -> CanvasState {
     }
 }
 #[core::prelude::v1::test]
+fn note_hud_selection() {
+    let mut st = photo_state();
+    st.active.as_mut().unwrap().items[0].kind = "note".into();
+    st.selected.select("p".into(), false);
+    st.font_menu = Some("p".into());
+    st.sync_font_menu();
+    assert!(st.note_hud().is_some() && st.font_menu.is_some());
+    st.selected.ids.insert("other".into());
+    st.sync_font_menu();
+    assert!(st.note_hud().is_none() && st.font_menu.is_none());
+    st.active.as_mut().unwrap().items[1].kind = "note".into();
+    assert!(st.note_hud().is_none());
+    st.selected.ids.remove("other");
+    st.graph.selected.insert("node".into());
+    assert!(st.note_hud().is_none());
+    st.graph.selected.clear();
+    st.panel = "便签";
+    assert!(st.note_hud().is_none());
+    st.panel = "";
+    st.selected.ids.clear();
+    assert!(st.note_hud().is_none());
+}
+#[core::prelude::v1::test]
 fn note_insert_position_and_layer() {
     let mut st = photo_state();
     let b = st.active.as_mut().unwrap();
@@ -2447,6 +2503,7 @@ fn note_insert_position_and_layer() {
         assert_eq!(i.id, id);
         assert_eq!((i.x, i.y), expected);
         assert_eq!(i.z_index, z);
+        assert_eq!((i.width, i.height), notes::EMPTY_SIZE);
         assert_eq!(i.crop_json.as_deref(), Some(notes::default_json().as_str()));
     }
 }

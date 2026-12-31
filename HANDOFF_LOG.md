@@ -1,13 +1,15 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
-## [2026-12-31] v0.6.4 — 只读文本划选与便签自动延伸
+## [2026-12-31] v0.6.4 — 只读文本划选、紧凑便签和 4K / 8K 拼图
 
-[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.4-selection-and-notes) 基于 origin/main 的 efa7974d。六份清单、四份锁文件同步为 0.6.4，UA 随包版本更新。未改变外部依赖版本，src/ 冻结，src-tauri/ 仅同步版本。
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.4-selection-and-notes) 基于 origin/main 的 efa7974d，在 d01e7e1 上追补本版三项交互修正。六份清单、四份锁文件同步为 0.6.4，UA 随包版本更新。未改变外部依赖版本，src/ 冻结，src-tauri/ 仅同步版本。
 
 - selectable.rs、selection.rs、ui.rs、board.rs 和 pdf.rs 共用 GPUI StyledText 实际绘制的 WrappedLine 布局。按当前文本坐标和视觉行中心命中，按 UTF-8 字节锚点和活动端高亮复制。窗口捕获拖动、松键和新点击，双击选连续片段，三击选视觉行。Input Copy action 和普通 Ctrl+C 均先检查只读选区，无选区保留原复制逻辑。覆盖 Agent 用户与助手消息、已生成图片的提示词、文档正文、表格和幻灯片。DOCX 保留标题层级、行筛选、合并同单元格段落和复制正文，局部选区以段落或单元格为界。
-- main.rs、board/notes.rs 和 backend.rs 开启多行软换行，补偿输入框 10px 右边距。进入编辑、输入、格式变动、拉伸时结合 LineWrapper 和窗口排版计算行数，只向下补足高度。六项格式经后台队列写入与快捷键共用的 config.json 独立 noteStyle 字段，沿用加锁和原子替换。board.rs、board/external.rs、board/nodes.rs、board/agent.rs 和 agent/story.rs 覆盖 T、右键、外部文本粘贴、拖线和分镜放置，仅新建时继承。
-- Linux 已按锁文件补齐缓存。三 crate 的 cargo fmt --check、cargo metadata --offline --locked、剪藏回归、三份 JS 语法、98 个 SVG、三份工作流 YAML 解析（无 actionlint）、版本和锁文件比对、git diff --check 通过。独立 rustc --test 共 8 项通过，含视觉行边界、反选退选、UTF-8、多块互斥及复制回退、样式序列化和临时文件读回、单向增高、DOCX 结构筛选。便签与文档测试提取实际函数并简化外围模型，字宽采用固定测试值。已对照 gpui 0.2.2、gpui-component 0.5.1 源码复核事件顺序、排版、类型借用及平台分支。
-- 按维护者授权跳过三个 crate 的 Cargo 冷编译。未运行完整构建、Windows 实机或 CI，未打包、打标签或发布。下一步由 CI 验证整包，Windows 复测输入框保留焦点时的复制、滚动后跨折行反选、中文输入法、不同缩放下窄便签长文与重启样式恢复。
+- main.rs、board/notes.rs 和 backend.rs 开启多行软换行，补偿输入框 10px 右边距。进入编辑、输入、格式变动、拉伸时结合字体度量、LineWrapper 和窗口排版计算宽度与折行行数。六项格式经后台队列写入与快捷键共用的 config.json 独立 noteStyle 字段，沿用加锁和原子替换。board.rs、board/external.rs、board/nodes.rs、board/agent.rs 和 agent/story.rs 覆盖 T、右键、外部文本粘贴、拖线和分镜放置，仅新建时继承。
+- 便签初始尺寸 92 × 42，单行自动宽度为 64–320，遇换行或长文取 320。增删文字时高度双向贴合，左上角不动。手动拖边或角后在该便签的 crop_json 记录 fixed_width，新建时重置。旧便签缺字段默认自动，加载时保留原几何。board.rs 仅在无面板且单选一张便签时显示文字工具栏，切换选区收起字体菜单。
+- board/collage.rs 复用等宽分段按钮，PNG 保存与复制共用 1080p、2K、4K、8K 四档长边 1920、2560、3840、8192，默认 1080p。紧贴与原位布局应用 9000 万像素等比保护，全景保持 8192。
+- Linux 已按锁文件补齐缓存。三 crate 的 cargo fmt --check、cargo metadata --offline --locked、剪藏回归、三份 JS 语法、98 个 SVG、三份工作流 YAML 解析（无 actionlint）、版本和锁文件比对、git diff --check 通过。独立 rustc --test 共 10 项通过，含视觉行边界、反选退选、UTF-8、多块互斥及复制回退、样式序列化和临时文件读回、短字收宽、增删行伸缩、手动定宽隔离、多选 HUD、四档拼图双布局及像素保护、全景尺寸、DOCX 结构筛选。提取实际函数并简化外围模型，字宽采用固定测试值，尺寸校验未分配 8K 位图。已对照 gpui 0.2.2、gpui-component 0.5.1 源码复核事件顺序、排版、类型借用及平台分支。
+- 按维护者授权跳过三个 crate 的 Cargo 冷编译。未运行完整构建、Windows 实机或 CI，未打包、打标签或发布。下一步由 CI 验证整包，Windows 复测输入框保留焦点时的复制、滚动后跨折行反选、中文输入法、不同缩放下便签增删文字、手动定宽与重启、多选工具栏及 8K 拼图保存和复制的内存峰值。
 
 ## [2026-12-31] v0.6.3 — 右侧 Agent 栏拉宽优化与视频解析
 
