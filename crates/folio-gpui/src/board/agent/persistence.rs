@@ -489,3 +489,50 @@ fn clean_roundtrip() {
     assert_eq!(chat.stories[&id].plan.title, "旅程");
     assert!(chat.stories[&id].missing());
 }
+
+#[core::prelude::v1::test]
+fn video_references_roundtrip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("library");
+    std::fs::create_dir(&root).unwrap();
+    folio_core::thumbnails::initialize(&root, tmp.path(), &tmp.path().join("app.json"));
+    let asset = Arc::new(media::local_record(
+        &root.join("movie.mp4"),
+        "movie.mp4".into(),
+        "video",
+        "MP4".into(),
+        123,
+    ));
+    let mut local = external::item("video", String::new(), 320., 180.);
+    local.asset_id = Some(asset.id.clone());
+    let lib = Library {
+        root: Default::default(),
+        assets: vec![asset.clone()],
+        folders: vec![],
+        index: vec![],
+    };
+    let file = format!("{}.mp4", uuid::Uuid::new_v4());
+    let source = json!({"file":file,"name":"external.mp4","bytes":123,"duration":18.0,"width":1920,"height":1080,"fps":"30","codec":"h264"});
+    let outside = external::item("video", source.to_string(), 320., 180.);
+    let refs = [local, outside].map(|item| Reference {
+        asset: attachment_asset(&item, &lib).unwrap(),
+        item,
+        gray: false,
+        frozen: true,
+        excerpt: "视频时间轴".into(),
+    });
+    let json = serde_json::to_string(&save_refs(&refs)).unwrap();
+    let restored = restore_refs(serde_json::from_str(&json).unwrap(), &lib);
+    assert_eq!(restored.len(), 2);
+    assert_eq!(restored[0].asset.id, asset.id);
+    assert!(
+        std::path::Path::new(&restored[1].asset.abs_path)
+            .ends_with(PathBuf::from("board-external").join(file))
+    );
+    assert_eq!(restored[1].asset.duration_sec, Some(18.));
+    assert!(
+        restored
+            .iter()
+            .all(|r| r.frozen && r.excerpt == "视频时间轴" && !r.image())
+    );
+}

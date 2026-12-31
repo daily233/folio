@@ -123,7 +123,10 @@ fn normalize_wire(b: &Board, a: &Port, c: &Port) -> Option<(Port, Port)> {
     compatible(b, from, &to).then(|| (from.clone(), to))
 }
 fn compatible(b: &Board, from: &Port, to: &Port) -> bool {
-    if matches!(from,ItemOutput{item_id} if b.items.iter().any(|i|&i.id==item_id && i.kind=="doc"))
+    if let ItemOutput { item_id } = from
+        && b.items
+            .iter()
+            .any(|i| &i.id == item_id && !node_source(&i.kind))
     {
         return false;
     }
@@ -2003,6 +2006,27 @@ mod tests {
         NodePromptIn { node_id: id.into() }
     }
     #[core::prelude::v1::test]
+    fn video_output_is_agent_only() {
+        let mut b = old();
+        let node_id = add(&mut b, ImageGen, (500., 0.));
+        let from = ItemOutput {
+            item_id: "photo".into(),
+        };
+        let image_in = NodeRefImageIn {
+            node_id: node_id.clone(),
+        };
+        assert!(compatible(&b, &from, &image_in));
+        b.items[0].kind = "video".into();
+        assert!(ports(&b).contains(&from));
+        assert!(pos(&b, &from).is_some());
+        assert!(!compatible(&b, &from, &prompt(&node_id)));
+        assert!(!compatible(&b, &from, &image_in));
+        assert!(normalize_wire(&b, &image_in, &from).is_none());
+        assert!(picker_kind("video", true));
+        assert!(!picker_kind("video", false));
+        assert!(picker_kind("image", false));
+    }
+    #[core::prelude::v1::test]
     fn line_modes_filter_only_direct_connections() {
         let mut b = old();
         let first = route(
@@ -2547,6 +2571,14 @@ impl Studio {
         self.edit(String::new(), w, cx)
     }
     fn pick_reference(&mut self, id: String, item: Option<String>, asset: &Arc<Asset>) {
+        if asset.file_type != "image"
+            && !(self.board.graph.agent_pick
+                && self.board.graph.compare_from.is_none()
+                && self.agent.dialogue()
+                && agent::attachable(&asset.file_type))
+        {
+            return;
+        }
         if let Some(a) = self.board.graph.compare_from.take() {
             if let Some(board) = self.board.active.as_ref() {
                 self.board.graph.compare = Some(
@@ -2648,7 +2680,8 @@ impl Studio {
         let b = st.active.as_ref().unwrap();
         let library = st.category == "素材库";
         let mut tabs = bar();
-        let dialogue = st.graph.agent_pick && self.agent.dialogue();
+        let dialogue =
+            st.graph.agent_pick && st.graph.compare_from.is_none() && self.agent.dialogue();
         for (j, label) in [
             if dialogue {
                 "画布素材"
@@ -2707,7 +2740,7 @@ impl Studio {
                 .iter()
                 .enumerate()
                 .filter(|(i, a)| {
-                    (a.file_type == "image" || (dialogue && a.file_type == "doc"))
+                    picker_kind(&a.file_type, dialogue)
                         && (self.library.index[*i].matches(&q)
                             || a.relative_path.to_lowercase().contains(&q)
                             || a.abs_path.to_lowercase().contains(&q))
@@ -2719,7 +2752,7 @@ impl Studio {
                 .chain(
                     b.items
                         .iter()
-                        .filter(|i| dialogue && matches!(i.kind.as_str(), "doc" | "note")),
+                        .filter(|i| dialogue && i.kind != "image" && agent::attachable(&i.kind)),
                 )
                 .filter_map(|i| {
                     Some((
@@ -2770,7 +2803,7 @@ impl Studio {
                                 s.pick_reference(target.clone(), item.clone(), &selected)
                             });
                             if a.file_type != "image" {
-                                return mentions::document_row(d, &a, true);
+                                return mentions::attachment_row(d, &a, true, &mut s.decoder);
                             }
                             mentions::picker_row(
                                 d,
@@ -2782,7 +2815,9 @@ impl Studio {
                     }),
                 )
                 .track_scroll(self.bars.picker.clone())
-                .size_full(),
+                .size_full()
+                .min_h_0()
+                .min_w_0(),
             ))
         }
         div().absolute().child(deferred(
@@ -2792,6 +2827,9 @@ impl Studio {
                 .child(panel),
         ))
     }
+}
+fn picker_kind(kind: &str, dialogue: bool) -> bool {
+    kind == "image" || (dialogue && kind != "note" && agent::attachable(kind))
 }
 fn matches_image(a: &Asset, q: &str) -> bool {
     q.is_empty()
@@ -3435,9 +3473,12 @@ fn wired_node(b: &mut Board, port: Port, at: XY) -> Option<String> {
         None
     }
 }
+fn node_source(kind: &str) -> bool {
+    matches!(kind, "image" | "note")
+}
 fn wire_actions(kind: &str) -> Vec<&'static str> {
     let mut choices = vec![];
-    if kind != "doc" {
+    if node_source(kind) {
         choices.push("新建 AI 生图节点");
     }
     if agent::attachable(kind) {
@@ -3447,9 +3488,10 @@ fn wire_actions(kind: &str) -> Vec<&'static str> {
 }
 #[core::prelude::v1::test]
 fn agent_wire_choices() {
-    for kind in ["note", "doc", "image"] {
+    for kind in ["note", "doc", "image", "video"] {
         assert!(wire_actions(kind).contains(&"发给右侧 Agent"));
     }
+    assert_eq!(wire_actions("video"), ["发给右侧 Agent"]);
     assert_eq!(wire_actions("doc").len(), 1);
     assert_eq!(wire_actions("note").len(), 2);
 }

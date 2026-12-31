@@ -423,11 +423,24 @@ pub(super) fn picker_row(d: Stateful<Div>, a: &Asset, pic: Option<media::Media>)
     )
 }
 pub(crate) fn row_preview(d: Stateful<Div>, a: &Asset, pic: Option<media::Media>) -> Stateful<Div> {
-    let name = a.name.clone();
+    let video = a.file_type == "video";
+    let name = if video {
+        let dims = a
+            .width
+            .zip(a.height)
+            .map(|(w, h)| format!(" · {w}×{h}"))
+            .unwrap_or_default();
+        format!("{}\n{}{dims}", a.name, video_label(a))
+    } else {
+        a.name.clone()
+    };
     let ratio = a.width.unwrap_or(1).max(1) as f32 / a.height.unwrap_or(1).max(1) as f32;
-    d.tooltip(move |_, cx| cx.new(|_| Zoom(pic.clone(), name.clone(), ratio)).into())
+    d.tooltip(move |_, cx| {
+        cx.new(|_| Zoom(pic.clone(), name.clone(), ratio, video))
+            .into()
+    })
 }
-struct Zoom(Option<media::Media>, String, f32);
+struct Zoom(Option<media::Media>, String, f32, bool);
 impl Render for Zoom {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         stack()
@@ -446,7 +459,7 @@ impl Render for Zoom {
                 div()
                     .w(px(240. * self.2.min(1.)))
                     .h(px(240. / self.2.max(1.)))
-                    .child(agent::thumbnail(self.0.clone())),
+                    .child(cover(self.0.clone(), self.3)),
             )
             .child(div().text_xs().w_full().child(self.1.clone()))
     }
@@ -721,7 +734,10 @@ pub(super) fn preview(j: usize, a: &Asset, pic: Option<media::Media>) -> Statefu
     let aspect = a.width.unwrap_or(1).max(1) as f32 / a.height.unwrap_or(1).max(1) as f32;
     div()
         .id(("preview-ref", j))
-        .tooltip(move |_, cx| cx.new(|_| Zoom(pic.clone(), label.clone(), aspect)).into())
+        .tooltip(move |_, cx| {
+            cx.new(|_| Zoom(pic.clone(), label.clone(), aspect, false))
+                .into()
+        })
         .relative()
         .size_full()
         .child(image)
@@ -754,7 +770,80 @@ impl Render for DocumentTip {
             .child(div().text_xs().child(self.2.clone()))
     }
 }
-pub(super) fn document_row(d: Stateful<Div>, a: &Asset, picker: bool) -> Stateful<Div> {
+fn cover(pic: Option<media::Media>, video: bool) -> Div {
+    if video && !matches!(&pic, Some(media::Media::Picture(_))) {
+        bar()
+            .size_full()
+            .justify_center()
+            .child(icon("video").size(px(18.)))
+    } else {
+        agent::thumbnail(pic)
+    }
+}
+
+fn video_label(a: &Asset) -> String {
+    let format = a.format.to_uppercase();
+    a.duration_sec.map_or_else(
+        || format.clone(),
+        |t| format!("{format} · {}", video::format_ts(t)),
+    )
+}
+
+pub(super) fn attachment_row(
+    d: Stateful<Div>,
+    a: &Arc<Asset>,
+    picker: bool,
+    decoder: &mut Decoder,
+) -> Stateful<Div> {
+    if a.file_type != "video" {
+        return document_row(d, a, picker);
+    }
+    let pic = a
+        .cover_path
+        .as_ref()
+        .and_then(|_| thumbnail(decoder, a, &media::Effects::default()));
+    let name = div().min_w_0().truncate().child(a.name.clone());
+    let label = div()
+        .text_xs()
+        .truncate()
+        .text_color(rgb(0x93d7ff))
+        .child(video_label(a));
+    let d = d
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_1()
+        .w_full()
+        .h(px(if picker { 52. } else { COMPACT }))
+        .min_h_0()
+        .min_w_0()
+        .overflow_hidden()
+        .rounded_lg()
+        .bg(rgb(0x252832))
+        .hover(|d| d.bg(rgb(0x333945)))
+        .child(
+            div()
+                .flex_shrink_0()
+                .w(px(if picker { 48. } else { 36. }))
+                .h(px(36.))
+                .child(cover(pic.clone(), true)),
+        );
+    let d = if picker {
+        d.pr_3().child(name.flex_1()).child(label.flex_shrink_0())
+    } else {
+        d.child(
+            stack()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .child(name.pr_3())
+                .child(label),
+        )
+    };
+    row_preview(d, a, pic)
+}
+
+fn document_row(d: Stateful<Div>, a: &Asset, picker: bool) -> Stateful<Div> {
     let note = a.file_type == "note";
     let title = a.name.clone();
     let format = a.format.clone();

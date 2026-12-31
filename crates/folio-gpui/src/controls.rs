@@ -1692,6 +1692,9 @@ fn board_menu_groups() {
         assert!(menu.contains(&"发给右侧 Agent"));
         assert!(!menu.contains(&"作为参考图发到 AI 生图节点"));
     }
+    let menu = board_entries("画布项", &[&video], false, None, false, false);
+    assert!(menu.contains(&"发给右侧 Agent"));
+    assert!(!menu.contains(&"作为参考图发到 AI 生图节点"));
     let video_actions = board_quick(&[&video], false);
     assert!(video_actions.contains(&("还原裁切", true)));
     assert!(video_actions.contains(&("垂直翻转", true)));
