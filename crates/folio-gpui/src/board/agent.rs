@@ -1829,6 +1829,8 @@ impl Studio {
             }
             turn = turn.py_2();
             let mut user = stack()
+                .min_w_0()
+                .overflow_hidden()
                 .ml_5()
                 .rounded_xl()
                 .bg(rgb(0x262831))
@@ -1863,7 +1865,9 @@ impl Studio {
             turn = turn
                 .child(user.when(!t.prompt.is_empty(), |d| {
                     d.child(
-                        selectable(format!("user-{}-{i}", p.current), &t.prompt, w, cx).text_sm(),
+                        selectable(format!("user-{}-{i}", p.current), &t.prompt, w, cx)
+                            .flex_shrink_0()
+                            .text_sm(),
                     )
                 }))
                 .child(
@@ -1894,6 +1898,9 @@ impl Studio {
             if !t.text.is_empty() {
                 turn = turn.child(
                     div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .flex_shrink_0()
                         .mr_4()
                         .rounded_xl()
                         .bg(rgb(0x1f222b))
@@ -1927,18 +1934,15 @@ impl Studio {
                             .child(format!("{} 镜", story.plan.shots.len())),
                     );
                 let mut exports = bar().min_w_0().min_h_0().overflow_hidden();
-                for (key, label, pdf) in [
-                    ("story-long", "导出长图", false),
-                    ("story-pdf", "导出 PDF", true),
-                ] {
+                {
                     let id = id.clone();
                     exports = exports.child(
-                        button(key, label, cx, move |s, _, _| {
+                        button("story-export", "导出故事板", cx, move |s, _, _| {
                             if let (Some(b), Some(story)) =
                                 (&s.board.active, s.agent.chat().stories.get(&id))
                             {
                                 let snapshot = story.snapshot(b, &s.agent.outputs);
-                                s.export_sheet(Some(snapshot), false, pdf)
+                                s.choose_sheet(Some(snapshot))
                             }
                         })
                         .text_xs(),

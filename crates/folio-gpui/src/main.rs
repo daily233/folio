@@ -724,7 +724,7 @@ impl Studio {
                 if self.board.editing.is_some() {
                     self.finish_note()
                 } else if !self.board.panel.is_empty() {
-                    self.board.panel = ""
+                    self.cancel_board_panel()
                 } else if self.board.active.is_some() {
                     if self.board.grading.take().is_some() {
                         self.end_drag();

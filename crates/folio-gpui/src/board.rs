@@ -370,6 +370,8 @@ pub struct CanvasState {
     ink: paint::Ink,
     strokes: paint::Cache,
     collage: collage::Options,
+    sheet_snapshot: Option<(Board, usize)>,
+    sheet_pdf: bool,
     pub(crate) conflicts: std::collections::VecDeque<depth::Conflict>,
     numeric: Option<studio_panel::Numeric>,
     pub grading: Option<String>,
@@ -946,8 +948,7 @@ impl Studio {
     pub fn action(&mut self, op: &'static str, w: &mut Window, cx: &mut Context<Self>) {
         match op {
             "导出画布全景图 PNG…" => return self.export_sheet(None, true, false),
-            "导出故事板长图 PNG…" => return self.export_sheet(None, false, false),
-            "导出故事板 PDF…" => return self.export_sheet(None, false, true),
+            controls::SHEET => return self.choose_sheet(None),
             _ => {}
         }
         if op == "对比画面" || op.starts_with("卷帘对比") {
@@ -1151,15 +1152,22 @@ impl Studio {
             let _ = c.reply.send(p);
         }
     }
+    pub(crate) fn cancel_board_panel(&mut self) {
+        self.board.sheet_snapshot = None;
+        self.board.panel = "";
+    }
     pub fn board_modal_open(&self) -> bool {
         !self.board.conflicts.is_empty()
             || matches!(
                 self.board.panel,
-                collage::TITLE | "新建画布" | "重命名" | "删除画布"
+                collage::TITLE | collage::SHEET_TITLE | "新建画布" | "重命名" | "删除画布"
             )
     }
     pub fn board_modal(&self, cx: &Context<Self>) -> Div {
         let overlay = stack()
+            .overflow_hidden()
+            .min_h_0()
+            .min_w_0()
             .absolute()
             .inset_0()
             .occlude()
@@ -1203,6 +1211,7 @@ impl Studio {
                 ),
             );
         }
+        let sheet = self.board.panel == collage::SHEET_TITLE;
         let collage = self.board.panel == collage::TITLE;
         let remove = self.board.panel == "删除画布";
         let create = self.board.panel == "新建画布";
@@ -1210,17 +1219,24 @@ impl Studio {
             .w(px(380.))
             .shadow_lg()
             .child(ui::heading(self.board.panel));
-        if collage {
+        if collage || sheet {
             box_ = box_
+                .max_w_full()
+                .max_h_full()
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .overflow_hidden()
                 .min_h_0()
                 .min_w_0()
                 .on_mouse_down_out(cx.listener(|s, _, _, cx| {
-                    s.board.panel = "";
+                    s.cancel_board_panel();
                     cx.stop_propagation();
                     cx.notify();
                 }))
-                .child(self.collage_options(cx));
+                .child(if sheet {
+                    self.sheet_options(cx)
+                } else {
+                    self.collage_options(cx)
+                });
         } else if remove {
             box_ = box_.child("将移除画布和便签，保留原素材。");
         } else {
@@ -1236,7 +1252,7 @@ impl Studio {
                     .justify_end()
                     .gap_1()
                     .child(button("cancel-board", "取消", cx, |s, _, _| {
-                        s.board.panel = ""
+                        s.cancel_board_panel()
                     }))
                     .when(collage, |d| {
                         d.child(
@@ -1249,7 +1265,9 @@ impl Studio {
                     .child(
                         button(
                             "save-board",
-                            if collage {
+                            if sheet {
+                                "导出"
+                            } else if collage {
                                 "保存 PNG 文件"
                             } else if remove {
                                 "确认删除"
@@ -1267,6 +1285,13 @@ impl Studio {
         )
     }
     pub fn submit_board(&mut self, cx: &Context<Self>) {
+        if self.board.panel == collage::SHEET_TITLE {
+            self.board.panel = "";
+            if let Some((snapshot, _)) = self.board.sheet_snapshot.take() {
+                self.export_sheet(Some(snapshot), false, self.board.sheet_pdf);
+            }
+            return;
+        }
         if self.board.panel == collage::TITLE {
             self.export_collage(false);
             return;
