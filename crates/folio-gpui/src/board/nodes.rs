@@ -484,6 +484,13 @@ impl Studio {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.board.graph.expanded == Some(true)
+            && let Some(field) = &self.prompt_expanded
+        {
+            self.board.graph.mentions.close();
+            mentions::insert(field, j, false, w, cx);
+            return;
+        }
         let new = !self
             .board
             .graph
@@ -543,6 +550,9 @@ impl Studio {
         self.board.graph.mentions = Default::default();
         self.board.graph.editor = Some((id.clone(), field.clone()));
         cx.subscribe(&field, move |s, field, event, cx| {
+            if s.board.graph.expanded == Some(true) {
+                return;
+            }
             if !s
                 .board
                 .graph
@@ -1056,6 +1066,7 @@ impl Studio {
                             st.graph.end_edit();
                             if st.graph.expanded == Some(true) {
                                 st.graph.expanded = None;
+                                s.prompt_expanded = None;
                             }
                             st.graph.close_menus();
                         }
@@ -3242,6 +3253,7 @@ fn creation(
                 .child(
                     div()
                         .id("recipe-text")
+                        .pr_2()
                         .overflow_hidden()
                         .w_full()
                         .max_h(px(112.))
@@ -3746,20 +3758,80 @@ impl Studio {
         } else {
             Some(self.agent.prompt_data().0)
         };
-        if let Some(f) = field {
-            self.board.graph.expanded = Some(node);
-            f.update(cx, |i, cx| i.focus(w, cx));
+        let Some(source) = field else { return };
+        if ime::marked(w, cx) {
+            return;
+        }
+        let field = mentions::expanded_field(&source, w, cx);
+        self.mention_menu(node).blur();
+        self.board.graph.expanded = Some(node);
+        self.prompt_expanded = Some(field.clone());
+        cx.subscribe_in(&field, w, move |s, input, event: &InputEvent, w, cx| {
+            if s.board.graph.expanded != Some(node) || s.prompt_expanded.as_ref() != Some(input) {
+                return;
+            }
+            match event {
+                InputEvent::Change => {
+                    s.mention_menu(node).update(input.read(cx));
+                    s.sync_full_prompt(node, input, w, cx);
+                }
+                InputEvent::Focus => s.mention_menu(node).focused = true,
+                InputEvent::Blur => s.mention_menu(node).blur(),
+                _ => return,
+            }
+            cx.notify();
+        })
+        .detach();
+        let cursor = source.read(cx).cursor_position();
+        field.update(cx, |i, cx| i.set_cursor_position(cursor, w, cx));
+        cx.notify();
+    }
+
+    fn sync_full_prompt(
+        &mut self,
+        node: bool,
+        field: &Entity<InputState>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if node {
+            if let Some((id, small)) = &self.board.graph.editor {
+                mentions::mirror(field, small, w, cx);
+                if let Some(n) = self.board.active.as_mut().and_then(|b| node_mut(b, id)) {
+                    n.prompt = field.read(cx).value().to_string();
+                }
+            }
+        } else {
+            self.agent.sync_prompt_draft(field, w, cx);
         }
     }
-    pub(crate) fn close_prompt(&mut self, w: &mut Window) {
-        self.board.graph.expanded = None;
-        w.focus(&self.focus)
+
+    pub(crate) fn close_prompt(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if ime::marked(w, cx) {
+            return;
+        }
+        if let Some(node) = self.board.graph.expanded.take() {
+            if let Some(field) = self.prompt_expanded.take() {
+                self.sync_full_prompt(node, &field, w, cx);
+            }
+            self.mention_menu(node).blur();
+            if node {
+                self.save_board();
+            } else {
+                self.save_agent();
+            }
+        }
+        w.focus(&self.focus);
+        cx.notify();
     }
     pub(crate) fn prompt_overlay(&mut self, cx: &Context<Self>) -> Div {
         let st = &self.board;
         let node = st.graph.expanded.unwrap();
-        let (field, assets, id) = if node {
-            let Some((id, f)) = &st.graph.editor else {
+        let Some(field) = &self.prompt_expanded else {
+            return div();
+        };
+        let (assets, id) = if node {
+            let Some((id, _)) = &st.graph.editor else {
                 return div();
             };
             let Some(b) = &st.active else { return div() };
@@ -3776,10 +3848,9 @@ impl Studio {
                     ))
                 })
                 .collect();
-            (f.clone(), pics, Some(id.clone()))
+            (pics, Some(id.clone()))
         } else {
-            let (f, pics) = self.agent.prompt_data();
-            (f, pics, None)
+            (self.agent.prompt_data().1, None)
         };
         let menu = if node {
             &st.graph.mentions
@@ -3800,13 +3871,13 @@ impl Studio {
         let input = mentions::input_frame(
             mentions::Editor::Expanded(node),
             menu,
-            &field,
+            field,
             true,
             &assets,
             &mut self.decoder,
             cx,
         );
-        mentions::editor_mask(cx, |s, w, _| s.close_prompt(w)).child(
+        mentions::editor_mask(cx, Studio::close_prompt).child(
             mentions::editor_card()
                 .when(!assets.is_empty(), |d| {
                     d.child(ui::horizontal(mentions::tray(), &self.bars.prompt, refs))
@@ -3814,7 +3885,7 @@ impl Studio {
                 .child(input)
                 .child(
                     bar().justify_end().child(
-                        button("prompt-done", "完成", cx, |s, w, _| s.close_prompt(w))
+                        button("prompt-done", "完成", cx, Studio::close_prompt)
                             .bg(rgb(0xa6dfff))
                             .text_color(rgb(0x102030)),
                     ),

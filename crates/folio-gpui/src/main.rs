@@ -89,6 +89,8 @@ struct Studio {
     name: Entity<InputState>,
     tag: Entity<InputState>,
     notes: Entity<InputState>,
+    notes_expanded: Option<Entity<InputState>>,
+    prompt_expanded: Option<Entity<InputState>>,
     details: drawer::Details,
     editing: String,
 
@@ -507,6 +509,8 @@ impl Studio {
             name,
             tag,
             notes,
+            notes_expanded: None,
+            prompt_expanded: None,
             details: Default::default(),
             editing: String::new(),
             done,

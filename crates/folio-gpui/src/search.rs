@@ -146,6 +146,9 @@ fn nearest_palette() {
         rgb: 0xff0000,
         tolerance: 36,
     };
+    let mut colors = vec!["#000000".to_owned(); 8];
+    colors[7] = "#ff0000".into();
+    assert_eq!(f.score(&colors), Some(0));
     let mut matches: Vec<_> = ["#f01000", "#0000ff", "#ff0004", "#ff0000"]
         .into_iter()
         .filter_map(|v| f.score(&["bad-value".into(), v.into()]).map(|d| (d, v)))

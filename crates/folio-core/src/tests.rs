@@ -115,7 +115,7 @@ fn incremental_scan_enrich_skip_and_replace() {
         .unwrap()
         .unwrap();
     let palette = db.get_asset(&id).unwrap().unwrap().palette;
-    assert_eq!(palette.len(), 5);
+    assert_eq!(palette.len(), 8);
     assert!(crate::enrichment::pending(&db, &db.list_assets().unwrap())
         .unwrap()
         .is_empty());

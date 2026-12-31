@@ -814,6 +814,9 @@ impl Panel {
                 .placeholder("请输入你的设计需求")
         });
         cx.subscribe(&field, |s, f, event: &InputEvent, cx| {
+            if s.board.graph.expanded == Some(false) {
+                return;
+            }
             match event {
                 InputEvent::Change => s.agent.mentions.update(f.read(cx)),
                 InputEvent::Focus => s.agent.mentions.focused = true,
@@ -1230,7 +1233,12 @@ impl Studio {
     }
     pub(super) fn insert_agent_ref(&mut self, j: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.agent.mentions.close();
-        mentions::insert(&self.agent.field, j, false, w, cx)
+        let field = if self.board.graph.expanded == Some(false) {
+            self.prompt_expanded.as_ref().unwrap_or(&self.agent.field)
+        } else {
+            &self.agent.field
+        };
+        mentions::insert(field, j, false, w, cx)
     }
     pub(super) fn agent_send(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.start_agent(None, w, cx)
@@ -2905,6 +2913,15 @@ impl Panel {
     }
 }
 impl Panel {
+    pub(super) fn sync_prompt_draft(
+        &mut self,
+        field: &Entity<InputState>,
+        w: &mut Window,
+        cx: &mut Context<Studio>,
+    ) {
+        mentions::mirror(field, &self.field, w, cx);
+        self.chats[self.current].draft = field.read(cx).value().to_string();
+    }
     pub(super) fn prompt_data(&self) -> (Entity<InputState>, Vec<mentions::Preview>) {
         (
             self.field.clone(),

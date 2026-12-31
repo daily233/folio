@@ -1,5 +1,5 @@
 (() => {
-  let last,
+  let last, lastSrc,
     active,
     enabled = false;
   const button = document.createElement("button");
@@ -40,24 +40,85 @@
     }
     return "";
   }
+  const tabSelector = ".sp-tab:not([hidden])";
+  const detailPath = /^\/library\/[^/]+\/?$/;
+  const samples = ".cp-card, .sp-sample, .sp-app";
+  const cards = ".ml-style, .ml-style-card";
+  function stylePalette(doc, tab = doc.querySelector(tabSelector)) {
+    const colors = new Set();
+    for (const scope of [tab, doc]) {
+      if (!scope) continue;
+      for (const node of scope.querySelectorAll(".sp-colour")) {
+        if (node.closest(".sp-tab[hidden]")) continue;
+        const hex = node.style.getPropertyValue("--c").trim().toLowerCase();
+        if (/^#[a-f0-9]{6}$/.test(hex)) colors.add(hex);
+        if (colors.size === 8) break;
+      }
+      if (colors.size) break;
+    }
+    return [...colors];
+  }
+  function copyButton(img) {
+    if (!img || img.closest(".sp-tab[hidden]")) return;
+    const card = img.closest(cards);
+    for (let example = img.closest(samples); example; example = example.parentElement?.closest(samples)) {
+      if (card && !card.contains(example)) break;
+      const prompt = example.querySelector("button.cp-prompt");
+      if (prompt) return prompt;
+      if (example.matches?.(".cp-card")) break;
+    }
+    if (card) return card.querySelector("button.ml-style-copy-prompt-link");
+    if (img.closest(samples) && !img.closest(".sp-hero, .sp-q, .sp-renders")) return;
+    const tab = img.closest(tabSelector);
+    if (!tab && !img.closest(".sp-hero, .sp-q, .sp-renders")) return;
+    const scope = tab || document.querySelector(tabSelector) || document;
+    return [...scope.querySelectorAll("button.sp-action")].find(b =>
+      !b.closest("[hidden]") && /copy\s+(prompt|sref\s+code)/i.test(b.textContent));
+  }
+  async function copyStyle(btn, clip) {
+    const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const read = async () => {
+      try {
+        return await Promise.race([navigator.clipboard.readText(), delay(150).then(() => null)]);
+      } catch { return null; }
+    };
+    try {
+      const done = () => /copied!/i.test(btn.innerText || "") ||
+        !!btn.querySelector(".answer-done")?.getClientRects().length;
+      const before = await read();
+      const alreadyDone = done();
+      btn.click();
+      const deadline = Date.now() + 800;
+      for (let i = 0; i < 16 && Date.now() < deadline; i++) {
+        await delay(50);
+        const text = await read();
+        if (!text || /\[click to copy\]/i.test(text)) continue;
+        const prompt = cleanPrompt(text);
+        if (prompt && ((before !== null && before !== text) || (!alreadyDone && done()))) {
+          clip.prompt = prompt;
+          return;
+        }
+      }
+    } catch { /* Keep DOM metadata when the public action is unavailable. */ }
+  }
   async function fetchStyle(clip) {
-    if (!clip.prompt && /^\/library\/?$/.test(location.pathname) &&
-        new URL(clip.pageUrl).origin === location.origin &&
-        /^\/library\/[^/]+\/?$/.test(new URL(clip.pageUrl).pathname)) {
+    const url = new URL(clip.pageUrl);
+    if (url.pathname !== location.pathname && url.origin === location.origin && detailPath.test(url.pathname)) {
       try {
         const response = await fetch(clip.pageUrl, {
           credentials: "include", mode: "same-origin", signal: AbortSignal.timeout(2500),
         });
         if (response.ok) {
           const doc = new DOMParser().parseFromString(await response.text(), "text/html");
-          clip.prompt = sample(doc);
+          clip.palette = stylePalette(doc);
+          clip.prompt ||= sample(doc.querySelector(tabSelector) || doc);
         }
       } catch { /* Keep card metadata if the detail page is unavailable. */ }
     }
   }
   function completeStyle(clip, img) {
     clip.prompt = cleanPrompt(clip.prompt);
-    clip.sref = clip.prompt.match(/--sref\s+(\d+|https?:\S+)(?=\s|$)/i)?.[1] || "";
+    clip.sref = clip.prompt.match(/--sref\s+(https?:\S+|[\w]+(?:-[\w]+)*)(?=\s|$)/i)?.[1] || "";
     if (!clip.sref) {
       const version = img?.alt?.match(/Midjourney V[\d.]+/i)?.[0];
       const name = cleanPrompt(clip.title).replace(/\s*\(SREF codes\).*$/i, "");
@@ -73,7 +134,7 @@
     const sourceSite = sites[site] || location.hostname;
     const mid = site === "midlibrary.io";
     const root =
-      (mid && img?.closest(".cp-card, .sp-sample, .ml-style, .thin-cell, [data-style], [data-tile], figure, article, main")) ||
+      (mid && (img?.closest(cards) || img?.closest(samples) || img?.closest(".sp-hero, .sp-q, .sp-renders, .thin-cell, [data-style], [data-tile], figure, article, main"))) ||
       img?.closest(
         'article,figure,[role="dialog"],[data-testid*="pin"],[class*="project"],[class*="card"]',
       ) || document;
@@ -147,7 +208,7 @@
       +meta("og:image:width") > img?.naturalWidth
     )
       raw = meta("og:image");
-    const url = new URL(raw, location.href);
+    const url = new URL(imageUrl(raw) || src, location.href);
     if (site === "behance.net" && url.hostname.endsWith(".behance.net"))
       url.pathname = url.pathname.replace(/\/(?:404|808|1400)\//, "/max_3840/");
     if (site === "fab.com" && url.hostname.endsWith(".epicgames.com")) {
@@ -219,6 +280,8 @@
     if (site === "civitai.com" && url.hostname === "image.civitai.com")
       url.pathname = url.pathname.replace(/\/width=\d+\//, "/original=true/");
     return {
+      ...(mid && detailPath.test(location.pathname) && pageUrl === location.href &&
+        !img?.closest(cards) ? { palette: stylePalette(document, img?.closest(tabSelector) || undefined) } : {}),
       imageUrl: url.href,
       pageUrl,
       title,
@@ -271,7 +334,61 @@
   }
 
   let point;
-  function findVideo(point) {
+  function imageUrl(value) {
+    if (typeof value !== "string" || !value.trim()) return "";
+    try {
+      const url = new URL(value, location.href);
+      return /^https?:$/.test(url.protocol) ? url.href : "";
+    } catch { return ""; }
+  }
+
+  function findImageAt(x, y, target) {
+    const direct = el => el instanceof HTMLImageElement && !el.matches?.(".dp-cloud") &&
+      (imageUrl(el.currentSrc) || imageUrl(el.src));
+    const src = direct(target);
+    if (src) return { img: target, src };
+    const stack = (document.elementsFromPoint?.(x, y) || []).filter(el => el !== button && el !== toast);
+    const modal = target?.closest?.('dialog[open], [role="dialog"]') ||
+      target?.parentElement?.closest('[class*="lightbox" i], [class*="modal" i], [class*="enlarge" i]');
+    const area = el => {
+      const r = el.getBoundingClientRect?.();
+      if (!r || r.width < 40 || r.height < 40 || x < r.left || x >= r.right || y < r.top || y >= r.bottom) return 0;
+      const style = getComputedStyle(el);
+      return style.visibility === "hidden" || style.opacity === "0" || style.display === "none" ? 0 : r.width * r.height;
+    };
+    function largest(nodes) {
+      let best, size = 0;
+      for (const img of nodes) {
+        const src = direct(img);
+        if (!src) continue;
+        const pixels = area(img);
+        if (pixels > size) {
+          best = { img, src };
+          size = pixels;
+        }
+      }
+      return best;
+    }
+    const hit = largest(modal ? stack.filter(el => modal.contains(el)) : stack);
+    if (hit) return hit;
+    // Images with pointer-events:none are absent from elementsFromPoint.
+    const scope = modal || target?.parentElement || target;
+    if (scope && scope !== document.body && scope !== document.documentElement) {
+      const nested = largest(scope.querySelectorAll?.("img") || []);
+      if (nested) return nested;
+    }
+    for (const el of new Set([target, ...stack])) {
+      if (!el || el === button || el === toast || el === document.body || el === document.documentElement ||
+          el.matches?.(".dp-cloud") || (modal && !modal.contains(el)) || !area(el)) continue;
+      const css = getComputedStyle(el).backgroundImage || "";
+      for (const match of css.matchAll(/url\(\s*(?:"([^"]+)"|'([^']+)'|([^)]*))\s*\)/gi)) {
+        const src = imageUrl(match[1] || match[2] || match[3]);
+        if (src) return { img: el, src };
+      }
+    }
+  }
+
+  function pageVideos() {
     const videos = [];
     function visit(root) {
       for (const video of root.querySelectorAll("video")) videos.push(video);
@@ -280,6 +397,10 @@
       }
     }
     visit(document);
+    return videos;
+  }
+  function findVideo(point) {
+    const videos = pageVideos();
     const visible = video => {
       const r = video.getBoundingClientRect();
       const style = getComputedStyle(video);
@@ -394,7 +515,9 @@
       const clip = extract(img, src);
       if (target === "active_board") clip.target = target;
       if (clip.sourceSite === "MidLibrary") {
-        if (/^\/library\/?$/.test(location.pathname)) await fetchStyle(clip);
+        const btn = copyButton(img);
+        if (btn && !btn.disabled) await copyStyle(btn, clip);
+        if (clip.pageUrl !== location.href) await fetchStyle(clip);
         completeStyle(clip, img);
       }
       let result = await safeSend({ clip });
@@ -423,31 +546,67 @@
     "contextmenu",
     (e) => {
       point = { x: e.clientX, y: e.clientY };
-      last = e.target instanceof HTMLImageElement ? e.target : null;
+      const hit = findImageAt(point.x, point.y, e.target);
+      last = hit?.img || e.target;
+      lastSrc = hit?.src;
+      reportVideo();
     },
     true,
   );
   chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+    if (msg.checkVideo) {
+      reportVideo();
+      reply({ accepted: true });
+      return;
+    }
     if (msg.videoAction) {
       try { reply(captureVideo(msg.videoAction === "frame", msg.shortcut)); }
       catch (e) { reply({ error: e.message }); }
       return;
     }
-    if (msg.videoStatus) {
-      toast.textContent = msg.videoStatus;
-      document.documentElement.append(toast);
-      clearTimeout(timer);
-      timer = setTimeout(() => toast.remove(), 3500);
+    if ("collect" in msg) {
       reply({ accepted: true });
+      const hit = lastSrc ? { img: last, src: lastSrc } : point && findImageAt(point.x, point.y, last);
+      const src = hit?.src || imageUrl(msg.collect);
+      if (src) {
+        void collect(hit?.img || (last instanceof HTMLImageElement ? last : null), src, msg.target);
+        return;
+      }
+      showStatus("当前位置未检测到图片");
       return;
     }
-    if (msg.collect) {
+    if (msg.videoStatus) {
+      showStatus(msg.videoStatus);
       reply({ accepted: true });
-      void collect(last, msg.collect, msg.target);
     }
   });
+  function showStatus(text) {
+    toast.textContent = text;
+    document.documentElement.append(toast);
+    clearTimeout(timer);
+    timer = setTimeout(() => toast.remove(), 3500);
+  }
+  let lightVideo;
+  function videoState() {
+    lightVideo = Boolean(document.querySelector("video"));
+    return { videoPresence: lightVideo || pageVideos().length > 0, focused: document.hasFocus?.() };
+  }
+  function reportVideo() {
+    void safeSend(videoState());
+  }
+  if (typeof MutationObserver !== "undefined") {
+    let pending;
+    new MutationObserver(() => {
+      if (pending) return;
+      pending = setTimeout(() => {
+        pending = null;
+        if (Boolean(document.querySelector("video")) !== lightVideo) reportVideo();
+      }, 250);
+    }).observe(document.documentElement, { childList: true, subtree: true });
+    window.addEventListener("pagehide", () => void safeSend({ videoPresence: false }));
+  }
   function refresh() {
-    safeSend({ hover: true })
+    safeSend({ hover: true, ...videoState() })
       .then((v) => {
         enabled = Boolean(v?.hover);
         if (!enabled) button.remove();
@@ -473,6 +632,9 @@
   );
   window.addEventListener("scroll", () => button.remove(), true);
   button.onclick = (e) => {
-    if (e.isTrusted) void collect(active, active.currentSrc);
+    if (!e.isTrusted) return;
+    const src = imageUrl(active.currentSrc || active.src);
+    if (src && !active.matches(".dp-cloud")) void collect(active, src);
+    else showStatus("当前位置未检测到图片");
   };
 })();

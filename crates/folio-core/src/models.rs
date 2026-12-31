@@ -16,6 +16,7 @@ pub struct Asset {
     pub duration_sec: Option<f64>,
     pub fps: Option<String>,
     pub codec: Option<String>,
+    /// Half-star units, from 0 (unrated) through 10 (five stars).
     pub rating: u8,
     pub pinned: bool,
     pub tags: Vec<String>,

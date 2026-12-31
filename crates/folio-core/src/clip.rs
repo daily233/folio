@@ -25,6 +25,8 @@ pub struct Clip {
     pub prompt: String,
     pub negative_prompt: String,
     pub sref: String,
+    #[serde(default)]
+    pub palette: Vec<String>,
     pub tags: Vec<String>,
     pub folder_id: String,
     pub source_site: String,
@@ -285,6 +287,25 @@ fn image_headers(page: &str, url: &Url) -> reqwest::header::HeaderMap {
     headers.insert("sec-fetch-mode", HeaderValue::from_static("no-cors"));
     headers
 }
+pub fn clean_palette(values: &[String]) -> Vec<String> {
+    let mut colors = Vec::new();
+    for value in values {
+        if value.len() == 7
+            && value.starts_with('#')
+            && value[1..].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let color = value.to_ascii_lowercase();
+            if !colors.contains(&color) {
+                colors.push(color);
+                if colors.len() == 8 {
+                    break;
+                }
+            }
+        }
+    }
+    colors
+}
+
 impl Clip {
     pub async fn bytes(&mut self) -> Result<Vec<u8>, String> {
         use base64::{engine::general_purpose::STANDARD, Engine};
@@ -394,6 +415,7 @@ impl Clip {
         id: &str,
         drive: Option<&str>,
     ) -> Result<(), String> {
+        db.save_palette(id, &self.palette)?;
         let mut tags = self.tags.clone();
         tags.push(self.source_site.clone());
         tags.retain(|s| !s.is_empty());
@@ -646,6 +668,25 @@ mod tests {
         routing::{post, put},
         Router,
     };
+    #[test]
+    fn palette_input() {
+        assert!(serde_json::from_str::<Clip>("{}")
+            .unwrap()
+            .palette
+            .is_empty());
+        let mut values = vec![
+            "#ABCDEF".into(),
+            "#abcdef".into(),
+            "#ghi123".into(),
+            "#fff".into(),
+            "1234567".into(),
+        ];
+        values.extend((0..10).map(|n| format!("#{n:06x}")));
+        let colors = clean_palette(&values);
+        assert_eq!(colors.len(), 8);
+        assert_eq!(colors[0], "#abcdef");
+        assert_eq!(colors[7], "#000006");
+    }
     #[test]
     fn fake_ip_only_for_https_dns() {
         for ip in ["198.18.0.1", "198.19.255.255"] {
@@ -947,7 +988,8 @@ mod tests {
                 image_url: "https://example.org/a".into(),
                 prompt: "sky".into(),
                 sref: "12".into(),
-                source_site: "MJ".into(),
+                source_site: "MidLibrary".into(),
+                palette: vec!["#CC625A".into(), "#cc625a".into(), "bad".into()],
                 ..Default::default()
             };
             let result = Pending::prepare(
@@ -974,7 +1016,10 @@ mod tests {
             assert_eq!(a.sync_status, "synced");
             assert_eq!(std::fs::read(a.abs_path).unwrap(), data);
             assert!(a.note.contains("Prompt sky\n--sref 12"));
-            assert_eq!(a.tags, ["MJ"]);
+            assert_eq!(a.tags, ["MidLibrary"]);
+            assert_eq!(a.palette, ["#cc625a"]);
+            crate::enrichment::enrich(&db, &mut db.list_assets().unwrap(), |_| {}).unwrap();
+            assert_eq!(db.get_asset(&id).unwrap().unwrap().palette, ["#cc625a"]);
             assert_eq!(pending.save(&root, &db).unwrap(), (id, true));
             assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1)
         }

@@ -11,6 +11,7 @@ function clip(host, src, alt = "", srcset = "", retry, fixture) {
   class Image {
     dataset = {};
     closest(selector) {
+      if (fixture?.closest) return fixture.closest(selector);
       return selector.includes(".cp-card") ? fixture?.root : null;
     }
   }
@@ -22,12 +23,15 @@ function clip(host, src, alt = "", srcset = "", retry, fixture) {
       getContext: () => ({ drawImage() {} }),
       toBlob: (cb) => cb({ size: 6, data: "canvas" }),
     }),
-    querySelector: () => null,
+    querySelector: selector => fixture?.document?.querySelector(selector) || null,
     querySelectorAll: () => [],
     addEventListener(k, fn) {
       if (k === "contextmenu") context = fn;
     },
-    documentElement: { append(el) { if (retry) retry.toast = el.textContent; } },
+    documentElement: { append(el) {
+      if (retry) retry.toast = el.textContent;
+      if (fixture) fixture.toast = el.textContent;
+    } },
   };
   const runtime = {
     id: "fixture",
@@ -37,6 +41,7 @@ function clip(host, src, alt = "", srcset = "", retry, fixture) {
       },
     },
     async sendMessage(msg) {
+      if (fixture?.reports && "videoPresence" in msg) fixture.reports.push(msg.videoPresence);
       if (msg.clip) {
         saved = msg.clip;
         if (fixture) fixture.saved = saved;
@@ -50,7 +55,7 @@ function clip(host, src, alt = "", srcset = "", retry, fixture) {
     },
   };
   runInNewContext(js, {
-    URL, AbortSignal,
+    URL, AbortSignal, navigator: { clipboard: fixture?.clipboard },
     DOMParser: class { parseFromString() { return fixture.detail; } },
     fetch: async (url, options) => {
       if (fixture) {
@@ -67,15 +72,75 @@ function clip(host, src, alt = "", srcset = "", retry, fixture) {
     location: new URL("https://" + host),
     chrome: { runtime },
     document,
-    HTMLImageElement: Image,
+    MutationObserver: fixture?.reports ? class {
+      constructor(fn) { fixture.mutate = fn; }
+      observe() {}
+    } : undefined,
+    HTMLImageElement: Image, getComputedStyle: el => el.style || {},
     window: { addEventListener() {} },
-    setTimeout() {},
+    setTimeout(fn, ms) {
+      if (fixture?.clipboard && ms === 50) queueMicrotask(fn);
+      if (fixture?.reports && ms === 250) fixture.flush = fn;
+      return 1;
+    },
     clearTimeout() {},
   });
-  context({ target: img });
-  receive({ collect: src, target: retry?.target }, null, () => {});
+  const target = fixture?.overlay?.(img, document) || img;
+  context({ target, clientX: 150, clientY: 150 });
+  receive({ collect: src, target: retry?.target || fixture?.target }, null, () => {});
   return saved;
 }
+let hasVideo = false;
+const dynamic = {
+  reports: [],
+  document: { querySelector: selector => selector === "video" && hasVideo ? {} : null },
+};
+clip("example.org", "https://example.org/a.png", "", "", null, dynamic);
+for (hasVideo of [true, false]) {
+  dynamic.mutate();
+  dynamic.mutate();
+  dynamic.flush();
+}
+assert.deepEqual(dynamic.reports, [false, false, true, false]);
+for (const mode of ["stack", "dialog", "background", "blank"]) {
+  const url = "https://cdn.example.org/full.webp";
+  const fixture = {
+    target: "active_board",
+    root: card({ ".cp-prompt-text": "sunset --sref 456" }),
+    overlay(img, doc) {
+      const bounds = { left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 };
+      Object.assign(img, { currentSrc: url, getBoundingClientRect: () => bounds });
+      const cloud = Object.assign(new img.constructor(), {
+        currentSrc: "data:image/bmp;base64,AAA", matches: s => s === ".dp-cloud",
+        getBoundingClientRect: () => ({ ...bounds, width: 1200 }),
+      });
+      const icon = Object.assign(new img.constructor(), {
+        currentSrc: "https://cdn.example.org/icon.png",
+        getBoundingClientRect: () => ({ ...bounds, width: 48, height: 48 }),
+      });
+      const modal = { contains: () => true, querySelectorAll: () => [cloud, img] };
+      const overlay = {
+        dataset: {}, getBoundingClientRect: () => bounds,
+        closest: sel => mode === "dialog" && sel.includes("dialog") ? modal : null,
+        style: { backgroundImage: 'url("data:image/bmp;base64,AAA")' },
+      };
+      if (mode === "background") overlay.style.backgroundImage += ', url("' + url + '")';
+      doc.elementsFromPoint = () => [overlay, cloud, ...(mode === "stack" ? [icon, img] : [])];
+      return overlay;
+    },
+  };
+  clip("midlibrary.io/library/art", "", "", "", null, fixture);
+  await new Promise(resolve => setImmediate(resolve));
+  if (mode === "blank") {
+    assert.equal(fixture.toast, "当前位置未检测到图片");
+    assert.equal(fixture.saved, undefined);
+  } else {
+    assert.equal(fixture.saved.imageUrl, url);
+    assert.equal(fixture.saved.target, "active_board");
+    if (mode !== "background") assert.equal(fixture.saved.sref, "456");
+  }
+}
+console.log("Lightbox overlay, dialog, CSS background and blank space passed");
 const prompt = "ocean --sref 123 45 --p abc --ar 3:2 --stylize 200";
 const direct = { target: "active_board", calls: [], response: { target: "active_board" } };
 clip("example.org", "https://cdn.example.org/test.png", "", "", direct);
@@ -213,6 +278,57 @@ runInNewContext(background, {
 for (let n = 0; n < 2; n++)
   assert.ok((await new Promise(reply => handle({}, {}, reply))).newer);
 assert.equal(reloads, 1);
+assert.ok(manifest.permissions.includes("clipboardRead"));
+const expectedColors = ["#cc625a", "#ffffff", "#000000", "#000001", "#000002", "#000003", "#000004", "#000005"];
+for (const [path, container, result] of [
+  ["library", ".ml-style", "sky --sref 123 Copied!"],
+  ["categories/art", ".ml-style-card", "--sref 123"],
+  ["sref-codes", ".ml-style", "sky --sref 123"],
+  ["library/art", ".sp-hero", "sky --sref 123"],
+  ["library/art", ".sp-q", "sky --sref 123"],
+  ["library/art", ".cp-card", "sky --sref 123"],
+  ["library/art", ".sp-sample", "sky --sref 123"],
+  ["library/art", ".sp-app", "sky --sref 123"],
+  ["library/art", ".sp-renders", "sky --sref https://cdn.example.org/ref"],
+  ["library/art", ".cp-card", ""],
+  ["library/art", ".cp-card", "--sref [click to copy]"],
+]) {
+  const listing = container.startsWith(".ml");
+  let clicks = 0, reads = 0;
+  const btn = {
+    textContent: "Copy SREF code", closest: () => null, querySelector: () => null,
+    click() { clicks++; if (container === ".sp-q") this.innerText = "Copied!"; },
+  };
+  const tab = card({});
+  tab.querySelectorAll = sel => {
+    if (sel === "button.sp-action") return [btn];
+    if (sel !== ".sp-colour") return [];
+    return ["bad", "#CC625A", ...expectedColors, "#123456"].map(hex => ({
+      closest: () => null, style: { getPropertyValue: key => key === "--c" ? hex : "" },
+    }));
+  };
+  const doc = { querySelector: sel => sel === ".sp-tab:not([hidden])" ? tab : null };
+  const root = card({ link: listing && "/library/art", ".cp-prompt-text": "fallback --sref 77" });
+  const query = root.querySelector;
+  root.querySelector = sel => sel === (listing ? "button.ml-style-copy-prompt-link" : "button.cp-prompt") ? btn : query(sel);
+  const fixture = {
+    closest: sel => sel.split(", ").includes(container) ? root : null,
+    document: doc, detail: doc,
+    clipboard: { async readText() {
+      reads++;
+      if (container === ".sp-q" && !clicks) throw Error("denied");
+      return clicks && result ? result : "private";
+    } },
+  };
+  clip("midlibrary.io/" + path, "https://cdn.example.org/art.png", "", "", null, fixture);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(clicks, 1);
+  assert.ok(reads >= 2 && reads <= 17);
+  const valid = result && !result.includes("[");
+  assert.equal(fixture.saved.prompt, valid ? result.replace(" Copied!", "") : "fallback --sref 77");
+  assert.equal(fixture.saved.sref, valid ? result.split("--sref ")[1].split(" ")[0] : "77");
+  assert.deepEqual([...fixture.saved.palette], expectedColors);
+}
 console.log("MidLibrary detail/list and extension reload passed");
 
 // Exercise video selection behind player overlays and context invalidation in the real script.
@@ -323,6 +439,8 @@ await assert.rejects(worker.visibleFrame(active, { ...fallback.rect, left: -20 }
 console.log("Stale context, native video frames, metadata, direct video and screenshot crop passed");
 
 const menus = [], installed = [], posted = [];
+const visibility = new Map(), probes = [], imageRequests = [];
+let activateTab, updateTab, removeTab, presenceMessage;
 let clickMenu, command, shortcutResponse = fallback;
 const badges = [], statuses = [];
 runInNewContext(background, {
@@ -331,12 +449,19 @@ runInNewContext(background, {
     commands: { onCommand: { addListener(fn) { command = fn; } } },
     storage: { local: { setAccessLevel() {}, get: async () => ({ port: 41595, token: "local-test", folderId: "target" }) } },
     alarms: { onAlarm: event },
-    runtime: { onInstalled: { addListener(fn) { installed.push(fn); } }, onStartup: event, onMessage: event },
+    runtime: { onInstalled: { addListener(fn) { installed.push(fn); } }, onStartup: event, onMessage: { addListener(fn) { presenceMessage = fn; } } },
     contextMenus: {
       create(item) { menus.push(item); },
+      update(id, options) { visibility.set(id, options.visible); },
       onClicked: { addListener(fn) { clickMenu = fn; } },
     },
-    tabs: { ...worker.chrome.tabs, async sendMessage(id, msg, options) {
+    tabs: { ...worker.chrome.tabs,
+      onActivated: { addListener(fn) { activateTab = fn; } },
+      onUpdated: { addListener(fn) { updateTab = fn; } },
+      onRemoved: { addListener(fn) { removeTab = fn; } },
+      async sendMessage(id, msg, options) {
+      if (msg.checkVideo) return probes.push(id);
+      if ("collect" in msg) imageRequests.push(msg);
       if (options.frameId === 0) {
         assert.equal(id, active.id);
         if (msg.videoStatus) return statuses.push(msg.videoStatus);
@@ -361,6 +486,37 @@ runInNewContext(background, {
   },
 });
 installed[0]();
+await new Promise(resolve => setImmediate(resolve));
+assert.deepEqual(probes, [active.id]);
+for (const id of ["folio", "folio-board"]) {
+  assert.deepEqual([...menus.find(item => item.id === id).contexts], ["image", "page", "frame", "link"]);
+  await clickMenu({ menuItemId: id, frameId: 7 }, active);
+}
+assert.equal(imageRequests[0].collect, "");
+assert.equal(imageRequests[1].target, "active_board");
+const report = (id, frameId, videoPresence) =>
+  presenceMessage({ videoPresence }, { tab: { id }, frameId }, () => {});
+function assertMenus(visible) {
+  for (const id of ["folio-frame", "folio-video"]) assert.equal(visibility.get(id), visible);
+}
+report(active.id, 0, false);
+assertMenus(false);
+const otherTab = active.id + 1;
+report(otherTab, 7, true);
+assertMenus(false);
+activateTab({ tabId: otherTab });
+report(otherTab, 0, false);
+assertMenus(true);
+report(otherTab, 7, false);
+assertMenus(false);
+report(otherTab, 0, true);
+assertMenus(true);
+updateTab(otherTab, { status: "loading" }, { active: true });
+assertMenus(false);
+report(otherTab, 0, true);
+removeTab(otherTab);
+assertMenus(false);
+activateTab({ tabId: active.id });
 assert.equal(menus.find(m => m.id === "folio-board").title, "直投当前 Folio 画布");
 await clickMenu({ menuItemId: "folio-board", frameId: 7, srcUrl: "https://example.org/a.png" }, active);
 for (const menuItemId of ["folio-frame", "folio-video"]) {

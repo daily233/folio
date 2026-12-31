@@ -53,9 +53,9 @@ pub fn enrich<C: Cleanup>(
         pool.install(|| {
             batch.par_iter_mut().for_each(|a| {
                 let path = Path::new(&a.abs_path);
-                if a.file_type == "image" {
+                if a.file_type == "image" && a.palette.is_empty() {
                     a.palette = extract_palette(path)
-                } else {
+                } else if a.file_type == "video" {
                     let video = crate::video_meta::inspect(path, &a.format);
                     a.width = video.width;
                     a.height = video.height;
@@ -69,7 +69,7 @@ pub fn enrich<C: Cleanup>(
             let mut stmt = db
                 .conn
                 .prepare(
-                    "UPDATE assets SET palette_json=?, width=coalesce(?,width),
+                    "UPDATE assets SET palette_json=CASE WHEN palette_json='[]' THEN ? ELSE palette_json END, width=coalesce(?,width),
                  height=coalesce(?,height), duration_sec=?, fps=?, codec=?
                  WHERE id=? AND size_bytes=? AND modified_at=? AND abs_path=?",
                 )
@@ -117,21 +117,60 @@ pub fn extract_palette(path: &Path) -> Vec<String> {
     let Ok(img) = image::open(path) else {
         return Vec::new();
     };
-    let thumb = img.thumbnail_exact(16, 16).to_rgb8();
-    let mut buckets: HashMap<(u8, u8, u8), usize> = HashMap::new();
-    for px in thumb.pixels() {
-        let q = ((px[0] / 32) * 32, (px[1] / 32) * 32, (px[2] / 32) * 32);
-        *buckets.entry(q).or_insert(0) += 1;
+    let thumb = img
+        .resize_exact(32, 32, image::imageops::FilterType::Nearest)
+        .to_rgba8();
+    dominant_colors(
+        thumb
+            .pixels()
+            .filter(|p| p[3] > 16)
+            .map(|p| [p[0], p[1], p[2]]),
+    )
+}
+
+fn dominant_colors(pixels: impl Iterator<Item = [u8; 3]>) -> Vec<String> {
+    let mut buckets = HashMap::new();
+    for pixel in pixels {
+        let (count, sums) = buckets
+            .entry(pixel.map(|v| v / 16))
+            .or_insert((0u32, [0u32; 3]));
+        *count += 1;
+        for (sum, v) in sums.iter_mut().zip(pixel) {
+            *sum += u32::from(v);
+        }
     }
-    let mut sorted: Vec<((u8, u8, u8), usize)> = buckets.into_iter().collect();
-    sorted.sort_by(|a, b| b.1.cmp(&a.1));
-    let mut colors: Vec<String> = sorted
-        .into_iter()
-        .take(5)
-        .map(|((r, g, b), _)| format!("#{:02x}{:02x}{:02x}", r, g, b))
-        .collect();
-    if let Some(last) = colors.last().cloned() {
-        colors.resize(5, last);
+    let mut sorted: Vec<_> = buckets.into_values().collect();
+    sorted.sort_unstable_by(|a, b| b.cmp(a));
+    let mut colors: Vec<[u32; 3]> = Vec::new();
+    for (count, sums) in sorted {
+        let rgb = sums.map(|v| v / count);
+        if colors.iter().all(|other| {
+            rgb.iter()
+                .zip(other)
+                .map(|(a, b)| a.abs_diff(*b).pow(2))
+                .sum::<u32>()
+                >= 36 * 36
+        }) {
+            colors.push(rgb);
+            if colors.len() == 8 {
+                break;
+            }
+        }
     }
     colors
+        .into_iter()
+        .map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}"))
+        .collect()
+}
+
+#[test]
+fn distinct_colors_only() {
+    assert_eq!(
+        dominant_colors([[15, 0, 0], [16, 0, 0], [15, 0, 0]].into_iter()),
+        ["#0f0000"]
+    );
+    assert_eq!(
+        dominant_colors((0..12).map(|i| [i % 4 * 60, i / 4 * 60, 0])).len(),
+        8
+    );
 }
