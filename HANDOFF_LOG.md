@@ -1,45 +1,15 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
-## [2026-12-31 · 待开发] v0.6.5 已记录问题与根因清单（下次会话新开干净线程推进）
+## [2026-12-31] v0.6.5 — 大图剪贴板、窄便签防抖与故事板分层导出
 
-- **当前基线**：`origin/main` 已发布 `v0.6.4`（合并提交 `932ae620`，Tag `v0.6.4`）。下一版严格按 `AGENTS.md` 新开干净 Codex Cloud 线程（严禁复用旧线程），发版同步 6 份清单 + 4 份锁文件至 `0.6.5`，走单次快速 Windows 发布通道。
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.5-clipboard-flicker-storyboard) 基于 origin/main 的 5c7df781。六份清单、四份锁文件与包版本派生 UA 同步为 0.6.5。冻结的 src/ 未改动，src-tauri/ 仅同步清单与锁文件。只增加已有 windows 0.62.2 的功能开关。
 
-1. **修复 4K / 8K 拼图（及大图）复制到剪贴板报错 `拼图复制失败 · Unknown error while...`**
-   - **复现**：实机导出 4K 拼图点击「复制到剪贴板」时触发 `arboard` 的 `Unknown error while interacting with the clipboard`。
-   - **根因（已定位：`crates/folio-gpui/src/controls.rs` `controls::clipboard`）**：
-     - `arboard::Clipboard::set_image` 在 Windows 上无剪贴板锁占用重试（被系统剪贴板历史、微信/QQ、截图工具短暂占用即失败）；
-     - 仅写入未压缩 `CF_DIB`（4K/8K 拼图未压缩位图可达 60–260MB，叠加二次拷贝易触发 `GlobalAlloc`/`SetClipboardData` 失败，且丢失透明背景通道）。
-   - **改动**：
-     - Windows 端改用原生 Win32 剪贴板写入（复用已引入的 `windows` crate，不新增依赖）并加入短间隔退避重试（如 8–10 次 × 25ms）；
-     - 同时写入无损 `PNG` 剪贴板格式（`RegisterClipboardFormatW("PNG")`，体积小几十倍且完整保留透明通道，PS / Figma / 微信等优先读取）与 `CF_DIB` 兼容位图（超大 4K/8K 位图若 `CF_DIB` 分配失败则保底保证无损 `PNG` 写入成功）；
-     - 剪贴板错误提示转为清晰完整中文，避免截断英文错误；此函数为全仓共用入口，复制拼图、复制原图、复制调色图同步受益。
-
-2. **修复宽度不够时文字持续高频闪烁抖动问题（便签及窄容器临界折行振荡）**
-   - **复现**：实机测试 `v0.6.4` 时，当宽度不够（窄便签 / 临界折行宽度）时，文字会一直在闪。
-   - **根因排查与改动（重点：`crates/folio-gpui/src/board/notes.rs` `card()` / `fit()`，同步排查 `selectable.rs` 与窄侧栏 `board/agent.rs`）**：
-     - 重点核查 `gpui-component 0.5.1` 的 `Input` 内部 `RIGHT_MARGIN`、软换行宽度、垂直/水平滚动条显隐与 `scroll_to_cursor` 的反馈闭环：当便签宽度较窄（或处于单字宽/`AUTO_MAX` 临界折行处）时，`notes::card` 的 `right(-px(10.))` 与 `fit()` 测算值只要差 1–2px，就会造成滚动条出现 → 可用宽度变窄 → 多折一行 → 滚动偏移跳变 → 下帧重排的 2-frame 布局振荡死循环，表现为文字不停闪烁；
-     - 设定安全的最小有效便签宽度（确保任何字号与缩放下都能稳定容纳至少单个全角字符 + 内边距，不产生非法极窄折行宽度），给 `fit_height` 充足余量并彻底禁止便签编辑框内产生滚动条与光标水平/垂直反复回弹振荡；
-     - 同步检查并消除窄宽度下的 `selectable.rs`（Agent 280px 窄侧栏、文档预览、只读提示词）是否存在同类重排/滚动条闪烁，并补齐窄宽边界与稳定性单测。
-
-3. **修复故事板导出（PNG 长图与 PDF）未识别叠放在上层的图片/叠图合成问题**
-   - **复现**：在画布故事板里把新图片（或贴图/二次叠加图）叠放在镜头图上方后，导出故事板 PNG 长图或 PDF 时，叠在上面的图没有被识别出来，导出结果仍是底下原图（或上层图丢失/错配）。
-   - **根因（已定位：`crates/folio-gpui/src/board/collage.rs` L717–763 `pair()` / `sheet()` + `crates/folio-gpui/src/board/agent/story.rs` `snapshot()`）**：
-     - `type Shot = (BoardItem, Option<Layer>)` 每镜只允许挂**唯一 1 张图**；`pair()` 先把带 `-image` 后缀的原分镜图占住 `rows[j].1`，随后遍历到叠在上面的新图时因 `r.1.is_none()` 为假而被直接丢弃（或误配到其他空镜）；
-     - 且从 Agent 卡片导出调用 `Story::snapshot()` 时，只筛选了原始 `row.ids()`（原便签 + 原 `-image`），未收集画布上视觉叠压在该镜头画面上的新增图片、贴图或标注。
-   - **改动（PNG 故事板与 PDF 故事板共用逻辑，一次性修齐）**：
-     - 将每镜的视觉图层升级为有序图层集合（如 `Vec<Layer>`，按画布真实 `z_index` 从低到高排序）：
-       - 先确定每个镜头的基准画面框（原 `-image` 或与便签配对的主图）；
-       - 任何与该镜头画面矩形有空间重叠的更高/同区图片、视频帧、画笔标注（`stroke`）及叠在画面内的便签均归属到该镜头，按画布相对位置与 `z_index` 顺序叠合渲染（完整保留每张图的裁切、翻转、调色、灰度与透明通道）；
-       - 若新图直接覆盖替换旧图，上层高 `z_index` 图片自然完整呈现在最上方，不再被底下老 `-image` 抢占丢弃；
-     - `Story::snapshot()` 从画布收集镜头元素时，除原 `row.ids()` 与同分组项外，一并收集画布上与任意镜头画面有空间重叠的上层图片/标注，确保从 Agent 卡片、分组标题右键、多选右键导出 **PNG 故事板与 PDF 故事板** 效果 100% 一致；
-     - 补齐叠图覆盖、局部贴图叠放、多镜叠图不串镜及 `z_index` 渲染顺序单元测试。
-
-4. **合并「导出故事板 PNG / PDF」双入口为单一「导出故事板」按钮，导出时再选 PNG 或 PDF**
-   - **全仓入口收口（`AGENTS.md` 准则 #1、#2、#4）**：
-     - `crates/folio-gpui/src/board/agent.rs`：将右侧 Agent 故事板卡片上的「导出长图」和「导出 PDF」两个按钮合并为一个按钮 **「导出故事板」**；
-     - `crates/folio-gpui/src/controls.rs` & `board.rs`：将画布分组标题右键、多选组合右键里的「导出故事板长图 PNG…」和「导出故事板 PDF…」合并为单个菜单项 **「导出故事板…」**（含右键菜单分类与搜索测试同步更新）；
-   - **导出时选择格式（`crates/folio-gpui/src/board/collage.rs`）**：
-     - 点击任意「导出故事板」入口后，打开简洁克制的格式选择弹窗（复用现有拼图导出弹窗暗色视觉样式，支持 `Esc` 取消），提供 **`PNG 长图`** / **`PDF`** 两档清晰分段切换（点击导出时自动带对应 `.png` / `.pdf` 默认文件名与过滤器走保存流程），消除菜单与卡片里的双按钮冗余。
+- controls.rs 与 controls/bitmap.rs 统一服务拼图、原图、调色与深度图、视频帧复制。Windows 在开锁前编码透明 PNG 并准备自底向上 BGRA 位图，使用隐藏窗口、最多 10 次开锁尝试与 25ms 间隔。守卫负责关闭剪贴板、销毁窗口并释放未移交的句柄。原始像素超过 128 MiB 或兼容位图写入失败时保留 PNG 成功结果，旧应用可能只能通过保存文件导入。
+- board/notes.rs 核对 gpui-component 0.5.1 的 10px 右边距、绝对定位滚动条与滚动偏移限制。静态文本和编辑框使用相同的整数像素折行列，按字号与缩放限制最小宽度，逐行向上取整并抑制微小尺寸回写。selectable.rs 和 board/agent.rs 约束文档、提示词与窄栏消息宽度，保留外层滚动。
+- board/collage.rs 与 board/agent/story.rs 按原分镜 ID 或右侧配图确定画面框。组外图片、视频、笔迹与便签按中心或至少较小矩形 10% 的交集收集，跨镜取最大交集，同层保留画布顺序。PNG 与分页 PDF 共用局部坐标裁切合成，复用原图效果与矢量笔迹渲染。无原图或自由排列的便签依赖几何配对，需实机复核边界。
+- Agent 卡片、分组标题和多选右键统一为「导出故事板」，保留 PNG、长图、PDF 搜索。board.rs、main.rs 复用深色拼图弹窗，默认 PNG 长图，会话内记住格式，超过 96 镜提示 PDF。遮罩、取消和 Esc 释放快照。
+- 旧快照没有共享 CARGO_TARGET_DIR、ALSA 与 xkbcommon-x11 开发库。按本次授权跳过冷编译，补齐 rustfmt 与锁定依赖缓存。三项目 cargo fmt --check 和 cargo metadata --offline --locked 通过。独立 rustc --test 使用简化数据结构运行实际 DIB、便签宽高、图层归属和快照筛选函数，5 项通过。剪藏回归、扩展 JS 语法、98 个 SVG、3 份工作流 YAML 和 git diff --check 通过。
+- 已补充仓库单测，未运行完整 cargo check/test 或 Windows CI，未打包、打标签或发布。下一步审核分支并在 Windows 验证 PNG 回读、锁竞争与 4K/8K 粘贴、临界折行缩放、三入口叠图与 PDF 分页，再按仓库单次发布流程处理。
 
 ## [2026-12-31] v0.6.4 — 只读文本划选、紧凑便签和 4K / 8K 拼图
 

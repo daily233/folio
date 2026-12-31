@@ -434,6 +434,67 @@ fn export_geometry_effects_and_safety() {
             },
         ]
     };
+    // Reuse the real crop/grade pipeline. The upper opaque image wins
+    // even when supplied first, and the pen stays in world coordinates.
+    let mut base = photo.clone();
+    base.id = "a-image".into();
+    base.x = 100.;
+    let mut top = base.clone();
+    top.id = "cover".into();
+    top.z_index = 4;
+    top.crop_json = None;
+    top.grade_json = None;
+    top.flip_x = false;
+    top.flip_y = false;
+    let mut caption = note.clone();
+    caption.id = "a-note".into();
+    caption.x = 0.;
+    let mut pen = base.clone();
+    pen.kind = "stroke".into();
+    pen.id = "pen".into();
+    pen.z_index = 5;
+    pen.x = 120.;
+    pen.width = 20.;
+    pen.note_text =
+        json!({"tool":"Pen","color":0xff0000,"width":3.,"points":[[122.,10.],[138.,10.]]})
+            .to_string();
+    let shots = pair(
+        vec![top, caption, pen, base]
+            .into_iter()
+            .map(|item| Layer {
+                item,
+                asset: Some(a.clone()),
+                frame: None,
+            })
+            .collect(),
+    );
+    let (_, frame, stack) = &shots[0];
+    assert_eq!(
+        stack.iter().map(|l| l.item.z_index).collect::<Vec<_>>(),
+        [1, 4, 5]
+    );
+    let rendered = picture(frame.as_ref().unwrap(), stack, 80, 20, false, &mut None).unwrap();
+    assert_eq!(rendered[(30, 10)].0, [255, 0, 0, 255]);
+    assert_eq!(rendered[(75, 4)][0], 240);
+    let mut sticker = shots[0].2[1].item.clone();
+    sticker.x += 40.;
+    sticker.width = 20.;
+    let patch = picture(
+        frame.as_ref().unwrap(),
+        &[Layer {
+            item: sticker,
+            asset: Some(a.clone()),
+            frame: None,
+        }],
+        80,
+        20,
+        false,
+        &mut None,
+    )
+    .unwrap();
+    assert_eq!(patch[(39, 10)][3], 0);
+    assert_eq!(patch[(40, 10)][3], 255);
+    assert_eq!(patch[(60, 10)][3], 0);
     let mut one = layers();
     one.truncate(1);
     assert!(compose(one, Options::default(), false).is_ok());
@@ -594,37 +655,81 @@ fn frames(b: &Board) -> Vec<Layer> {
         .collect()
 }
 
+pub(super) const SHEET_TITLE: &str = "导出故事板";
+fn extension(pdf: bool) -> &'static str {
+    if pdf { "pdf" } else { "png" }
+}
 impl Studio {
+    pub(super) fn choose_sheet(&mut self, snapshot: Option<Board>) {
+        let snapshot = if let Some(snapshot) = snapshot {
+            snapshot
+        } else {
+            let Some(mut b) = self.board.active.clone() else {
+                return;
+            };
+            let selected = &self.board.selected.ids;
+            if let Some(group) = b
+                .groups
+                .iter()
+                .find(|g| selected.iter().all(|id| g.members.contains(id)))
+            {
+                b.name = group.name.clone();
+            }
+            retain_story(&mut b, &selected.iter().cloned().collect::<Vec<_>>());
+            b
+        };
+        let count = anchors(&snapshot.items.iter().collect::<Vec<_>>()).len();
+        self.board.sheet_snapshot = Some((snapshot, count));
+        self.board.panel = SHEET_TITLE;
+    }
+    pub(super) fn sheet_options(&self, cx: &Context<Self>) -> Div {
+        let mut modes = studio_panel::segments()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden();
+        for (label, pdf) in [("PNG 长图", false), ("PDF", true)] {
+            modes = modes.child(studio_panel::segment(
+                button(label, label, cx, move |s, _, _| s.board.sheet_pdf = pdf).min_w_0(),
+                self.board.sheet_pdf == pdf,
+            ));
+        }
+        let count = self
+            .board
+            .sheet_snapshot
+            .as_ref()
+            .map_or(0, |(_, count)| *count);
+        stack()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .gap_2()
+            .child(modes)
+            .child(div().text_xs().child(if self.board.sheet_pdf {
+                "多页 A4，适合打印与发审"
+            } else if count > 96 {
+                "长图最多支持 96 镜，建议选择 PDF"
+            } else {
+                "无损长图，适合预览分享"
+            }))
+    }
     pub(super) fn export_sheet(&self, snapshot: Option<Board>, panorama: bool, pdf: bool) {
         let Some(b) = snapshot.as_ref().or(self.board.active.as_ref()) else {
             return;
         };
-        let all = panorama || snapshot.is_some();
-        let selected = &self.board.selected.ids;
-        let title = if all {
-            b.name.clone()
-        } else {
-            b.groups
-                .iter()
-                .find(|g| selected.iter().all(|id| g.members.contains(id)))
-                .map_or_else(|| b.name.clone(), |g| g.name.clone())
-        };
+        let title = b.name.clone();
         let mut layers = if panorama { frames(b) } else { vec![] };
-        layers.extend(
-            b.items
-                .iter()
-                .filter(|i| all || selected.contains(&i.id))
-                .map(|i| Layer {
-                    item: i.clone(),
-                    asset: external::resolve(i, &self.library),
-                    frame: self
-                        .board
-                        .movie
-                        .as_ref()
-                        .filter(|m| m.item == i.id)
-                        .and_then(|m| m.frame()),
-                }),
-        );
+        layers.extend(b.items.iter().map(|i| {
+            Layer {
+                item: i.clone(),
+                asset: external::resolve(i, &self.library),
+                frame: self
+                    .board
+                    .movie
+                    .as_ref()
+                    .filter(|m| m.item == i.id)
+                    .and_then(|m| m.frame()),
+            }
+        }));
         if panorama {
             for n in &b.nodes {
                 let mut i = label(format!("{}\n{}", n.title, n.prompt), true, 15);
@@ -643,7 +748,7 @@ impl Studio {
         let done = self.done.clone();
         self.background(
             move || {
-                let ext = if pdf { "pdf" } else { "png" };
+                let ext = extension(pdf);
                 let suffix = if panorama { "全景" } else { "分镜" };
                 let name = title.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
                 let Some(path) = rfd::FileDialog::new()
@@ -714,7 +819,7 @@ impl Studio {
     }
 }
 
-type Shot = (BoardItem, Option<Layer>);
+type Shot = (BoardItem, Option<BoardItem>, Vec<Layer>);
 fn shot_number(n: &BoardItem) -> Option<usize> {
     let text = n.note_text.trim_start().strip_prefix('镜')?;
     let digits = text
@@ -725,41 +830,198 @@ fn shot_number(n: &BoardItem) -> Option<usize> {
         .collect::<String>();
     digits.parse().ok()
 }
-fn pair(layers: Vec<Layer>) -> Vec<Shot> {
-    let mut notes = vec![];
-    let mut images = vec![];
-    for l in layers {
-        match l.item.kind.as_str() {
-            "note" => notes.push(l.item),
-            "image" | "video" => images.push(l),
-            _ => {}
-        }
-    }
-    notes.sort_by(|a, b| {
+fn overlap(a: &BoardItem, b: &BoardItem) -> f64 {
+    let w = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
+    let h = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
+    w.max(0.) * h.max(0.)
+}
+fn media_item(i: &BoardItem) -> bool {
+    matches!(i.kind.as_str(), "image" | "video")
+}
+fn inside(i: &BoardItem, base: &BoardItem) -> bool {
+    let area = overlap(i, base);
+    let cx = i.x + i.width / 2.;
+    let cy = i.y + i.height / 2.;
+    area > 0.
+        && (area >= 0.1 * (i.width * i.height).min(base.width * base.height)
+            || ((base.x..=base.x + base.width).contains(&cx)
+                && (base.y..=base.y + base.height).contains(&cy)))
+}
+
+// Resolve original IDs first. A replacement over an occupied frame must
+// never become the primary image of the next empty row.
+fn anchors<'a>(items: &[&'a BoardItem]) -> Vec<(&'a BoardItem, Option<&'a BoardItem>)> {
+    let mut images: Vec<_> = items.iter().copied().filter(|i| media_item(i)).collect();
+    images.sort_by(|a, b| {
+        (b.width * b.height)
+            .total_cmp(&(a.width * a.height))
+            .then(a.z_index.cmp(&b.z_index))
+    });
+    let mut rows: Vec<_> = items
+        .iter()
+        .copied()
+        .filter(|i| i.kind == "note")
+        .map(|n| {
+            let exact = n.id.strip_suffix("-note").and_then(|key| {
+                images
+                    .iter()
+                    .copied()
+                    .find(|i| i.id.strip_suffix("-image") == Some(key))
+            });
+            (n, exact)
+        })
+        .collect();
+    // Caption notes inside an image are visuals, not extra shot rows.
+    let frames: Vec<_> = rows.iter().filter_map(|(_, base)| *base).collect();
+    rows.retain(|(n, base)| {
+        base.is_some()
+            || n.id.ends_with("-note")
+            || (!frames.iter().any(|i| inside(n, i))
+                && !images.iter().any(|i| {
+                    (i.x < n.x || i.z_index < n.z_index)
+                        && overlap(i, n) >= 0.5 * n.width * n.height
+                }))
+    });
+    rows.sort_by(|(a, _), (b, _)| {
         a.y.total_cmp(&b.y)
             .then_with(|| shot_number(a).cmp(&shot_number(b)))
             .then(a.x.total_cmp(&b.x))
     });
-    let mut rows: Vec<Shot> = notes.into_iter().map(|n| (n, None)).collect();
-    // Agent IDs remain stable when a shot is moved or a gap is filled later.
-    images.sort_by_key(|l| !l.item.id.ends_with("-image"));
-    for image in images {
-        let i = &image.item;
-        let exact =
-            i.id.strip_suffix("-image")
-                .and_then(|id| rows.iter().position(|r| r.0.id == format!("{id}-note")));
-        let nearest = || {
-            rows.iter()
-                .enumerate()
-                .filter(|(_, r)| r.1.is_none() && i.x >= r.0.x)
-                .min_by(|(_, a), (_, b)| (a.0.y - i.y).abs().total_cmp(&(b.0.y - i.y).abs()))
-                .map(|(j, _)| j)
-        };
-        if let Some(j) = exact.or_else(nearest) {
-            rows[j].1 = Some(image)
+    for i in images {
+        if rows
+            .iter()
+            .any(|(_, base)| base.is_some_and(|b| inside(i, b)))
+        {
+            continue;
+        }
+        if let Some((_, base)) = rows
+            .iter_mut()
+            .filter(|(n, _)| i.x >= n.x && i.y < n.y + n.height && i.y + i.height > n.y)
+            .min_by(|(a, _), (b, _)| (a.y - i.y).abs().total_cmp(&(b.y - i.y).abs()))
+        {
+            if base.is_none() {
+                *base = Some(i);
+            }
         }
     }
     rows
+}
+
+pub(super) fn retain_story(b: &mut Board, ids: &[String]) {
+    let mut keep: HashSet<String> = ids.iter().cloned().collect();
+    // A partial selection can omit the original image under a replacement.
+    for id in ids {
+        if let Some(key) = id.strip_suffix("-note") {
+            keep.insert(format!("{key}-image"));
+        }
+    }
+    // Fill missing shots before collecting their annotations.
+    let mut seeds: Vec<_> = b.items.iter().filter(|i| keep.contains(&i.id)).collect();
+    let rows = anchors(&seeds);
+    for i in b
+        .items
+        .iter()
+        .filter(|i| media_item(i) && !keep.contains(&i.id))
+    {
+        if rows.iter().any(|(n, base)| {
+            base.is_none()
+                && i.x >= n.x + n.width
+                && i.x <= n.x + n.width + 500.
+                && i.y < n.y + n.height
+                && i.y + i.height > n.y
+        }) {
+            seeds.push(i);
+        }
+    }
+    let rows = anchors(&seeds);
+    for i in &b.items {
+        if matches!(i.kind.as_str(), "image" | "video" | "stroke" | "note")
+            && rows
+                .iter()
+                .any(|(_, base)| base.is_some_and(|frame| inside(i, frame)))
+        {
+            keep.insert(i.id.clone());
+        }
+    }
+    b.items.retain(|i| keep.contains(&i.id));
+}
+
+fn pair(layers: Vec<Layer>) -> Vec<Shot> {
+    let items: Vec<_> = layers.iter().map(|l| &l.item).collect();
+    let mut rows: Vec<Shot> = anchors(&items)
+        .into_iter()
+        .map(|(n, b)| (n.clone(), b.cloned(), vec![]))
+        .collect();
+    for layer in layers {
+        let i = &layer.item;
+        if rows.iter().any(|r| r.0.id == i.id) {
+            continue;
+        }
+        let target = rows
+            .iter()
+            .position(|r| r.1.as_ref().is_some_and(|b| b.id == i.id))
+            .or_else(|| {
+                rows.iter()
+                    .enumerate()
+                    .filter_map(|(j, r)| {
+                        let base = r.1.as_ref()?;
+                        inside(i, base).then_some((j, overlap(i, base)))
+                    })
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|p| p.0)
+            });
+        if let Some(j) = target {
+            rows[j].2.push(layer);
+        }
+    }
+    for row in &mut rows {
+        row.2.sort_by_key(|l| l.item.z_index);
+    }
+    rows
+}
+
+fn picture(
+    base: &BoardItem,
+    layers: &[Layer],
+    w: u32,
+    h: u32,
+    gray: bool,
+    fonts: &mut Option<cosmic_text::FontSystem>,
+) -> Result<RgbaImage> {
+    ensure!(base.width > 0. && base.height > 0., "分镜画面尺寸无效");
+    let scale = (w as f64 / base.width).min(h as f64 / base.height);
+    let mut out = RgbaImage::new(
+        (base.width * scale).round().clamp(1., w as f64) as u32,
+        (base.height * scale).round().clamp(1., h as f64) as u32,
+    );
+    for l in layers {
+        let i = &l.item;
+        let x = ((i.x - base.x) * scale).round();
+        let y = ((i.y - base.y) * scale).round();
+        let width = ((i.x + i.width - base.x) * scale).round() - x;
+        let height = ((i.y + i.height - base.y) * scale).round() - y;
+        ensure!(
+            width * height <= MAX_PIXELS as f64 && width <= 65536. && height <= 65536.,
+            "叠层尺寸过大，请缩小后导出"
+        );
+        let (iw, ih) = (width.max(1.) as u32, height.max(1.) as u32);
+        let pixels = match i.kind.as_str() {
+            "note" => notes::raster(i, iw, ih, scale, fonts),
+            "stroke" => stroke(i, iw, ih, scale)?,
+            "image" | "video" => {
+                let src = depth::collage_pixels(
+                    l.asset.clone().context("找不到分镜原图")?,
+                    i.clone(),
+                    l.frame.clone(),
+                    gray,
+                )?;
+                imageops::resize(&src, iw, ih, imageops::FilterType::CatmullRom)
+            }
+            _ => continue,
+        };
+        imageops::overlay(&mut out, &pixels, x as i64, y as i64);
+    }
+    Ok(out)
 }
 
 fn sheet(
@@ -808,7 +1070,7 @@ fn sheet(
         0,
         0,
     );
-    for (j, (n, img)) in rows[start..end].iter().enumerate() {
+    for (j, (n, img, layers)) in rows[start..end].iter().enumerate() {
         let y = px(270 + j as u32 * 1032);
         let (w, h) = (px(1360), px(990));
         let head = label(
@@ -839,20 +1101,8 @@ fn sheet(
             (y + px(108)).into(),
         );
         let mut right = RgbaImage::from_pixel(w, h, Rgba([236, 239, 244, 255]));
-        if let Some(l) = img {
-            let src = depth::collage_pixels(
-                l.asset.clone().context("找不到分镜原图")?,
-                l.item.clone(),
-                l.frame.clone(),
-                gray,
-            )?;
-            let ratio = (w as f64 / src.width() as f64).min(h as f64 / src.height() as f64);
-            let picture = imageops::resize(
-                &src,
-                ((src.width() as f64 * ratio).round() as u32).clamp(1, w),
-                ((src.height() as f64 * ratio).round() as u32).clamp(1, h),
-                imageops::FilterType::CatmullRom,
-            );
+        if let Some(base) = img {
+            let picture = picture(base, layers, w, h, gray, fonts)?;
             imageops::overlay(
                 &mut right,
                 &picture,
@@ -937,6 +1187,51 @@ fn write_pdf(
     Ok(())
 }
 
+#[core::prelude::v1::test]
+fn sheet_format_selection() {
+    let mut state = CanvasState::default();
+    assert_eq!(extension(state.sheet_pdf), "png");
+    state.sheet_pdf = true;
+    assert_eq!(extension(state.sheet_pdf), "pdf");
+    state.sheet_pdf = false;
+    assert_eq!(extension(state.sheet_pdf), "png");
+}
+#[core::prelude::v1::test]
+fn layered_rows() {
+    let make = |kind: &str, id: &str, x: f64, y: f64, z: i64| {
+        let mut item = external::item(kind, String::new(), 100., 100.);
+        item.id = id.into();
+        item.x = x;
+        item.y = y;
+        item.z_index = z;
+        Layer {
+            item,
+            asset: None,
+            frame: None,
+        }
+    };
+    let rows = pair(vec![
+        make("note", "a-note", 0., 0., 0),
+        make("note", "b-note", 0., 100., 0),
+        make("image", "a-image", 120., 0., 1),
+        make("image", "b-image", 120., 100., 1),
+        make("video", "cross", 120., 70., 4),
+        make("image", "cover", 120., 0., 2),
+        make("stroke", "ink", 120., 0., 3),
+        make("note", "caption", 120., 0., 3),
+    ]);
+    assert_eq!(rows.len(), 2);
+    let ids = |j: usize| {
+        rows[j]
+            .2
+            .iter()
+            .map(|l| l.item.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(0), ["a-image", "cover", "ink", "caption"]);
+    assert_eq!(ids(1), ["b-image", "cross"]);
+    assert_eq!([extension(false), extension(true)], ["png", "pdf"]);
+}
 #[core::prelude::v1::test]
 fn sheets_and_panorama() {
     let layer = |kind: &str, y: f64| {

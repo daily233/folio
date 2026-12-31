@@ -137,7 +137,7 @@ impl Story {
         if !self.placed(b) {
             self.place(&mut copy, outputs, (0., 0.));
         }
-        let ids: Vec<_> = self
+        let mut ids: Vec<_> = self
             .rows
             .iter()
             .flat_map(|row| {
@@ -145,7 +145,10 @@ impl Story {
                 [a, b]
             })
             .collect();
-        copy.items.retain(|i| ids.contains(&i.id));
+        if let Some(group) = copy.groups.iter().find(|g| g.id == self.group_id) {
+            ids.extend(group.members.iter().cloned());
+        }
+        super::super::collage::retain_story(&mut copy, &ids);
         copy.name = self.plan.title.clone();
         copy
     }
@@ -335,6 +338,15 @@ fn paired_rows() {
         assert_eq!(b.recipes.len(), 2);
         assert_eq!(b.groups.len(), 1);
         assert_eq!(b.groups[0].members.len(), 4);
+        let mut overlay = b.items.iter().find(|i| i.kind == "image").unwrap().clone();
+        overlay.id = "overlay".into();
+        b.items.push(overlay);
+        assert!(
+            s.snapshot(&b, &outputs)
+                .items
+                .iter()
+                .any(|i| i.id == "overlay")
+        );
         let mut bottom = 0.;
         for r in &s.rows {
             let (note_item_id, image_id) = r.ids(&b);

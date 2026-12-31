@@ -131,12 +131,20 @@ pub(crate) fn copy(paths: Vec<String>, image: bool, fx: media::Effects) -> anyho
     };
     clipboard(pixels, &paths)
 }
+#[cfg(any(windows, test))]
+mod bitmap;
 pub fn clipboard(pixels: Option<image::RgbaImage>, paths: &[String]) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    if let Some(buf) = pixels {
+        return bitmap::write(buf);
+    }
     // Keep the X11 selection owner alive even after the decoding thread exits.
     static CLIP: std::sync::OnceLock<std::sync::Mutex<arboard::Clipboard>> =
         std::sync::OnceLock::new();
     if CLIP.get().is_none() {
-        let _ = CLIP.set(std::sync::Mutex::new(arboard::Clipboard::new()?));
+        let _ = CLIP.set(std::sync::Mutex::new(
+            arboard::Clipboard::new().map_err(|_| anyhow::anyhow!("无法打开剪贴板，请稍后重试"))?,
+        ));
     }
     let mut cb = CLIP
         .get()
@@ -148,9 +156,12 @@ pub fn clipboard(pixels: Option<image::RgbaImage>, paths: &[String]) -> anyhow::
             width: buf.width() as usize,
             height: buf.height() as usize,
             bytes: buf.into_raw().into(),
-        })?
+        })
+        .map_err(|_| anyhow::anyhow!("图片复制失败，请先保存为 PNG 文件"))?
     } else {
-        cb.set().file_list(paths)?
+        cb.set()
+            .file_list(paths)
+            .map_err(|_| anyhow::anyhow!("文件复制失败，请稍后重试"))?
     }
     Ok(())
 }
@@ -688,7 +699,7 @@ impl Studio {
             }));
         }
         let q = self.find.read(cx).value().to_lowercase();
-        let matches = |label: &str| Index::new(label, "", &[]).matches(&q);
+        let matches = |label: &str| menu_match(label, &q);
         let selected: Vec<_> = self
             .board
             .active
@@ -935,13 +946,12 @@ impl Studio {
             }
             if m.kind == "画布项" {
                 if selected.iter().any(|i| i.kind == "note")
-                    && (self.board.grouped() || selected.iter().any(|i| i.kind == "image"))
+                    && (self.board.grouped()
+                        || selected
+                            .iter()
+                            .any(|i| matches!(i.kind.as_str(), "image" | "video")))
                 {
-                    let pos = entries
-                        .iter()
-                        .position(|e| *e == "导出拼图 PNG…")
-                        .map_or(0, |i| i + 1);
-                    entries.splice(pos..pos, ["导出故事板长图 PNG…", "导出故事板 PDF…"]);
+                    insert_sheet(&mut entries);
                 }
                 if self.board.graph.selected.is_empty()
                     && self.board.active.as_ref().is_some_and(|b| {
@@ -1588,12 +1598,31 @@ fn board_entries(
     entries.push("从画布移除");
     entries
 }
+pub(crate) const SHEET: &str = "导出故事板…";
+fn insert_sheet(entries: &mut Vec<&'static str>) {
+    let pos = entries
+        .iter()
+        .position(|e| *e == "导出拼图 PNG…")
+        .map_or(0, |i| i + 1);
+    entries.insert(pos, SHEET);
+}
+fn menu_match(label: &str, q: &str) -> bool {
+    Index::new(label, if label == SHEET { "png 长图 pdf" } else { "" }, &[]).matches(q)
+}
+#[core::prelude::v1::test]
+fn single_story_export() {
+    let mut entries = vec!["导出拼图 PNG…", "打组"];
+    insert_sheet(&mut entries);
+    assert_eq!(entries, ["导出拼图 PNG…", "导出故事板…", "打组"]);
+    for q in ["故事板", "png", "pdf", "长图"] {
+        assert!(menu_match(SHEET, q));
+    }
+    assert_eq!(board_symbol(SHEET), ("导出与入库", "collage"));
+}
 fn board_symbol(label: &str) -> (&'static str, &'static str) {
     match label {
         "导入到素材库" => ("导出与入库", "import"),
-        "导出故事板长图 PNG…" | "导出故事板 PDF…" | "导出画布全景图 PNG…" | "导出拼图 PNG…" => {
-            ("导出与入库", "collage")
-        }
+        SHEET | "导出画布全景图 PNG…" | "导出拼图 PNG…" => ("导出与入库", "collage"),
         "复制原图" => ("导出与入库", "image"),
         "复制文件" => ("导出与入库", "copy"),
         "调色盘…" => ("调色与编辑", "palette"),

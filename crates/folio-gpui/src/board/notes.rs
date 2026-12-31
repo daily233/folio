@@ -77,8 +77,14 @@ const LEADING: f32 = 1.35;
 fn padding(width: f64, height: f64) -> f64 {
     8_f64.min(width.min(height) * 0.2)
 }
+// Input 0.5.1 reserves this inside the viewport. Keep its absolute
+// scrollbar in that gutter, outside the clipped text column.
+const INPUT_MARGIN: f32 = 10.;
+fn minimum_width(size: f32, k: f64) -> f64 {
+    (16. + (size as f64 + 5.) / k).ceil()
+}
 fn wrap_width(width: f64, k: f64) -> f32 {
-    (((width - 2. * padding(width, f64::MAX)) * k) as f32 - 1.).max(1.)
+    (((width - 16.) * k) as f32 - 2.).floor().max(1.)
 }
 fn visual_rows(text: &str, mut wraps: impl FnMut(&str) -> usize) -> usize {
     text.split('\n').map(|line| 1 + wraps(line)).sum()
@@ -97,17 +103,23 @@ fn auto_width(text: &str, measure: impl FnOnce(&str) -> f64) -> f64 {
 }
 fn fit_width(i: &mut BoardItem, fixed: bool, measure: impl FnOnce(&str) -> f64) {
     if !fixed {
-        i.width = auto_width(&i.note_text, measure);
+        let next = auto_width(&i.note_text, measure);
+        if (i.width - next).abs() > 1. || i.width > AUTO_MAX || i.width < 64. {
+            i.width = next;
+        }
     }
 }
 fn content_height(rows: usize, size: f32, k: f64) -> f64 {
-    let line = (size * LEADING).round().max(1.);
+    let line = (size * LEADING).ceil().max(1.);
     (16. + (rows.max(1) as f64 * line as f64 + 3.) / k)
         .ceil()
         .max(EMPTY_SIZE.1)
 }
 fn fit_height(i: &mut BoardItem, rows: usize, size: f32, k: f64) {
-    i.height = content_height(rows, size, k);
+    let next = content_height(rows, size, k);
+    if next > i.height || (i.height - next) * k > 1. {
+        i.height = next;
+    }
 }
 
 // Background preparation and off-screen storyboard snapshots have no GPUI window.
@@ -175,6 +187,7 @@ pub(super) fn fit(i: &mut BoardItem, k: f64, w: Option<&Window>, cx: &App) {
         };
         advance as f64 / k
     });
+    i.width = i.width.max(minimum_width(size, k));
     let width = px(wrap_width(i.width, k));
     // InputState counts rows with LineWrapper, while painting shapes WrappedLines.
     let mut wrapper = cx.text_system().line_wrapper(style.font(), px(size));
@@ -204,30 +217,48 @@ pub(super) fn card(
     k: f64,
 ) -> (Div, bool) {
     let style = Style::parse(i.crop_json.as_deref());
+    let size = (style.font_size as f32 * k as f32).clamp(1., 512.);
+    let width = px(wrap_width(i.width.max(minimum_width(size, k)), k));
+    let column = div()
+        .relative()
+        .w(width)
+        .h_full()
+        .flex_shrink_0()
+        .overflow_hidden()
+        .min_w_0()
+        .min_h_0();
+    let column = if let Some(input) = editor {
+        column.child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .w(width + px(INPUT_MARGIN))
+                .h_full()
+                .child(
+                    style.format(
+                        Input::new(input)
+                            .appearance(false)
+                            .bordered(false)
+                            .focus_bordered(false)
+                            .p_0()
+                            .size_full(),
+                        k,
+                    ),
+                ),
+        )
+    } else {
+        column.child(
+            style
+                .format(div().w(width).min_w_0().whitespace_normal(), k)
+                .child(i.note_text.clone()),
+        )
+    };
     let card = card
         .bg(rgba(style.bg_color))
-        .p(px((padding(i.width, i.height) * k) as f32));
-    let card =
-        if let Some(input) = editor {
-            // Compensate for gpui-component 0.5.1 input::element::RIGHT_MARGIN.
-            card.child(
-                div()
-                    .relative()
-                    .size_full()
-                    .min_w_0()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .child(div().absolute().inset_0().right(-px(10.)).child(
-                        style.format(Input::new(input).appearance(false).p_0().size_full(), k),
-                    )),
-            )
-        } else {
-            card.child(
-                style
-                    .format(div().w_full().min_w_0().whitespace_normal(), k)
-                    .child(i.note_text.clone()),
-            )
-        };
+        .overflow_hidden()
+        .p(px((padding(i.width, i.height) * k) as f32))
+        .child(column);
     (card, style.bg_color & 0xff == 0)
 }
 impl Studio {
@@ -530,6 +561,22 @@ fn inherited_style_roundtrip() {
     assert_eq!(Style::parse(note.crop_json.as_deref()), style);
     inherit(&mut note, None);
     assert_eq!(note.crop_json, Some(default_json()));
+}
+#[core::prelude::v1::test]
+fn narrow_layout_converges() {
+    for k in [0.125, 0.75, 1., 2.5] {
+        for size in [17., 48.] {
+            let width = minimum_width(size, k);
+            assert!(wrap_width(width, k) >= size + 2.);
+            assert_eq!(wrap_width(320., 1.), wrap_width(320.49, 1.));
+        }
+    }
+    let mut i = external::item("note", "镜".into(), 320., 42.);
+    for n in 0..20 {
+        fit_width(&mut i, false, |_| 295. + (n % 2) as f64);
+        fit_height(&mut i, 3, 17., 1.);
+        assert_eq!((i.width, i.height), (320., 88.));
+    }
 }
 #[core::prelude::v1::test]
 fn compact_notes_and_manual_width() {

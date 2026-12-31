@@ -126,7 +126,13 @@ pub fn root(d: Div, cx: &Context<Studio>) -> Div {
 pub fn selectable(id: String, text: &str, _: &mut Window, cx: &mut Context<Studio>) -> Div {
     let active = cx.global::<Active>();
     let mut styled = StyledText::new(text.to_owned());
-    let mut block = div().w_full().min_w_0().whitespace_normal().cursor_text();
+    let mut block = div()
+        .w_full()
+        .min_w_0()
+        .min_h_0()
+        .overflow_hidden()
+        .whitespace_normal()
+        .cursor_text();
     if active.selection.id == id && active.selection.text == text {
         // Only publish a layout after its text has been measured and prepainted.
         let current = styled.layout().clone();
