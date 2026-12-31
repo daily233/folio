@@ -453,7 +453,7 @@ fn annotations_use_world_coordinates_and_note_alpha() {
     };
     let transparent = notes::raster(&i, 100, 100, 1., &mut None);
     assert_eq!(transparent[(20, 20)][3], 0);
-    assert_eq!(transparent[(0, 20)][3], 255);
+    assert_eq!(transparent[(0, 20)][3], 0);
     for tool in ["Pen", "Rect", "Arrow"] {
         i.note_text =
             json!({"tool":tool,"color":0xff0000,"width":2.5,"points":[[110.,-40.],[190.,40.]]})

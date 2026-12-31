@@ -122,7 +122,7 @@ pub(super) fn item(kind: &str, text: String, width: f64, height: f64) -> BoardIt
         flip_x: false,
         flip_y: false,
         grayscale: false,
-        crop_json: None,
+        crop_json: (kind == "note").then(super::notes::default_json),
         grade_json: None,
         depth_json: None,
         note_text: text,

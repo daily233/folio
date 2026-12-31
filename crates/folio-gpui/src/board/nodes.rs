@@ -1524,7 +1524,17 @@ impl Studio {
                 let compatible = st.graph.targets.contains(&port);
                 let text = matches!(port, NodeTextOut { .. } | NodePromptIn { .. });
                 let progress = st.graph.hover.get(&port).copied().unwrap_or_default();
-                let radius = port_radius(v.k, progress);
+                let mut radius = port_radius(v.k, progress);
+                if key(&port).0
+                    && let Some(i) = b.items.iter().find(|i| i.id == key(&port).1)
+                {
+                    radius = radius.min(i.width.min(i.height) * v.k * 0.2);
+                    if radius < 1. {
+                        continue;
+                    }
+                }
+                let hit_radius = if key(&port).0 { radius } else { 12. };
+                let center = ((x * v.k + v.x).round(), (y * v.k + v.y).round());
                 let color = if compatible {
                     0x80f2cd
                 } else if text {
@@ -1534,9 +1544,9 @@ impl Studio {
                 };
                 let mut dot = div()
                     .absolute()
-                    .left(coord((x * v.k + v.x).round() - 12.))
-                    .top(coord((y * v.k + v.y).round() - 12.))
-                    .size(px(24.))
+                    .left(coord(center.0 - hit_radius))
+                    .top(coord(center.1 - hit_radius))
+                    .size(coord(hit_radius * 2.))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1545,6 +1555,7 @@ impl Studio {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .flex_shrink_0()
                             .size(coord(radius * 2. + 7.))
                             .rounded_full()
                             .bg(rgba(color << 8 | (progress * 58.) as u32))
@@ -1561,6 +1572,10 @@ impl Studio {
                     dot = dot.cursor(CursorStyle::Crosshair).on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                            let p = s.board.local(e.position);
+                            if key(&port).0 && (p.0 - center.0).hypot(p.1 - center.1) > radius {
+                                return;
+                            }
                             cx.stop_propagation();
                             s.finish_note();
                             w.focus(&s.focus);

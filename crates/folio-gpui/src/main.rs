@@ -698,6 +698,10 @@ impl Studio {
             return;
         }
         if e.keystroke.key == "escape" {
+            if self.board.font_menu.take().is_some() {
+                cx.notify();
+                return;
+            }
             if self.board.cancel_numeric() {
                 w.focus(&self.focus);
                 cx.notify();
@@ -819,6 +823,11 @@ impl Studio {
                     }
                 }
                 "delete" if !self.cg.open && self.confirm.is_none() => self.delete(),
+                "note"
+                    if board && self.board.editing.is_none() && self.keys.recording.is_none() =>
+                {
+                    self.action("便签", w, cx)
+                }
                 "pen" if board => self.drawing(board::Tool::Pen),
                 "erase" if board => self.drawing(board::Tool::Erase),
                 "undo" | "redo" if board => self.history(action == "redo"),
