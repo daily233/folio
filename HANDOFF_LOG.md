@@ -1,9 +1,11 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
-## [2027-01-01] v0.6.9 — Midlibrary 公开提示词与 SREF 自动收录、官方色板和八色提取
+## [2027-01-01] v0.6.9 — Midlibrary 公开提示词与 SREF 自动收录、官方色板和八色提取、灯箱剪藏与视频菜单修复
 
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.9-midlibrary-prompt-and-palette) 基于 origin/main 的 bcd71100。六份清单、四份锁文件与 CARGO_PKG_VERSION 派生 UA 同步至 0.6.9。冻结的 src/ 未改动，src-tauri/ 仅同步版本及锁文件，无新增 Cargo 依赖。
 
+- 第三项在 16ad9db4 上追加，保持 0.6.9。content.js 在右键时按坐标探测直接图片、遮罩下可见大图、灯箱容器图片和 CSS 背景，忽略 dp-cloud、BMP 占位和小图标。Chrome 未给 srcUrl 时复用命中的节点和 HTTP(S) 地址，保留 Midlibrary 提示词、色板和直投目标。空白处只提示「当前位置未检测到图片」。background.js 将两个图片入口扩展至 image、page、frame、link，按标签页汇总各框架的视频状态。初始化、焦点、右键和 DOM 变动时上报，切页、导航、关闭及服务工作线程重启时刷新，保留视频快捷键和开放 Shadow DOM 抓帧。
+- 追加验证覆盖遮罩、对话框、CSS 背景、BMP 占位、无图提示、动态视频增删、子框架及多标签页菜单切换。剪藏回归、三个 JS 语法检查、三个清单格式及离线锁定元数据检查、差异检查通过。未在真实 Chrome 中验证菜单刷新时序，需重新加载扩展并刷新已打开的网页，实测 Midlibrary、Pinterest 灯箱和 B 站、YouTube 播放页。
 - manifest.json 增加 clipboardRead。content.js 仅在 Midlibrary 显式收录且定位到公开按钮时读取基线并代点。覆盖列表、分类、SREF、相关推荐、当前平台顶图和各示例图，保留悬浮收录、右键入库、直投当前画布及 403 重试。短轮询等待文本变化或成功状态，剔除占位符，超时或受限回退 DOM。网站复制会改变系统剪贴板。详情页和同源抓取页优先按可见平台的 sp-colour 顺序取前八个不同颜色。
 - folio-core 的 clip.rs、db.rs 对旧 JSON 缺省兼容，严格清洗六位十六进制颜色。普通及云盘优先入库共用剪藏标注流程。enrichment.rs 跳过已有色板，SQLite 写入时再次保护，避免过期任务覆盖。普通图片以 32×32 最近邻采样，过滤近透明像素，按量化桶频率和均色距离筛选，最多八色，不重复补位。未批量重算历史非空色板。
 - GPUI 的 board/external.rs 与 backend.rs 保留暂存记录中的提示词和色板，画布导入后按素材 ID 保存备注和颜色。drawer.rs 色条等分并去除横向内边距，保留悬停、左键同色搜索和右键复制。search.rs 验证第八格参与匹配。

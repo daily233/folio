@@ -1,5 +1,5 @@
 (() => {
-  let last,
+  let last, lastSrc,
     active,
     enabled = false;
   const button = document.createElement("button");
@@ -208,7 +208,7 @@
       +meta("og:image:width") > img?.naturalWidth
     )
       raw = meta("og:image");
-    const url = new URL(raw, location.href);
+    const url = new URL(imageUrl(raw) || src, location.href);
     if (site === "behance.net" && url.hostname.endsWith(".behance.net"))
       url.pathname = url.pathname.replace(/\/(?:404|808|1400)\//, "/max_3840/");
     if (site === "fab.com" && url.hostname.endsWith(".epicgames.com")) {
@@ -334,7 +334,61 @@
   }
 
   let point;
-  function findVideo(point) {
+  function imageUrl(value) {
+    if (typeof value !== "string" || !value.trim()) return "";
+    try {
+      const url = new URL(value, location.href);
+      return /^https?:$/.test(url.protocol) ? url.href : "";
+    } catch { return ""; }
+  }
+
+  function findImageAt(x, y, target) {
+    const direct = el => el instanceof HTMLImageElement && !el.matches?.(".dp-cloud") &&
+      (imageUrl(el.currentSrc) || imageUrl(el.src));
+    const src = direct(target);
+    if (src) return { img: target, src };
+    const stack = (document.elementsFromPoint?.(x, y) || []).filter(el => el !== button && el !== toast);
+    const modal = target?.closest?.('dialog[open], [role="dialog"]') ||
+      target?.parentElement?.closest('[class*="lightbox" i], [class*="modal" i], [class*="enlarge" i]');
+    const area = el => {
+      const r = el.getBoundingClientRect?.();
+      if (!r || r.width < 40 || r.height < 40 || x < r.left || x >= r.right || y < r.top || y >= r.bottom) return 0;
+      const style = getComputedStyle(el);
+      return style.visibility === "hidden" || style.opacity === "0" || style.display === "none" ? 0 : r.width * r.height;
+    };
+    function largest(nodes) {
+      let best, size = 0;
+      for (const img of nodes) {
+        const src = direct(img);
+        if (!src) continue;
+        const pixels = area(img);
+        if (pixels > size) {
+          best = { img, src };
+          size = pixels;
+        }
+      }
+      return best;
+    }
+    const hit = largest(modal ? stack.filter(el => modal.contains(el)) : stack);
+    if (hit) return hit;
+    // Images with pointer-events:none are absent from elementsFromPoint.
+    const scope = modal || target?.parentElement || target;
+    if (scope && scope !== document.body && scope !== document.documentElement) {
+      const nested = largest(scope.querySelectorAll?.("img") || []);
+      if (nested) return nested;
+    }
+    for (const el of new Set([target, ...stack])) {
+      if (!el || el === button || el === toast || el === document.body || el === document.documentElement ||
+          el.matches?.(".dp-cloud") || (modal && !modal.contains(el)) || !area(el)) continue;
+      const css = getComputedStyle(el).backgroundImage || "";
+      for (const match of css.matchAll(/url\(\s*(?:"([^"]+)"|'([^']+)'|([^)]*))\s*\)/gi)) {
+        const src = imageUrl(match[1] || match[2] || match[3]);
+        if (src) return { img: el, src };
+      }
+    }
+  }
+
+  function pageVideos() {
     const videos = [];
     function visit(root) {
       for (const video of root.querySelectorAll("video")) videos.push(video);
@@ -343,6 +397,10 @@
       }
     }
     visit(document);
+    return videos;
+  }
+  function findVideo(point) {
+    const videos = pageVideos();
     const visible = video => {
       const r = video.getBoundingClientRect();
       const style = getComputedStyle(video);
@@ -488,31 +546,67 @@
     "contextmenu",
     (e) => {
       point = { x: e.clientX, y: e.clientY };
-      last = e.target instanceof HTMLImageElement ? e.target : null;
+      const hit = findImageAt(point.x, point.y, e.target);
+      last = hit?.img || e.target;
+      lastSrc = hit?.src;
+      reportVideo();
     },
     true,
   );
   chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+    if (msg.checkVideo) {
+      reportVideo();
+      reply({ accepted: true });
+      return;
+    }
     if (msg.videoAction) {
       try { reply(captureVideo(msg.videoAction === "frame", msg.shortcut)); }
       catch (e) { reply({ error: e.message }); }
       return;
     }
-    if (msg.videoStatus) {
-      toast.textContent = msg.videoStatus;
-      document.documentElement.append(toast);
-      clearTimeout(timer);
-      timer = setTimeout(() => toast.remove(), 3500);
+    if ("collect" in msg) {
       reply({ accepted: true });
+      const hit = lastSrc ? { img: last, src: lastSrc } : point && findImageAt(point.x, point.y, last);
+      const src = hit?.src || imageUrl(msg.collect);
+      if (src) {
+        void collect(hit?.img || (last instanceof HTMLImageElement ? last : null), src, msg.target);
+        return;
+      }
+      showStatus("当前位置未检测到图片");
       return;
     }
-    if (msg.collect) {
+    if (msg.videoStatus) {
+      showStatus(msg.videoStatus);
       reply({ accepted: true });
-      void collect(last, msg.collect, msg.target);
     }
   });
+  function showStatus(text) {
+    toast.textContent = text;
+    document.documentElement.append(toast);
+    clearTimeout(timer);
+    timer = setTimeout(() => toast.remove(), 3500);
+  }
+  let lightVideo;
+  function videoState() {
+    lightVideo = Boolean(document.querySelector("video"));
+    return { videoPresence: lightVideo || pageVideos().length > 0, focused: document.hasFocus?.() };
+  }
+  function reportVideo() {
+    void safeSend(videoState());
+  }
+  if (typeof MutationObserver !== "undefined") {
+    let pending;
+    new MutationObserver(() => {
+      if (pending) return;
+      pending = setTimeout(() => {
+        pending = null;
+        if (Boolean(document.querySelector("video")) !== lightVideo) reportVideo();
+      }, 250);
+    }).observe(document.documentElement, { childList: true, subtree: true });
+    window.addEventListener("pagehide", () => void safeSend({ videoPresence: false }));
+  }
   function refresh() {
-    safeSend({ hover: true })
+    safeSend({ hover: true, ...videoState() })
       .then((v) => {
         enabled = Boolean(v?.hover);
         if (!enabled) button.remove();
@@ -538,6 +632,9 @@
   );
   window.addEventListener("scroll", () => button.remove(), true);
   button.onclick = (e) => {
-    if (e.isTrusted) void collect(active, active.currentSrc);
+    if (!e.isTrusted) return;
+    const src = imageUrl(active.currentSrc || active.src);
+    if (src && !active.matches(".dp-cloud")) void collect(active, src);
+    else showStatus("当前位置未检测到图片");
   };
 })();

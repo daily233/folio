@@ -3,12 +3,51 @@ chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.create({
     id: "folio",
     title: "收入 Folio",
-    contexts: ["image"],
+    contexts: ["image", "page", "frame", "link"],
   });
-  chrome.contextMenus.create({ id: "folio-board", title: "直投当前 Folio 画布", contexts: ["image"] });
+  chrome.contextMenus.create({ id: "folio-board", title: "直投当前 Folio 画布", contexts: ["image", "page", "frame", "link"] });
   for (const [id, title] of [["folio-frame", "抓取视频当前帧到 Folio"], ["folio-video", "收录视频到 Folio"]])
-    chrome.contextMenus.create({ id, title, contexts: ["video", "page", "frame", "image", "link"] });
+    chrome.contextMenus.create({ id, title, visible: false, contexts: ["video", "page", "frame", "image", "link"] });
 });
+// Chrome menu visibility is global. Only apply the foreground tab's frame union.
+const videoFrames = new Map();
+let foreground;
+function showVideoMenus(tabId) {
+  if (tabId !== foreground) return;
+  const visible = Boolean(videoFrames.get(tabId)?.size);
+  for (const id of ["folio-frame", "folio-video"]) {
+    // A newly installed worker can wake before menu creation has completed.
+    chrome.contextMenus.update(id, { visible }, () => void chrome.runtime.lastError);
+  }
+}
+function activate(tabId) {
+  foreground = tabId;
+  showVideoMenus(tabId);
+  // Broadcast to every injected frame, including after worker suspension.
+  chrome.tabs.sendMessage(tabId, { checkVideo: true }).catch(() => {});
+}
+chrome.tabs?.onActivated?.addListener(({ tabId }) => activate(tabId));
+chrome.tabs?.onUpdated?.addListener((tabId, change, tab) => {
+  if (change.status === "loading") {
+    videoFrames.delete(tabId);
+    showVideoMenus(tabId);
+  } else if (change.status === "complete" && tab.active) {
+    activate(tabId);
+  }
+});
+chrome.tabs?.onRemoved?.addListener(tabId => {
+  videoFrames.delete(tabId);
+  if (foreground === tabId) {
+    showVideoMenus(tabId);
+    foreground = undefined;
+  }
+});
+if (chrome.tabs?.onActivated) {
+  chrome.tabs.query({ active: true, lastFocusedWindow: true }).then(([tab]) => {
+    if (tab?.id != null && (foreground == null || foreground === tab.id)) activate(tab.id);
+  }).catch(() => {});
+}
+
 const alarm = "folio-update";
 function startChecks() {
   chrome.alarms.create(alarm, { periodInMinutes: 30 });
@@ -62,6 +101,19 @@ async function call(clip) {
   return clip ? res.json() : checkUpdate(await res.json());
 }
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  if (typeof msg.videoPresence === "boolean" && sender.tab?.id != null) {
+    const { id, active } = sender.tab;
+    const frames = videoFrames.get(id) || new Set();
+    if (msg.videoPresence) frames.add(sender.frameId ?? 0);
+    else frames.delete(sender.frameId ?? 0);
+    videoFrames.set(id, frames);
+    if (active && (foreground == null || msg.focused)) foreground = id;
+    showVideoMenus(id);
+    if (!msg.hover) {
+      reply({ accepted: true });
+      return;
+    }
+  }
   if (msg.hover) {
     chrome.storage.local.get({ hover: false }).then(reply);
     return true;
@@ -110,10 +162,14 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   try {
     await chrome.tabs.sendMessage(
       tab.id,
-      { collect: info.srcUrl, ...destination },
+      { collect: info.srcUrl || "", ...destination },
       { frameId: info.frameId },
     );
   } catch {
+    if (!/^https?:\/\//i.test(info.srcUrl || "")) {
+      await chrome.action.setBadgeText({ tabId: tab.id, text: "!" });
+      return;
+    }
     const result = await call({
       ...destination,
       imageUrl: info.srcUrl,
