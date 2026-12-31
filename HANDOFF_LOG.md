@@ -2,6 +2,8 @@
 
 ## [2026-12-31] v0.6.2 — 画布边缘缩放与便签标注
 
+- **正式发布（已完成）**：合并提交 `eceb5112`（含 `470dd4a` 画布缩放锚点与跨边热区修复、去左上角未入库徽标、便签快捷键与透明雅黑默认及对齐双字中文字体，一次全绿合入） · Tag `v0.6.2` · https://github.com/daily233/folio/releases/tag/v0.6.2 · 单次快速发布通道 `Folio GPUI Windows`（Run `52889491148`，总耗时 12 分 56 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `52889476344`，3 分 00 秒）双绿通过；已发布 `Folio_0.6.2_x64-setup.exe`（17.63 MB，`sha256:c1e6e55566bf36aef31c46a4ac1f655911ee5916e38faf2b4f2cad4b0a61d361`）与 `Folio-Clipper-Extension_0.6.2.zip`（0.02 MB，`sha256:884e1da5641f483e16b471e2e6faf1e527fca1e0fc8c4706d6d817856a16873a`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.2-resize-and-note-polish) 基于 origin/main 的 dcca6f58。六份清单和四份锁文件同步到 0.6.2，UA 随包版本更新。未新增 Cargo 依赖，冻结 src/ 未改，src-tauri/ 仅同步版本。
 
 - GPUI board.rs 用按下时的世界坐标和所选非笔画项的原始矩形计算总位移。便签边单轴拉伸，媒体边与各类角点等比缩放，角点沿原对角线投影。八个热区跨越真实屏幕边缘，预览按钮内收。board/nodes.rs 将画布项拖线限制在端口圆内。移除未入库文字角标，保留琥珀边框、顶栏提示和右键入库。
