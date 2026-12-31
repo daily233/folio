@@ -56,6 +56,7 @@ impl Source {
         let mut a = media::local_record(&dir.join(p), self.name, kind, format, self.bytes);
         if let Some(clip) = self.clip {
             a.note = clip.note();
+            a.palette = folio_core::clip::clean_palette(&clip.palette);
             a.source_url = Some(clip.image_url);
         }
         a.width = self.width;
@@ -481,6 +482,7 @@ impl Studio {
                         PathBuf::from(&a.abs_path),
                         a.name.clone(),
                         board_prompt(b, i).unwrap_or_else(|| a.note.clone()),
+                        a.palette.clone(),
                     ));
                 }
             }
@@ -626,6 +628,7 @@ fn staged_media_roundtrip_and_import() {
                 PathBuf::from(&a.abs_path),
                 a.name.clone(),
                 board_prompt(&b, i).unwrap_or_else(|| a.note.clone()),
+                a.palette.clone(),
             )
         })
         .collect();
@@ -751,6 +754,7 @@ pub(crate) fn stage_clip(
     src.name = format!("{}.{ext}", folio_core::clip::clip_stem(&clip));
     clip.folder_id.clear();
     clip.target = folio_core::clip::Target::Library;
+    clip.palette = folio_core::clip::clean_palette(&clip.palette);
     src.clip = Some(clip);
     i.note_text = serde_json::to_string(&src)?;
     Ok(i)
@@ -774,6 +778,8 @@ fn direct_clip_stays_external() {
             title: "test".into(),
             prompt: "sky".into(),
             author: "artist".into(),
+            source_site: "MidLibrary".into(),
+            palette: vec!["#cc625a".into()],
             ..Default::default()
         },
         buf.get_ref(),
@@ -796,5 +802,18 @@ fn direct_clip_stays_external() {
     let saved = db.get_board_detail(id).unwrap();
     assert_eq!(saved.items.len(), 1);
     let source: Source = serde_json::from_str(&saved.items[0].note_text).unwrap();
-    assert_eq!(source.clip.unwrap().prompt, "sky");
+    let clip = source.clip.unwrap();
+    assert_eq!(clip.prompt, "sky");
+    assert_eq!(clip.palette, ["#cc625a"]);
+    let jobs = vec![(
+        saved.items[0].id.clone(),
+        PathBuf::from(&a.abs_path),
+        a.name.clone(),
+        a.note.clone(),
+        a.palette.clone(),
+    )];
+    let links = backend::import_board_files(&root, &db, jobs, |_| {}).unwrap();
+    let imported = db.get_asset(&links[0].1).unwrap().unwrap();
+    assert_eq!(imported.palette, clip.palette);
+    assert!(imported.note.contains("Prompt sky"));
 }

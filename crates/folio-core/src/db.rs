@@ -581,6 +581,19 @@ impl<C: Cleanup> Database<C> {
             .map_err(|e| e.to_string())
     }
 
+    pub fn save_palette(&self, id: &str, values: &[String]) -> Result<(), String> {
+        let colors = crate::clip::clean_palette(values);
+        if !colors.is_empty() {
+            self.conn
+                .execute(
+                    "UPDATE assets SET palette_json=? WHERE id=?",
+                    (serde_json::json!(colors).to_string(), id),
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     pub fn update_asset_meta(
         &self,
         asset_id: &str,

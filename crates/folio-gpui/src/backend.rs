@@ -214,6 +214,9 @@ impl BoardPolicy {
         }
     }
 }
+// Board item ID, staged file, destination name, note and source palette.
+pub type BoardFile = (String, PathBuf, String, String, Vec<String>);
+
 pub enum Command {
     NoteStyle(String),
     Refresh,
@@ -226,7 +229,7 @@ pub enum Command {
     Meta(String, Option<Vec<String>>, Option<String>, Option<u8>),
     Relocate(String, Option<String>, Option<String>),
     Scan,
-    BoardImport(String, Vec<(String, PathBuf, String, String)>),
+    BoardImport(String, Vec<BoardFile>),
     Import(String, Vec<String>, ImportMode),
     Delete(HashSet<String>, LocalDeleteMode, BoardPolicy),
     Pin(String, bool),
@@ -643,13 +646,13 @@ fn board_clip_notes() {
 pub fn import_board_files(
     root: &Path,
     db: &VaultDb,
-    files: Vec<(String, PathBuf, String, String)>,
+    files: Vec<BoardFile>,
     report: impl Fn(ImportProgress) + Sync,
 ) -> Result<Vec<(String, String)>, String> {
     let mut reserved = HashSet::new();
     let mut jobs = vec![];
     let mut mapping = vec![];
-    for (item, src, name, note) in files {
+    for (item, src, name, note, palette) in files {
         if Path::new(&name).file_name().and_then(|n| n.to_str()) != Some(&name)
             || name.contains(['/', '\\', ':'])
             || name.starts_with('.')
@@ -658,7 +661,7 @@ pub fn import_board_files(
         }
         let dst = import::unique_dest_path(root, &name, &mut reserved);
         mapping.push((
-            (item, note),
+            (item, note, palette),
             dst.file_name().unwrap().to_string_lossy().into_owned(),
         ));
         jobs.push((src, dst));
@@ -671,11 +674,12 @@ pub fn import_board_files(
         scanner::scan_import(root, db, &mapping.iter().map(|(_, p)| p.clone()).collect())?;
     mapping
         .into_iter()
-        .map(|((item, note), path)| {
+        .map(|((item, note, palette), path)| {
             let a = indexed
                 .iter()
                 .find(|a| a.relative_path == path)
                 .ok_or_else(|| format!("未能索引 {path}"))?;
+            db.save_palette(&a.id, &palette)?;
             if !note.trim().is_empty() {
                 let meta = folio_core::models::parse_asset_note_meta(&a.note, None);
                 let body = if meta.body.is_empty() {

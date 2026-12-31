@@ -40,24 +40,85 @@
     }
     return "";
   }
+  const tabSelector = ".sp-tab:not([hidden])";
+  const detailPath = /^\/library\/[^/]+\/?$/;
+  const samples = ".cp-card, .sp-sample, .sp-app";
+  const cards = ".ml-style, .ml-style-card";
+  function stylePalette(doc, tab = doc.querySelector(tabSelector)) {
+    const colors = new Set();
+    for (const scope of [tab, doc]) {
+      if (!scope) continue;
+      for (const node of scope.querySelectorAll(".sp-colour")) {
+        if (node.closest(".sp-tab[hidden]")) continue;
+        const hex = node.style.getPropertyValue("--c").trim().toLowerCase();
+        if (/^#[a-f0-9]{6}$/.test(hex)) colors.add(hex);
+        if (colors.size === 8) break;
+      }
+      if (colors.size) break;
+    }
+    return [...colors];
+  }
+  function copyButton(img) {
+    if (!img || img.closest(".sp-tab[hidden]")) return;
+    const card = img.closest(cards);
+    for (let example = img.closest(samples); example; example = example.parentElement?.closest(samples)) {
+      if (card && !card.contains(example)) break;
+      const prompt = example.querySelector("button.cp-prompt");
+      if (prompt) return prompt;
+      if (example.matches?.(".cp-card")) break;
+    }
+    if (card) return card.querySelector("button.ml-style-copy-prompt-link");
+    if (img.closest(samples) && !img.closest(".sp-hero, .sp-q, .sp-renders")) return;
+    const tab = img.closest(tabSelector);
+    if (!tab && !img.closest(".sp-hero, .sp-q, .sp-renders")) return;
+    const scope = tab || document.querySelector(tabSelector) || document;
+    return [...scope.querySelectorAll("button.sp-action")].find(b =>
+      !b.closest("[hidden]") && /copy\s+(prompt|sref\s+code)/i.test(b.textContent));
+  }
+  async function copyStyle(btn, clip) {
+    const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const read = async () => {
+      try {
+        return await Promise.race([navigator.clipboard.readText(), delay(150).then(() => null)]);
+      } catch { return null; }
+    };
+    try {
+      const done = () => /copied!/i.test(btn.innerText || "") ||
+        !!btn.querySelector(".answer-done")?.getClientRects().length;
+      const before = await read();
+      const alreadyDone = done();
+      btn.click();
+      const deadline = Date.now() + 800;
+      for (let i = 0; i < 16 && Date.now() < deadline; i++) {
+        await delay(50);
+        const text = await read();
+        if (!text || /\[click to copy\]/i.test(text)) continue;
+        const prompt = cleanPrompt(text);
+        if (prompt && ((before !== null && before !== text) || (!alreadyDone && done()))) {
+          clip.prompt = prompt;
+          return;
+        }
+      }
+    } catch { /* Keep DOM metadata when the public action is unavailable. */ }
+  }
   async function fetchStyle(clip) {
-    if (!clip.prompt && /^\/library\/?$/.test(location.pathname) &&
-        new URL(clip.pageUrl).origin === location.origin &&
-        /^\/library\/[^/]+\/?$/.test(new URL(clip.pageUrl).pathname)) {
+    const url = new URL(clip.pageUrl);
+    if (url.pathname !== location.pathname && url.origin === location.origin && detailPath.test(url.pathname)) {
       try {
         const response = await fetch(clip.pageUrl, {
           credentials: "include", mode: "same-origin", signal: AbortSignal.timeout(2500),
         });
         if (response.ok) {
           const doc = new DOMParser().parseFromString(await response.text(), "text/html");
-          clip.prompt = sample(doc);
+          clip.palette = stylePalette(doc);
+          clip.prompt ||= sample(doc.querySelector(tabSelector) || doc);
         }
       } catch { /* Keep card metadata if the detail page is unavailable. */ }
     }
   }
   function completeStyle(clip, img) {
     clip.prompt = cleanPrompt(clip.prompt);
-    clip.sref = clip.prompt.match(/--sref\s+(\d+|https?:\S+)(?=\s|$)/i)?.[1] || "";
+    clip.sref = clip.prompt.match(/--sref\s+(https?:\S+|[\w]+(?:-[\w]+)*)(?=\s|$)/i)?.[1] || "";
     if (!clip.sref) {
       const version = img?.alt?.match(/Midjourney V[\d.]+/i)?.[0];
       const name = cleanPrompt(clip.title).replace(/\s*\(SREF codes\).*$/i, "");
@@ -73,7 +134,7 @@
     const sourceSite = sites[site] || location.hostname;
     const mid = site === "midlibrary.io";
     const root =
-      (mid && img?.closest(".cp-card, .sp-sample, .ml-style, .thin-cell, [data-style], [data-tile], figure, article, main")) ||
+      (mid && (img?.closest(cards) || img?.closest(samples) || img?.closest(".sp-hero, .sp-q, .sp-renders, .thin-cell, [data-style], [data-tile], figure, article, main"))) ||
       img?.closest(
         'article,figure,[role="dialog"],[data-testid*="pin"],[class*="project"],[class*="card"]',
       ) || document;
@@ -219,6 +280,8 @@
     if (site === "civitai.com" && url.hostname === "image.civitai.com")
       url.pathname = url.pathname.replace(/\/width=\d+\//, "/original=true/");
     return {
+      ...(mid && detailPath.test(location.pathname) && pageUrl === location.href &&
+        !img?.closest(cards) ? { palette: stylePalette(document, img?.closest(tabSelector) || undefined) } : {}),
       imageUrl: url.href,
       pageUrl,
       title,
@@ -394,7 +457,9 @@
       const clip = extract(img, src);
       if (target === "active_board") clip.target = target;
       if (clip.sourceSite === "MidLibrary") {
-        if (/^\/library\/?$/.test(location.pathname)) await fetchStyle(clip);
+        const btn = copyButton(img);
+        if (btn && !btn.disabled) await copyStyle(btn, clip);
+        if (clip.pageUrl !== location.href) await fetchStyle(clip);
         completeStyle(clip, img);
       }
       let result = await safeSend({ clip });

@@ -1,5 +1,15 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2027-01-01] v0.6.9 — Midlibrary 公开提示词与 SREF 自动收录、官方色板和八色提取
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.9-midlibrary-prompt-and-palette) 基于 origin/main 的 bcd71100。六份清单、四份锁文件与 CARGO_PKG_VERSION 派生 UA 同步至 0.6.9。冻结的 src/ 未改动，src-tauri/ 仅同步版本及锁文件，无新增 Cargo 依赖。
+
+- manifest.json 增加 clipboardRead。content.js 仅在 Midlibrary 显式收录且定位到公开按钮时读取基线并代点。覆盖列表、分类、SREF、相关推荐、当前平台顶图和各示例图，保留悬浮收录、右键入库、直投当前画布及 403 重试。短轮询等待文本变化或成功状态，剔除占位符，超时或受限回退 DOM。网站复制会改变系统剪贴板。详情页和同源抓取页优先按可见平台的 sp-colour 顺序取前八个不同颜色。
+- folio-core 的 clip.rs、db.rs 对旧 JSON 缺省兼容，严格清洗六位十六进制颜色。普通及云盘优先入库共用剪藏标注流程。enrichment.rs 跳过已有色板，SQLite 写入时再次保护，避免过期任务覆盖。普通图片以 32×32 最近邻采样，过滤近透明像素，按量化桶频率和均色距离筛选，最多八色，不重复补位。未批量重算历史非空色板。
+- GPUI 的 board/external.rs 与 backend.rs 保留暂存记录中的提示词和色板，画布导入后按素材 ID 保存备注和颜色。drawer.rs 色条等分并去除横向内边距，保留悬停、左键同色搜索和右键复制。search.rs 验证第八格参与匹配。
+- 本容器无共享 CARGO_TARGET_DIR，缺 ALSA 与 xkbcommon-x11 开发库。按旧快照方案补齐 rustfmt 和锁定依赖缓存，人工核对改动。三个清单的 cargo fmt --check、cargo metadata --offline --locked 均通过。独立 rustc --test -D warnings 五项通过，覆盖颜色清洗、色距、渐变、少色和第八色搜索。内存 SQLite 验证更新保护。node tests/clipper.mjs 模拟回归、三个扩展 JS 语法检查、102 个 SVG、三个工作流 YAML 解析和 git diff --check 通过。
+- 未冷编译，未执行完整 cargo check/test。新增 JSON、Drive 模拟入库、图片解码与画布落盘集成用例待完整构建验证。未打包或触发发布。维护者审核后按单次 Windows 工作流验证，重新加载扩展并确认剪贴板权限，实测站点复制、不同平台切换、直投再入库与窄抽屉点选。
+
 ## [2027-01-01] v0.6.8 — AI 成图提示词入库、抽屉文件名与备注编辑、批量 AI 命名
 
 - **正式发布（已完成）**：合并提交 `31ea83db`（含收录 AI 成图自动将提示词写入备注并兼容旧画布与云盘优先导入、右抽屉文件名平时非编辑态+超长平滑慢滚+双击重命名、右抽屉备注框复用提示词/Agent 复制与全屏大框编辑、AI 批量打标可选同时 AI 重命名文件+`768px` JPEG 省 Token 与画布同步，一次全绿合入） · Tag `v0.6.8` · https://github.com/daily233/folio/releases/tag/v0.6.8 · 单次快速发布通道 `Folio GPUI Windows`（Run `53006518228`，总耗时 11 分 38 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `53006518249`，3 分 23 秒）双绿通过；已发布 `Folio_0.6.8_x64-setup.exe`（17.73 MB，`sha256:11da9e3cbcdd6f4836b425693ce20065bef8d07d4e452c703c9ce54e8ff532a5`）与 `Folio-Clipper-Extension_0.6.8.zip`（0.02 MB，`sha256:1f739b003fb977776595d3ca87b4ed8fbd0c35c10e135be3eeb7a2f62b8d87bf`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。

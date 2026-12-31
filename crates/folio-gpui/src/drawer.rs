@@ -295,7 +295,13 @@ impl Studio {
                     .flex_shrink_0()
                     .child(self.artwork(a, false)),
             );
-        let mut palette = bar().gap_0().h(px(13.)).flex_shrink_0().overflow_hidden();
+        let mut palette = bar()
+            .gap_0()
+            .w_full()
+            .min_w_0()
+            .h(px(18.))
+            .flex_shrink_0()
+            .overflow_hidden();
         for (i, hex) in a.palette.iter().enumerate() {
             if let Ok(code) = u32::from_str_radix(hex.trim_start_matches('#'), 16) {
                 let bright = code.to_be_bytes().map(|v| v.saturating_add(20));
@@ -332,6 +338,9 @@ impl Studio {
                             .build(w, cx)
                     })
                     .flex_1()
+                    .min_w_0()
+                    .px_0()
+                    .h_full()
                     .rounded_none()
                     .bg(rgb(code))
                     .hover(|b| {

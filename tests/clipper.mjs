@@ -11,6 +11,7 @@ function clip(host, src, alt = "", srcset = "", retry, fixture) {
   class Image {
     dataset = {};
     closest(selector) {
+      if (fixture?.closest) return fixture.closest(selector);
       return selector.includes(".cp-card") ? fixture?.root : null;
     }
   }
@@ -22,7 +23,7 @@ function clip(host, src, alt = "", srcset = "", retry, fixture) {
       getContext: () => ({ drawImage() {} }),
       toBlob: (cb) => cb({ size: 6, data: "canvas" }),
     }),
-    querySelector: () => null,
+    querySelector: selector => fixture?.document?.querySelector(selector) || null,
     querySelectorAll: () => [],
     addEventListener(k, fn) {
       if (k === "contextmenu") context = fn;
@@ -50,7 +51,7 @@ function clip(host, src, alt = "", srcset = "", retry, fixture) {
     },
   };
   runInNewContext(js, {
-    URL, AbortSignal,
+    URL, AbortSignal, navigator: { clipboard: fixture?.clipboard },
     DOMParser: class { parseFromString() { return fixture.detail; } },
     fetch: async (url, options) => {
       if (fixture) {
@@ -69,7 +70,7 @@ function clip(host, src, alt = "", srcset = "", retry, fixture) {
     document,
     HTMLImageElement: Image,
     window: { addEventListener() {} },
-    setTimeout() {},
+    setTimeout(fn, ms) { if (fixture?.clipboard && ms === 50) queueMicrotask(fn); },
     clearTimeout() {},
   });
   context({ target: img });
@@ -213,6 +214,57 @@ runInNewContext(background, {
 for (let n = 0; n < 2; n++)
   assert.ok((await new Promise(reply => handle({}, {}, reply))).newer);
 assert.equal(reloads, 1);
+assert.ok(manifest.permissions.includes("clipboardRead"));
+const expectedColors = ["#cc625a", "#ffffff", "#000000", "#000001", "#000002", "#000003", "#000004", "#000005"];
+for (const [path, container, result] of [
+  ["library", ".ml-style", "sky --sref 123 Copied!"],
+  ["categories/art", ".ml-style-card", "--sref 123"],
+  ["sref-codes", ".ml-style", "sky --sref 123"],
+  ["library/art", ".sp-hero", "sky --sref 123"],
+  ["library/art", ".sp-q", "sky --sref 123"],
+  ["library/art", ".cp-card", "sky --sref 123"],
+  ["library/art", ".sp-sample", "sky --sref 123"],
+  ["library/art", ".sp-app", "sky --sref 123"],
+  ["library/art", ".sp-renders", "sky --sref https://cdn.example.org/ref"],
+  ["library/art", ".cp-card", ""],
+  ["library/art", ".cp-card", "--sref [click to copy]"],
+]) {
+  const listing = container.startsWith(".ml");
+  let clicks = 0, reads = 0;
+  const btn = {
+    textContent: "Copy SREF code", closest: () => null, querySelector: () => null,
+    click() { clicks++; if (container === ".sp-q") this.innerText = "Copied!"; },
+  };
+  const tab = card({});
+  tab.querySelectorAll = sel => {
+    if (sel === "button.sp-action") return [btn];
+    if (sel !== ".sp-colour") return [];
+    return ["bad", "#CC625A", ...expectedColors, "#123456"].map(hex => ({
+      closest: () => null, style: { getPropertyValue: key => key === "--c" ? hex : "" },
+    }));
+  };
+  const doc = { querySelector: sel => sel === ".sp-tab:not([hidden])" ? tab : null };
+  const root = card({ link: listing && "/library/art", ".cp-prompt-text": "fallback --sref 77" });
+  const query = root.querySelector;
+  root.querySelector = sel => sel === (listing ? "button.ml-style-copy-prompt-link" : "button.cp-prompt") ? btn : query(sel);
+  const fixture = {
+    closest: sel => sel.split(", ").includes(container) ? root : null,
+    document: doc, detail: doc,
+    clipboard: { async readText() {
+      reads++;
+      if (container === ".sp-q" && !clicks) throw Error("denied");
+      return clicks && result ? result : "private";
+    } },
+  };
+  clip("midlibrary.io/" + path, "https://cdn.example.org/art.png", "", "", null, fixture);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(clicks, 1);
+  assert.ok(reads >= 2 && reads <= 17);
+  const valid = result && !result.includes("[");
+  assert.equal(fixture.saved.prompt, valid ? result.replace(" Copied!", "") : "fallback --sref 77");
+  assert.equal(fixture.saved.sref, valid ? result.split("--sref ")[1].split(" ")[0] : "77");
+  assert.deepEqual([...fixture.saved.palette], expectedColors);
+}
 console.log("MidLibrary detail/list and extension reload passed");
 
 // Exercise video selection behind player overlays and context invalidation in the real script.
