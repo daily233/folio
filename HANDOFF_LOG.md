@@ -2,6 +2,8 @@
 
 ## [2027-01-01] v0.6.8 — AI 成图提示词入库、抽屉文件名与备注编辑、批量 AI 命名
 
+- **正式发布（已完成）**：合并提交 `31ea83db`（含收录 AI 成图自动将提示词写入备注并兼容旧画布与云盘优先导入、右抽屉文件名平时非编辑态+超长平滑慢滚+双击重命名、右抽屉备注框复用提示词/Agent 复制与全屏大框编辑、AI 批量打标可选同时 AI 重命名文件+`768px` JPEG 省 Token 与画布同步，一次全绿合入） · Tag `v0.6.8` · https://github.com/daily233/folio/releases/tag/v0.6.8 · 单次快速发布通道 `Folio GPUI Windows`（Run `53006518228`，总耗时 11 分 38 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `53006518249`，3 分 23 秒）双绿通过；已发布 `Folio_0.6.8_x64-setup.exe`（17.73 MB，`sha256:11da9e3cbcdd6f4836b425693ce20065bef8d07d4e452c703c9ce54e8ff532a5`）与 `Folio-Clipper-Extension_0.6.8.zip`（0.02 MB，`sha256:1f739b003fb977776595d3ca87b4ed8fbd0c35c10e135be3eeb7a2f62b8d87bf`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.8-ai-prompt-note-drawer-rename) 从 origin/main 的 6c780508 创建。六份版本清单、四份锁文件及 CARGO_PKG_VERSION 派生 UA 同步至 0.6.8。冻结的 src/ 未动，src-tauri/ 仅同步版本与锁文件，未新增 Cargo 依赖。
 
 - board/external.rs、nodes.rs、agent.rs 和 agent/story.rs 在节点、Agent 对话和故事板补图共用的暂存记录中保存可选 prompt。旧图回查画布配方、Agent 输出及分镜。画布多选、Agent 和预览收录保留已有云盘优先队列、去重和跨画布关联。backend.rs、cloud.rs 和核心 clip.rs 合并剪藏正文，纯放大图不写空提示词，普通 BoardImport 在索引后按新素材 ID 写备注。
