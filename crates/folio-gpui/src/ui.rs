@@ -1376,6 +1376,9 @@ impl Render for Studio {
                     }
                     return;
                 }
+                if e.keystroke.key == "escape" {
+                    s.effort_drag = None;
+                }
                 if e.keystroke.key == "escape" && s.agent.dismiss_options() {
                     cx.stop_propagation();
                     cx.notify();
@@ -1469,18 +1472,30 @@ impl Render for Studio {
             .on_key_down(cx.listener(Self::key))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, w, cx| {
                 if e.pressed_button == Some(MouseButton::Left) {
+                    if let Some(mut drag) = s.effort_drag.take() {
+                        drag.update(e.position.x, s, w, cx);
+                        s.effort_drag = Some(drag);
+                        cx.stop_propagation();
+                        return;
+                    }
                     s.resize_agent(e.position.x, w, cx);
                     s.scrub_board(e.position.x, false, cx);
                     s.grade_motion(e.position, false, cx);
                     s.depth_motion(e.position, false, cx);
                     s.player.motion(e.position, false, cx)
-                } else if s.agent.resizing {
+                } else {
+                    s.effort_drag = None;
                     s.agent.resizing = false;
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|s, e: &MouseUpEvent, _, cx| {
+                cx.listener(|s, e: &MouseUpEvent, w, cx| {
+                    if let Some(mut drag) = s.effort_drag.take() {
+                        drag.update(e.position.x, s, w, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     s.agent.resizing = false;
                     s.scrub_board(e.position.x, true, cx);
                     s.player.motion(e.position, true, cx);
@@ -1876,4 +1891,153 @@ pub(crate) fn floating_list(
         )
         .with_priority(2),
     )
+}
+
+pub(crate) fn effort_label(level: &str) -> &'static str {
+    match level {
+        "off" | "none" => "关",
+        "minimal" => "极简",
+        "low" => "低",
+        "medium" => "中",
+        "high" => "高",
+        "xhigh" => "极高",
+        _ => "默认",
+    }
+}
+fn effort_index(ratio: f32, count: usize) -> usize {
+    (ratio.clamp(0., 1.) * count.saturating_sub(1) as f32).round() as usize
+}
+type ApplyEffort = fn(&mut Studio, String, &mut Window, &mut Context<Studio>);
+pub(crate) struct EffortDrag {
+    bounds: Bounds<Pixels>,
+    levels: Vec<String>,
+    active: usize,
+    apply: ApplyEffort,
+}
+impl EffortDrag {
+    fn update(&mut self, x: Pixels, s: &mut Studio, w: &mut Window, cx: &mut Context<Studio>) {
+        let width = f32::from(self.bounds.size.width);
+        if width <= 0. {
+            return;
+        }
+        let index = effort_index(
+            f32::from(x - self.bounds.origin.x) / width,
+            self.levels.len(),
+        );
+        if index != self.active {
+            self.active = index;
+            (self.apply)(s, self.levels[index].clone(), w, cx);
+            cx.notify();
+        }
+    }
+}
+pub(crate) fn reasoning_slider(
+    levels: Vec<String>,
+    value: &str,
+    cx: &Context<Studio>,
+    apply: ApplyEffort,
+) -> Div {
+    if levels.len() < 2 {
+        return div();
+    }
+    let active = levels.iter().position(|v| v == value).unwrap_or(0);
+    let current = &levels[active];
+    let title = if current.is_empty() {
+        "默认".into()
+    } else {
+        format!("{} · {current}", effort_label(current))
+    };
+    let region = board::Region::default();
+    let last = (levels.len() - 1) as f32;
+    let mut rail = board::track(
+        div().relative().child(board::measure(region.clone())),
+        active as f32 / last,
+        false,
+    );
+    let mut labels = div().relative().w_full().h(px(18.));
+    for (j, level) in levels.iter().enumerate() {
+        let x = j as f32 / last;
+        if j != active {
+            rail = rail.child(
+                div()
+                    .absolute()
+                    .top(px(7.))
+                    .left(relative(x))
+                    .ml(px(-3.))
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(rgb(if j < active { 0x80d8ff } else { 0x778092 })),
+            );
+        }
+        labels = labels.child(
+            div()
+                .absolute()
+                .left(relative(x))
+                .ml(px(-16.))
+                .w(px(32.))
+                .flex()
+                .justify_center()
+                .text_xs()
+                .text_color(rgb(if j == active { 0x93d7ff } else { DIM }))
+                .child(effort_label(level)),
+        );
+    }
+    stack()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .gap_1()
+        .child(
+            bar()
+                .text_xs()
+                .child("思考等级")
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .rounded_full()
+                        .px_2()
+                        .py_0p5()
+                        .bg(rgb(0x203e53))
+                        .text_color(rgb(0x9dddff))
+                        .child(title),
+                ),
+        )
+        .child(
+            stack()
+                .px(px(16.))
+                .cursor_pointer()
+                .child(rail)
+                .child(labels)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                        cx.stop_propagation();
+                        w.prevent_default();
+                        let mut drag = EffortDrag {
+                            bounds: region.get(),
+                            levels: levels.clone(),
+                            active,
+                            apply,
+                        };
+                        drag.update(e.position.x, s, w, cx);
+                        s.effort_drag = Some(drag);
+                    }),
+                ),
+        )
+}
+#[core::prelude::v1::test]
+fn reasoning_stops() {
+    for (x, index) in [
+        (-1., 0),
+        (0.124, 0),
+        (0.125, 1),
+        (0.5, 2),
+        (0.874, 3),
+        (0.875, 4),
+        (1.5, 4),
+    ] {
+        assert_eq!(effort_index(x, 5), index);
+    }
+    assert_eq!(effort_index(0.5, 6), 3);
+    assert_eq!(effort_index(0.9, 1), 0);
 }

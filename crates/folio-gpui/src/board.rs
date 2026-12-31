@@ -18,6 +18,7 @@ use folio_core::models::{Board, BoardItem};
 pub(crate) use paint::Tool;
 use serde_json::{Value, json};
 use std::{cell::Cell, rc::Rc};
+pub(crate) use studio_panel::track;
 fn row_start(center: f64, widths: impl Iterator<Item = f64>) -> f64 {
     center - (widths.map(|w| w + 24.).sum::<f64>() - 24.).max(0.) / 2.
 }

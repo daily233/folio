@@ -104,7 +104,7 @@ pub(super) fn cta(
         .child(icon(key).when(primary, |i| i.text_color(rgb(0x0c2539))))
         .child(label)
 }
-pub(super) fn track(d: Div, x: f32, center: bool) -> Div {
+pub(crate) fn track(d: Div, x: f32, center: bool) -> Div {
     let x = x.clamp(0., 1.);
     let start: f32 = if center { 0.5 } else { 0. };
     let color = if center && x > 0.5 {

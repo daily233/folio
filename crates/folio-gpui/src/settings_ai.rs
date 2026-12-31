@@ -71,6 +71,7 @@ pub struct Panel {
     catalog_scroll: ScrollHandle,
     saving: bool,
     search: Search,
+    codex_cache: ai::ModelDiscovery,
     generation: u64,
     pub providers: Vec<Config>,
     upscalers: HashMap<String, ai::ComfyUpscaleKind>,
@@ -114,17 +115,26 @@ fn upscalers(list: &[Config]) -> HashMap<String, ai::ComfyUpscaleKind> {
         .collect()
 }
 impl Panel {
+    pub(crate) fn efforts(&self, c: &Config) -> Vec<String> {
+        ai::available_efforts(c, &self.codex_cache)
+    }
     pub(crate) fn upscale_kind(&self, c: &Config) -> Option<ai::ComfyUpscaleKind> {
         self.upscalers.get(&c.id).copied()
     }
     pub fn new(done: Sender<Completion>, w: &mut Window, cx: &mut Context<Studio>) -> Self {
         let (writer, rx) = std::sync::mpsc::channel::<Vec<Config>>();
         std::thread::spawn(move || {
+            let cache = ai::discover_models(&Config::new(CodexCli)).unwrap_or_default();
+            let _ = done.send(Box::new(move |s, cx| {
+                s.ai.codex_cache = cache;
+                cx.notify();
+            }));
             let result = ai::load_providers().map(|list| (upscalers(&list), list));
             let _ = done.send(Box::new(move |s, _| match result {
                 Ok((kinds, list)) => {
                     s.ai.upscalers = kinds;
                     s.ai.providers = list;
+                    s.agent.reconcile_reasoning(&s.ai);
                     s.ai.ready = true
                 }
                 Err(e) => s.error(e),
@@ -138,6 +148,7 @@ impl Panel {
                             s.ai.upscalers = kinds;
                             s.ai.status.remove(&s.ai.draft.id);
                             s.ai.providers = list;
+                            s.agent.reconcile_reasoning(&s.ai);
                             s.ai.close()
                         }
                         Err(e) => s.error(e),
@@ -151,7 +162,6 @@ impl Panel {
                     let field = InputState::new(w, cx).placeholder(match i {
                         2 => "编辑时留空保留原 Key",
                         5 => "Codex 留空自动探测",
-                        7 => "minimal / none / low / medium / high / xhigh / max / ultra",
                         9 => "可选父目录或 main.py，留空共享同地址目录",
                         8 => "API 或含 widgets_values_named 的网页 JSON，支持 {{prompt}}、{{model}}、{{scale}}、{{longer_size}}",
                         _ => "",
@@ -182,6 +192,7 @@ impl Panel {
             providers: vec![],
             upscalers: Default::default(),
             search: Default::default(),
+            codex_cache: Default::default(),
             generation: 0,
             running: Default::default(),
             draft: Config::default(),
@@ -263,7 +274,7 @@ fn validate(c: &Config) -> Result<(), &'static str> {
         return Err("请补全名称、地址、模型或 CLI 路径");
     }
     if !ai::valid_effort(&c.reasoning_effort) {
-        return Err("请填写有效的 Codex 推理强度");
+        return Err("请选择有效的思考等级");
     }
     Ok(())
 }
@@ -370,17 +381,9 @@ impl Studio {
                             model = first.id.clone();
                             p.set(3, model.clone(), w, cx)
                         }
-                        if c.kind == CodexCli
-                            && current.reasoning_effort.is_empty()
-                            && let Some(level) = d.default_reasoning_effort.clone().or_else(|| {
-                                d.models
-                                    .iter()
-                                    .find(|m| m.id == model)?
-                                    .default_reasoning_level
-                                    .clone()
-                            })
-                        {
-                            p.set(7, level, w, cx)
+                        if c.kind == CodexCli {
+                            p.codex_cache.models = d.models.clone();
+                            p.codex_cache.default_model = d.default_model.clone();
                         }
                         p.search.message = format!(
                             "{} · {} 个模型{}",
@@ -403,7 +406,8 @@ impl Studio {
     }
     fn save_provider(&mut self, cx: &mut Context<Self>) {
         let p = &mut self.ai;
-        let c = p.read(cx);
+        let mut c = p.read(cx);
+        normalize_effort(&mut c, &p.codex_cache);
         if let Err(e) = validate(&c) {
             self.error(e);
             return;
@@ -725,7 +729,7 @@ impl Studio {
             Mode::Official(_) => &[1, 2, 3],
             Mode::Custom if kind == ComfyUi => &[0, 1, 3],
             Mode::Custom => &[0, 1, 2, 3],
-            Mode::Cli if kind == CodexCli => &[5, 3, 7],
+            Mode::Cli if kind == CodexCli => &[5, 3],
             Mode::Cli => &[5, 3, 6],
         };
         if kind.cli() {
@@ -857,26 +861,32 @@ impl Studio {
                         .child(p.search.message.clone()),
                 )
             }
-            if let Some(d) = &p.search.result
-                && !d.models.is_empty()
+            let model = Config {
+                kind,
+                model: p.fields[3].read(cx).value().trim().into(),
+                base_url: p.fields[1].read(cx).value().trim().into(),
+                ..Default::default()
+            };
+            let levels = p.efforts(&model);
+            if !levels.is_empty() {
+                form = form.child(ui::reasoning_slider(
+                    levels,
+                    p.fields[7].read(cx).value().trim(),
+                    cx,
+                    |s, v, w, cx| s.ai.set(7, v, w, cx),
+                ));
+            } else if kind == OpenAiChat
+                && model
+                    .model
+                    .to_ascii_lowercase()
+                    .contains("deepseek-reasoner")
             {
-                let selected = p.fields[3].read(cx).value();
-                if kind == CodexCli
-                    && let Some(m) = d.models.iter().find(|m| m.id == selected.trim())
-                    && !m.reasoning_efforts.is_empty()
-                {
-                    let mut levels = bar().flex_wrap();
-                    for (j, level) in m.reasoning_efforts.iter().cloned().enumerate() {
-                        let active = p.fields[7].read(cx).value().trim() == level;
-                        levels = levels.child(
-                            button(("effort", j), level.clone(), cx, move |s, w, cx| {
-                                s.ai.set(7, level.clone(), w, cx)
-                            })
-                            .when(active, |b| b.bg(rgb(0x264b6b))),
-                        )
-                    }
-                    form = form.child(levels)
-                }
+                form = form.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x9ca3af))
+                        .child("内置深度思考"),
+                );
             }
         }
         if kind == ComfyUi {
@@ -1063,4 +1073,37 @@ fn inherited_secret_and_model_requirements() {
             assert!(validate(&edited).is_err())
         }
     }
+}
+
+fn normalize_effort(c: &mut Config, cache: &ai::ModelDiscovery) {
+    if !ai::available_efforts(c, cache).contains(&c.reasoning_effort) {
+        c.reasoning_effort.clear();
+    }
+}
+#[core::prelude::v1::test]
+fn detected_reasoning_controls() {
+    let cache = ai::ModelDiscovery {
+        models: vec![ai::DiscoveredModel {
+            id: "local".into(),
+            reasoning_efforts: vec!["none".into(), "high".into(), "high".into()],
+            ..Default::default()
+        }],
+        default_model: Some("local".into()),
+        ..Default::default()
+    };
+    let mut c = Config {
+        kind: CodexCli,
+        ..Default::default()
+    };
+    assert_eq!(ai::available_efforts(&c, &cache), ["", "none", "high"]);
+    c.reasoning_effort = "medium".into();
+    normalize_effort(&mut c, &cache);
+    assert!(c.reasoning_effort.is_empty());
+    c.reasoning_effort = "high".into();
+    normalize_effort(&mut c, &cache);
+    assert_eq!(c.reasoning_effort, "high");
+    c.kind = OpenAiChat;
+    c.model = "deepseek-reasoner".into();
+    normalize_effort(&mut c, &cache);
+    assert!(c.reasoning_effort.is_empty());
 }

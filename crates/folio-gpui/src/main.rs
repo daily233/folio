@@ -52,6 +52,7 @@ struct PendingDelete {
     boards: usize,
 }
 struct Studio {
+    effort_drag: Option<ui::EffortDrag>,
     batch: Option<batch::Panel>,
     lightbox: Option<generation::Lightbox>,
     nav_back: Vec<NavSnapshot>,
@@ -444,6 +445,7 @@ impl Studio {
             keys: shortcuts::Keys::load(),
             settings: None,
             lightbox: None,
+            effort_drag: None,
             agent: board::agent::Panel::new(w, cx),
             ai: settings_ai::Panel::new(done.clone(), w, cx),
             zoom_step: 0,

@@ -61,6 +61,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct Options {
+    #[serde(default)]
+    pub reasoning: String,
     upscale: ai::ComfyUpscaleOptions,
     quality: String,
     resolution: String,
@@ -71,6 +73,7 @@ struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            reasoning: String::new(),
             upscale: Default::default(),
             quality: "medium".into(),
             resolution: "2K".into(),
@@ -231,7 +234,31 @@ impl Turn {
         }
     }
 }
+fn effort_meta(name: String, controller: &Provider) -> String {
+    if controller.reasoning_effort.is_empty() || controller.kind.image() {
+        name
+    } else {
+        format!(
+            "{name} · 思考:{}",
+            ui::effort_label(&controller.reasoning_effort)
+        )
+    }
+}
 impl Options {
+    fn normalize_reasoning(&mut self, levels: &[String]) {
+        if !levels.contains(&self.reasoning) {
+            self.reasoning.clear();
+        }
+    }
+    fn effort<'a>(&'a self, c: &'a Provider, levels: &[String]) -> &'a str {
+        if !self.reasoning.is_empty() && levels.contains(&self.reasoning) {
+            &self.reasoning
+        } else if levels.contains(&c.reasoning_effort) {
+            &c.reasoning_effort
+        } else {
+            ""
+        }
+    }
     fn requested(&self, call: &ai::ImageToolCall) -> Self {
         let mut opts = self.clone();
         if let Some(r @ ("auto" | "1:1" | "16:9" | "9:16" | "3:2" | "4:3" | "21:9")) =
@@ -446,7 +473,7 @@ fn execute(
                 done,
                 total,
                 text: text.clone(),
-                meta: chain.clone(),
+                meta: effort_meta(chain.clone(), controller),
                 status: format!("正在调用 {} 生图…", tool.name),
             });
             if cancelled() {
@@ -575,6 +602,7 @@ enum Menu {
     Closed,
     History,
     Options,
+    Reasoning,
     Providers,
     Modes,
 }
@@ -742,6 +770,19 @@ impl Panel {
             f.set_value(text, w, cx);
             f.focus(w, cx)
         })
+    }
+    pub(crate) fn reconcile_reasoning(&mut self, ai: &crate::settings_ai::Panel) {
+        if let Some(c) = self
+            .models
+            .selected(&ai.providers)
+            .filter(|c| !c.kind.image())
+        {
+            let levels = ai.efforts(c);
+            self.options.normalize_reasoning(&levels);
+            if levels.is_empty() && self.menu == Menu::Reasoning {
+                self.menu = Menu::Closed;
+            }
+        }
     }
     fn resume_mode(&mut self) {
         if self.chat().refs.iter().any(|r| !r.image()) {
@@ -1125,10 +1166,15 @@ impl Studio {
         } else {
             p.models.selected(&self.ai.providers)
         };
-        let Some(c) = selected.cloned() else {
+        let Some(mut c) = selected.cloned() else {
             self.settings_tab(5, w, cx);
             return;
         };
+        if !c.kind.image() {
+            let levels = self.ai.efforts(&c);
+            p.options.normalize_reasoning(&levels);
+            c.reasoning_effort = p.options.effort(&c, &levels).to_owned();
+        }
         let mut opts = p.options.clone();
         let upscale = c.upscale_only();
         if !manual && c.kind.image() {
@@ -1156,7 +1202,7 @@ impl Studio {
             self.error("请输入你的设计需求");
             return;
         }
-        let meta = icons::friendly_model_name(&c);
+        let meta = effort_meta(icons::friendly_model_name(&c), &c);
         let mut history_docs = String::new();
         let input = if c.kind.image() {
             prompt.clone()
@@ -1473,6 +1519,9 @@ impl Studio {
         p.models.choose(original);
 
         p.options = options;
+        if !original.kind.image() {
+            p.options.normalize_reasoning(&self.ai.efforts(original));
+        }
         p.chats[p.current].refs = refs;
         // Reuse the sent snapshot even if the original note has since changed.
         for r in &mut p.chats[p.current].refs {
@@ -1520,6 +1569,13 @@ impl Studio {
         let upscale = provider.and_then(|c| self.ai.upscale_kind(c));
         let mode = p.models.mode;
         let image = mode == Mode::Image;
+        let levels = provider
+            .filter(|_| !image && upscale.is_none())
+            .map(|c| self.ai.efforts(c))
+            .unwrap_or_default();
+        let effective = provider
+            .map(|c| p.options.effort(c, &levels))
+            .unwrap_or_default();
         let tip = format!(
             "当前{}：{}",
             if image { "生图模型" } else { "Agent" },
@@ -1952,6 +2008,7 @@ impl Studio {
             ));
         }
         let trigger = Region::default();
+        let effort_trigger = Region::default();
         let toolbar = bar()
             .gap_0p5()
             .when(upscale.is_none(), |d| {
@@ -1974,9 +2031,35 @@ impl Studio {
                 .bg(rgb(0x30333e))
                 .gap_1()
                 .child(icon(if image { "image" } else { "nodes" }).size(px(14.)))
-                .child(mode.label())
+                .when(image || p.width >= 310. || levels.is_empty(), |d| {
+                    d.child(mode.label())
+                })
                 .child("▾"),
             )
+            .when(!levels.is_empty(), |d| {
+                d.child(
+                    button("agent-reasoning", "", cx, |s, _, _| {
+                        s.agent.toggle(Menu::Reasoning)
+                    })
+                    .relative()
+                    .child(measure(effort_trigger.clone()))
+                    .rounded_full()
+                    .h(px(26.))
+                    .px_1()
+                    .gap_1()
+                    .bg(rgb(0x233747))
+                    .text_color(rgb(0x9dddff))
+                    .child(icon("nodes").size(px(12.)))
+                    .child(if p.width < 310. {
+                        format!("思考 {}", ui::effort_label(effective))
+                    } else {
+                        format!("思考 · {}", ui::effort_label(effective))
+                    })
+                    .tooltip(|w, cx| {
+                        gpui_component::tooltip::Tooltip::new("调整当前会话的思考等级").build(w, cx)
+                    }),
+                )
+            })
             .child(div().flex_1())
             .child(
                 tool("auto-place", "lamp", cx, move |s, _, _| {
@@ -2081,6 +2164,7 @@ impl Studio {
                         list = list.child(
                             button(("chat", j), chat.title(), cx, move |s, w, cx| {
                                 s.agent.switch(j, w, cx);
+                                s.agent.reconcile_reasoning(&s.ai);
                                 s.save_agent()
                             })
                             .when(j == p.current, |d| d.bg(rgb(0x264b6b))),
@@ -2115,6 +2199,7 @@ impl Studio {
                                 p.current = p.current.min(p.chats.len() - 1);
                                 p.resume_mode();
                                 p.options = p.chat().settings.clone();
+                                p.reconcile_reasoning(&s.ai);
                                 p.menu = Menu::Closed;
                                 p.scroll = Default::default();
                                 p.scroll.scroll_to_bottom();
@@ -2129,6 +2214,7 @@ impl Studio {
                         list = list.child(
                             button(("agent-mode", j), m.label(), cx, move |s, _, _| {
                                 s.agent.models.mode = m;
+                                s.agent.reconcile_reasoning(&s.ai);
                                 if m == Mode::Image {
                                     s.agent.chats[s.agent.current].refs.retain(Reference::image);
                                     s.save_agent();
@@ -2153,9 +2239,11 @@ impl Studio {
                                 if let Some(c) =
                                     mode.providers(&s.ai.providers).find(|c| c.id == id)
                                 {
-                                    s.agent.models.choose(c)
+                                    s.agent.models.choose(c);
                                 }
-                                s.agent.menu = Menu::Closed
+                                s.agent.reconcile_reasoning(&s.ai);
+                                s.agent.menu = Menu::Closed;
+                                s.save_agent()
                             })
                             .flex_shrink_0()
                             .map(|d| icons::model_row(d, c))
@@ -2219,7 +2307,9 @@ impl Studio {
             }
             let mut popup = stack()
                 .absolute()
-                .when(p.menu == Menu::Modes, |d| d.left(px(64.)).w(px(248.)))
+                .when(p.menu == Menu::Modes, |d| {
+                    d.left(px((p.width - 256.).clamp(8., 64.))).w(px(248.))
+                })
                 .when(p.menu != Menu::Modes, |d| d.left_2().right_2())
                 .when(p.menu == Menu::History, |d| d.top(px(42.)))
                 .when(p.menu != Menu::History, |d| d.bottom(px(58.)))
@@ -2233,14 +2323,34 @@ impl Studio {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .occlude()
                 .on_mouse_down_out(cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                    if trigger.get().contains(&e.position) {
+                    if trigger.get().contains(&e.position)
+                        || effort_trigger.get().contains(&e.position)
+                    {
                         return;
                     }
                     s.agent.menu = Menu::Closed;
                     cx.notify()
                 }));
             let empty = p.menu == Menu::Providers && provider.is_none();
-            popup = if empty {
+            popup = if p.menu == Menu::Reasoning {
+                popup
+                    .gap_2()
+                    .child(ui::reasoning_slider(
+                        levels,
+                        &p.options.reasoning,
+                        cx,
+                        |s, v, _, _| {
+                            s.agent.options.reasoning = v;
+                            s.save_agent();
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xaab3c5))
+                            .child("默认沿用接口设置，拖动即时生效"),
+                    )
+            } else if empty {
                 popup.child(
                     div()
                         .p_2()
@@ -2820,4 +2930,27 @@ fn agent_document_refs() {
         note_asset(&external::item("note", "  ".into(), 1., 1.)).name,
         "便签"
     );
+}
+
+#[core::prelude::v1::test]
+fn conversation_effort() {
+    let mut c = Provider::new(ai::ProviderKind::OpenAiChat);
+    c.model = "gpt-5".into();
+    c.reasoning_effort = "low".into();
+    let levels = ai::available_efforts(&c, &Default::default());
+    let mut options = Options::default();
+    assert_eq!(options.effort(&c, &levels), "low");
+    options.reasoning = "xhigh".into();
+    assert_eq!(options.effort(&c, &levels), "xhigh");
+    assert_eq!(c.reasoning_effort, "low");
+    c.model = "o3".into();
+    let limited = ai::available_efforts(&c, &Default::default());
+    options.normalize_reasoning(&limited);
+    assert_eq!(options.reasoning, "");
+    assert_eq!(options.effort(&c, &limited), "low");
+    options.reasoning = "high".into();
+    options.normalize_reasoning(&[]);
+    assert_eq!(options.effort(&c, &[]), "");
+    assert_eq!(options.reasoning, "");
+    assert_eq!(effort_meta("GPT".into(), &c), "GPT · 思考:低");
 }

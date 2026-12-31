@@ -342,6 +342,7 @@ impl Studio {
         p.current = data.current.min(p.chats.len() - 1);
         p.resume_mode();
         p.options = p.chat().settings.clone();
+        p.reconcile_reasoning(&self.ai);
         p.menu = Menu::Closed;
         p.mentions = Default::default();
         p.scroll = Default::default();
@@ -361,6 +362,7 @@ impl Panel {
 #[core::prelude::v1::test]
 fn clean_roundtrip() {
     let mut c = Chat::default();
+    c.settings.reasoning = "medium".into();
     let mut task = StoryTask::default();
     task.resolve(ai::Storyboard {
         title: "旅程".into(),
@@ -391,6 +393,7 @@ fn clean_roundtrip() {
         stop: Arc::new(AtomicBool::new(false)),
         busy: true,
     });
+    c.turns[0].options.reasoning = "high".into();
     c.toggle_turn(0);
     let asset = Arc::new(media::local_record(
         std::path::Path::new("sample.png"),
@@ -460,6 +463,8 @@ fn clean_roundtrip() {
     };
     let chat = data.chats.remove(data.current).restore(&lib, &data.outputs);
     assert!(!chat.busy() && !chat.turns[0].expanded);
+    assert_eq!(chat.settings.reasoning, "medium");
+    assert_eq!(chat.turns[0].options.reasoning, "high");
     assert_eq!(chat.turns[0].prompt, "画山");
     assert!(chat.turns[0].refs[0].gray);
     assert_eq!(chat.turns[0].refs[0].asset.id, asset.id);
@@ -471,6 +476,9 @@ fn clean_roundtrip() {
     }
     let legacy = json!({"chats":[{"refs":[{"item":chat.refs[0].item,"gray":true}]}],"current":0,"outputs":{}});
     let mut old: Snapshot = serde_json::from_value(legacy).unwrap();
+    assert!(old.chats[0].settings.reasoning.is_empty());
+    let legacy_settings: Options = serde_json::from_value(json!({"quality":"high"})).unwrap();
+    assert!(legacy_settings.reasoning.is_empty());
     assert_eq!(
         old.chats.remove(0).restore(&lib, &old.outputs).refs[0]
             .asset
