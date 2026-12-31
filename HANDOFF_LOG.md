@@ -1,5 +1,16 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-31] v0.6.6 — 便签扩框稳定性、画布拖动层级、分组与视觉行排布
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.6-canvas-ux-and-notes) 基于 origin/main 的 0575e975。六份版本清单、四份锁文件及由 CARGO_PKG_VERSION 派生的 UA 同步至 0.6.6。未改冻结的 src/，src-tauri/ 只同步版本和锁文件，未新增 Cargo 依赖。
+
+- main.rs、board.rs、board/notes.rs 核对 gpui-component 0.5.1 的 state、element、input、mode、movement、mod 与 text_wrapper。普通输入在预绘制时跟踪光标，粘贴还会按上次布局调用 scroll_to，绘制结束才更新 last_bounds 和限制偏移。软换行仅创建竖条。进入编辑用 set_value 归零，两轴偏移字段不公开。使用 AutoGrow、固定折行列、额外下沿空间与独立的 16px 右侧裁剪区，限制纵向滚动范围。文本、格式和滚轮缩放变更通过 set_soft_wrap 清水平偏移。便签粘贴调用保留选区替换语义的 replace，跳过旧布局滚动。渲染前按当前缩放和 IME 临时文本测量副本，仅 Change 写回正文。保留定宽与样式记忆。
+- board.rs、board/nodes.rs 仅吸附边缘，保留 6px 阈值、蓝线和 Alt。Move 与 Node 首次越过 3px 门槛后稳定提升选中项，保留同层原序，沿用拖动结束保存和历史快照。点击不置顶。单选、多选和混合组共用，故事板继续按层级合成。
+- board/groups.rs 框内空白和标题共用左键整组选取、Ctrl/Shift 切换、空格平移和右键画布项菜单，复用故事板导出。保留标题双击改名、成员及连线与笔迹交互，画笔和裁切态让行。
+- board/layout.rs 横向排成一行及选区紧密排布共用视觉行排序。按顶部扫描，重叠至少较短带高度的一半时收窄公共行带，行内按 x、y 和原序稳定排列。
+- 旧快照缺共享 CARGO_TARGET_DIR、alsa 和 xkbcommon-x11，按授权跳过冷编译。补齐 rustfmt 与锁定源码缓存。三项目 cargo fmt --check、cargo metadata --offline --locked 通过。独立 rustc --test 使用简化模型和实际函数，便签尺寸、边缘吸附与混合组、层级、视觉行及两种排布共 5 项通过。剪藏回归、扩展 JS 语法、98 个 SVG、3 份工作流 YAML 与 git diff --check 通过。
+- 已增加仓库测试，尚未执行完整 cargo check/test、Windows CI 或实机交互验证。未打包、打标签或发布。下一步在 Windows 核对连续中英文输入、临界换行、长文本粘贴、选字、字号与缩放切换、分组空白拖动和故事板叠图撤销，审核后按仓库单次发布流程处理。
+
 ## [2026-12-31] v0.6.5 — 大图剪贴板、窄便签防抖与故事板分层导出
 
 - **正式发布（已完成）**：合并提交 `f6b11dd7`（4K/8K 原生 Win32 无损 PNG+DIB 剪贴板、窄宽文字防闪烁、故事板多图层 `z_index` 叠图合成、单入口 PNG/PDF 导出弹窗，一次全绿合入；同日已焕新主页 `README.md` 并接入 `MITNC-1.1` `LICENSE`） · Tag `v0.6.5` · https://github.com/daily233/folio/releases/tag/v0.6.5 · 单次快速发布通道 `Folio GPUI Windows`（Run `52965648180`，总耗时 11 分 25 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `52965648667`，3 分 02 秒）双绿通过；已发布 `Folio_0.6.5_x64-setup.exe`（17.64 MB，`sha256:d4b0db455d49edb642cf69bf1186821d31ceb9c89f50ec4010907d34a24683ce`）与 `Folio-Clipper-Extension_0.6.5.zip`（0.02 MB，`sha256:56d4593207ef56e1c6fc60f14a7d236a90bea92a35335a55989e31d3a548387e`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。

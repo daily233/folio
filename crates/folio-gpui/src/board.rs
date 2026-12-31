@@ -460,6 +460,13 @@ impl CanvasState {
         {
             return false;
         }
+        // try_save_board holds the pre-gesture checkpoint until take_commit.
+        if !self.drag_moved
+            && matches!(mode, Gesture::Move | Gesture::Node)
+            && let Some(b) = &mut self.active
+        {
+            raise_selection(&mut b.items, &self.selected.ids);
+        }
         self.drag_moved = true;
         true
     }
@@ -1504,12 +1511,13 @@ impl Studio {
                     cx.notify();
                 }),
             )
-            .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
+            .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, w, cx| {
                 let p = s.board.local(e.position);
                 let delta = f32::from(e.delta.pixel_delta(px(20.)).y);
                 s.board.stop_focus();
                 let v = &mut s.board.view;
                 v.zoom(p, v.k * (delta as f64 * 0.002).exp());
+                s.reset_note_scroll(w, cx);
                 s.board.dirty = Some(std::time::Instant::now());
                 cx.notify();
             }))
@@ -1529,6 +1537,17 @@ impl Studio {
         for i in &b.items {
             let id = i.id.clone();
             let editing = state.editing.as_deref() == Some(&i.id);
+            // Measure current composition and zoom before Input prepaint.
+            // Never persist provisional IME text or zoom-only dimensions.
+            let mut preview;
+            let i = if editing {
+                preview = i.clone();
+                preview.note_text = self.note_input.read(cx).value().to_string();
+                notes::fit(&mut preview, v.k, Some(window), cx);
+                &preview
+            } else {
+                i
+            };
             let chosen = state.selected.ids.contains(&id);
             let (x, y, w, h) = (
                 i.x * v.k + v.x,
@@ -2748,8 +2767,7 @@ impl CanvasState {
         {
             for (_, target) in rects.filter(|r| !r.0) {
                 for axis in 0..2 {
-                    let anchors =
-                        |a: [f64; 4]| [a[axis], (a[axis] + a[axis + 2]) / 2., a[axis + 2]];
+                    let anchors = |a: [f64; 4]| [a[axis], a[axis + 2]];
                     for origin in anchors(selection) {
                         for at in anchors(target) {
                             let offset = at - (origin + delta[axis]);
@@ -2767,5 +2785,38 @@ impl CanvasState {
             *d += g.map_or(0., |g| g.offset);
         }
         self.move_node(delta[0] * k, delta[1] * k);
+    }
+}
+
+// Stable sorting keeps equal-z layers in their original painting order.
+fn raise_selection(items: &mut [BoardItem], ids: &HashSet<String>) {
+    if ids.is_empty() {
+        return;
+    }
+    let selected = |i: &BoardItem| ids.contains(&i.id);
+    let Some(base) = items
+        .iter()
+        .filter(|i| !selected(i))
+        .map(|i| i.z_index)
+        .max()
+    else {
+        return;
+    };
+    if items
+        .iter()
+        .filter(|i| selected(i))
+        .all(|i| i.z_index > base)
+    {
+        return;
+    }
+    items.sort_by_key(|i| (selected(i), i.z_index));
+    if base.checked_add(ids.len() as i64).is_none() {
+        for (j, i) in items.iter_mut().enumerate() {
+            i.z_index = j as i64;
+        }
+    } else {
+        for (j, i) in items.iter_mut().filter(|i| selected(i)).enumerate() {
+            i.z_index = base + 1 + j as i64;
+        }
     }
 }

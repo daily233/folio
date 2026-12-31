@@ -1645,7 +1645,10 @@ mod tests {
         st.view.k = 2.;
         st.selected.ids.insert("photo".into());
         assert_eq!(st.first_selected(), Some("photo"));
-        st.guided_move(195., 195., false);
+        // Moving right edge within 2.5 world units of target center only.
+        st.guided_move(165., 0., false);
+        assert!(st.guides[0].is_none());
+        st.guided_move(30., 195., false);
         assert_eq!(st.guides[0].unwrap().at, x);
         assert!(st.guides[1].is_some());
         st.guided_move(0., 0., true);
@@ -1908,6 +1911,87 @@ mod tests {
         assert_eq!(n.aspect_ratio, "16:9");
         assert_eq!(n.provider_id, recipe.provider_id);
         assert_eq!(n.upscale, recipe.upscale);
+    }
+    #[core::prelude::v1::test]
+    fn drag_lifts_once_and_history_restores_stack() {
+        let mut b = old();
+        for (id, z) in [("overlay", 0), ("ai", 9)] {
+            let mut i = b.items[0].clone();
+            i.id = id.into();
+            i.z_index = z;
+            b.items.push(i);
+        }
+        let mut st = CanvasState {
+            active: Some(b.clone()),
+            checkpoint: Some(b.clone()),
+            ..Default::default()
+        };
+        st.view.k = 1.;
+        st.selected.select("photo".into(), false);
+        st.begin_drag(Gesture::Move, Point::default(), MouseButton::Left);
+        assert!(!st.advance_drag(point(px(3.), px(0.))));
+        assert!(st.take_commit().is_none());
+        assert_eq!(st.active.as_ref().unwrap().items, b.items);
+        st.begin_drag(Gesture::Move, Point::default(), MouseButton::Left);
+        assert!(st.advance_drag(point(px(8.), px(0.))));
+        st.guided_move(8., 0., true);
+        assert!(st.advance_drag(point(px(9.), px(0.))));
+        st.guided_move(1., 0., true);
+        let top = st.active.as_ref().unwrap().items.last().unwrap();
+        assert_eq!((top.id.as_str(), top.x, top.z_index), ("photo", 19., 10));
+        assert!(st.take_commit().is_some());
+        st.undo.push(st.checkpoint.take().unwrap());
+        let lib = Library {
+            root: Default::default(),
+            assets: vec![],
+            folders: vec![],
+            index: vec![],
+        };
+        assert!(st.step_history(false, &lib));
+        assert_eq!(st.active.as_ref().unwrap().items, b.items);
+        st.selected.ids = HashSet::from(["overlay".into(), "photo".into()]);
+        assert!(st.regroup(false));
+        let id = st.active.as_ref().unwrap().groups[0].id.clone();
+        assert!(st.select_frame(&id, false));
+        st.begin_drag(Gesture::Move, Point::default(), MouseButton::Left);
+        assert!(st.advance_drag(point(px(5.), px(0.))));
+        let items = &st.active.as_ref().unwrap().items;
+        assert_eq!(
+            items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["ai", "photo", "overlay"]
+        );
+        assert!(items.windows(2).all(|p| p[0].z_index < p[1].z_index));
+    }
+    #[core::prelude::v1::test]
+    fn frame_selection_mixed_and_nodes() {
+        let mut b = old();
+        let a = add(&mut b, ImageGen, (150., 20.));
+        let c = add(&mut b, ImageGen, (600., 20.));
+        let d = add(&mut b, ImageGen, (900., 20.));
+        let mut st = CanvasState {
+            active: Some(b),
+            ..Default::default()
+        };
+        st.view.k = 1.;
+        st.selected.select("photo".into(), false);
+        st.graph.selected.insert(a.clone());
+        assert!(st.regroup(false));
+        st.selected = Default::default();
+        st.graph.selected = HashSet::from([c, d]);
+        assert!(st.regroup(false));
+        let groups = st.active.as_ref().unwrap().groups.clone();
+        assert!(st.select_frame(&groups[1].id, false));
+        st.move_node(6., 0.);
+        assert_eq!(st.active.as_ref().unwrap().items[0].x, 10.);
+        assert!(st.select_frame(&groups[0].id, true));
+        assert_eq!(st.graph.selected.len(), 3);
+        st.move_node(5., 0.);
+        let b = st.active.as_ref().unwrap();
+        assert_eq!(b.items[0].x, 15.);
+        assert_eq!(b.nodes[0].x, 155.);
+        assert_eq!(b.nodes[1].x, 611.);
+        assert!(!st.select_frame(&groups[1].id, true));
+        assert_eq!(st.graph.selected, HashSet::from([a]));
     }
     #[core::prelude::v1::test]
     fn groups_merge_move_and_drill_down() {

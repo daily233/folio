@@ -169,14 +169,34 @@ impl Studio {
         })
         .detach();
         let note_input = cx.new(|cx| {
+            // AutoGrow keeps a one-line cursor margin even beyond 24 rows.
             InputState::new(w, cx)
-                .multi_line(true)
+                .auto_grow(1, usize::MAX)
                 .soft_wrap(true)
-                .rows(1)
         });
+        // Marked IME text notifies observers without emitting Change. Only
+        // invalidate on text changes (the editor also notifies after paint).
+        let mut last_note_text = String::new();
+        cx.observe_in(&note_input, w, move |s, input, _, cx| {
+            if s.board.editing.is_some() {
+                let value = input.read(cx).value();
+                if last_note_text.as_str() != value.as_ref() {
+                    last_note_text = value.to_string();
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
         cx.subscribe_in(&note_input, w, |s, input, event: &InputEvent, w, cx| {
             match event {
-                InputEvent::Change => s.note_changed(input.read(cx).value().to_string(), w, cx),
+                InputEvent::Change => {
+                    let text = input.read(cx).value().to_string();
+                    // set_value already resets both axes on entry.
+                    if s.board.current().is_some_and(|i| i.note_text != text) {
+                        s.reset_note_scroll(w, cx);
+                    }
+                    s.note_changed(text, w, cx);
+                }
                 InputEvent::Blur => s.finish_note(),
                 _ => return,
             }
