@@ -2,6 +2,8 @@
 
 ## [2026-12-31] v0.6.5 — 大图剪贴板、窄便签防抖与故事板分层导出
 
+- **正式发布（已完成）**：合并提交 `f6b11dd7`（4K/8K 原生 Win32 无损 PNG+DIB 剪贴板、窄宽文字防闪烁、故事板多图层 `z_index` 叠图合成、单入口 PNG/PDF 导出弹窗，一次全绿合入；同日已焕新主页 `README.md` 并接入 `MITNC-1.1` `LICENSE`） · Tag `v0.6.5` · https://github.com/daily233/folio/releases/tag/v0.6.5 · 单次快速发布通道 `Folio GPUI Windows`（Run `52965648180`，总耗时 11 分 25 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `52965648667`，3 分 02 秒）双绿通过；已发布 `Folio_0.6.5_x64-setup.exe`（17.64 MB，`sha256:d4b0db455d49edb642cf69bf1186821d31ceb9c89f50ec4010907d34a24683ce`）与 `Folio-Clipper-Extension_0.6.5.zip`（0.02 MB，`sha256:56d4593207ef56e1c6fc60f14a7d236a90bea92a35335a55989e31d3a548387e`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.5-clipboard-flicker-storyboard) 基于 origin/main 的 5c7df781。六份清单、四份锁文件与包版本派生 UA 同步为 0.6.5。冻结的 src/ 未改动，src-tauri/ 仅同步清单与锁文件。只增加已有 windows 0.62.2 的功能开关。
 
 - controls.rs 与 controls/bitmap.rs 统一服务拼图、原图、调色与深度图、视频帧复制。Windows 在开锁前编码透明 PNG 并准备自底向上 BGRA 位图，使用隐藏窗口、最多 10 次开锁尝试与 25ms 间隔。守卫负责关闭剪贴板、销毁窗口并释放未移交的句柄。原始像素超过 128 MiB 或兼容位图写入失败时保留 PNG 成功结果，旧应用可能只能通过保存文件导入。
