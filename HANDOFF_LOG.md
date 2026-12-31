@@ -2,6 +2,8 @@
 
 ## [2026-12-31] v0.6.3 — 右侧 Agent 栏拉宽优化与视频解析
 
+- **正式发布（已完成）**：合并提交 `8dbc810c`（含 `b3ac8205` 右侧 Agent 捕获层顺滑拉宽去蓝条 + `198d8355` 视频多帧 Agent 解析全入口打通，一次全绿合入） · Tag `v0.6.3` · https://github.com/daily233/folio/releases/tag/v0.6.3 · 单次快速发布通道 `Folio GPUI Windows`（Run `52906332024`，总耗时 12 分 18 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `52906317176`，2 分 30 秒）双绿通过；已发布 `Folio_0.6.3_x64-setup.exe`（17.67 MB，`sha256:9464a59b6ae706e0b7fdc0e01619d9772041db3131b09e2e4f8fa80e9daf721e`）与 `Folio-Clipper-Extension_0.6.3.zip`（0.02 MB，`sha256:48003fe97359c211e6d3f7335b87ed923ed9653dbf66d90c7146a205dbfa1f6e`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.3-agent-resize-smooth) 基于 origin/main 的 ad85d84b。第一项提交 b3ac820530，视频解析在其上追加，版本保持 0.6.3。六份清单、四份锁文件同步到 0.6.3，UA 随包版本更新。未新增依赖，src/ 冻结，src-tauri/ 仅同步版本。
 
 - GPUI board/agent.rs 保留左缘 6px 透明热区和双向光标，按下记录横坐标和原宽。按总位移计算宽度，过滤小于 0.5px 的变化，复用画布帧调度。
