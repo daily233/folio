@@ -2,6 +2,8 @@
 
 ## [2026-12-31] v0.6.6 — 便签扩框稳定性、画布拖动层级、分组、视觉行排布、画布点选与多选 HUD
 
+- **正式发布（已完成）**：合并提交 `91421d06`（含便签防跳动与防整行消失、去中轴磁吸、首次拖动置顶、分组框空地拖拽、视觉行阅读序排列、三入口搜索框镂空鼠标图标画布点选、多选底部浮动 HUD 条并移除右键菜单重复排列/打组项，一次全绿合入） · Tag `v0.6.6` · https://github.com/daily233/folio/releases/tag/v0.6.6 · 单次快速发布通道 `Folio GPUI Windows`（Run `52974199557`，总耗时 14 分 10 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `52974199373`，2 分 49 秒）双绿通过；已发布 `Folio_0.6.6_x64-setup.exe`（17.71 MB，`sha256:496d1eb2f0bbb2a10451b98d3e374dd5f674cce01312bfdbbc5d1c50462d4a38`）与 `Folio-Clipper-Extension_0.6.6.zip`（0.02 MB，`sha256:b99cd92d0b4c9a1d0a37e31ac44a381788c706a1a049a0df6dcad633bd9c6817`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.6-canvas-ux-and-notes) 基于 origin/main 的 0575e975。六份版本清单、四份锁文件及由 CARGO_PKG_VERSION 派生的 UA 同步至 0.6.6。未改冻结的 src/，src-tauri/ 只同步版本和锁文件，未新增 Cargo 依赖。
 
 - main.rs、board.rs、board/notes.rs 核对 gpui-component 0.5.1 的 state、element、input、mode、movement、mod 与 text_wrapper。普通输入在预绘制时跟踪光标，粘贴还会按上次布局调用 scroll_to，绘制结束才更新 last_bounds 和限制偏移。软换行仅创建竖条。进入编辑用 set_value 归零，两轴偏移字段不公开。使用 AutoGrow、固定折行列、额外下沿空间与独立的 16px 右侧裁剪区，限制纵向滚动范围。文本、格式和滚轮缩放变更通过 set_soft_wrap 清水平偏移。便签粘贴调用保留选区替换语义的 replace，跳过旧布局滚动。渲染前按当前缩放和 IME 临时文本测量副本，仅 Change 写回正文。保留定宽与样式记忆。
