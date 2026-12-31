@@ -4,12 +4,18 @@ use std::{path::PathBuf, sync::mpsc};
 
 #[derive(Clone, Serialize, Deserialize)]
 struct SavedRef {
+    #[serde(default)]
+    frozen: bool,
+    #[serde(default)]
+    excerpt: String,
     item: BoardItem,
     gray: bool,
 }
 fn save_refs(refs: &[Reference]) -> Vec<SavedRef> {
     refs.iter()
         .map(|r| SavedRef {
+            frozen: r.frozen,
+            excerpt: r.excerpt.clone(),
             item: r.item.clone(),
             gray: r.gray,
         })
@@ -19,7 +25,9 @@ fn restore_refs(refs: Vec<SavedRef>, lib: &Library) -> Vec<Reference> {
     refs.into_iter()
         .filter_map(|r| {
             Some(Reference {
-                asset: external::resolve(&r.item, lib)?,
+                asset: attachment_asset(&r.item, lib)?,
+                frozen: r.frozen,
+                excerpt: r.excerpt,
                 item: r.item,
                 gray: r.gray,
             })
@@ -116,7 +124,10 @@ impl SavedChat {
                             plan: s.plan,
                             group_id: s.group_id,
                             rows: s.rows,
-                            refs: restore_refs(s.refs, lib),
+                            refs: restore_refs(s.refs, lib)
+                                .into_iter()
+                                .filter(Reference::image)
+                                .collect(),
                         },
                     )
                 })
@@ -329,7 +340,9 @@ impl Studio {
         }
         p.outputs = data.outputs;
         p.current = data.current.min(p.chats.len() - 1);
+        p.resume_mode();
         p.options = p.chat().settings.clone();
+        p.reconcile_reasoning(&self.ai);
         p.menu = Menu::Closed;
         p.mentions = Default::default();
         p.scroll = Default::default();
@@ -349,6 +362,7 @@ impl Panel {
 #[core::prelude::v1::test]
 fn clean_roundtrip() {
     let mut c = Chat::default();
+    c.settings.reasoning = "medium".into();
     let mut task = StoryTask::default();
     task.resolve(ai::Storyboard {
         title: "旅程".into(),
@@ -379,6 +393,7 @@ fn clean_roundtrip() {
         stop: Arc::new(AtomicBool::new(false)),
         busy: true,
     });
+    c.turns[0].options.reasoning = "high".into();
     c.toggle_turn(0);
     let asset = Arc::new(media::local_record(
         std::path::Path::new("sample.png"),
@@ -390,10 +405,37 @@ fn clean_roundtrip() {
     let mut item = external::item("image", String::new(), 360., 360.);
     item.asset_id = Some(asset.id.clone());
     c.turns[0].refs.push(Reference {
+        frozen: false,
+        excerpt: String::new(),
         asset: asset.clone(),
         item,
         gray: true,
     });
+    let doc = Arc::new(media::local_record(
+        std::path::Path::new("script.pdf"),
+        "script.pdf".into(),
+        "doc",
+        "PDF".into(),
+        100,
+    ));
+    let mut item = external::item("doc", String::new(), 100., 100.);
+    item.asset_id = Some(doc.id.clone());
+    c.turns[0].refs.push(Reference {
+        asset: doc.clone(),
+        item,
+        gray: false,
+        frozen: false,
+        excerpt: "片段".into(),
+    });
+    let item = external::item("note", "原文".into(), 100., 100.);
+    c.turns[0].refs.push(Reference {
+        asset: note_asset(&item),
+        item,
+        gray: false,
+        frozen: false,
+        excerpt: String::new(),
+    });
+    c.refs = c.turns[0].refs.clone();
     c.turns[0].images.push(asset.clone());
     let snap = Snapshot {
         chats: vec![SavedChat::default(), SavedChat::from(&c)],
@@ -415,15 +457,34 @@ fn clean_roundtrip() {
     let mut data: Snapshot = serde_json::from_str(&raw).unwrap();
     let lib = Library {
         root: Default::default(),
-        assets: vec![asset.clone()],
+        assets: vec![asset.clone(), doc],
         folders: vec![],
         index: vec![],
     };
     let chat = data.chats.remove(data.current).restore(&lib, &data.outputs);
     assert!(!chat.busy() && !chat.turns[0].expanded);
+    assert_eq!(chat.settings.reasoning, "medium");
+    assert_eq!(chat.turns[0].options.reasoning, "high");
     assert_eq!(chat.turns[0].prompt, "画山");
     assert!(chat.turns[0].refs[0].gray);
     assert_eq!(chat.turns[0].refs[0].asset.id, asset.id);
+    for refs in [&chat.refs, &chat.turns[0].refs] {
+        assert_eq!(refs.len(), 3);
+        assert_eq!(refs[1].excerpt, "片段");
+        assert_eq!(refs[2].item.note_text, "原文");
+        assert_eq!(refs[2].asset.name, "原文");
+    }
+    let legacy = json!({"chats":[{"refs":[{"item":chat.refs[0].item,"gray":true}]}],"current":0,"outputs":{}});
+    let mut old: Snapshot = serde_json::from_value(legacy).unwrap();
+    assert!(old.chats[0].settings.reasoning.is_empty());
+    let legacy_settings: Options = serde_json::from_value(json!({"quality":"high"})).unwrap();
+    assert!(legacy_settings.reasoning.is_empty());
+    assert_eq!(
+        old.chats.remove(0).restore(&lib, &old.outputs).refs[0]
+            .asset
+            .id,
+        asset.id
+    );
     assert_eq!(chat.turns[0].images[0].id, asset.id);
     assert_eq!(chat.stories[&id].plan.title, "旅程");
     assert!(chat.stories[&id].missing());

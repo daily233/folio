@@ -22,13 +22,13 @@ fn step(page: usize, delta: isize, total: usize) -> usize {
         .min(total.saturating_sub(1))
 }
 #[cfg(windows)]
-fn raster(path: String, index: usize) -> anyhow::Result<(usize, Arc<RenderImage>)> {
+fn render_pdf<T>(
+    path: &str,
+    render: impl FnOnce(&windows::Data::Pdf::PdfDocument, usize) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     use windows::{
         Data::Pdf::PdfDocument,
-        Storage::{
-            StorageFile,
-            Streams::{DataReader, InMemoryRandomAccessStream},
-        },
+        Storage::StorageFile,
         Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
         core::HSTRING,
     };
@@ -41,13 +41,33 @@ fn raster(path: String, index: usize) -> anyhow::Result<(usize, Arc<RenderImage>
     }
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
     let _apt = Apartment;
-    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_str()))?.join()?;
+    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path))?.join()?;
     let doc = PdfDocument::LoadFromFileAsync(&file)?.join()?;
     let count = doc.PageCount()? as usize;
+    render(&doc, count)
+}
+#[cfg(windows)]
+fn page_bytes(
+    doc: &windows::Data::Pdf::PdfDocument,
+    index: usize,
+    count: usize,
+    side: Option<u32>,
+) -> anyhow::Result<Vec<u8>> {
+    use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
     anyhow::ensure!(index < count, "页码超出范围");
     let page = doc.GetPage(index as u32)?;
     let stream = InMemoryRandomAccessStream::new()?;
-    page.RenderToStreamAsync(&stream)?.join()?;
+    if let Some(side) = side {
+        let options = windows::Data::Pdf::PdfPageRenderOptions::new()?;
+        let size = page.Size()?;
+        let scale = side as f32 / size.Width.max(size.Height);
+        options.SetDestinationWidth(((size.Width * scale).round() as u32).clamp(1, side))?;
+        options.SetDestinationHeight(((size.Height * scale).round() as u32).clamp(1, side))?;
+        page.RenderWithOptionsToStreamAsync(&stream, &options)?
+            .join()?;
+    } else {
+        page.RenderToStreamAsync(&stream)?.join()?;
+    }
     page.Close()?;
     let n = u32::try_from(stream.Size()?)?;
     anyhow::ensure!(n <= 64 << 20, "页面过大");
@@ -55,6 +75,35 @@ fn raster(path: String, index: usize) -> anyhow::Result<(usize, Arc<RenderImage>
     anyhow::ensure!(reader.LoadAsync(n)?.join()? == n, "页面读取不完整");
     let mut bytes = vec![0; n as usize];
     reader.ReadBytes(&mut bytes)?;
+    Ok(bytes)
+}
+#[cfg(windows)]
+pub(crate) fn raster_pages_png(
+    path: &std::path::Path,
+    max_pages: usize,
+    max_side: u32,
+) -> Result<Vec<Vec<u8>>, String> {
+    render_pdf(&path.to_string_lossy(), |doc, count| {
+        // Windows.Data.Pdf defaults to PNG.
+        (0..count.min(max_pages))
+            .map(|i| page_bytes(doc, i, count, Some(max_side.max(1))))
+            .collect::<anyhow::Result<Vec<_>>>()
+    })
+    .map_err(|e| format!("扫描版 PDF 渲染失败：{e}"))
+}
+#[cfg(not(windows))]
+pub(crate) fn raster_pages_png(
+    _: &std::path::Path,
+    _: usize,
+    _: u32,
+) -> Result<Vec<Vec<u8>>, String> {
+    Err("扫描版 PDF 画面识别仅支持 Windows".into())
+}
+#[cfg(windows)]
+fn raster(path: String, index: usize) -> anyhow::Result<(usize, Arc<RenderImage>)> {
+    let (count, bytes) = render_pdf(&path, |doc, count| {
+        Ok((count, page_bytes(doc, index, count, None)?))
+    })?;
     let mut pixels = image::load_from_memory(&bytes)?.into_rgba8();
     for p in pixels.pixels_mut() {
         p.0.swap(0, 2);

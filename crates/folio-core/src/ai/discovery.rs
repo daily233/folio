@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::HashSet;
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct DiscoveredModel {
     pub id: String,
     pub label: String,
@@ -288,7 +288,7 @@ fn codex(home: &Path) -> ModelDiscovery {
                     default_reasoning_level: string(&v["default_reasoning_level"])
                         .filter(|s| valid_effort(s)),
                     reasoning_efforts: rows(&v["supported_reasoning_levels"])
-                        .filter_map(|r| string(&r["effort"]))
+                        .filter_map(|r| string(&r["effort"]).or_else(|| string(r)))
                         .filter(|s| valid_effort(s))
                         .collect(),
                 },
@@ -303,7 +303,7 @@ fn codex(home: &Path) -> ModelDiscovery {
 pub fn valid_effort(s: &str) -> bool {
     matches!(
         s,
-        "" | "minimal" | "none" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+        "" | "off" | "minimal" | "none" | "low" | "medium" | "high" | "xhigh"
     )
 }
 

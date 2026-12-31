@@ -590,16 +590,14 @@ fn codex_args(
         "--output-last-message",
     ])
     .arg(out);
+    let cache = discover_models(c).unwrap_or_default();
     if !c.model.is_empty() {
-        cmd.arg("-m").arg(resolve_codex_model(&c.model));
+        cmd.arg("-m").arg(model_slug(&cache.models, &c.model));
     }
-    match c.reasoning_effort.as_str() {
-        "" => (),
-        v if valid_effort(v) => {
-            cmd.arg("-c")
-                .arg(format!("model_reasoning_effort={}", c.reasoning_effort));
-        }
-        _ => return Err("不支持此推理强度".into()),
+    if !c.reasoning_effort.is_empty() && available_efforts(c, &cache).contains(&c.reasoning_effort)
+    {
+        cmd.arg("-c")
+            .arg(format!("model_reasoning_effort={}", c.reasoning_effort));
     }
     for path in images {
         cmd.arg("-i").arg(path);
@@ -999,6 +997,9 @@ fn image_body(
             json!({"model":model,"prompt":prompt,"size":size,"quality":quality}),
         )),
         OpenAiChat => {
+            if !refs.is_empty() && !supports_vision(c) {
+                return Err("当前纯文本接口无法识别图片".into());
+            }
             let mut messages = vec![];
             if !system.is_empty() {
                 messages.push(json!({"role":"system","content":system}))
@@ -1008,10 +1009,11 @@ fn image_body(
                 parts.push(json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{}",B64.encode(b))}}))
             }
             messages.push(json!({"role":"user","content":if refs.is_empty(){json!(prompt)}else{json!(parts)}}));
-            Ok((
-                "chat/completions".into(),
-                json!({"model":model,"messages":messages}),
-            ))
+            let mut v = json!({"model":model,"messages":messages});
+            if let Some(level) = http_effort(c) {
+                v["reasoning_effort"] = json!(level);
+            }
+            Ok(("chat/completions".into(), v))
         }
         GeminiImage if model.starts_with("imagen-") => {
             if !refs.is_empty() {
@@ -1042,6 +1044,21 @@ fn image_body(
                 }
             } else if !system.is_empty() {
                 v["systemInstruction"] = json!({"parts":[{"text":system}]})
+            }
+            if let Some(level) = http_effort(c) {
+                let config = if reasoning_model(c).starts_with("gemini-3") {
+                    json!({"thinkingLevel":level.to_ascii_uppercase()})
+                } else {
+                    let budget = match level {
+                        "off" => 0,
+                        "low" => 1024,
+                        "medium" => 8192,
+                        "high" => 24576,
+                        _ => unreachable!(),
+                    };
+                    json!({"thinkingBudget":budget})
+                };
+                v["generationConfig"] = json!({"thinkingConfig":config});
             }
             Ok((format!("models/{model}:generateContent"), v))
         }
@@ -1304,6 +1321,34 @@ pub fn run_with_runtime(
     providers: &[ApiProviderConfig],
     on_stage: impl FnMut(Option<&'static str>),
 ) -> Result<Output> {
+    run_with_document_pages(
+        c,
+        prompt,
+        refs,
+        vec![],
+        ratio,
+        quality,
+        res,
+        stop,
+        options,
+        providers,
+        on_stage,
+    )
+}
+/// Document page images are visible to the controller but never receive an @图 number.
+pub fn run_with_document_pages(
+    c: &ApiProviderConfig,
+    prompt: &str,
+    refs: &[Vec<u8>],
+    mut pages: Vec<Vec<u8>>,
+    ratio: &str,
+    quality: &str,
+    res: &str,
+    stop: &AtomicBool,
+    options: Option<ComfyUpscaleOptions>,
+    providers: &[ApiProviderConfig],
+    on_stage: impl FnMut(Option<&'static str>),
+) -> Result<Output> {
     check_stop(stop)?;
     if !c.enabled {
         return Err("接口已停用".into());
@@ -1320,6 +1365,17 @@ pub fn run_with_runtime(
         &mapped
     } else {
         prompt
+    };
+    let mut combined;
+    let refs = if pages.is_empty() {
+        refs
+    } else {
+        if !supports_vision(c) {
+            return Err("当前接口无法读取扫描页".into());
+        }
+        combined = refs.to_vec();
+        combined.append(&mut pages);
+        combined.as_slice()
     };
     if c.kind.cli() {
         return Ok(Output {
@@ -2035,6 +2091,13 @@ fi
         let mut cmd = Command::new("codex");
         codex_args(&mut cmd, &c, Path::new("out"), &[]).unwrap();
         assert!(cmd.get_args().any(|s| s == "model_reasoning_effort=xhigh"));
+        c.model = "Local".into();
+        c.reasoning_effort = "high".into();
+        let mut cmd = Command::new("codex");
+        codex_args(&mut cmd, &c, Path::new("out"), &[]).unwrap();
+        assert!(!cmd
+            .get_args()
+            .any(|s| s.to_string_lossy().starts_with("model_reasoning_effort=")));
         c.kind = CustomCli;
         c.cli_path = "CODEX.cmd".into();
         assert_eq!(discover_models(&c).unwrap().models.len(), 3)
@@ -2235,4 +2298,190 @@ fn response_usage() {
             estimated: true
         }
     );
+}
+
+fn deepseek(c: &ApiProviderConfig) -> bool {
+    c.base_url.to_ascii_lowercase().contains("deepseek.com")
+        || c.model.to_ascii_lowercase().contains("deepseek")
+}
+fn reasoning_model(c: &ApiProviderConfig) -> String {
+    c.model
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+pub fn reasoning_levels(c: &ApiProviderConfig) -> &'static [&'static str] {
+    let id = reasoning_model(c);
+    match c.kind {
+        CodexCli => &["", "low", "medium", "high", "xhigh"],
+        OpenAiChat if deepseek(c) || id.starts_with("gpt-4") || id.starts_with("gpt-3") => &[],
+        OpenAiChat
+            if ["o1", "o3", "o4"]
+                .iter()
+                .any(|prefix| id.starts_with(*prefix)) =>
+        {
+            &["", "low", "medium", "high"]
+        }
+        OpenAiChat => &["", "minimal", "low", "medium", "high", "xhigh"],
+        GeminiChat if id.starts_with("gemini-3") => &["", "minimal", "low", "medium", "high"],
+        GeminiChat if id.starts_with("gemini-2.5-pro") => &["", "low", "medium", "high"],
+        GeminiChat if id.starts_with("gemini-2.5") => &["", "off", "low", "medium", "high"],
+        _ => &[],
+    }
+}
+pub fn available_efforts(c: &ApiProviderConfig, cache: &ModelDiscovery) -> Vec<String> {
+    if c.kind == CodexCli {
+        let id = if c.model.trim().is_empty() {
+            cache.default_model.clone().unwrap_or_default()
+        } else {
+            model_slug(&cache.models, &c.model)
+        };
+        if let Some(m) = cache.models.iter().find(|m| m.id == id) {
+            let mut levels = vec![String::new()];
+            for v in &m.reasoning_efforts {
+                if valid_effort(v) && !levels.contains(v) {
+                    levels.push(v.clone());
+                }
+            }
+            if levels.len() > 1 {
+                return levels;
+            }
+        }
+    }
+    reasoning_levels(c).iter().map(|v| v.to_string()).collect()
+}
+fn http_effort(c: &ApiProviderConfig) -> Option<&str> {
+    let value = c.reasoning_effort.as_str();
+    (!value.is_empty() && reasoning_levels(c).contains(&value)).then_some(value)
+}
+pub fn supports_vision(c: &ApiProviderConfig) -> bool {
+    match c.kind {
+        OpenAiChat => !deepseek(c),
+        GeminiChat | CodexCli => true,
+        _ => false,
+    }
+}
+#[test]
+fn chat_vision() {
+    for (kind, url, model, expected) in [
+        (OpenAiChat, "", "GPT", true),
+        (GeminiChat, "", "", true),
+        (CodexCli, "", "", true),
+        (CustomCli, "", "", false),
+        (OpenAiChat, "https://api.DeepSeek.com", "", false),
+        (OpenAiChat, "", "vendor/DeepSeek-chat", false),
+    ] {
+        assert_eq!(
+            supports_vision(&ApiProviderConfig {
+                kind,
+                base_url: url.into(),
+                model: model.into(),
+                ..Default::default()
+            }),
+            expected
+        );
+    }
+}
+
+#[test]
+fn deepseek_text_content() {
+    let c = ApiProviderConfig {
+        kind: OpenAiChat,
+        model: "DeepSeek".into(),
+        ..Default::default()
+    };
+    let (_, request) = body(&c, "文档正文", &[], "").unwrap();
+    assert_eq!(request["messages"][0]["content"], "文档正文");
+    assert!(body(&c, "扫描图", &[vec![1]], "").is_err());
+}
+
+#[test]
+fn reasoning_requests() {
+    let mut c = ApiProviderConfig::new(OpenAiChat);
+    let request = |c: &ApiProviderConfig| body(c, "p", &[], "").unwrap().1;
+    c.model = "openai/gpt-6".into();
+    assert!(request(&c).get("reasoning_effort").is_none());
+    c.reasoning_effort = "xhigh".into();
+    assert_eq!(request(&c)["reasoning_effort"], "xhigh");
+    for model in ["o1", "openai/o3-mini", "o4", "DeepSeek-reasoner", "gpt-4o"] {
+        c.model = model.into();
+        assert!(request(&c).get("reasoning_effort").is_none());
+    }
+    c.model = "gpt-5".into();
+    c.base_url = "https://api.DeepSeek.com".into();
+    assert!(reasoning_levels(&c).is_empty() && request(&c).get("reasoning_effort").is_none());
+    let mut c = ApiProviderConfig::new(GeminiChat);
+    for (model, level, expected) in [
+        (
+            "gemini-3-pro",
+            "minimal",
+            json!({"thinkingLevel":"MINIMAL"}),
+        ),
+        ("gemini-2.5-flash", "off", json!({"thinkingBudget":0})),
+        ("gemini-2.5-pro", "low", json!({"thinkingBudget":1024})),
+        ("gemini-2.5-pro", "medium", json!({"thinkingBudget":8192})),
+        (
+            "gemini-2.5-flash-lite",
+            "high",
+            json!({"thinkingBudget":24576}),
+        ),
+        ("gemini-2.5-pro", "off", Value::Null),
+        ("gemini-2.0", "high", Value::Null),
+        ("gemini-3", "", Value::Null),
+    ] {
+        c.model = model.into();
+        c.reasoning_effort = level.into();
+        assert_eq!(request(&c)["generationConfig"]["thinkingConfig"], expected);
+    }
+    for kind in [CustomCli, OpenAiImage, GeminiImage, ComfyUi] {
+        assert!(reasoning_levels(&ApiProviderConfig::new(kind)).is_empty());
+    }
+}
+#[test]
+fn codex_effort_fallback() {
+    let mut c = ApiProviderConfig::new(CodexCli);
+    c.model = "folio-test-no-cache".into();
+    for level in ["", "off", "ultra", "high"] {
+        c.reasoning_effort = level.into();
+        let mut cmd = Command::new("codex");
+        codex_args(&mut cmd, &c, Path::new("out"), &[]).unwrap();
+        let args = cmd
+            .get_args()
+            .filter(|a| a.to_string_lossy().starts_with("model_reasoning_effort="))
+            .collect::<Vec<_>>();
+        assert_eq!(args.len(), usize::from(level == "high"));
+    }
+}
+
+#[test]
+fn reasoning_catalog() {
+    for (kind, model, level, accepted) in [
+        (OpenAiChat, "openai/o3-mini", "high", true),
+        (OpenAiChat, "o1", "minimal", false),
+        (OpenAiChat, "o4-mini", "xhigh", false),
+        (OpenAiChat, "GPT-5", "minimal", true),
+        (OpenAiChat, "gpt-6", "xhigh", true),
+        (OpenAiChat, "vendor/deepseek-v3", "high", false),
+        (GeminiChat, "models/Gemini-3-flash", "minimal", true),
+        (GeminiChat, "gemini-2.5-pro", "off", false),
+        (GeminiChat, "gemini-2.5-flash-lite", "off", true),
+        (GeminiChat, "gemini-1.5", "high", false),
+        (GeminiChat, "gemini-3-pro", "", false),
+    ] {
+        let c = ApiProviderConfig {
+            kind,
+            model: model.into(),
+            reasoning_effort: level.into(),
+            ..Default::default()
+        };
+        assert_eq!(http_effort(&c), accepted.then_some(level), "{model}");
+    }
+    for value in [
+        "", "off", "none", "minimal", "low", "medium", "high", "xhigh",
+    ] {
+        assert!(valid_effort(value));
+    }
+    assert!(!valid_effort("max") && !valid_effort("ultra"));
 }
