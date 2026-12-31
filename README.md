@@ -13,6 +13,9 @@
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-0ea5e9?style=flat-square" alt="Windows x64" />
   <img src="https://img.shields.io/badge/Engine-Pure%20Rust%20%2B%20GPUI-f97316?style=flat-square" alt="Pure Rust + GPUI" />
   <img src="https://img.shields.io/badge/Storage-Local--First%20SQLite-22c55e?style=flat-square" alt="Local-First" />
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-MITNC--1.1-ef4444?style=flat-square" alt="License: MITNC-1.1" />
+  </a>
 </p>
 
 <p>
@@ -135,3 +138,13 @@ node tests/clipper.mjs
 ```
 
 Windows 正式版由 [`.github/workflows/gpui-windows.yml`](.github/workflows/gpui-windows.yml) 自动构建并发布。参与开发前请先阅读 [`AGENTS.md`](AGENTS.md) 与 [`HANDOFF_LOG.md`](HANDOFF_LOG.md)。
+
+---
+
+## 许可协议
+
+本项目采用 **[MIT + No Capture License (MITNC-1.1)](LICENSE)**（`LicenseRef-MITNC-1.1`，源码可用协议）：
+
+- **个人、团队与商业用户完全免费自由使用**：允许自由使用、复制、修改、分发与商业化（`NC` 指 *No Capture*，并非禁止商用）。
+- **排除不对称封锁的 AI 实验室**：保留对任何利用公开知识训练通用大模型、却对公众施加不对称研究限制或 VIP 门控的受控实体的全部权利（含文本与数据挖掘权利保留）。
+- **不影响普通用户的正常 AI 工具使用**：非受限用户可自由在任意 AI 工具中使用本项目代码。
