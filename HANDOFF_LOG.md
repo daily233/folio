@@ -2,6 +2,8 @@
 
 ## [2026-12-31] v0.6.4 — 只读文本划选、紧凑便签和 4K / 8K 拼图
 
+- **正式发布（已完成）**：合并提交 `932ae620`（含 `d01e7e1` 原生视觉折行划选根治退选跳行与便签软换行/样式继承 + `e922584` 多选隐藏文字 HUD、拼图 4K/8K 与便签紧凑双向自适应，一次全绿合入） · Tag `v0.6.4` · https://github.com/daily233/folio/releases/tag/v0.6.4 · 单次快速发布通道 `Folio GPUI Windows`（Run `52917866456`，总耗时 15 分 49 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `52917850435`，3 分 53 秒）双绿通过；已发布 `Folio_0.6.4_x64-setup.exe`（17.65 MB，`sha256:6645842ea736daae472e0f2f8b710a2acdb9bd58f7c5e32bc1c9ca412262bc69`）与 `Folio-Clipper-Extension_0.6.4.zip`（0.02 MB，`sha256:078e67d5ef56344c240d528e2a618f2dc0c00113e91dfd8639046ff68c5376b9`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.4-selection-and-notes) 基于 origin/main 的 efa7974d，在 d01e7e1 上追补本版三项交互修正。六份清单、四份锁文件同步为 0.6.4，UA 随包版本更新。未改变外部依赖版本，src/ 冻结，src-tauri/ 仅同步版本。
 
 - selectable.rs、selection.rs、ui.rs、board.rs 和 pdf.rs 共用 GPUI StyledText 实际绘制的 WrappedLine 布局。按当前文本坐标和视觉行中心命中，按 UTF-8 字节锚点和活动端高亮复制。窗口捕获拖动、松键和新点击，双击选连续片段，三击选视觉行。Input Copy action 和普通 Ctrl+C 均先检查只读选区，无选区保留原复制逻辑。覆盖 Agent 用户与助手消息、已生成图片的提示词、文档正文、表格和幻灯片。DOCX 保留标题层级、行筛选、合并同单元格段落和复制正文，局部选区以段落或单元格为界。
