@@ -1,3 +1,4 @@
+use crate::selectable::selectable;
 pub(crate) mod agent;
 mod collage;
 mod compare;
@@ -907,6 +908,9 @@ impl Studio {
             (x, y),
             a,
         );
+        if let Some(item) = b.items.last_mut() {
+            notes::inherit(item, self.note_style.as_deref());
+        }
         self.board.graph.dismiss();
         self.board.selected.select(id, false);
         self.board.panel = "";
@@ -2075,6 +2079,15 @@ impl Studio {
                 st.view.y += y;
             } else if let Gesture::Resize(x, y) = mode {
                 st.resize_to(st.view.world(st.local(e.position)), x, y);
+                if let Some(b) = &mut st.active {
+                    for item in b
+                        .items
+                        .iter_mut()
+                        .filter(|i| st.resize_rects.contains_key(&i.id))
+                    {
+                        notes::fit(item, st.view.k, Some(w), cx);
+                    }
+                }
             } else if let Some(b) = &mut st.active {
                 for i in b
                     .items
@@ -2673,22 +2686,4 @@ impl CanvasState {
         }
         self.move_node(delta[0] * k, delta[1] * k);
     }
-}
-
-fn selectable(id: String, text: &str, w: &mut Window, cx: &mut Context<Studio>) -> Div {
-    div()
-        .min_w_0()
-        .whitespace_normal()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
-            gpui_component::text::TextView::html(
-                SharedString::from(id),
-                crate::pdf::escaped(text),
-                w,
-                cx,
-            )
-            .selectable(true)
-            .w_full()
-            .h_auto(),
-        )
 }

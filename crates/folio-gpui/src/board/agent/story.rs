@@ -168,6 +168,15 @@ impl Story {
             })
     }
     pub fn place(&self, b: &mut Board, outputs: &HashMap<String, Output>, origin: (f64, f64)) {
+        self.place_with_notes(b, outputs, origin, |_| {})
+    }
+    pub(super) fn place_with_notes(
+        &self,
+        b: &mut Board,
+        outputs: &HashMap<String, Output>,
+        origin: (f64, f64),
+        init: impl Fn(&mut BoardItem),
+    ) {
         let mut group = BoardGroup {
             id: self.group_id.clone(),
             name: self.plan.title.clone(),
@@ -203,6 +212,7 @@ impl Story {
                     &shot.note
                 };
                 let mut n = external::fixed_note(format!("{title}\n{body}"), 256);
+                init(&mut n);
                 n.id = note_item_id.clone();
                 n.x = x;
                 n.y = y;

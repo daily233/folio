@@ -359,7 +359,7 @@ impl Studio {
                 };
                 prepare(input, dir.as_deref(), &root).map_err(|e| format!("画布粘贴失败 · {e}"))
             },
-            move |s, (items, skipped), _| {
+            move |s, (items, skipped), cx| {
                 let Some(b) = s.board.active.as_mut().filter(|b| b.id == id) else {
                     return;
                 };
@@ -379,6 +379,8 @@ impl Studio {
                 for mut i in items {
                     i.x = left;
                     i.y = y - i.height / 2.;
+                    super::notes::inherit(&mut i, s.note_style.as_deref());
+                    super::notes::fit(&mut i, s.board.view.k, None, cx);
                     left += i.width + 24.;
                     i.z_index = b.items.last().map_or(0, |v| v.z_index + 1);
                     s.board.selected.ids.insert(i.id.clone());

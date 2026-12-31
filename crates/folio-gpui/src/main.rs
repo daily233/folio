@@ -23,6 +23,8 @@ mod discover_ui;
 mod grade;
 mod media;
 mod pdf;
+mod selectable;
+mod selection;
 mod video;
 type Completion = Box<dyn FnOnce(&mut Studio, &mut Context<Studio>) + Send>;
 use folio_core::db::VaultDb;
@@ -92,6 +94,7 @@ struct Studio {
     db: Option<VaultDb>,
     tag_colors: HashMap<String, usize>,
     note_input: Entity<InputState>,
+    note_style: Option<String>,
     board_name: Entity<InputState>,
     board: board::CanvasState,
     reader: pdf::Reader,
@@ -120,7 +123,7 @@ struct Studio {
     status: Option<(String, usize, usize)>,
 }
 impl Studio {
-    fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(w: &mut Window, cx: &mut Context<Self>, note_style: Option<String>) -> Self {
         cx.on_release(|s, cx| {
             s.close_explore_preview(cx);
             s.finish_note();
@@ -165,10 +168,15 @@ impl Studio {
             cx.notify()
         })
         .detach();
-        let note_input = cx.new(|cx| InputState::new(w, cx).multi_line(true).rows(4));
-        cx.subscribe(&note_input, |s, input, event: &InputEvent, cx| {
+        let note_input = cx.new(|cx| {
+            InputState::new(w, cx)
+                .multi_line(true)
+                .soft_wrap(true)
+                .rows(1)
+        });
+        cx.subscribe_in(&note_input, w, |s, input, event: &InputEvent, w, cx| {
             match event {
-                InputEvent::Change => s.note_changed(input.read(cx).value().to_string()),
+                InputEvent::Change => s.note_changed(input.read(cx).value().to_string(), w, cx),
                 InputEvent::Blur => s.finish_note(),
                 _ => return,
             }
@@ -472,6 +480,7 @@ impl Studio {
             db: None,
             tag_colors: Default::default(),
             note_input,
+            note_style,
             board_name: cx.new(|cx| InputState::new(w, cx).placeholder("画布名称")),
             board: Default::default(),
             reader: Default::default(),
@@ -876,7 +885,8 @@ impl Studio {
 fn main() {
     #[cfg(windows)]
     updater::refresh_icons();
-    Application::new().with_assets(icons::Icons).run(|cx| {
+    let note_style = backend::load_note_style().unwrap_or_default();
+    Application::new().with_assets(icons::Icons).run(move |cx| {
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         let theme = Theme::global_mut(cx);
@@ -910,10 +920,10 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |w, cx| {
+            move |w, cx| {
                 #[cfg(windows)]
                 ime::install(w);
-                let view = cx.new(|cx| Studio::new(w, cx));
+                let view = cx.new(|cx| Studio::new(w, cx, note_style));
                 cx.new(|cx| Root::new(view, w, cx))
             },
         )

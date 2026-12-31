@@ -1,5 +1,14 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-31] v0.6.4 — 只读文本划选与便签自动延伸
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.4-selection-and-notes) 基于 origin/main 的 efa7974d。六份清单、四份锁文件同步为 0.6.4，UA 随包版本更新。未改变外部依赖版本，src/ 冻结，src-tauri/ 仅同步版本。
+
+- selectable.rs、selection.rs、ui.rs、board.rs 和 pdf.rs 共用 GPUI StyledText 实际绘制的 WrappedLine 布局。按当前文本坐标和视觉行中心命中，按 UTF-8 字节锚点和活动端高亮复制。窗口捕获拖动、松键和新点击，双击选连续片段，三击选视觉行。Input Copy action 和普通 Ctrl+C 均先检查只读选区，无选区保留原复制逻辑。覆盖 Agent 用户与助手消息、已生成图片的提示词、文档正文、表格和幻灯片。DOCX 保留标题层级、行筛选、合并同单元格段落和复制正文，局部选区以段落或单元格为界。
+- main.rs、board/notes.rs 和 backend.rs 开启多行软换行，补偿输入框 10px 右边距。进入编辑、输入、格式变动、拉伸时结合 LineWrapper 和窗口排版计算行数，只向下补足高度。六项格式经后台队列写入与快捷键共用的 config.json 独立 noteStyle 字段，沿用加锁和原子替换。board.rs、board/external.rs、board/nodes.rs、board/agent.rs 和 agent/story.rs 覆盖 T、右键、外部文本粘贴、拖线和分镜放置，仅新建时继承。
+- Linux 已按锁文件补齐缓存。三 crate 的 cargo fmt --check、cargo metadata --offline --locked、剪藏回归、三份 JS 语法、98 个 SVG、三份工作流 YAML 解析（无 actionlint）、版本和锁文件比对、git diff --check 通过。独立 rustc --test 共 8 项通过，含视觉行边界、反选退选、UTF-8、多块互斥及复制回退、样式序列化和临时文件读回、单向增高、DOCX 结构筛选。便签与文档测试提取实际函数并简化外围模型，字宽采用固定测试值。已对照 gpui 0.2.2、gpui-component 0.5.1 源码复核事件顺序、排版、类型借用及平台分支。
+- 按维护者授权跳过三个 crate 的 Cargo 冷编译。未运行完整构建、Windows 实机或 CI，未打包、打标签或发布。下一步由 CI 验证整包，Windows 复测输入框保留焦点时的复制、滚动后跨折行反选、中文输入法、不同缩放下窄便签长文与重启样式恢复。
+
 ## [2026-12-31] v0.6.3 — 右侧 Agent 栏拉宽优化与视频解析
 
 - **正式发布（已完成）**：合并提交 `8dbc810c`（含 `b3ac8205` 右侧 Agent 捕获层顺滑拉宽去蓝条 + `198d8355` 视频多帧 Agent 解析全入口打通，一次全绿合入） · Tag `v0.6.3` · https://github.com/daily233/folio/releases/tag/v0.6.3 · 单次快速发布通道 `Folio GPUI Windows`（Run `52906332024`，总耗时 12 分 18 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `52906317176`，2 分 30 秒）双绿通过；已发布 `Folio_0.6.3_x64-setup.exe`（17.67 MB，`sha256:9464a59b6ae706e0b7fdc0e01619d9772041db3131b09e2e4f8fa80e9daf721e`）与 `Folio-Clipper-Extension_0.6.3.zip`（0.02 MB，`sha256:48003fe97359c211e6d3f7335b87ed923ed9653dbf66d90c7146a205dbfa1f6e`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。

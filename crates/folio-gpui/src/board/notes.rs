@@ -59,7 +59,7 @@ impl Style {
         let size = px((self.font_size as f32 * k as f32).clamp(1., 512.));
         d.font_family(self.font_family.clone())
             .text_size(size)
-            .line_height(size * 1.35)
+            .line_height(size * LEADING)
             .text_color(rgb(self.text_color))
             .font_weight(if self.bold {
                 FontWeight::BOLD
@@ -70,6 +70,65 @@ impl Style {
             .when(self.align == 2, |v| v.text_right())
     }
 }
+const LEADING: f32 = 1.35;
+fn padding(width: f64, height: f64) -> f64 {
+    8_f64.min(width.min(height) * 0.2)
+}
+fn wrap_width(width: f64, k: f64) -> f32 {
+    (((width - 2. * padding(width, f64::MAX)) * k) as f32 - 1.).max(1.)
+}
+fn visual_rows(text: &str, mut wraps: impl FnMut(&str) -> usize) -> usize {
+    text.split('\n').map(|line| 1 + wraps(line)).sum()
+}
+fn grow(i: &mut BoardItem, rows: usize, size: f32, k: f64) {
+    let line = (size * LEADING).round().max(1.);
+    i.height = i
+        .height
+        .max((16. + (rows.max(1) as f64 * line as f64 + 3.) / k).ceil());
+}
+
+pub(super) fn inherit(i: &mut BoardItem, raw: Option<&str>) {
+    if i.kind == "note" {
+        i.crop_json =
+            Some(serde_json::to_string(&Style::parse(raw)).expect("serializable note style"));
+    }
+}
+
+pub(super) fn fit(i: &mut BoardItem, k: f64, w: Option<&Window>, cx: &App) {
+    if i.kind != "note" {
+        return;
+    }
+    let s = Style::parse(i.crop_json.as_deref());
+    let size = (s.font_size as f32 * k as f32).clamp(1., 512.);
+    let width = px(wrap_width(i.width, k));
+    let mut style = w.map(Window::text_style).unwrap_or_default();
+    style.font_family = s.font_family.into();
+    style.font_weight = if s.bold {
+        FontWeight::BOLD
+    } else {
+        FontWeight::NORMAL
+    };
+    // InputState counts rows with LineWrapper, while painting shapes WrappedLines.
+    let mut wrapper = cx.text_system().line_wrapper(style.font(), px(size));
+    let mut rows = visual_rows(&i.note_text, |line| {
+        wrapper
+            .wrap_line(&[LineFragment::text(line)], width)
+            .count()
+    });
+    if let Some(w) = w
+        && let Ok(lines) = w.text_system().shape_text(
+            i.note_text.clone().into(),
+            px(size),
+            &[style.to_run(i.note_text.len())],
+            Some(width),
+            None,
+        )
+    {
+        rows = rows.max(lines.iter().map(|l| 1 + l.wrap_boundaries.len()).sum());
+    }
+    grow(i, rows, size, k);
+}
+
 pub(super) fn card(
     card: Div,
     i: &BoardItem,
@@ -79,22 +138,37 @@ pub(super) fn card(
     let style = Style::parse(i.crop_json.as_deref());
     let card = card
         .bg(rgba(style.bg_color))
-        .p(px((8. * k).min(i.width.min(i.height) * k * 0.2) as f32));
-    let card = if let Some(input) = editor {
-        card.child(style.format(Input::new(input).appearance(false).p_0().size_full(), k))
-    } else {
-        style
-            .format(card, k)
-            .whitespace_normal()
-            .child(i.note_text.clone())
-    };
+        .p(px((padding(i.width, i.height) * k) as f32));
+    let card =
+        if let Some(input) = editor {
+            // Compensate for gpui-component 0.5.1 input::element::RIGHT_MARGIN.
+            card.child(
+                div()
+                    .relative()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(div().absolute().inset_0().right(-px(10.)).child(
+                        style.format(Input::new(input).appearance(false).p_0().size_full(), k),
+                    )),
+            )
+        } else {
+            card.child(
+                style
+                    .format(div().w_full().min_w_0().whitespace_normal(), k)
+                    .child(i.note_text.clone()),
+            )
+        };
     (card, style.bg_color & 0xff == 0)
 }
 impl Studio {
     pub(super) fn start_note(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(i) = self.board.current().filter(|i| i.kind == "note") else {
+        let k = self.board.view.k;
+        let Some(i) = self.board.current_mut().filter(|i| i.kind == "note") else {
             return;
         };
+        fit(i, k, Some(w), cx);
         let text = i.note_text.clone();
         self.board.editing = Some(i.id.clone());
         self.board.ink.tool = Tool::Off;
@@ -111,7 +185,7 @@ impl Studio {
             self.save_board()
         }
     }
-    pub(crate) fn note_changed(&mut self, text: String) {
+    pub(crate) fn note_changed(&mut self, text: String, w: &Window, cx: &App) {
         if let Some(id) = &self.board.editing
             && let Some(i) = self
                 .board
@@ -120,6 +194,7 @@ impl Studio {
                 .and_then(|b| b.items.iter_mut().find(|i| i.id == *id))
         {
             i.note_text = text;
+            fit(i, self.board.view.k, Some(w), cx);
         }
     }
 }
@@ -180,6 +255,16 @@ pub(super) fn toolbar(area: Div, i: &BoardItem, st: &CanvasState, cx: &Context<S
                     cx.stop_propagation();
                     w.prevent_default();
                     s.board.format_note(edit);
+                    let k = s.board.view.k;
+                    if let Some(i) = s.board.current_mut().filter(|i| i.kind == "note") {
+                        fit(i, k, Some(w), cx);
+                        s.note_style = i.crop_json.clone();
+                        if let Some(raw) = &s.note_style
+                            && s.tx.send(Command::NoteStyle(raw.clone())).is_err()
+                        {
+                            s.error("便签样式未能保存");
+                        }
+                    }
                     s.save_board();
                     cx.notify();
                 }),
@@ -358,6 +443,56 @@ pub(super) fn toolbar(area: Div, i: &BoardItem, st: &CanvasState, cx: &Context<S
 }
 
 #[core::prelude::v1::test]
+fn inherited_style_roundtrip() {
+    let mut style = Style::default();
+    for edit in [
+        Format::Background(BACK[2]),
+        Format::Text(TEXT[3]),
+        Format::Font(6),
+        Format::Size(4),
+        Format::Bold,
+        Format::Align(2),
+    ] {
+        edit.apply(&mut style);
+    }
+    let bytes = serde_json::to_vec(&serde_json::json!({"noteStyle":style})).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let mut note = external::item("note", String::new(), 200., 100.);
+    inherit(&mut note, Some(&saved["noteStyle"].to_string()));
+    assert_eq!(Style::parse(note.crop_json.as_deref()), style);
+    inherit(&mut note, None);
+    assert_eq!(note.crop_json, Some(default_json()));
+}
+#[core::prelude::v1::test]
+fn height_only_grows_down() {
+    let mut note = external::item("note", String::new(), 220., 40.);
+    note.x = 23.;
+    note.y = -19.;
+    // Inject deterministic advances in place of the platform's font metrics.
+    let measure = |text: &str, width: f64, size: f32| {
+        visual_rows(text, |line| {
+            let advance: f32 = line
+                .chars()
+                .map(|c| if c.is_ascii() { size / 2. } else { size })
+                .sum();
+            ((advance / wrap_width(width, 1.)).ceil() as usize).saturating_sub(1)
+        })
+    };
+    assert_eq!(measure("a\n\n", 220., 17.), 3);
+    let text = "中文换行测试🙂中文换行测试\nASCII words and punctuation.";
+    let mut prev = note.height;
+    for (width, size) in [(220., 17.), (90., 17.), (90., 28.)] {
+        grow(&mut note, measure(text, width, size), size, 1.);
+        assert!(note.height > prev);
+        assert_eq!((note.x, note.y), (23., -19.));
+        prev = note.height;
+    }
+    note.height += 100.;
+    grow(&mut note, 1, 17., 1.);
+    assert_eq!(note.height, prev + 100.);
+}
+
+#[core::prelude::v1::test]
 fn toolbar_styles_and_dismissal() {
     let mut style = Style::default();
     for (n, (_, family)) in FONTS.into_iter().enumerate() {
@@ -479,7 +614,7 @@ pub(super) fn raster(
     let fonts = fonts.get_or_insert_with(cosmic_text::FontSystem::new);
     let size = (s.font_size as f64 * k).clamp(1., h as f64) as f32;
     let pad = (8. * k).round() as u32;
-    let mut buf = Buffer::new(fonts, Metrics::new(size, size * 1.35));
+    let mut buf = Buffer::new(fonts, Metrics::new(size, size * LEADING));
     buf.set_size(
         fonts,
         Some(w.saturating_sub(2 * pad).max(1) as f32),

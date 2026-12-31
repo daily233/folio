@@ -7,7 +7,6 @@ pub struct Reader {
     slides: HashMap<usize, ScrollHandle>,
     viewport: String,
     key: String,
-    plain: Option<Entity<InputState>>,
     data: Option<Arc<DocumentPreview>>,
     sheet: usize,
     page: usize,
@@ -117,13 +116,6 @@ fn raster(path: String, index: usize) -> anyhow::Result<(usize, Arc<RenderImage>
 fn raster(_: String, _: usize) -> anyhow::Result<(usize, Arc<RenderImage>)> {
     anyhow::bail!("当前平台仅支持正文")
 }
-// Only generated structural markup reaches TextView. Never render document links or embeds.
-pub(crate) fn escaped(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('\n', "<br>")
-}
 fn column(mut n: usize) -> String {
     let mut label = String::new();
     n += 1;
@@ -134,19 +126,12 @@ fn column(mut n: usize) -> String {
     }
     label
 }
-fn table_row(html: &mut String, values: &[String], cols: usize) {
-    html.push_str("<tr>");
-    for i in 0..cols {
-        html.push_str("<td>");
-        if let Some(v) = values.get(i) {
-            html.push_str(&escaped(v))
-        }
-        html.push_str("</td>");
-    }
-    html.push_str("</tr>")
+enum Block {
+    Paragraph(u8, String),
+    Row(usize, Vec<String>),
 }
-fn word_html(d: &DocumentPreview, filter: &str) -> (String, usize) {
-    let mut html = String::new();
+fn word_blocks(d: &DocumentPreview, filter: &str) -> (Vec<Block>, usize) {
+    let mut blocks = Vec::new();
     let mut paragraphs = d.paragraphs.iter().peekable();
     let mut widest = 0;
     while let Some(p) = paragraphs.next() {
@@ -173,22 +158,50 @@ fn word_html(d: &DocumentPreview, filter: &str) -> (String, usize) {
             }
             if let Some(cols) = rows.iter().map(Vec::len).max() {
                 widest = widest.max(cols);
-                html.push_str("<table>");
-                for values in rows {
-                    table_row(&mut html, &values, cols)
-                }
-                html.push_str("</table>");
+                blocks.extend(rows.into_iter().map(|cells| Block::Row(cols, cells)));
             }
         } else if p.text.to_lowercase().contains(filter) {
-            let tag = if p.level == 0 {
-                "p".into()
-            } else {
-                format!("h{}", p.level.min(6))
-            };
-            html.push_str(&format!("<{tag}>{}</{tag}>", escaped(&p.text)));
+            blocks.push(Block::Paragraph(p.level, p.text.clone()));
         }
     }
-    (html, widest)
+    (blocks, widest)
+}
+fn content(id: &str, blocks: Vec<Block>, w: &mut Window, cx: &mut Context<Studio>) -> Div {
+    let mut body = stack().w_full().flex_shrink_0();
+    for (n, block) in blocks.into_iter().enumerate() {
+        let mut text = |col: usize, value: &str| {
+            crate::selectable::selectable(format!("{id}-{n}-{col}"), value, w, cx)
+        };
+        let element = match block {
+            Block::Paragraph(level, value) => {
+                let d = text(0, &value).py_1();
+                if level == 0 {
+                    d
+                } else {
+                    d.font_weight(FontWeight::BOLD)
+                        .text_size(px(28. - 2. * level.min(6) as f32))
+                }
+            }
+            Block::Row(cols, cells) => {
+                let mut row = div().flex().w_full();
+                for col in 0..cols {
+                    let mut cell = div()
+                        .flex_1()
+                        .min_w_0()
+                        .p_2()
+                        .border_1()
+                        .border_color(rgb(0x41414a));
+                    if let Some(value) = cells.get(col).filter(|s| !s.is_empty()) {
+                        cell = cell.child(text(col, value));
+                    }
+                    row = row.child(cell);
+                }
+                row
+            }
+        };
+        body = body.child(element.flex_shrink_0());
+    }
+    body
 }
 impl Studio {
     pub fn document(&mut self, a: &Arc<Asset>, w: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -285,17 +298,6 @@ impl Studio {
             .track_scroll(&self.reader.scroll)
             .p_2();
         let doc_id = format!("doc-{}-{}", self.reader.key, self.reader.sheet);
-        let rich = |id: usize, html: String, w: &mut Window, cx: &mut Context<Self>| {
-            gpui_component::text::TextView::html(
-                SharedString::from(format!("{doc_id}-{id}")),
-                html,
-                w,
-                cx,
-            )
-            .selectable(true)
-            .w_full()
-            .h_auto()
-        };
         if pdf && !self.reader.text {
             let i = self.reader.page;
             for (name, delta) in [("上一页", -1), ("下一页", 1)] {
@@ -390,12 +392,8 @@ impl Studio {
                 if sheet.truncated { "已截断" } else { "" }
             ));
             let cols = sheet.rows.iter().map(Vec::len).max().unwrap_or(0);
-            let mut html = String::from("<table>");
-            table_row(&mut html, &(0..cols).map(column).collect::<Vec<_>>(), cols);
-            for row in &sheet.rows {
-                table_row(&mut html, row, cols)
-            }
-            html.push_str("</table>");
+            let mut blocks = vec![Block::Row(cols, (0..cols).map(column).collect())];
+            blocks.extend(sheet.rows.iter().cloned().map(|r| Block::Row(cols, r)));
             let data = d.clone();
             let n = self.reader.sheet;
             tools = tools.child(button("copy-sheet", "复制正文", cx, move |_, _, cx| {
@@ -412,7 +410,7 @@ impl Studio {
                     .flex_shrink_0()
                     .w_full()
                     .min_w(px(cols as f32 * 120.))
-                    .child(rich(0, html, w, cx)),
+                    .child(content(&doc_id, blocks, w, cx)),
             );
         } else {
             let copy = d.clone();
@@ -422,7 +420,7 @@ impl Studio {
             if d.kind == "docx" {
                 tools = tools.child(div().w(px(150.)).child(Input::new(&self.doc_filter)));
                 let filter = self.doc_filter.read(cx).value().to_lowercase();
-                let (html, cols) = word_html(&d, &filter);
+                let (blocks, cols) = word_blocks(&d, &filter);
                 body = body.child(
                     div()
                         .w_full()
@@ -430,7 +428,7 @@ impl Studio {
                         .flex_shrink_0()
                         .max_w(px(960.))
                         .min_w(px(cols as f32 * 120.))
-                        .child(rich(0, html, w, cx)),
+                        .child(content(&doc_id, blocks, w, cx)),
                 );
             } else if !d.slides.is_empty() {
                 let width = (f32::from(w.viewport_size().width)
@@ -439,10 +437,16 @@ impl Studio {
                     - if self.right { 268. } else { 0. })
                 .clamp(220., 960.);
                 for slide in &d.slides {
-                    let mut html = format!("<h2>{}　{}</h2>", slide.index, escaped(&slide.title));
-                    for text in &slide.texts {
-                        html.push_str(&format!("<p>• {}</p>", escaped(text)))
-                    }
+                    let mut blocks = vec![Block::Paragraph(
+                        2,
+                        format!("{}　{}", slide.index, slide.title),
+                    )];
+                    blocks.extend(
+                        slide
+                            .texts
+                            .iter()
+                            .map(|t| Block::Paragraph(0, format!("• {t}"))),
+                    );
                     body = body.child(
                         stack()
                             .relative()
@@ -463,36 +467,43 @@ impl Studio {
                                     .p_4()
                                     .rounded_lg()
                                     .bg(rgb(0x282831))
-                                    .child(rich(slide.index, html, w, cx)),
+                                    .child(content(
+                                        &format!("{doc_id}-{}", slide.index),
+                                        blocks,
+                                        w,
+                                        cx,
+                                    )),
                             )),
                     );
                 }
             } else if d.text_content.is_empty() {
                 body = body.child(ui::fallback(a, 0, cx))
             } else {
-                // Disabled Input keeps selection & copy handlers, but removes editing actions.
-                let input = self.reader.plain.get_or_insert_with(|| {
-                    cx.new(|cx| {
-                        InputState::new(w, cx)
-                            .multi_line(true)
-                            .default_value(d.text_content.clone())
-                    })
-                });
                 body = body.child(
-                    div().w_full().max_w(px(960.)).mx_auto().h_full().child(
-                        Input::new(input)
-                            .disabled(true)
-                            .appearance(false)
-                            .size_full(),
-                    ),
+                    div()
+                        .w_full()
+                        .max_w(px(960.))
+                        .mx_auto()
+                        .flex_shrink_0()
+                        .child(crate::selectable::selectable(
+                            doc_id,
+                            &d.text_content,
+                            w,
+                            cx,
+                        )),
                 );
             }
         }
         panel = panel.child(tools).child(
-            ui::fill().relative().child(body).child(
-                gpui_component::scroll::Scrollbar::new(&self.reader.scroll)
-                    .scrollbar_show(gpui_component::scroll::ScrollbarShow::Always),
-            ),
+            ui::fill()
+                .relative()
+                .overflow_hidden()
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .child(body)
+                .child(
+                    gpui_component::scroll::Scrollbar::new(&self.reader.scroll)
+                        .scrollbar_show(gpui_component::scroll::ScrollbarShow::Always),
+                ),
         );
         panel
     }
@@ -505,10 +516,27 @@ fn pagination() {
 }
 
 #[core::prelude::v1::test]
-fn document_markup() {
+fn document_blocks() {
     assert_eq!(column(0), "A");
     assert_eq!(column(26), "AA");
-    let mut html = String::new();
-    table_row(&mut html, &["<img> &\nA".into()], 2);
-    assert_eq!(html, "<tr><td>&lt;img&gt; &amp;<br>A</td><td></td></tr>");
+    use folio_core::documents::Paragraph;
+    let mut d = DocumentPreview::default();
+    for (row, cell, level, text) in [
+        (None, None, 2, "Title"),
+        (Some(1), Some(1), 0, "<img> &"),
+        (Some(1), Some(1), 0, "A"),
+        (Some(1), Some(2), 0, "B"),
+    ] {
+        d.paragraphs.push(Paragraph {
+            row,
+            cell,
+            level,
+            text: text.into(),
+        });
+    }
+    let (blocks, cols) = word_blocks(&d, "");
+    assert_eq!(cols, 2);
+    assert!(matches!(&blocks[0], Block::Paragraph(2, t) if t=="Title"));
+    assert!(matches!(&blocks[1],Block::Row(2,c) if c==&["<img> &\nA","B"]));
+    assert_eq!(word_blocks(&d, "title").0.len(), 1);
 }
