@@ -1806,7 +1806,6 @@ pub(crate) struct Scrolls {
     pub settings: ScrollHandle,
     pub folder: ScrollHandle,
     pub menu: ScrollHandle,
-    pub alignment: ScrollHandle,
     pub peers: UniformListScrollHandle,
     pub sites: ScrollHandle,
     pub themes: ScrollHandle,
