@@ -143,9 +143,10 @@ fn selection_button(
     on: bool,
 ) -> Stateful<Div> {
     active(b, on)
-        .size(px(30.))
+        .size(px(45.))
+        .rounded_lg()
         .p_0()
-        .child(icon(symbol).size(px(18.)))
+        .child(icon(symbol).size(px(27.)))
         .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
 }
 
@@ -157,9 +158,11 @@ pub(super) fn selection(area: Div, st: &CanvasState, cx: &Context<Studio>) -> Di
         .overflow_hidden()
         .min_w_0()
         .min_h_0()
-        .gap(px(6.))
-        .h(px(44.))
+        .gap(px(9.))
+        .h(px(66.))
+        .px(px(16.))
         .py_0()
+        .rounded_2xl()
         .bg(rgb(0x1b1c22))
         .shadow_lg()
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -170,11 +173,11 @@ pub(super) fn selection(area: Div, st: &CanvasState, cx: &Context<Studio>) -> Di
                 .min_w_0()
                 .truncate()
                 .whitespace_nowrap()
-                .text_xs()
+                .text_size(px(18.))
                 .text_color(rgb(0xd4d6e2))
                 .child(format!("已选择 {count} 项")),
         )
-        .child(divider())
+        .child(divider().h(px(27.)))
         .when(st.selected.ids.len() >= 2, |d| {
             // Outside mouse-down also closes the list. Use the rendered
             // state to avoid reopening it on the same press.
@@ -213,7 +216,7 @@ pub(super) fn selection(area: Div, st: &CanvasState, cx: &Context<Studio>) -> Di
     let area = area.child(
         bar()
             .absolute()
-            .bottom(px(16.))
+            .bottom(px(20.))
             .w_full()
             .justify_center()
             .child(tools),
@@ -223,9 +226,9 @@ pub(super) fn selection(area: Div, st: &CanvasState, cx: &Context<Studio>) -> Di
     };
     // A sibling of the clipped toolbar, constrained to the canvas viewport.
     let size = st.region.get().size;
-    let width = (f32::from(size.width) - 8.).clamp(0., 172.);
-    let full_height = 30. * layout::ACTIONS.len() as f32 + 9. + 14.;
-    let height = (f32::from(size.height) - 72.).clamp(0., full_height);
+    let width = (f32::from(size.width) - 8.).clamp(0., 258.);
+    let full_height = 45. * layout::ACTIONS.len() as f32 + 13. + 20.;
+    let height = (f32::from(size.height) - 104.).clamp(0., full_height);
     let left = ((f32::from(size.width) - width) * 0.5 + menu.button_offset)
         .clamp(0., (f32::from(size.width) - width - 4.).max(0.));
     let mut rows = stack()
@@ -238,7 +241,7 @@ pub(super) fn selection(area: Div, st: &CanvasState, cx: &Context<Studio>) -> Di
             rows = rows.child(
                 div()
                     .h(px(1.))
-                    .my(px(4.))
+                    .my(px(6.))
                     .flex_shrink_0()
                     .bg(rgba(0xffffff14)),
             );
@@ -254,16 +257,20 @@ pub(super) fn selection(area: Div, st: &CanvasState, cx: &Context<Studio>) -> Di
             })
             .w_full()
             .min_w_0()
-            .h(px(30.))
+            .h(px(45.))
+            .px(px(12.))
+            .gap(px(10.))
+            .rounded_lg()
+            .text_size(px(17.))
             .overflow_hidden()
-            .child(icon(controls::board_symbol(op).1))
+            .child(icon(controls::board_symbol(op).1).size(px(22.)))
             .child(div().min_w_0().truncate().child(label)),
         );
     }
     area.child(
         stack()
             .absolute()
-            .bottom(px(68.))
+            .bottom(px(96.))
             .left(px(left))
             .w(px(width))
             .h(px(height))
@@ -271,8 +278,8 @@ pub(super) fn selection(area: Div, st: &CanvasState, cx: &Context<Studio>) -> Di
             .overflow_hidden()
             .min_h_0()
             .min_w_0()
-            .p(px(6.))
-            .rounded_xl()
+            .p(px(9.))
+            .rounded_2xl()
             .shadow_lg()
             .bg(rgb(0x1b1c22))
             .border_1()
@@ -293,7 +300,7 @@ pub(super) fn selection(area: Div, st: &CanvasState, cx: &Context<Studio>) -> Di
                 cx.notify();
             }))
             .child(ui::vertical(
-                stack().h(px((height - 14.).max(0.))),
+                stack().h(px((height - 20.).max(0.))),
                 &menu.scroll,
                 rows,
             )),
