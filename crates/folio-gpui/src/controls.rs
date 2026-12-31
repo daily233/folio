@@ -1142,19 +1142,33 @@ impl Studio {
         d = d.child(ui::heading("评分").ml_3());
         for i in 1usize..=5 {
             d = d.child(
-                button(("stars", i), "", cx, move |s, _, _| {
-                    toggle_value(&mut s.filters.stars, &(i as u8));
-                    s.refresh()
-                })
-                .child(if self.filters.stars == i as u8 {
-                    icon("star-fill").text_color(rgb(0xfbbf24))
-                } else {
-                    icon("star").text_color(rgb(0x868691))
-                })
-                .child(format!("{i}+"))
-                .when(self.filters.stars == i as u8, |b| {
-                    b.text_color(rgb(0xfbbf24))
-                }),
+                bar()
+                    .id(("stars", i))
+                    .h(px(30.))
+                    .px_2()
+                    .gap_1p5()
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        cx.stop_propagation();
+                        w.focus(&s.focus);
+                        toggle_value(&mut s.filters.stars, &(i as u8));
+                        s.refresh();
+                        cx.notify();
+                    }))
+                    .group("rating-filter")
+                    .hover(|b| b.text_color(rgb(0xfbbf24)))
+                    .child(if self.filters.stars == i as u8 {
+                        icon("star-fill").text_color(rgb(0xfbbf24))
+                    } else {
+                        icon("star")
+                            .text_color(rgb(0x868691))
+                            .group_hover("rating-filter", |b| b.text_color(rgb(0xfbbf24)))
+                    })
+                    .child(format!("{i}+"))
+                    .when(self.filters.stars == i as u8, |b| {
+                        b.text_color(rgb(0xfbbf24))
+                    }),
             );
         }
         if !tags.is_empty() {

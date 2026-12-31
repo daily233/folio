@@ -9,6 +9,8 @@ mod drag_out;
 mod drawer;
 mod icons;
 mod ime;
+mod interaction;
+mod marquee;
 #[cfg(windows)]
 mod mf;
 mod updater;
@@ -82,6 +84,8 @@ struct Studio {
     filters: controls::Filters,
     cloud: bool,
     bars: ui::Scrolls,
+    asset_region: board::Region,
+    marquee: Option<marquee::Marquee>,
     scroll: UniformListScrollHandle,
     reveal: bool,
     analysis_message: String,
@@ -92,6 +96,7 @@ struct Studio {
     notes_expanded: Option<Entity<InputState>>,
     prompt_expanded: Option<Entity<InputState>>,
     details: drawer::Details,
+    pending_ratings: HashMap<String, interaction::PendingRating>,
     editing: String,
 
     done: Sender<Completion>,
@@ -282,6 +287,7 @@ impl Studio {
                     .update_in(cx, |s, w, cx| {
                         let mut changed = s.decoder.poll(cx);
                         changed |= s.details.tick();
+                        changed |= s.marquee_tick(w);
                         changed |= s.batch.as_mut().is_some_and(batch::Panel::poll);
                         changed |= video::codecs::changed();
                         changed |= depth::changed(cx, s.board.active.as_ref());
@@ -337,6 +343,7 @@ impl Studio {
                                         .and_then(|v| v["cloudFirstIngest"].as_bool())
                                         .unwrap_or(false);
                                     if s.library.root != lib.root {
+                                        s.pending_ratings.clear();
                                         s.close_batch();
                                         s.agent.reset(w, cx);
                                         s.leave();
@@ -440,6 +447,13 @@ impl Studio {
                                     s.library = lib;
                                     s.refresh();
                                 }
+                                Event::RatingFinished(id) => {
+                                    if let Some(pending) = s.pending_ratings.get_mut(&id)
+                                        && pending.finish()
+                                    {
+                                        s.pending_ratings.remove(&id);
+                                    }
+                                }
                                 Event::Settings(m) => s.modes = m,
                                 Event::Progress(label, n, total) => {
                                     s.notice = None;
@@ -502,6 +516,8 @@ impl Studio {
             filters: Default::default(),
             cloud: false,
             bars: Default::default(),
+            asset_region: Default::default(),
+            marquee: None,
             scroll: Default::default(),
             reveal: false,
             analysis_message: String::new(),
@@ -512,6 +528,7 @@ impl Studio {
             notes_expanded: None,
             prompt_expanded: None,
             details: Default::default(),
+            pending_ratings: Default::default(),
             editing: String::new(),
             done,
             db: None,
@@ -603,6 +620,7 @@ impl Studio {
         }
     }
     fn refresh(&mut self) {
+        self.marquee = None;
         let recursive = !self.query.trim().is_empty() || self.filters.active();
         self.visible.clear();
         self.counts.clear();
@@ -744,6 +762,10 @@ impl Studio {
             return;
         }
         if e.keystroke.key == "escape" {
+            if self.marquee.take().is_some() {
+                cx.notify();
+                return;
+            }
             if self.board.font_menu.take().is_some() {
                 cx.notify();
                 return;

@@ -249,6 +249,7 @@ pub enum Event {
     Mirror(PathBuf, folio_core::drive::Mirror),
     Changed(PathBuf, folio_core::watcher::Changes),
     Data(Library),
+    RatingFinished(String),
     Settings(Modes),
     Progress(String, usize, usize),
     Error(String),
@@ -394,6 +395,12 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
         );
         let pause = (sync && !matches!(cmd, Command::Changed(..)))
             .then(|| watcher.as_ref().map(|w| w.pause()));
+        // Acknowledge after snapshots, including on error, so rapid edits can
+        // keep their latest preview until the last queued write completes.
+        let rating_id = match &cmd {
+            Command::Meta(id, _, _, Some(_)) => Some(id.clone()),
+            _ => None,
+        };
         let result = (|| -> Result<(), String> {
             match cmd {
                 Command::Refresh => {}
@@ -595,6 +602,9 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
             }
             Ok(())
         })();
+        if let Some(id) = rating_id {
+            let _ = out.send(Event::RatingFinished(id));
+        }
         if let Err(e) = result {
             if reconcile && scanner::scan_vault(&root, &db).is_ok() {
                 let _ = snapshot();

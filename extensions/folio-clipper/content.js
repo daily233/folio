@@ -6,9 +6,13 @@
   button.type = "button";
   button.textContent = "＋ Folio";
   const toast = document.createElement("div");
-  for (const el of [button, toast])
+  for (const el of [button, toast]) {
+    el.translate = false;
+    el.setAttribute("translate", "no");
+    el.className = "notranslate";
     el.style.cssText =
       "all:initial;position:fixed;z-index:2147483647;background:#17191f;color:#fff;cursor:pointer;border-radius:7px;padding:7px 11px;font:13px system-ui;box-shadow:0 2px 14px #0006";
+  }
   toast.style.right = "18px";
   toast.style.bottom = "18px";
   const sites = {
@@ -26,8 +30,8 @@
     "shotdeck.com": "ShotDeck",
   };
   function cleanPrompt(text) {
-    return text.replace(/(?:Prompt\s+)?Copied!/gi, "")
-      .replace(/(?:--sref\s*)?\[click to copy\]/gi, "").trim();
+    return text.replace(/(?:Prompt\s+)?Copied!|(?:提示词)?已复制[！!]?/gi, "")
+      .replace(/(?:--sref\s*)?\[(?:click to copy|点击复制)\]/gi, "").trim();
   }
   function sample(root) {
     for (const sel of [".cp-prompt-text", ".sp-prompt .answer-idle", ".sp-prompt"]) {
@@ -72,10 +76,14 @@
     const tab = img.closest(tabSelector);
     if (!tab && !img.closest(".sp-hero, .sp-q, .sp-renders")) return;
     const scope = tab || document.querySelector(tabSelector) || document;
-    return [...scope.querySelectorAll("button.sp-action")].find(b =>
-      !b.closest("[hidden]") && /copy\s+(prompt|sref\s+code)/i.test(b.textContent));
+    const actions = [...scope.querySelectorAll("button.sp-action")].filter(b =>
+      !b.closest("[hidden],a[href],.sp-like,.sp-share") &&
+      !b.matches?.("[class*=external],[class*=share],[data-action*=like],[data-action*=share],[onclick*=open],[formaction],[data-href]"));
+    return actions.find(b => b.matches?.('[data-action*=copy],[class*=copy],[data-clipboard-text],[aria-label*=copy i]')) ||
+      actions.find(b => b.querySelector(".answer-done")) ||
+      actions.find(b => /copy\s+(prompt|sref\s+code)|复制(?:提示词|提示|代码|sref)/i.test(b.textContent));
   }
-  async function copyStyle(btn, clip) {
+  async function copyStyle(btn) {
     const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
     const read = async () => {
       try {
@@ -83,8 +91,8 @@
       } catch { return null; }
     };
     try {
-      const done = () => /copied!/i.test(btn.innerText || "") ||
-        !!btn.querySelector(".answer-done")?.getClientRects().length;
+      const done = () => !!btn.querySelector(".answer-done")?.getClientRects?.().length ||
+        /copied!|已复制/i.test(btn.innerText || "");
       const before = await read();
       const alreadyDone = done();
       btn.click();
@@ -92,29 +100,96 @@
       for (let i = 0; i < 16 && Date.now() < deadline; i++) {
         await delay(50);
         const text = await read();
-        if (!text || /\[click to copy\]/i.test(text)) continue;
+        if (!text || /\[(?:click to copy|点击复制)\]/i.test(text)) continue;
         const prompt = cleanPrompt(text);
         if (prompt && ((before !== null && before !== text) || (!alreadyDone && done()))) {
-          clip.prompt = prompt;
-          return;
+          return prompt;
         }
       }
     } catch { /* Keep DOM metadata when the public action is unavailable. */ }
   }
-  async function fetchStyle(clip) {
-    const url = new URL(clip.pageUrl);
-    if (url.pathname !== location.pathname && url.origin === location.origin && detailPath.test(url.pathname)) {
+  function isTranslated(doc) {
+    return /\btranslated-(ltr|rtl)\b/.test(doc.documentElement?.className || "") ||
+      !!doc.querySelector("font > font, font[style*='vertical-align: inherit'], [data-google-translate]");
+  }
+
+  const originals = new Map();
+  function originalPage(url) {
+    if (new URL(url).origin !== location.origin) return;
+    const cached = originals.get(url);
+    if (cached && Date.now() < cached.expires) return cached.task;
+    const task = (async () => {
       try {
-        const response = await fetch(clip.pageUrl, {
-          credentials: "include", mode: "same-origin", signal: AbortSignal.timeout(2500),
+        const response = await fetch(url, {
+          credentials: "include", mode: "same-origin", cache: "force-cache",
+          signal: AbortSignal.timeout(2500),
         });
         if (response.ok) {
           const doc = new DOMParser().parseFromString(await response.text(), "text/html");
-          clip.palette = stylePalette(doc);
-          clip.prompt ||= sample(doc.querySelector(tabSelector) || doc);
+          if (doc?.head && !doc.querySelector("base[href]")) {
+            const base = doc.createElement("base");
+            base.href = url;
+            doc.head.prepend(base);
+          }
+          return doc;
         }
-      } catch { /* Keep card metadata if the detail page is unavailable. */ }
+      } catch { /* Dynamic pages can still supply attributes and structured data. */ }
+    })();
+    if (originals.size >= 4) originals.delete(originals.keys().next().value);
+    originals.set(url, { task, expires: Date.now() + 30000 });
+    return task;
+  }
+
+  function stableFields(doc, img) {
+    const root = img?.closest("article,figure,[data-prompt],[data-style-name],.ml-style,.cp-card") || doc;
+    const data = key => img?.getAttribute?.(key) || root.getAttribute?.(key) ||
+      root.querySelector("[" + key + "]")?.getAttribute?.(key);
+    const meta = key => doc.querySelector('meta[property="' + key + '"],meta[name="' + key + '"]')?.content;
+    const records = [];
+    for (const script of doc.querySelectorAll('script[type="application/ld+json"]')) {
+      try {
+        const value = JSON.parse(script.textContent);
+        records.push(...[value].flat().flatMap(v => v?.["@graph"] || v));
+      } catch { /* Ignore malformed markup. */ }
     }
+    const ld = records.find(v => v?.prompt || v?.["@type"] === "ImageObject") ||
+      records.find(v => v?.headline || v?.name || v?.keywords || v?.negativePrompt || v?.description) || {};
+    const author = [ld.author || ld.creator].flat()[0];
+    const keywords = data("data-tags") || ld.keywords || meta("keywords") || "";
+    return {
+      title: data("data-style-name") || data("data-title") || meta("og:title") || meta("twitter:title") || ld.headline || ld.name,
+      author: data("data-author") || meta("author") || meta("article:author") || author?.name || author,
+      tags: String(keywords).split(/[,;]/).map(t => t.trim()).filter(Boolean).slice(0, 20),
+      prompt: data("data-prompt") || ld.prompt,
+      description: ld.description || meta("description") || meta("og:description"),
+      negativePrompt: data("data-negative-prompt") || ld.negativePrompt,
+    };
+  }
+
+  async function restoreOriginal(clip, img, src, translated) {
+    const doc = await originalPage(clip.pageUrl);
+    const mid = clip.sourceSite === "MidLibrary";
+    if (doc && mid) {
+      const palette = stylePalette(doc);
+      if (palette.length && !clip.palette?.length) clip.palette = palette;
+    }
+    if (!translated) {
+      if (doc && mid) clip.prompt ||= sample(doc.querySelector(tabSelector) || doc);
+      return;
+    }
+    const live = stableFields(document, img);
+    const match = doc && [...doc.querySelectorAll("img")].find(n =>
+      [n.src, n.dataset?.src, n.dataset?.original].some(url => url && (url === src || url === img?.src)));
+    const raw = doc ? extract(match, src, doc) : {};
+    const fields = doc ? stableFields(doc, match) : {};
+    const first = (...values) => values.find(v => typeof v === "string" && v.trim())?.trim() || "";
+    clip.title = first(raw.title !== doc?.title && raw.title, fields.title, live.title, doc?.title, img?.alt);
+    clip.author = first(raw.author, fields.author, live.author);
+    clip.tags = raw.tags?.length ? raw.tags : fields.tags?.length ? fields.tags : live.tags;
+    const tabPrompt = mid && doc && !match && sample(doc.querySelector(tabSelector) || doc);
+    clip.prompt = cleanPrompt(first(fields.prompt, tabPrompt, raw.prompt, live.prompt, fields.description, live.description));
+    clip.negativePrompt = first(fields.negativePrompt, raw.negativePrompt, live.negativePrompt);
+    clip.sref = clip.prompt.match(/--sref\s+(.+?)(?=\s+--|$)/s)?.[1] || "";
   }
   function completeStyle(clip, img) {
     clip.prompt = cleanPrompt(clip.prompt);
@@ -127,7 +202,7 @@
         clip.prompt = [clip.prompt, style].filter(Boolean).join(" · ");
     }
   }
-  function extract(img, src) {
+  function extract(img, src, document = globalThis.document) {
     const site = Object.keys(sites).find(
       (k) => location.hostname === k || location.hostname.endsWith("." + k),
     );
@@ -166,7 +241,7 @@
     const field = (i) =>
       special
         ? read(special[i]) ||
-          document.querySelector(special[i])?.innerText?.trim()
+          document.querySelector(special[i])?.textContent?.trim()
         : "";
     const title =
       (mid && (read(".ml-style-name") || read(".thin-caption-link") || document.querySelector("h1")?.textContent?.trim())) ||
@@ -185,7 +260,7 @@
     const tags = [
       ...root.querySelectorAll('a[href*="/tags/"],[rel=tag],[class*=software]'),
     ]
-      .map((n) => n.innerText?.trim())
+      .map((n) => (n.innerText || n.textContent)?.trim())
       .filter((t) => t && t.length < 64)
       .slice(0, 20);
     const candidates = [
@@ -269,7 +344,7 @@
       );
       tags.push(
         ...(
-          (root.innerText || document.body.innerText).match(
+          (root.innerText || document.body?.innerText || root.textContent || "").match(
             /Unreal Engine(?: 5)?|Blender|ZBrush|Maya|Substance Painter/gi,
           ) || []
         ).slice(0, 10),
@@ -514,10 +589,16 @@
     try {
       const clip = extract(img, src);
       if (target === "active_board") clip.target = target;
-      if (clip.sourceSite === "MidLibrary") {
-        const btn = copyButton(img);
-        if (btn && !btn.disabled) await copyStyle(btn, clip);
-        if (clip.pageUrl !== location.href) await fetchStyle(clip);
+      const mid = clip.sourceSite === "MidLibrary";
+      const translated = isTranslated(document);
+      const btn = mid && copyButton(img);
+      // Start native copy during the user gesture, before waiting on the network.
+      const copied = btn && !btn.disabled && copyStyle(btn);
+      if (translated || (mid && detailPath.test(new URL(clip.pageUrl).pathname))) {
+        await restoreOriginal(clip, img, src, translated);
+      }
+      if (mid) {
+        if (copied) clip.prompt = (await copied) || clip.prompt;
         completeStyle(clip, img);
       }
       let result = await safeSend({ clip });
