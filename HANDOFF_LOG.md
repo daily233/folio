@@ -1,5 +1,14 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-31] v0.6.3 — 右侧 Agent 栏拖动跟手与透明边缘
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.3-agent-resize-smooth) 基于 origin/main 的 ad85d84b。六份清单、四份锁文件同步到 0.6.3，UA 随包版本更新。未新增依赖，src/ 冻结，src-tauri/ 仅同步版本。
+
+- GPUI board/agent.rs 保留左缘 6px 透明热区和双向光标，按下记录横坐标和原宽。按总位移计算宽度，过滤小于 0.5px 的变化，复用画布帧调度。
+- ui.rs 与 board.rs 将移动、左键释放移到窗口捕获阶段，拖动时保持监听并阻止传播，覆盖消息、选文、输入框、按钮和画布。移动发现左键已松开也结束手势。拖动期间画布只查解码缓存，结束通知重绘。
+- Linux 加载环境脚本并按锁文件补齐依赖缓存。三 crate 的 cargo fmt --check、cargo metadata --offline --locked、剪藏回归、三份 JS 语法、98 个 SVG、三份工作流 YAML 解析（无 actionlint）、版本核对和 git diff --check 通过。逐行复核 Rust 改动，独立 rustc --test 运行实际拖动状态和计算代码，锚点与阈值、视口上下限与回拖、释放与漏收松键三项通过。
+- 缺共享目标缓存和 ALSA、xkbcommon-x11 开发库，按授权跳过冷编译，未运行完整 cargo check/test。未打包、打标签或发布。待 CI 编译测试，Windows 实机复测高频鼠标跨控件拖动、菜单打开时松键和大图画布松手补刷。
+
 ## [2026-12-31] v0.6.2 — 画布边缘缩放与便签标注
 
 - **正式发布（已完成）**：合并提交 `eceb5112`（含 `470dd4a` 画布缩放锚点与跨边热区修复、去左上角未入库徽标、便签快捷键与透明雅黑默认及对齐双字中文字体，一次全绿合入） · Tag `v0.6.2` · https://github.com/daily233/folio/releases/tag/v0.6.2 · 单次快速发布通道 `Folio GPUI Windows`（Run `52889491148`，总耗时 12 分 56 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `52889476344`，3 分 00 秒）双绿通过；已发布 `Folio_0.6.2_x64-setup.exe`（17.63 MB，`sha256:c1e6e55566bf36aef31c46a4ac1f655911ee5916e38faf2b4f2cad4b0a61d361`）与 `Folio-Clipper-Extension_0.6.2.zip`（0.02 MB，`sha256:884e1da5641f483e16b471e2e6faf1e527fca1e0fc8c4706d6d817856a16873a`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。

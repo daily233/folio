@@ -683,6 +683,42 @@ struct Snapshot {
     current: usize,
     outputs: HashMap<String, Output>,
 }
+#[derive(Default)]
+struct AgentResize {
+    anchor: Option<(f32, f32)>,
+}
+
+impl AgentResize {
+    fn resizing(&self) -> bool {
+        self.anchor.is_some()
+    }
+
+    fn begin(&mut self, x: f32, width: f32) {
+        self.anchor = Some((x, width));
+    }
+
+    fn end(&mut self) {
+        self.anchor = None;
+    }
+
+    fn update(&mut self, width: &mut f32, x: f32, vw: f32, left_down: bool) -> bool {
+        let Some((start_x, start_width)) = self.anchor else {
+            return false;
+        };
+        if !left_down {
+            self.end();
+            return false;
+        }
+        let max_w = (vw - 320.).clamp(336., 680.);
+        let next = (start_width + (start_x - x)).clamp(280., max_w);
+        if (next - *width).abs() < 0.5 {
+            return false;
+        }
+        *width = next;
+        true
+    }
+}
+
 pub(crate) struct Panel {
     writer: Writer,
     restore_input: bool,
@@ -699,9 +735,17 @@ pub(crate) struct Panel {
     refs: ScrollHandle,
     pub(super) mentions: mentions::Menu,
     pub(crate) width: f32,
-    pub(crate) resizing: bool,
+    resize: AgentResize,
 }
 impl Panel {
+    pub(crate) fn resizing(&self) -> bool {
+        self.resize.resizing()
+    }
+
+    pub(crate) fn end_resize(&mut self) {
+        self.resize.end();
+    }
+
     pub(crate) fn generating(&self) -> bool {
         self.chat()
             .turns
@@ -741,7 +785,7 @@ impl Panel {
             choices: Default::default(),
             refs: Default::default(),
             width: 336.,
-            resizing: false,
+            resize: AgentResize::default(),
         }
     }
     pub(crate) fn reset(&mut self, w: &mut Window, cx: &mut Context<Studio>) {
@@ -1550,11 +1594,15 @@ fn tool(
         .child(icon(name).size(px(15.)))
 }
 impl Studio {
-    pub(crate) fn resize_agent(&mut self, x: Pixels, w: &Window, cx: &mut Context<Self>) {
-        if self.agent.resizing {
-            let vw = f32::from(w.viewport_size().width);
-            let max_w = (vw - 320.).clamp(336., 680.);
-            self.agent.width = (vw - f32::from(x)).clamp(280., max_w);
+    pub(crate) fn resize_agent(&mut self, e: &MouseMoveEvent, w: &Window, cx: &mut Context<Self>) {
+        if self.agent.resize.update(
+            &mut self.agent.width,
+            f32::from(e.position.x),
+            f32::from(w.viewport_size().width),
+            e.pressed_button == Some(MouseButton::Left),
+        ) {
+            self.board.schedule_frame(w, cx);
+        } else if !self.agent.resizing() {
             cx.notify();
         }
     }
@@ -2121,12 +2169,11 @@ impl Studio {
                     .w(px(6.))
                     .cursor(CursorStyle::ResizeLeftRight)
                     .occlude()
-                    .hover(|d| d.bg(rgba(0x38bdf844)))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|s, _, _, cx| {
+                        cx.listener(|s, e: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
-                            s.agent.resizing = true;
+                            s.agent.resize.begin(f32::from(e.position.x), s.agent.width);
                             cx.notify()
                         }),
                     ),
@@ -2928,4 +2975,56 @@ fn conversation_effort() {
     assert_eq!(options.effort(&c, &[]), "");
     assert_eq!(options.reasoning, "");
     assert_eq!(effort_meta("GPT".into(), &c), "GPT · 思考:低");
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::AgentResize;
+
+    #[test]
+    fn anchored_motion_preserves_grab_offset_and_filters_jitter() {
+        let mut drag = AgentResize::default();
+        for x in [800., 803., 806.] {
+            let mut width = 400.;
+            drag.begin(x, width);
+            assert!(!drag.update(&mut width, x + 0.25, 1200., true));
+            assert_eq!(width, 400.);
+            assert!(drag.update(&mut width, x + 0.5, 1200., true));
+            assert_eq!(width, 399.5);
+            assert!(drag.update(&mut width, x - 1., 1200., true));
+            assert_eq!(width, 401.);
+        }
+    }
+
+    #[test]
+    fn limits_follow_viewport_and_keep_original_anchor() {
+        for (vw, max) in [(220., 336.), (820., 500.), (1600., 680.)] {
+            let mut drag = AgentResize::default();
+            let mut width = 320.;
+            drag.begin(500., width);
+            assert!(drag.update(&mut width, 0., vw, true));
+            assert_eq!(width, max);
+            assert!(!drag.update(&mut width, 1., vw, true));
+            assert!(drag.update(&mut width, 600., vw, true));
+            assert_eq!(width, 280.);
+            assert!(drag.update(&mut width, 500., vw, true));
+            assert_eq!(width, 320.);
+        }
+    }
+
+    #[test]
+    fn release_or_missing_left_button_ends_drag() {
+        let mut drag = AgentResize::default();
+        let mut width = 336.;
+        assert!(!drag.resizing());
+        drag.begin(600., width);
+        assert!(drag.resizing());
+        drag.end();
+        assert!(!drag.resizing());
+        drag.begin(550., width);
+        assert!(!drag.update(&mut width, 500., 1000., false));
+        assert!(!drag.resizing());
+        assert!(!drag.update(&mut width, 400., 1000., true));
+        assert_eq!(width, 336.);
+    }
 }

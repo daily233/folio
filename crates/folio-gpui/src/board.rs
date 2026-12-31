@@ -1290,7 +1290,7 @@ impl Studio {
     pub fn board_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let scale = window.scale_factor();
         let state = &self.board;
-        self.decoder.cache_only = state.moving();
+        self.decoder.cache_only = state.moving() || self.agent.resizing();
         if state.grading.is_none() || state.depth_mode {
             self.decoder.clear_grade_base();
         }
@@ -2016,6 +2016,11 @@ impl Studio {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.agent.resizing() {
+            cx.stop_propagation();
+            self.resize_agent(e, w, cx);
+            return;
+        }
         let st = &mut self.board;
         if st.active.is_none()
             || (st.drag.is_none() && st.graph.wire.is_none() && st.right.is_none())
@@ -2108,6 +2113,12 @@ impl Studio {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.agent.resizing() && e.button == MouseButton::Left {
+            cx.stop_propagation();
+            self.agent.end_resize();
+            cx.notify();
+            return;
+        }
         if self.board.active.is_none() {
             return;
         }

@@ -1478,14 +1478,12 @@ impl Render for Studio {
                         cx.stop_propagation();
                         return;
                     }
-                    s.resize_agent(e.position.x, w, cx);
                     s.scrub_board(e.position.x, false, cx);
                     s.grade_motion(e.position, false, cx);
                     s.depth_motion(e.position, false, cx);
                     s.player.motion(e.position, false, cx)
                 } else {
                     s.effort_drag = None;
-                    s.agent.resizing = false;
                 }
             }))
             .on_mouse_up(
@@ -1496,7 +1494,6 @@ impl Render for Studio {
                         cx.stop_propagation();
                         return;
                     }
-                    s.agent.resizing = false;
                     s.scrub_board(e.position.x, true, cx);
                     s.player.motion(e.position, true, cx);
                     s.end_drag();
@@ -1534,10 +1531,11 @@ impl Render for Studio {
             )
             // Install before the overlay children, even before the first drag frame.
             .when(
-                self.board.active.is_some()
-                    && self.lightbox.is_none()
-                    && self.board.graph.compare.is_none()
-                    && self.board.graph.expanded.is_none(),
+                self.agent.resizing()
+                    || (self.board.active.is_some()
+                        && self.lightbox.is_none()
+                        && self.board.graph.compare.is_none()
+                        && self.board.graph.expanded.is_none()),
                 |root| {
                     let motion = cx.listener(Self::capture_board_motion);
                     let release = cx.listener(Self::capture_board_release);
