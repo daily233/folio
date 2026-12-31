@@ -1,5 +1,18 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2027-01-01 · 待开发] v0.6.10 已记录需求与问题清单（下次新开干净 Codex 线程推进）
+
+1. **浏览器插件抗谷歌自动翻译（保留原文提示词 / 标题 / 标签，避免备注变中文）**
+   - **现象与根因**：Chrome 开启自带「谷歌自动翻译」后，浏览器会直接改写当前页面 DOM 文本节点（往文字外包 `<font>` 标签，并在 `<html>` 挂载 `translated-ltr` / `translated-rtl` 类）。当前 `extensions/folio-clipper/content.js` 直接读取活 DOM 的 `innerText` / `textContent`，导致两类问题：
+     1. 网页上的英文标题、提示词（prompt）、标签被翻译成中文后直接写入剪藏结果与 Folio 备注；
+     2. Midlibrary 详情页 `copyButton(img)` 通过英文按钮文案正则 `/copy\s+(prompt|sref\s+code)/i` 匹配 `button.sp-action`，且 `copyStyle` / `cleanPrompt` 用 `/copied!/i`、`[click to copy]` 判断状态与清洗文本——翻译成「复制提示词 / 已复制！」后会导致按钮匹配失败、回退到被翻译的 DOM 文本。
+   - **解决方案**：
+     1. **自动识别已翻译页面**：检测 `document.documentElement` 是否含 `translated-ltr` / `translated-rtl`、`<html lang>` 与原始语言不一致、或正文存在 Chrome 翻译插入的 `<font>` 节点。
+     2. **拉取同源未翻译原始 HTML 解析**：检测到页面已被翻译（或 Midlibrary 详情页需要原始元信息）时，用 `fetch(targetUrl, { credentials: "include", cache: "force-cache" })` + `DOMParser` 解析未经过 Chrome 翻译改写的原始 HTML，从中提取原始 `title`、`prompt`、`negativePrompt`、`author`、`tags`、`palette`（同时缓存同一 URL 避免重复请求；对纯 SPA 动态内容回退到未翻译的 `meta[property="og:*"]`、JSON-LD、`data-*` 属性与捕获前的原始值）。
+     3. **Midlibrary 复制按钮去文案依赖**：`copyButton(img)` 改为按稳定 DOM 结构/类名/属性定位（`button.cp-prompt`、`button.ml-style-copy-prompt-link`、`button.sp-action` 排除点赞/分享/外链等按钮），不再只靠英文文案匹配；点击网站原生复制按钮直接从站点 JS 内存拿到原始未翻译提示词与 `--sref`；`copyStyle` 优先靠剪贴板内容变化与 `.answer-done` 可见性判断成功，`cleanPrompt` 同步兼容多语言占位/复制反馈文本。
+     4. **插件自身 UI 防翻译**：给注入的悬浮按钮 `button` 与提示条 `toast` 加上 `translate = false` 与 `className = "notranslate"`，防止「＋ Folio」与提示条被谷歌翻译改坏。
+     5. **回归测试**：在 `tests/clipper.mjs` 补充「已开启 Google Translate（含 `translated-ltr`、`<font>` 包裹中文按钮文案与中文提示词）」的 Midlibrary 与通用站点回归用例，验证仍能稳定拿到英文原文。
+
 ## [2027-01-01] v0.6.9 — Midlibrary 提示词与八色板、灯箱剪藏、全屏编辑和半星评分
 
 - **正式发布（已完成）**：合并提交 `1d1c1b7c`（含 Midlibrary 自动代点公开复制收提示词/SREF 与官方色板沿用、全库提色升级 8 色、穿透灯箱遮罩收录大图与非视频页隐藏视频菜单、备注/提示词/Agent 独立全屏状态防消失防跳动并向右扩满黑边、实心金星与 0.5–5.0 半星评分及旧库一次性迁移，一次全绿合入） · Tag `v0.6.9` · https://github.com/daily233/folio/releases/tag/v0.6.9 · 单次快速发布通道 `Folio GPUI Windows`（Run `53013329806`，总耗时 10 分 11 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `53013330067`，2 分 50 秒）双绿通过；已发布 `Folio_0.6.9_x64-setup.exe`（17.77 MB，`sha256:5dfb6b9fd3079c229e62be8877e710ebb53dff14466fa84fa526daea1b7a8d3b`）与 `Folio-Clipper-Extension_0.6.9.zip`（0.02 MB，`sha256:ae6e905c17d84f5f1906e3db40137f14c17f83ee4dda25f01eb4d2f3bd34b88b`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。
