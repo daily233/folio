@@ -154,7 +154,7 @@ impl Studio {
         };
         let current = current.or_else(|| assets.first());
         let Some(a) = current else {
-            self.editing.clear();
+            self.leave_details(cx);
             return shell.child(
                 stack()
                     .flex_1()
@@ -194,7 +194,7 @@ impl Studio {
                     ),
             );
             if !single {
-                self.editing.clear();
+                self.leave_details(cx);
                 let total: u64 = assets.iter().map(|v| v.size_bytes).sum();
                 let mut groups = std::collections::BTreeMap::new();
                 for item in &assets {
@@ -273,6 +273,8 @@ impl Studio {
         }
         let meta = folio_core::models::parse_asset_note_meta(&a.note, a.source_url.as_deref());
         if self.editing != a.id {
+            self.leave_details(cx);
+            self.details.saved = meta.body.clone();
             self.editing = a.id.clone();
             for (input, value) in [
                 (&self.name, a.name.clone()),
@@ -359,14 +361,12 @@ impl Studio {
         panel = panel
             .child(thumb.when(!a.palette.is_empty(), |b| b.child(palette)))
             .child(
-                bar()
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.name)))
-                    .child(
-                        button("pin", "", cx, move |s, _, _| {
-                            s.send(Command::Pin(pin.id.clone(), !pin.pinned))
-                        })
-                        .child(icon("pin").when(a.pinned, |i| i.text_color(rgb(0x38bdf8)))),
-                    ),
+                bar().child(self.filename(&a.name, w, cx)).child(
+                    button("pin", "", cx, move |s, _, _| {
+                        s.send(Command::Pin(pin.id.clone(), !pin.pinned))
+                    })
+                    .child(icon("pin").when(a.pinned, |i| i.text_color(rgb(0x38bdf8)))),
+                ),
             )
             .child(
                 bar().child(ui::heading("文件夹").w(px(46.))).child(
@@ -491,7 +491,9 @@ impl Studio {
                     .gap_1()
                     .flex_shrink_0()
                     .child(ui::heading("备注"))
-                    .child(Input::new(&self.notes).h(px(108.))),
+                    .when(!self.details.expanded, |d| {
+                        d.child(board::mentions::note_frame(&self.notes, false, cx))
+                    }),
             )
             .child(div().flex_shrink_0().h(px(1.)).bg(rgba(0xffffff14)));
         let mut table = stack()
@@ -663,4 +665,205 @@ fn footer(
                 .child(icon("delete").text_color(rgb(0xfb7185)))
                 .child(label),
         )
+}
+
+#[derive(Default)]
+pub(crate) struct Details {
+    region: board::Region,
+    width: f32,
+    elapsed: f32,
+    offset: f32,
+    last: Option<std::time::Instant>,
+    hover: bool,
+    pub renaming: bool,
+    pub expanded: bool,
+    pub saved: String,
+}
+fn offset(distance: f32, time: f32) -> f32 {
+    if distance <= 0. {
+        return 0.;
+    }
+    let half = 1.5 + distance / 26.;
+    let phase = time % (2. * half);
+    let shift = ((phase % half - 1.5) * 26.).clamp(0., distance);
+    if phase < half {
+        shift
+    } else {
+        distance - shift
+    }
+}
+fn advance(elapsed: f32, delta: f32, hover: bool) -> f32 {
+    if hover { elapsed } else { elapsed + delta }
+}
+fn toggle_expansion(open: &mut bool) -> bool {
+    *open = !*open;
+    *open
+}
+fn rename_click(clicks: usize) -> bool {
+    clicks == 2
+}
+fn finish_rename(active: &mut bool, commit: bool) -> bool {
+    std::mem::take(active) && commit
+}
+impl Details {
+    pub fn tick(&mut self) -> bool {
+        let visible = f32::from(self.region.get().size.width);
+        let distance = self.width - visible;
+        if self.renaming || self.expanded || visible <= 0. || distance <= 0. {
+            self.last = None;
+            if distance <= 0. {
+                self.elapsed = 0.;
+                return std::mem::take(&mut self.offset) != 0.;
+            }
+            return false;
+        }
+        let now = std::time::Instant::now();
+        let delta = self
+            .last
+            .replace(now)
+            .map_or(0., |last| now.duration_since(last).as_secs_f32());
+        self.elapsed = advance(self.elapsed, delta, self.hover);
+        let next = offset(distance, self.elapsed);
+        std::mem::replace(&mut self.offset, next) != next
+    }
+}
+impl Studio {
+    pub(crate) fn start_rename(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(a) = self.library.assets.iter().find(|a| a.id == self.editing) else {
+            return;
+        };
+        let name = a.name.clone();
+        self.details.renaming = true;
+        self.details.hover = false;
+        self.name.update(cx, |i, cx| {
+            i.set_value(name, w, cx);
+            i.focus(w, cx)
+        });
+        cx.notify()
+    }
+    pub(crate) fn end_rename(&mut self, commit: bool, cx: &mut Context<Self>) {
+        if finish_rename(&mut self.details.renaming, commit)
+            && let Some(a) = self.library.assets.iter().find(|a| a.id == self.editing)
+        {
+            let value = self.name.read(cx).value().to_string();
+            let name = value.trim();
+            if !name.is_empty() && name != a.name {
+                self.send(Command::Relocate(a.id.clone(), Some(name.into()), None))
+            }
+        }
+        cx.notify()
+    }
+    pub(crate) fn save_notes(&mut self, cx: &Context<Self>) {
+        let value = self.notes.read(cx).value().to_string();
+        if value == self.details.saved {
+            return;
+        }
+        if let Some(a) = self.library.assets.iter().find(|a| a.id == self.editing) {
+            let meta = folio_core::models::parse_asset_note_meta(&a.note, a.source_url.as_deref());
+            self.send(Command::Meta(
+                a.id.clone(),
+                None,
+                Some(meta.merge(&value)),
+                None,
+            ));
+            self.details.saved = value;
+        }
+    }
+    pub(crate) fn leave_details(&mut self, cx: &mut Context<Self>) {
+        if self.editing.is_empty() {
+            return;
+        }
+        self.save_notes(cx);
+        if self.details.renaming {
+            self.end_rename(true, cx)
+        }
+        self.editing.clear();
+        self.details = Default::default();
+    }
+    pub(crate) fn toggle_notes(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.details.hover = false;
+        if toggle_expansion(&mut self.details.expanded) {
+            self.notes.update(cx, |i, cx| i.focus(w, cx));
+        } else {
+            self.save_notes(cx);
+            w.focus(&self.focus)
+        }
+        cx.notify()
+    }
+    fn filename(&mut self, name: &str, w: &Window, cx: &Context<Self>) -> Div {
+        let shell = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .h(px(30.));
+        if self.details.renaming {
+            return shell.child(Input::new(&self.name));
+        }
+        let style = w.text_style();
+        self.details.width = f32::from(
+            w.text_system()
+                .layout_line(name, px(14.), &[style.to_run(name.len())], None)
+                .width,
+        );
+        shell
+            .child(board::measure(self.details.region.clone()))
+            .child(
+                div()
+                    .id("details-name")
+                    .size_full()
+                    .overflow_hidden()
+                    .min_w_0()
+                    .on_hover(cx.listener(|s, hover: &bool, _, _| s.details.hover = *hover))
+                    .tooltip(|w, cx| {
+                        gpui_component::tooltip::Tooltip::new("双击重命名").build(w, cx)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, e: &MouseDownEvent, w, cx| {
+                            if rename_click(e.click_count) {
+                                cx.stop_propagation();
+                                w.prevent_default();
+                                s.start_rename(w, cx)
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(-self.details.offset))
+                            .w(px(self.details.width + 1.))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .whitespace_nowrap()
+                            .text_size(px(14.))
+                            .child(name.to_owned()),
+                    ),
+            )
+    }
+}
+#[core::prelude::v1::test]
+fn drawer_transitions() {
+    for t in [0., 2., 4., 6.] {
+        assert_eq!(offset(-1., t), 0.);
+        assert_eq!(offset(0., t), 0.)
+    }
+    assert_eq!(
+        [1., 2.5, 4., 6., 7.].map(|t| offset(52., t)),
+        [0., 26., 52., 26., 0.]
+    );
+    assert_eq!(advance(2., 1., true), 2.);
+    assert!(!rename_click(1));
+    let mut editing = rename_click(2);
+    assert!(finish_rename(&mut editing, true));
+    assert!(!finish_rename(&mut editing, true));
+    editing = rename_click(2);
+    assert!(!finish_rename(&mut editing, false) && !editing);
+    let mut open = false;
+    assert!(toggle_expansion(&mut open));
+    assert!(!toggle_expansion(&mut open));
+    let m = folio_core::models::parse_asset_note_meta("标题 A\n作者 B\n旧", None);
+    assert_eq!(m.merge("新"), "标题 A\n作者 B\n新");
 }

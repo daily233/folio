@@ -573,6 +573,21 @@ fn command(c: &ApiProviderConfig) -> Result<Command> {
     }
     Ok(cmd)
 }
+fn image_type(b: &[u8]) -> (&'static str, &'static str) {
+    if b.starts_with(&[255, 216, 255]) {
+        ("image/jpeg", "jpg")
+    } else if b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP") {
+        ("image/webp", "webp")
+    } else {
+        ("image/png", "png")
+    }
+}
+#[test]
+fn reference_formats() {
+    assert_eq!(image_type(&[255, 216, 255]).0, "image/jpeg");
+    assert_eq!(image_type(b"RIFF1234WEBP").0, "image/webp");
+    assert_eq!(image_type(b"\x89PNG").0, "image/png");
+}
 fn codex_args(
     cmd: &mut Command,
     c: &ApiProviderConfig,
@@ -629,7 +644,7 @@ fn cli_task(
         cmd.current_dir(tmp.path());
         let mut paths = vec![];
         for (i, b) in refs.iter().enumerate() {
-            let p = tmp.path().join(format!("{i}.png"));
+            let p = tmp.path().join(format!("{i}.{}", image_type(b).1));
             fs::write(&p, b).map_err(|_| "写入参考图失败")?;
             paths.push(p)
         }
@@ -967,7 +982,7 @@ fn image_body(
         let mut v = json!({"model":model,"prompt":prompt,"size":size,"response_format":"url","watermark":false});
         let mut data = refs
             .iter()
-            .map(|x| format!("data:image/png;base64,{}", B64.encode(x)));
+            .map(|x| format!("data:{};base64,{}", image_type(x).0, B64.encode(x)));
         if refs.len() == 1 {
             v["image"] = json!(data.next())
         } else if !refs.is_empty() {
@@ -1006,7 +1021,7 @@ fn image_body(
             }
             let mut parts = vec![json!({"type":"text","text":prompt})];
             for b in refs {
-                parts.push(json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{}",B64.encode(b))}}))
+                parts.push(json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{}",image_type(b).0,B64.encode(b))}}))
             }
             messages.push(json!({"role":"user","content":if refs.is_empty(){json!(prompt)}else{json!(parts)}}));
             let mut v = json!({"model":model,"messages":messages});
@@ -1034,7 +1049,7 @@ fn image_body(
         GeminiChat | GeminiImage => {
             let mut parts = vec![json!({"text":prompt})];
             for b in refs {
-                parts.push(json!({"inlineData":{"mimeType":"image/png","data":B64.encode(b)}}))
+                parts.push(json!({"inlineData":{"mimeType":image_type(b).0,"data":B64.encode(b)}}))
             }
             let mut v = json!({"contents":[{"role":"user","parts":parts}]});
             if c.kind.image() {
@@ -1171,8 +1186,12 @@ fn comfy(
     check_stop(stop)?;
     for (slot, png) in slots.into_iter().zip(refs) {
         let part = multipart::Part::bytes(png.clone())
-            .file_name(format!("folio-{}.png", uuid::Uuid::new_v4()))
-            .mime_str("image/png")
+            .file_name(format!(
+                "folio-{}.{}",
+                uuid::Uuid::new_v4(),
+                image_type(png).1
+            ))
+            .mime_str(image_type(png).0)
             .map_err(|_| "参考图格式错误")?;
         let uploaded = request(
             client
@@ -1403,8 +1422,8 @@ pub fn run_with_document_pages(
             .text("size", v["size"].as_str().unwrap().to_owned());
         for (i, bytes) in refs.iter().enumerate() {
             let part = multipart::Part::bytes(bytes.clone())
-                .file_name(format!("reference-{i}.png"))
-                .mime_str("image/png")
+                .file_name(format!("reference-{i}.{}", image_type(bytes).1))
+                .mime_str(image_type(bytes).0)
                 .map_err(|_| "参考图格式错误")?;
             form = form.part(if refs.len() == 1 { "image" } else { "image[]" }, part);
         }

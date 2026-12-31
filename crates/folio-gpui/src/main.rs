@@ -84,10 +84,12 @@ struct Studio {
     bars: ui::Scrolls,
     scroll: UniformListScrollHandle,
     reveal: bool,
+    analysis_message: String,
     toast: Option<(&'static str, std::time::Instant)>,
     name: Entity<InputState>,
     tag: Entity<InputState>,
     notes: Entity<InputState>,
+    details: drawer::Details,
     editing: String,
 
     done: Sender<Completion>,
@@ -231,12 +233,7 @@ impl Studio {
         .detach();
         let name = cx.new(|cx| InputState::new(w, cx));
         let tag = cx.new(|cx| InputState::new(w, cx).placeholder("+ 标签"));
-        let notes = cx.new(|cx| {
-            InputState::new(w, cx)
-                .multi_line(true)
-                .rows(5)
-                .placeholder("备注")
-        });
+        let notes = cx.new(|cx| board::mentions::prompt_state(w, cx).placeholder("备注"));
         for (kind, field) in [name.clone(), tag.clone(), notes.clone()]
             .into_iter()
             .enumerate()
@@ -251,7 +248,13 @@ impl Studio {
                 };
                 let v = input.read(cx).value().to_string();
                 match kind {
-                    0 if v != a.name => s.send(Command::Relocate(a.id.clone(), Some(v), None)),
+                    0 => {
+                        s.end_rename(true, cx);
+                        if enter {
+                            w.focus(&s.focus)
+                        }
+                    }
+                    2 if !s.details.expanded => s.save_notes(cx),
                     1 if !v.trim().is_empty() => {
                         let mut tags = a.tags.clone();
                         if !tags.contains(&v) {
@@ -259,20 +262,6 @@ impl Studio {
                             s.send(Command::Meta(a.id.clone(), Some(tags), None, None));
                         }
                         input.update(cx, |i, cx| i.set_value("", w, cx));
-                    }
-                    2 => {
-                        let meta = folio_core::models::parse_asset_note_meta(
-                            &a.note,
-                            a.source_url.as_deref(),
-                        );
-                        if v != meta.body {
-                            s.send(Command::Meta(
-                                a.id.clone(),
-                                None,
-                                Some(meta.merge(&v)),
-                                None,
-                            ))
-                        }
                     }
                     _ => {}
                 }
@@ -290,6 +279,7 @@ impl Studio {
                 if view
                     .update_in(cx, |s, w, cx| {
                         let mut changed = s.decoder.poll(cx);
+                        changed |= s.details.tick();
                         changed |= s.batch.as_mut().is_some_and(batch::Panel::poll);
                         changed |= video::codecs::changed();
                         changed |= depth::changed(cx, s.board.active.as_ref());
@@ -388,7 +378,14 @@ impl Studio {
                                                 .find(|a| a.id == s.editing)
                                                 .map(|a| (&a.name, &a.note))
                                     {
-                                        s.editing.clear();
+                                        if !s.details.expanded
+                                            && !s.details.renaming
+                                            && s.notes.read(cx).value().as_ref()
+                                                == s.details.saved.as_str()
+                                        {
+                                            s.editing.clear();
+                                            s.details = Default::default();
+                                        }
                                     }
                                     if let Filter::Folder(path) = &s.filter {
                                         let id =
@@ -437,6 +434,7 @@ impl Studio {
                                         }
                                         depth::purge(removed);
                                     }
+                                    s.agent.refresh_assets(&lib);
                                     s.library = lib;
                                     s.refresh();
                                 }
@@ -445,7 +443,13 @@ impl Studio {
                                     s.notice = None;
                                     s.status = Some((label, n, total))
                                 }
-                                Event::Analyzed => {
+                                Event::Analyzed(ok, renamed) => {
+                                    s.analysis_message =
+                                        format!("已为 {ok} 张图片更新 AI 标签与摘要");
+                                    if renamed > 0 {
+                                        s.analysis_message
+                                            .push_str(&format!("，重命名 {renamed} 张"))
+                                    }
                                     s.toast = Some((
                                         "已更新图片 AI 标签与摘要",
                                         std::time::Instant::now(),
@@ -498,10 +502,12 @@ impl Studio {
             bars: Default::default(),
             scroll: Default::default(),
             reveal: false,
+            analysis_message: String::new(),
             toast: None,
             name,
             tag,
             notes,
+            details: Default::default(),
             editing: String::new(),
             done,
             db: None,

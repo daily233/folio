@@ -1273,6 +1273,9 @@ impl Render for Studio {
         self.agent.restore_field(w, cx);
         self.prepare_prompt(w, cx);
         self.track_navigation();
+        if !self.right || self.cg.detail.is_some() || self.board.active.is_some() {
+            self.leave_details(cx)
+        }
         let current = self.selected_asset();
         let mut body = div().flex().flex_1().min_h_0();
         if self.left {
@@ -1400,6 +1403,20 @@ impl Render for Studio {
                 }
                 if ime::owns(&e.keystroke.key, ime::marked(w, cx)) {
                     cx.stop_propagation();
+                    return;
+                }
+                if e.keystroke.key == "escape" && (s.details.renaming || s.details.expanded) {
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    if s.details.expanded {
+                        s.toggle_notes(w, cx)
+                    } else {
+                        s.end_rename(false, cx);
+                        w.focus(&s.focus)
+                    }
+                    return;
+                }
+                if s.details.expanded || s.details.renaming {
                     return;
                 }
                 if s.board.graph.expanded.is_some() {
@@ -1659,7 +1676,23 @@ impl Render for Studio {
             }
             root = root.child(panel);
         }
+        if self.details.expanded {
+            root = root.child(
+                board::mentions::editor_mask(cx, Studio::toggle_notes).child(
+                    board::mentions::editor_card().child(board::mentions::note_frame(
+                        &self.notes,
+                        true,
+                        cx,
+                    )),
+                ),
+            );
+        }
         if let Some((label, _)) = self.toast {
+            let label = if label == "已更新图片 AI 标签与摘要" {
+                self.analysis_message.clone()
+            } else {
+                label.to_owned()
+            };
             root = root.child(
                 div()
                     .absolute()

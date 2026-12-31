@@ -226,7 +226,7 @@ pub enum Command {
     Meta(String, Option<Vec<String>>, Option<String>, Option<u8>),
     Relocate(String, Option<String>, Option<String>),
     Scan,
-    BoardImport(String, Vec<(String, PathBuf, String)>),
+    BoardImport(String, Vec<(String, PathBuf, String, String)>),
     Import(String, Vec<String>, ImportMode),
     Delete(HashSet<String>, LocalDeleteMode, BoardPolicy),
     Pin(String, bool),
@@ -241,7 +241,7 @@ pub struct Library {
     pub index: Vec<Index>,
 }
 pub enum Event {
-    Analyzed,
+    Analyzed(usize, usize),
     BoardImported(String, Vec<(String, String)>),
     Mirror(PathBuf, folio_core::drive::Mirror),
     Changed(PathBuf, folio_core::watcher::Changes),
@@ -384,6 +384,7 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
                 | Command::Folder(..)
                 | Command::RemoveFolder(..)
                 | Command::Move(..)
+                | Command::Analyze(..)
                 | Command::Relocate(..)
                 | Command::Delete(..)
                 | Command::Changed(..)
@@ -406,9 +407,13 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
                     if vault != root {
                         return Err("素材库已切换".into());
                     }
-                    let mut updated = false;
+                    let (mut updated, mut renamed) = (0, 0);
                     for (id, result) in results {
                         if let Some(a) = db.get_asset(&id)? {
+                            let name = result
+                                .title
+                                .as_deref()
+                                .and_then(|t| analysis_name(t, &a.name));
                             let (tags, note) = result.merge(a.tags, &a.note);
                             db.update_asset_meta(
                                 &id,
@@ -420,11 +425,32 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
                                 None,
                                 None,
                             )?;
-                            updated = true;
+                            updated += 1;
+                            if let Some(name) = name.filter(|n| !n.eq_ignore_ascii_case(&a.name)) {
+                                let path = Path::new(&a.abs_path);
+                                let dest = import::unique_dest_path(
+                                    path.parent().unwrap_or(&root),
+                                    &name,
+                                    &mut HashSet::new(),
+                                );
+                                let name = dest.file_name().unwrap().to_string_lossy().into_owned();
+                                match import::relocate(&root, &db, id.clone(), Some(name), None) {
+                                    Ok(()) => {
+                                        mirror.moved.push(id);
+                                        renamed += 1;
+                                    }
+                                    Err(e) => {
+                                        let _ = out.send(Event::Error(format!(
+                                            "{} 重命名失败：{e}",
+                                            a.name
+                                        )));
+                                    }
+                                }
+                            }
                         }
                     }
-                    if updated {
-                        let _ = out.send(Event::Analyzed);
+                    if updated > 0 {
+                        let _ = out.send(Event::Analyzed(updated, renamed));
                     } else {
                         return Err("图片已移除，未写入分析结果".into());
                     }
@@ -578,16 +604,52 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
     Ok(false)
 }
 
+/// Generated images go through the clip queue to preserve upload-before-write and deduplication.
+pub fn board_clip(
+    id: &str,
+    prompt: &str,
+    original: Option<folio_core::clip::Clip>,
+) -> folio_core::clip::Clip {
+    use folio_core::clip::Clip;
+    let mut clip = original.unwrap_or_else(|| Clip {
+        image_url: format!("folio:generated/{id}"),
+        prompt: prompt.into(),
+        source_site: "Folio".into(),
+        ..Default::default()
+    });
+    if !prompt.trim().is_empty() && clip.prompt.trim() != prompt.trim() {
+        if !clip.prompt.is_empty() {
+            clip.prompt.push('\n')
+        }
+        clip.prompt.push_str(prompt.trim());
+    }
+    clip
+}
+#[test]
+fn board_clip_notes() {
+    let clip = folio_core::clip::Clip {
+        title: "标题".into(),
+        author: "艺术家".into(),
+        prompt: "剪藏".into(),
+        ..Default::default()
+    };
+    let note = board_clip("1", "分镜", Some(clip)).note();
+    let meta = folio_core::models::parse_asset_note_meta(&note, None);
+    assert_eq!(meta.author, "艺术家");
+    assert_eq!(meta.body, "Prompt 剪藏\n分镜");
+    assert!(board_clip("2", "  ", None).note().is_empty());
+    assert_eq!(board_clip("3", "节点", None).note(), "节点");
+}
 pub fn import_board_files(
     root: &Path,
     db: &VaultDb,
-    files: Vec<(String, PathBuf, String)>,
+    files: Vec<(String, PathBuf, String, String)>,
     report: impl Fn(ImportProgress) + Sync,
 ) -> Result<Vec<(String, String)>, String> {
     let mut reserved = HashSet::new();
     let mut jobs = vec![];
     let mut mapping = vec![];
-    for (item, src, name) in files {
+    for (item, src, name, note) in files {
         if Path::new(&name).file_name().and_then(|n| n.to_str()) != Some(&name)
             || name.contains(['/', '\\', ':'])
             || name.starts_with('.')
@@ -596,7 +658,7 @@ pub fn import_board_files(
         }
         let dst = import::unique_dest_path(root, &name, &mut reserved);
         mapping.push((
-            item,
+            (item, note),
             dst.file_name().unwrap().to_string_lossy().into_owned(),
         ));
         jobs.push((src, dst));
@@ -609,12 +671,30 @@ pub fn import_board_files(
         scanner::scan_import(root, db, &mapping.iter().map(|(_, p)| p.clone()).collect())?;
     mapping
         .into_iter()
-        .map(|(item, path)| {
-            indexed
+        .map(|((item, note), path)| {
+            let a = indexed
                 .iter()
                 .find(|a| a.relative_path == path)
-                .map(|a| (item, a.id.clone()))
-                .ok_or_else(|| format!("未能索引 {path}"))
+                .ok_or_else(|| format!("未能索引 {path}"))?;
+            if !note.trim().is_empty() {
+                let meta = folio_core::models::parse_asset_note_meta(&a.note, None);
+                let body = if meta.body.is_empty() {
+                    note
+                } else {
+                    format!("{}\n{}", meta.body, note)
+                };
+                db.update_asset_meta(
+                    &a.id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&meta.merge(&body)),
+                    None,
+                    None,
+                )?;
+            }
+            Ok((item, a.id.clone()))
         })
         .collect()
 }
@@ -766,6 +846,24 @@ mod tests {
         assert_eq!(moved.assets[0].tags, ["中文"]);
         assert!(root.join("新名字.png").is_file());
         assert!(!Path::new(&a.abs_path).exists());
+        let taken = root.join("雪山落日.png");
+        fs::write(&taken, b"reserved").unwrap();
+        tx.send(Command::Analyze(
+            root.clone(),
+            vec![(
+                a.id.clone(),
+                Analysis::parse(r#"{"title":"雪山落日","tags":["雪"],"summary":"山"}"#).unwrap(),
+            )],
+        ))
+        .unwrap();
+        let analyzed = receive();
+        assert!(
+            analyzed
+                .assets
+                .iter()
+                .any(|x| x.id == a.id && x.name == "雪山落日 (1).png")
+        );
+        fs::remove_file(taken).unwrap();
         tx.send(Command::Delete(
             HashSet::from([a.id.clone()]),
             LocalDeleteMode::Permanent,
@@ -892,7 +990,46 @@ fn persistent_keys() {
     assert_eq!(read(&p).unwrap()["other"], 42);
 }
 
+fn analysis_name(title: &str, original: &str) -> Option<String> {
+    let clean: String = title
+        .chars()
+        .filter(|c| !c.is_control() && !r#"\/:*?"<>|"#.contains(*c))
+        .collect();
+    let trim = |c: char| c.is_whitespace() || c == '.';
+    let short: String = clean.trim_matches(trim).chars().take(40).collect();
+    let stem = short.trim_matches(trim);
+    let device = stem.split('.').next()?.trim_end().to_ascii_uppercase();
+    if stem.is_empty()
+        || matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (1..=9).any(|i| device == format!("COM{i}") || device == format!("LPT{i}"))
+    {
+        return None;
+    }
+    Some(match Path::new(original).extension() {
+        Some(ext) => format!("{stem}.{}", ext.to_str()?),
+        None => stem.into(),
+    })
+}
+#[test]
+fn analysis_names() {
+    for bad in [" con. ", "aux.txt", "NUL", "prn", "LPT9", "com1", "..."] {
+        assert!(analysis_name(bad, "x.png").is_none())
+    }
+    assert_eq!(
+        analysis_name(" /雪:*山\n...", "x.JpG").as_deref(),
+        Some("雪山.JpG")
+    );
+    for (title, want) in [
+        ("", None),
+        (",\"title\":\"雪山落日\"", Some("雪山落日")),
+        (",\"title\":1", None),
+    ] {
+        let raw = format!(r#"{{"tags":["雪"],"summary":"雪山"{title}}}"#);
+        assert_eq!(Analysis::parse(&raw).unwrap().title.as_deref(), want);
+    }
+}
 pub struct Analysis {
+    pub title: Option<String>,
     tags: Vec<String>,
     summary: String,
 }
@@ -922,6 +1059,7 @@ impl Analysis {
         ensure!(!tags.is_empty() && !summary.is_empty(), "分析结果为空");
         Ok(Self {
             tags,
+            title: v["title"].as_str().map(str::to_owned),
             summary: summary.chars().take(360).collect(),
         })
     }

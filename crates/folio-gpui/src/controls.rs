@@ -470,6 +470,15 @@ impl Studio {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if kind == "重命名"
+            && self.right
+            && self.board.active.is_none()
+            && asset.as_ref().is_some_and(|a| a.id == self.editing)
+        {
+            self.popup = None;
+            self.start_rename(w, cx);
+            return;
+        }
         self.bars.menu = Default::default();
         self.bars.peers = Default::default();
         let value = if kind == "重命名" {

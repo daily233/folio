@@ -28,6 +28,8 @@ fn directory() -> Option<PathBuf> {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Source {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     clip: Option<Clip>,
     file: String,
     name: String,
@@ -150,6 +152,7 @@ fn stage(
     let a = media::local_asset(tmp.path(), name)?;
     let (width, height) = initial_size(&a);
     let meta = Source {
+        prompt: None,
         clip: None,
         file: file.clone(),
         name: a.name,
@@ -249,6 +252,7 @@ fn preserve_in(dir: &Path, asset: &Asset, note: &str) -> Result<String> {
     );
     tmp.as_file().sync_all()?;
     let source = Source {
+        prompt: None,
         clip: None,
         file: file.clone(),
         name: asset.name.clone(),
@@ -382,13 +386,18 @@ impl Studio {
         if !a.relative_path.is_empty() {
             return None;
         }
-        self.agent.prompt_for(&a.id).or_else(|| {
-            let b = self.board.active.as_ref()?;
+        let board = self.board.active.as_ref().and_then(|b| {
             b.items.iter().filter(|i| external(i)).find_map(|i| {
-                let recipe = b.recipes.iter().find(|r| r.id == i.id)?;
-                (cached_asset(i)?.id == a.id).then(|| recipe.prompt.clone())
+                if cached_asset(i)?.id != a.id {
+                    return None;
+                }
+                board_prompt(b, i)
             })
-        })
+        });
+        if board.as_ref().is_some_and(|p| !p.trim().is_empty()) {
+            return board;
+        }
+        self.agent.prompt_for(&a.id).or(board)
     }
     pub(crate) fn import_output(&mut self, a: &Asset) {
         let Some(prompt) = self.output_prompt(a) else {
@@ -467,7 +476,12 @@ impl Studio {
                 if self.output_prompt(&a).is_some() {
                     outputs.push(a)
                 } else {
-                    jobs.push((i.id.clone(), PathBuf::from(&a.abs_path), a.name.clone()));
+                    jobs.push((
+                        i.id.clone(),
+                        PathBuf::from(&a.abs_path),
+                        a.name.clone(),
+                        board_prompt(b, i).unwrap_or_else(|| a.note.clone()),
+                    ));
                 }
             }
         }
@@ -591,14 +605,33 @@ fn staged_media_roundtrip_and_import() {
     let mut b = db.get_board_detail(id.clone()).unwrap();
     assert_eq!(b.items, items);
     fs::write(root.join("original.png"), b"keep").unwrap();
+    for prompt in ["节点", "Agent", "分镜", ""] {
+        let image = stage_prompt(&dir, &root, &fs::read(&src).unwrap(), prompt).unwrap();
+        assert_eq!(
+            stored_prompt(&image).as_deref(),
+            (!prompt.is_empty()).then_some(prompt)
+        );
+    }
+    b.recipes.push(folio_core::models::BoardNode {
+        id: items[0].id.clone(),
+        prompt: "旧配方".into(),
+        ..Default::default()
+    });
     let jobs = items
         .iter()
         .map(|i| {
             let a = source(i);
-            (i.id.clone(), PathBuf::from(&a.abs_path), a.name.clone())
+            (
+                i.id.clone(),
+                PathBuf::from(&a.abs_path),
+                a.name.clone(),
+                board_prompt(&b, i).unwrap_or_else(|| a.note.clone()),
+            )
         })
         .collect();
     let links = backend::import_board_files(&root, &db, jobs, |_| {}).unwrap();
+    assert_eq!(db.get_asset(&links[0].1).unwrap().unwrap().note, "旧配方");
+    assert!(db.get_asset(&links[1].1).unwrap().unwrap().note.is_empty());
     let file = serde_json::from_str::<Source>(&items[0].note_text)
         .unwrap()
         .file;
@@ -649,11 +682,33 @@ fn staged_media_roundtrip_and_import() {
     assert_eq!(db.list_assets().unwrap().len(), 2);
 }
 
-pub(super) fn generated(root: &Path, bytes: &[u8]) -> Result<BoardItem, String> {
+pub(super) fn stored_prompt(i: &BoardItem) -> Option<String> {
+    serde_json::from_str::<Source>(&i.note_text)
+        .ok()?
+        .prompt
+        .filter(|p| !p.trim().is_empty())
+}
+fn board_prompt(b: &Board, i: &BoardItem) -> Option<String> {
+    stored_prompt(i).or_else(|| {
+        b.recipes
+            .iter()
+            .find(|n| n.id == i.id)
+            .map(|n| n.prompt.trim().to_owned())
+    })
+}
+pub(super) fn generated(root: &Path, bytes: &[u8], prompt: &str) -> Result<BoardItem, String> {
     let dir = directory().ok_or("画布缓存目录不可用")?;
-    stage_generated(&dir, root, bytes).map_err(|e| format!("暂存成图失败：{e}"))
+    stage_prompt(&dir, root, bytes, prompt).map_err(|e| format!("暂存成图失败：{e}"))
 }
 pub(super) fn stage_generated(dir: &Path, root: &Path, bytes: &[u8]) -> Result<BoardItem> {
+    stage_prompt(dir, root, bytes, "")
+}
+pub(super) fn stage_prompt(
+    dir: &Path,
+    root: &Path,
+    bytes: &[u8],
+    prompt: &str,
+) -> Result<BoardItem> {
     use std::io::Write;
     fs::create_dir_all(dir)?;
     ensure!(
@@ -668,11 +723,17 @@ pub(super) fn stage_generated(dir: &Path, root: &Path, bytes: &[u8]) -> Result<B
         &uuid::Uuid::new_v4().to_string()[..6],
         ext
     );
-    stage(dir, name, |out| {
+    let mut item = stage(dir, name, |out| {
         out.write_all(bytes)?;
         out.sync_all()?;
         Ok(())
-    })
+    })?;
+    if !prompt.trim().is_empty() {
+        let mut src: Source = serde_json::from_str(&item.note_text)?;
+        src.prompt = Some(prompt.trim().to_owned());
+        item.note_text = serde_json::to_string(&src)?;
+    }
+    Ok(item)
 }
 
 pub(crate) fn stage_clip(
