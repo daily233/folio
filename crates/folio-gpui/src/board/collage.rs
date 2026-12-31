@@ -3,11 +3,52 @@ use anyhow::{Context as _, Result, ensure};
 use image::{Rgba, RgbaImage, imageops};
 
 pub(super) const TITLE: &str = "导出画布拼图 PNG";
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Resolution {
+    #[default]
+    Fhd1080,
+    Qhd2k,
+    Uhd4k,
+    Uhd8k,
+}
+impl Resolution {
+    const ALL: [Self; 4] = [Self::Fhd1080, Self::Qhd2k, Self::Uhd4k, Self::Uhd8k];
+    fn label(self) -> &'static str {
+        match self {
+            Self::Fhd1080 => "1080p",
+            Self::Qhd2k => "2K",
+            Self::Uhd4k => "4K",
+            Self::Uhd8k => "8K",
+        }
+    }
+    fn edge(self) -> u32 {
+        match self {
+            Self::Fhd1080 => 1920,
+            Self::Qhd2k => 2560,
+            Self::Uhd4k => 3840,
+            Self::Uhd8k => 8192,
+        }
+    }
+}
+
+const MAX_PIXELS: u64 = 90_000_000;
+fn bounded_size(w: u32, h: u32) -> (u32, u32, f64) {
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels <= MAX_PIXELS {
+        return (w, h, 1.);
+    }
+    let k = (MAX_PIXELS as f64 / pixels as f64)
+        .sqrt()
+        .min(MAX_PIXELS as f64 / w.max(h) as f64);
+    let side = |v: u32| (v as f64 * k).floor().max(1.) as u32;
+    (side(w), side(h), k)
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct Options {
     panorama: bool,
     canvas: bool,
-    large: bool,
+    resolution: Resolution,
     transparent: bool,
 }
 struct Layout {
@@ -21,10 +62,8 @@ impl Options {
         let margin = if self.transparent { 0. } else { 24. };
         let edge = if self.panorama {
             8192.
-        } else if self.large {
-            2560.
         } else {
-            1920.
+            self.resolution.edge() as f64
         };
         let inside = edge - 2. * margin;
         let (w, h, mut placements) = if !self.canvas {
@@ -58,18 +97,59 @@ impl Options {
                 .collect();
             (w * k, h * k, placements)
         };
-        for p in &mut placements {
-            p.x += margin;
-            p.y += margin;
-        }
         let side = |v: f64| (v + 2. * margin).round().max(1.) as u32;
-        Some(Layout {
-            w: side(w),
-            h: side(h),
-            placements,
-        })
+        let (w, h, scale) = bounded_size(side(w), side(h));
+        for p in &mut placements {
+            p.x = (p.x + margin) * scale;
+            p.y = (p.y + margin) * scale;
+            p.k *= scale;
+        }
+        Some(Layout { w, h, placements })
     }
 }
+#[core::prelude::v1::test]
+fn resolution_and_pixel_budget() {
+    assert_eq!(
+        Resolution::ALL.map(Resolution::label),
+        ["1080p", "2K", "4K", "8K"]
+    );
+    let mut item = external::item("image", String::new(), 400., 200.);
+    for (resolution, edge) in Resolution::ALL.into_iter().zip([1920, 2560, 3840, 8192]) {
+        for canvas in [false, true] {
+            let opt = Options {
+                resolution,
+                canvas,
+                transparent: true,
+                ..Default::default()
+            };
+            let l = opt.layout([&item].into_iter()).unwrap();
+            assert_eq!((l.w, l.h), (edge, edge / 2));
+            assert_eq!(l.placements[0].k, edge as f64 / 400.);
+        }
+    }
+    item.height = 800.;
+    let panorama = Options {
+        panorama: true,
+        canvas: true,
+        ..Default::default()
+    }
+    .layout([&item].into_iter())
+    .unwrap();
+    assert_eq!(panorama.h, 8192);
+    item.height = 400.;
+    let l = Options {
+        resolution: Resolution::Uhd8k,
+        ..Default::default()
+    }
+    .layout([&item].into_iter())
+    .unwrap();
+    assert_eq!((l.w, l.h), (8192, 8192));
+    assert!(u64::from(l.w) * u64::from(l.h) <= MAX_PIXELS);
+    let (w, h, k) = bounded_size(16384, 8192);
+    assert!(k < 1. && u64::from(w) * u64::from(h) <= MAX_PIXELS);
+    assert!(w.abs_diff(2 * h) <= 1);
+}
+
 struct Layer {
     item: BoardItem,
     asset: Option<Arc<Asset>>,
@@ -97,37 +177,43 @@ impl Studio {
                 opt.canvas == canvas,
             ));
         }
-        root = root.child(modes);
-        for (title, labels, active, res) in [
-            (
-                "输出分辨率",
-                ["1080p · 长边 1920px", "2K · 长边 2560px"],
-                opt.large,
-                true,
-            ),
-            (
-                "背景",
-                ["深色画布 (#16161a)", "透明背景"],
-                opt.transparent,
-                false,
-            ),
-        ] {
-            let mut row = studio_panel::segments();
-            for (n, label) in labels.into_iter().enumerate() {
-                let value = n == 1;
-                row = row.child(studio_panel::segment(
-                    button(label, label, cx, move |s, _, _| {
-                        if res {
-                            s.board.collage.large = value;
-                        } else {
-                            s.board.collage.transparent = value;
-                        }
-                    }),
-                    active == value,
-                ));
-            }
-            root = root.child(ui::heading(title)).child(row);
+        let mut resolutions = studio_panel::segments();
+        for resolution in Resolution::ALL {
+            let label = resolution.label();
+            resolutions = resolutions.child(studio_panel::segment(
+                button(label, label, cx, move |s, _, _| {
+                    s.board.collage.resolution = resolution
+                })
+                .min_w_0()
+                .whitespace_nowrap(),
+                opt.resolution == resolution,
+            ));
         }
+        let mut backgrounds = studio_panel::segments();
+        for (label, transparent) in [("深色画布 (#16161a)", false), ("透明背景", true)] {
+            backgrounds = backgrounds.child(studio_panel::segment(
+                button(label, label, cx, move |s, _, _| {
+                    s.board.collage.transparent = transparent
+                }),
+                opt.transparent == transparent,
+            ));
+        }
+        root = root
+            .child(modes)
+            .child(
+                bar()
+                    .justify_between()
+                    .child(ui::heading("输出分辨率"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x8e92a4))
+                            .child(format!("长边 {}px", opt.resolution.edge())),
+                    ),
+            )
+            .child(resolutions)
+            .child(ui::heading("背景"))
+            .child(backgrounds);
         if let Some(l) = opt.layout(self.collage_items()) {
             root = root.child(format!("{} × {} px", l.w, l.h));
         }
@@ -407,7 +493,7 @@ fn export_geometry_effects_and_safety() {
         layers(),
         Options {
             canvas: true,
-            large: true,
+            resolution: Resolution::Qhd2k,
             panorama: false,
             transparent: true,
         },

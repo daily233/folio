@@ -3098,6 +3098,7 @@ fn creation(
                 .child(
                     div()
                         .id("recipe-text")
+                        .overflow_hidden()
                         .w_full()
                         .max_h(px(112.))
                         .min_h_0()
@@ -3555,7 +3556,8 @@ fn wire_menu(st: &CanvasState, cx: &Context<Studio>) -> Option<Div> {
                     return;
                 }
                 "新建便签（提示词）" => {
-                    let mut note = external::item("note", String::new(), 200., 110.);
+                    let mut note = external::note(String::new());
+                    notes::inherit(&mut note, s.note_style.as_deref());
                     note.x = at.0;
                     note.y = at.1;
                     note.z_index = b.items.last().map_or(0, |i| i.z_index + 1);

@@ -1579,7 +1579,7 @@ impl Studio {
                 }
                 if opts.place && s.board.active.as_ref().map(|b| &b.id) == board.as_ref() {
                     if let Some(id) = story_id {
-                        s.place_story(index, &id)
+                        s.place_story(index, &id, cx)
                     } else {
                         s.place_results(&images)
                     }
@@ -1590,7 +1590,7 @@ impl Studio {
             let _ = done.send(Box::new(move |s, cx| s.apply_when_idle(task, cx)));
         });
     }
-    fn place_story(&mut self, index: usize, id: &str) {
+    fn place_story(&mut self, index: usize, id: &str, cx: &App) {
         let Some(story) = self.agent.chats[index].stories.get(id) else {
             return;
         };
@@ -1599,7 +1599,10 @@ impl Studio {
             return;
         };
         let first = !board.groups.iter().any(|g| g.id == id);
-        story.place(board, &self.agent.outputs, origin);
+        story.place_with_notes(board, &self.agent.outputs, origin, |i| {
+            notes::inherit(i, self.note_style.as_deref());
+            notes::fit(i, self.board.view.k, None, cx);
+        });
         if first
             && index == self.agent.current
             && let Some(group) = board.groups.iter().find(|g| g.id == id)
@@ -1945,10 +1948,12 @@ impl Studio {
                 let mut tools = bar();
                 if !self.board.active.as_ref().is_some_and(|b| story.placed(b)) {
                     let key = id.clone();
-                    tools =
-                        tools.child(button("place-story", "放到画布", cx, move |s, _, _| {
-                            s.place_story(s.agent.current, &key)
-                        }));
+                    tools = tools.child(button(
+                        "place-story",
+                        "放到画布",
+                        cx,
+                        move |s, _, cx| s.place_story(s.agent.current, &key, cx),
+                    ));
                 }
                 if story.missing() && !busy {
                     tools = tools.child(button(

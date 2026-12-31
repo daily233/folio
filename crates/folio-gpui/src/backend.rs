@@ -215,6 +215,7 @@ impl BoardPolicy {
     }
 }
 pub enum Command {
+    NoteStyle(String),
     Refresh,
     Move(Vec<String>, String),
     Changed(PathBuf, folio_core::watcher::Changes),
@@ -341,6 +342,13 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
     let mut commands = std::iter::once(Command::Scan).chain(rx);
     let mut queued = None;
     while let Some(cmd) = queued.take().or_else(|| commands.next()) {
+        // Preserve toolbar edit order without refreshing the vault for a preference.
+        if let Command::NoteStyle(raw) = cmd {
+            if let Err(e) = save_note_style(&raw) {
+                let _ = out.send(Event::Error(format!("保存便签样式失败 · {e}")));
+            }
+            continue;
+        }
         if let Command::Switch(next) = cmd {
             let result = (|| -> Result<()> {
                 ensure!(
@@ -390,7 +398,7 @@ fn session(path: &Path, rx: &Receiver<Command>, out: &Sender<Event>) -> Result<b
                     }
                     folio_core::watcher::apply(&root, &db, paths, &mut mirror)?;
                 }
-                Command::Switch(_) => unreachable!(),
+                Command::Switch(_) | Command::NoteStyle(_) => unreachable!(),
                 Command::Cloud(enabled) => write_settings(path, &root, m, Some(enabled), false)
                     .map_err(|e| e.to_string())?,
                 Command::Analyze(vault, results) => {
@@ -831,10 +839,25 @@ pub fn shortcut_path() -> Result<PathBuf> {
 pub fn load_keys(path: &Path) -> Result<Value> {
     Ok(read(path)?["shortcuts"].clone())
 }
+pub fn load_note_style() -> Result<Option<String>> {
+    read_note_style(&shortcut_path()?)
+}
+fn read_note_style(path: &Path) -> Result<Option<String>> {
+    let data = read(path)?;
+    Ok(data["noteStyle"]
+        .as_object()
+        .map(|_| data["noteStyle"].to_string()))
+}
+fn save_note_style(raw: &str) -> Result<()> {
+    save_preference(&shortcut_path()?, "noteStyle", serde_json::from_str(raw)?)
+}
 pub fn save_keys(path: &Path, keys: Value) -> Result<()> {
+    save_preference(path, "shortcuts", keys)
+}
+fn save_preference(path: &Path, key: &str, value: Value) -> Result<()> {
     let _lock = folio_core::thumbnails::CONFIG_WRITE.lock().unwrap();
     let mut data = read(path)?;
-    data["shortcuts"] = keys;
+    data[key] = value;
     let dir = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("无效配置路径"))?;
@@ -850,8 +873,13 @@ fn persistent_keys() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("config.json");
     fs::write(&p, r#"{"other":42}"#).unwrap();
+    let style = json!({"bold":true,"font_size":24,"align":2});
+    save_preference(&p, "noteStyle", style.clone()).unwrap();
     let keys = json!({"focus":"ctrl-k"});
     save_keys(&p, keys.clone()).unwrap();
+    assert_eq!(load_keys(&p).unwrap(), keys);
+    assert_eq!(read_note_style(&p).unwrap(), Some(style.to_string()));
+    save_preference(&p, "noteStyle", json!({"bold":false})).unwrap();
     assert_eq!(load_keys(&p).unwrap(), keys);
     assert_eq!(read(&p).unwrap()["other"], 42);
 }

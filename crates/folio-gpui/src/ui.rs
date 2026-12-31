@@ -1256,6 +1256,7 @@ impl Studio {
 }
 impl Render for Studio {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        selectable::begin(cx);
         self.agent.restore_field(w, cx);
         self.prepare_prompt(w, cx);
         self.track_navigation();
@@ -1319,7 +1320,7 @@ impl Render for Studio {
                     )),
             );
         }
-        let mut root = stack()
+        let mut root = selectable::root(stack(), cx)
             .relative()
             .size_full()
             .bg(rgb(0x16161a))
@@ -1327,6 +1328,10 @@ impl Render for Studio {
             .text_size(px(13.))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                if selectable::key(e, cx) {
+                    w.prevent_default();
+                    return;
+                }
                 if s.batch.is_some() {
                     if e.keystroke.key == "escape" {
                         s.close_batch();
