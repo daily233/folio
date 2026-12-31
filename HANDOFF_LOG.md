@@ -1,4 +1,14 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
+## [2027-01-01] v0.6.7 — Agent 暗色操作、画布点选动效、ComfyUI 空闲回收与离线模型、批量分析反馈
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.7-ui-polish-comfy-and-batch) 基于 origin/main 的 73a4f350。六份清单、四份锁文件与 CARGO_PKG_VERSION 派生 UA 同步到 0.6.7。冻结的 src/ 未改动，src-tauri/ 仅同步版本和锁文件，未新增 Cargo 依赖。
+
+- GPUI 的 board/agent.rs、icons.rs 和 icons/ 使用细线发送与停止图标，发送和开始放大共用冰青描边，运行中切换暗红停止态。board/nodes.rs、board/picking.rs、board.rs 与 main.rs 复用 12ms 帧驱动。对比第二张图、AI 生图及放大节点参考、Agent 添加参考共用透明点选按钮、渐变微放大和命中亮框呼吸。保留原点选命中、取消、平移与滚轮隔离。
+- folio-core 的 ai.rs 与 ai/comfy_runtime.rs 从启动检查到排队、取图、报错或取消结束持有租约。按进程每 10 秒检查一次，最后任务结束满 10 分钟、已就绪且仍在托管表内才进入释放与终止流程。租约准入与回收互斥，回环别名可保护同端口任务，停止操作仍以原托管地址为准。settings_ai.rs 显示空闲关闭提示。
+- ai/discovery.rs 与 settings_ai.rs 将全部配置传给模型发现，object_info 共用 1.5 秒预算，无结果时扫描本机目录、便携包及 extra_model_paths.yaml 的 base_path、单行与多行路径。轻量解析不覆盖完整 YAML 语法。限制递归深度 10 层、合计 2 万目录项，按相对路径排序去重，查询不启动服务。
+- batch.rs 的默认选择、列表、执行前检查共用 supports_vision。全部失败保留弹窗和首条错误，可切换模型重试。部分成功仍报告失败，backend.rs 在数据库写回后通过 main.rs 触发成功轻提示。
+- 旧快照无共享 CARGO_TARGET_DIR，缺 ALSA 和 xkbcommon-x11 开发库。补齐 rustfmt 与锁定依赖缓存后，三项目 cargo fmt --check 和 cargo metadata --offline --locked 通过。独立 rustc --test -D warnings 4 项通过，抽取实际租约判定、扫描、视觉过滤和错误记录逻辑，使用简化接口配置及模拟进程表与终止操作。102 个 SVG 解析、101 个 GPUI 图标注册、剪藏回归、3 个扩展脚本语法、3 份工作流 YAML、git diff --check 通过。
+- 已补仓库单测。按旧快照策略跳过冷编译，尚未执行完整 cargo check/test、Windows CI、实机交互与真实 GPU 测试。未打包、打标签或发布。下一步在 Windows 核对窄栏与三入口悬停、批量失败重试和成功写回，实测托管并发任务、空闲释放、重启、外部服务隔离及外挂模型盘。
 
 ## [2026-12-31] v0.6.6 — 便签扩框稳定性、画布拖动层级、分组、视觉行排布、画布点选与多选 HUD
 

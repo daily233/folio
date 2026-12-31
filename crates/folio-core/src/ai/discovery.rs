@@ -161,22 +161,143 @@ fn catalog(c: &ApiProviderConfig, probe: bool) -> Result<ModelDiscovery> {
     }
     Ok(out.finish())
 }
-fn comfy_models(c: &ApiProviderConfig) -> Result<ModelDiscovery> {
+const MODEL_DIRS: &[&str] = &[
+    "checkpoints",
+    "diffusion_models",
+    "unet",
+    "upscale_models",
+    "SEEDVR2",
+    "seedvr2",
+    "vae",
+];
+
+// ComfyUI groups path mappings by installation. Support scalar and literal
+// block paths, resolving each group's base relative to the configuration.
+fn extra_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let Ok(file) = fs::File::open(root.join("extra_model_paths.yaml")) else {
+        return dirs;
+    };
+    let mut yaml = String::new();
+    if file.take(262145).read_to_string(&mut yaml).is_err() || yaml.len() > 262144 {
+        return dirs;
+    }
+    let mut base = root.to_owned();
+    let mut paths = Vec::<String>::new();
+    let mut block = None;
+    for line in yaml.lines().chain(["end:"]) {
+        let text = line.split(" #").next().unwrap_or_default().trim();
+        if text.is_empty() || text.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if block.is_some_and(|n| indent > n) {
+            paths.push(text.to_owned());
+            continue;
+        }
+        block = None;
+        let Some((key, value)) = text.split_once(':') else {
+            continue;
+        };
+        let value = value.trim().trim_matches(['\'', '"']);
+        if indent == 0 && value.is_empty() {
+            dirs.extend(paths.drain(..).map(|path| base.join(path)));
+            base = root.to_owned();
+        }
+        if key == "base_path" {
+            base = root.join(value)
+        } else if MODEL_DIRS.contains(&key) {
+            if value.starts_with('|') {
+                block = Some(indent)
+            } else if !value.is_empty() {
+                paths.push(value.to_owned())
+            }
+        }
+    }
+    dirs
+}
+fn scan_models(root: &Path) -> std::collections::BTreeSet<String> {
+    fn walk(
+        base: &Path,
+        path: &Path,
+        depth: u8,
+        left: &mut usize,
+        out: &mut std::collections::BTreeSet<String>,
+    ) {
+        if depth == 0 || *left == 0 {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries {
+            if *left == 0 {
+                break;
+            }
+            *left -= 1;
+            let Ok(entry) = entry else { continue };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let file = entry.path();
+            if kind.is_dir() {
+                walk(base, &file, depth - 1, left, out)
+            } else if kind.is_file()
+                && file
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| {
+                        matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "safetensors" | "ckpt" | "gguf" | "pth" | "pt" | "bin"
+                        )
+                    })
+            {
+                if let Ok(name) = file.strip_prefix(base) {
+                    out.insert(name.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    let root = if root.ends_with("main.py") && root.is_file() {
+        root.parent().unwrap_or(root)
+    } else {
+        root
+    };
+    let mut left = 20000;
+    for root in [root.to_owned(), root.join("ComfyUI")] {
+        let models = root.join("models");
+        for dir in MODEL_DIRS
+            .iter()
+            .map(|name| models.join(name))
+            .chain(extra_dirs(&root))
+            .take(256)
+        {
+            walk(&dir, &dir, 10, &mut left, &mut out)
+        }
+    }
+    out
+}
+fn comfy_models(c: &ApiProviderConfig, all: &[ApiProviderConfig]) -> Result<ModelDiscovery> {
     let c = comfy_runtime::normalized_config(c)?;
     let http = comfy_runtime::http_client(&c)?;
     let mut out = ModelDiscovery::from_source("ComfyUI object_info");
-    let mut ok = false;
+    let deadline = Instant::now() + Duration::from_millis(1500);
     for loader in [
         "CheckpointLoaderSimple",
         "UNETLoader",
         "DiffusionModelLoader",
         "CheckpointLoader",
     ] {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
         let req = c
             .auth(http.get(c.url(&format!("object_info/{loader}"))))
-            .timeout(Duration::from_secs(3));
+            .timeout(remaining);
         let Ok(v) = request(req, false) else { continue };
-        ok = true;
+
         for key in [
             "ckpt_name",
             "unet_name",
@@ -192,8 +313,19 @@ fn comfy_models(c: &ApiProviderConfig) -> Result<ModelDiscovery> {
             }
         }
     }
-    if !ok {
-        return Err("无法获取 ComfyUI 模型，请检查 object_info 接口".into());
+    if out.models.is_empty() {
+        if let Some(dir) = comfy_runtime::shared_comfy_dir(&c, all) {
+            out = ModelDiscovery::from_source("本地 ComfyUI 模型目录");
+            for name in scan_models(Path::new(dir)) {
+                out.add(&name)
+            }
+        }
+    }
+    if out.models.is_empty() {
+        return Err(
+            "ComfyUI 服务未返回模型，本地目录也未找到模型，请填写本地 ComfyUI 目录或先启动服务"
+                .into(),
+        );
     }
     Ok(out.finish())
 }
@@ -485,8 +617,14 @@ fn list_cli(c: &ApiProviderConfig, arg: &'static str) -> Result<ModelDiscovery> 
     Ok(out.finish())
 }
 pub fn discover_models(c: &ApiProviderConfig) -> Result<ModelDiscovery> {
+    discover_models_with_providers(c, &[])
+}
+pub fn discover_models_with_providers(
+    c: &ApiProviderConfig,
+    all: &[ApiProviderConfig],
+) -> Result<ModelDiscovery> {
     match c.kind {
-        ComfyUi => comfy_models(c),
+        ComfyUi => comfy_models(c, all),
         CustomCli | CodexCli => {
             let name = if c.kind == CodexCli {
                 "codex".into()
@@ -639,4 +777,45 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn offline_comfy_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ComfyUI");
+    for file in [
+        "models/checkpoints/sub/a.ckpt",
+        "models/SEEDVR2/b.GGUF",
+        "models/upscale_models/c.pth",
+        "models/diffusion_models/d.safetensors",
+        "disk/other/e.bin",
+        "disk/other/c.pth",
+        "disk/other/no.txt",
+    ] {
+        let file = root.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, []).unwrap();
+    }
+    fs::write(
+        root.join("extra_model_paths.yaml"),
+        "test:\n  base_path: disk\n  unet: |\n    other",
+    )
+    .unwrap();
+    let mut c = ApiProviderConfig::new(ComfyUi);
+    c.base_url = "http://127.0.0.1:1".into();
+    let mut shared = c.clone();
+    shared.id.clear();
+    shared.base_url = "http://localhost:1".into();
+    shared.comfy_dir = dir.path().display().to_string();
+    assert_eq!(scan_models(&root), scan_models(dir.path()));
+    let found = discover_models_with_providers(&c, &[shared]).unwrap();
+    assert_eq!(found.source, "本地 ComfyUI 模型目录");
+    assert_eq!(
+        found
+            .models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        ["b.GGUF", "c.pth", "d.safetensors", "e.bin", "sub/a.ckpt"]
+    );
 }

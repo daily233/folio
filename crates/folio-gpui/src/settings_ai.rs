@@ -340,12 +340,13 @@ impl Studio {
             return;
         }
         let config = self.ai.read(cx);
+        let providers = self.ai.providers.clone();
         let generation = self.ai.begin();
         cx.spawn_in(w, async move |view, cx| {
             let (c, result) = cx
                 .background_executor()
                 .spawn(async move {
-                    let result = ai::discover_models(&config);
+                    let result = ai::discover_models_with_providers(&config, &providers);
                     (config, result)
                 })
                 .await;
@@ -357,7 +358,8 @@ impl Studio {
                 p.search.busy = false;
                 cx.notify();
                 let current = p.read(cx);
-                if c.cli_path != current.cli_path
+                if c.comfy_dir != current.comfy_dir
+                    || c.cli_path != current.cli_path
                     || c.base_url != current.base_url
                     || c.api_key != current.api_key
                 {
@@ -931,7 +933,17 @@ impl Studio {
                         cx,
                         |s, _, _| s.ai.draft.comfy_auto_start ^= true,
                     ))
-                    .child(status),
+                    .child(status)
+                    .when(state == ManagedRunning, |d| {
+                        d.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(0x9ca6ba))
+                                .child("空闲 10 分钟自动释放显存并关闭"),
+                        )
+                    }),
             );
         }
         let mut advanced = match mode {

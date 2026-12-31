@@ -5,7 +5,7 @@ use std::os::windows::process::CommandExt;
 use std::{
     collections::{HashMap, VecDeque},
     process::Child,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{atomic::AtomicUsize, Arc, LazyLock, Mutex},
     thread,
 };
 
@@ -57,6 +57,14 @@ pub(super) fn normalized_config(c: &ApiProviderConfig) -> Result<ApiProviderConf
     cfg.base_url = key(&c.base_url)?;
     Ok(cfg)
 }
+// Directory sharing may use loopback aliases. Keep HTTP and process keys unchanged.
+fn directory_key(raw: &str) -> Option<String> {
+    let mut url = endpoint(raw).ok()?;
+    if local(&url) {
+        url.set_host(Some("localhost")).ok()?;
+    }
+    Some(url.as_str().trim_end_matches('/').to_owned())
+}
 pub fn shared_comfy_dir<'a>(
     c: &'a ApiProviderConfig,
     all: &'a [ApiProviderConfig],
@@ -67,13 +75,13 @@ pub fn shared_comfy_dir<'a>(
     if !c.comfy_dir.trim().is_empty() {
         return Some(c.comfy_dir.trim());
     }
-    let base = key(&c.base_url).ok()?;
+    let base = directory_key(&c.base_url)?;
     all.iter()
         .find(|p| {
             p.kind == ComfyUi
                 && (p.id.is_empty() || p.id != c.id)
                 && !p.comfy_dir.trim().is_empty()
-                && key(&p.base_url).ok().as_ref() == Some(&base)
+                && directory_key(&p.base_url).as_ref() == Some(&base)
         })
         .map(|p| p.comfy_dir.trim())
 }
@@ -220,6 +228,8 @@ fn record(tail: &Tail, line: &[u8]) {
 }
 struct Process {
     child: Mutex<Child>,
+    active_jobs: AtomicUsize,
+    last_active: Mutex<Instant>,
     ready: AtomicBool,
     stopping: AtomicBool,
     tail: Tail,
@@ -242,6 +252,8 @@ impl Process {
         drain(child.stderr.take().unwrap(), tail.clone());
         Ok(Self {
             child: Mutex::new(child),
+            active_jobs: AtomicUsize::new(0),
+            last_active: Mutex::new(Instant::now()),
             ready: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             tail,
@@ -287,6 +299,23 @@ static MANAGER: LazyLock<Mutex<ComfyManager>> = LazyLock::new(Default::default);
 fn lookup(base: &str) -> Option<Arc<Process>> {
     MANAGER.lock().unwrap().processes.get(base).cloned()
 }
+// A task can reach a managed listener through a different loopback name.
+// Protect it without redirecting stop/free requests to the alias.
+fn ready_peer(base: &str) -> Option<Arc<Process>> {
+    if !local(&endpoint(base).ok()?) {
+        return None;
+    }
+    let target = directory_key(base)?;
+    MANAGER
+        .lock()
+        .unwrap()
+        .processes
+        .iter()
+        .find(|(addr, p)| {
+            p.ready.load(Ordering::Acquire) && directory_key(addr).as_ref() == Some(&target)
+        })
+        .map(|(_, p)| p.clone())
+}
 fn remove(base: &str, p: &Arc<Process>) {
     let mut m = MANAGER.lock().unwrap();
     if m.processes.get(base).is_some_and(|q| Arc::ptr_eq(q, p)) {
@@ -310,6 +339,49 @@ pub fn managed_comfy_state(base_url: &str) -> ComfyRuntimeState {
         Starting
     }
 }
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+
+pub(super) struct ComfyLease(Arc<Process>);
+impl Drop for ComfyLease {
+    fn drop(&mut self) {
+        let mut last = self.0.last_active.lock().unwrap();
+        *last = Instant::now();
+        self.0.active_jobs.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+// Serialize admission and idle shutdown, without holding a lock across HTTP.
+fn acquire_lease(p: &Arc<Process>) -> Result<ComfyLease> {
+    let _guard = p.last_active.lock().unwrap();
+    if p.stopping.load(Ordering::Acquire) {
+        return Err("ComfyUI 正在关闭，请稍后重试".into());
+    }
+    p.active_jobs.fetch_add(1, Ordering::AcqRel);
+    Ok(ComfyLease(p.clone()))
+}
+fn reclaim_idle(base: &str, p: &Arc<Process>, timeout: Duration) -> Result<bool> {
+    let last = p.last_active.lock().unwrap();
+    if !p.ready.load(Ordering::Acquire)
+        || p.active_jobs.load(Ordering::Acquire) != 0
+        || last.elapsed() < timeout
+        || !lookup(base).is_some_and(|q| Arc::ptr_eq(&q, p))
+        || p.stopping.swap(true, Ordering::AcqRel)
+    {
+        return Ok(false);
+    }
+    drop(last);
+    finish_stop(base, p, true)?;
+    Ok(true)
+}
+fn watch_idle(base: String, p: &Arc<Process>) {
+    let weak = Arc::downgrade(p);
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_secs(10));
+        let Some(p) = weak.upgrade() else { break };
+        if matches!(reclaim_idle(&base, &p, DEFAULT_IDLE_TIMEOUT), Ok(true)) {
+            break;
+        }
+    });
+}
 fn stop_process(base: &str, p: &Arc<Process>, release: bool) -> Result<()> {
     if p.stopping.swap(true, Ordering::AcqRel) {
         while p.stopping.load(Ordering::Acquire) && lookup(base).is_some_and(|q| Arc::ptr_eq(&q, p))
@@ -318,6 +390,9 @@ fn stop_process(base: &str, p: &Arc<Process>, release: bool) -> Result<()> {
         }
         return Ok(());
     }
+    finish_stop(base, p, release)
+}
+fn finish_stop(base: &str, p: &Arc<Process>, release: bool) -> Result<()> {
     if release && p.ready.load(Ordering::Acquire) && matches!(p.exited(), Ok(false)) {
         if let Ok(http) = Client::builder()
             .user_agent(concat!("Folio/", env!("CARGO_PKG_VERSION")))
@@ -404,7 +479,7 @@ pub fn start_managed_comfy(
         return Err("仅允许为本机回环地址启动 ComfyUI".into());
     }
     c.comfy_auto_start = true;
-    ensure_comfy_running(&http_client(&c)?, &c, all, &AtomicBool::new(false), |_| {})?;
+    let _lease = ensure_comfy_running(&http_client(&c)?, &c, all, &AtomicBool::new(false), |_| {})?;
     Ok(managed_comfy_state(&c.base_url))
 }
 pub(super) fn ensure_comfy_running(
@@ -413,10 +488,12 @@ pub(super) fn ensure_comfy_running(
     all: &[ApiProviderConfig],
     stop: &AtomicBool,
     stage: impl FnMut(Option<&'static str>),
-) -> Result<()> {
+) -> Result<Option<ComfyLease>> {
     check_stop(stop)?;
     let base = &c.base_url;
     let previous = lookup(base);
+    let guarded = previous.clone().or_else(|| ready_peer(base));
+    let lease = guarded.as_ref().map(acquire_lease).transpose()?;
     // Join a pending launch immediately so the shared job remains cancellable
     // even while Python is accepting TCP connections but not answering HTTP.
     if let Some(p) = &previous {
@@ -424,20 +501,26 @@ pub(super) fn ensure_comfy_running(
             return Err("已停止".into());
         }
         if !p.ready.load(Ordering::Acquire) {
-            return report_start(http, c, p, stop, stage);
+            report_start(http, c, p, stop, stage)?;
+            return Ok(lease);
         }
     }
     if probe(http, c, PROBE)? {
         check_stop(stop)?;
-        if let Some(p) = lookup(base) {
+        if let Some(p) = lookup(base).or_else(|| ready_peer(base)) {
             if p.stopping.load(Ordering::Acquire) {
                 return Err("已停止".into());
             }
             if !p.exited()? {
+                if guarded.as_ref().is_some_and(|prev| Arc::ptr_eq(prev, &p)) {
+                    return Ok(lease);
+                }
+                let current = acquire_lease(&p)?;
                 p.ready.store(true, Ordering::Release);
+                return Ok(Some(current));
             }
         }
-        return Ok(());
+        return Ok(None);
     }
     check_stop(stop)?;
     let current = managed_comfy_state(base);
@@ -462,17 +545,21 @@ pub(super) fn ensure_comfy_running(
             None => {
                 let p = Arc::new(Process::spawn(spec.ok_or("已停止")?)?);
                 m.processes.insert(base.clone(), p.clone());
+                watch_idle(base.clone(), &p);
                 p
             }
         }
     };
+    let current = acquire_lease(&p)?;
     if p.ready.load(Ordering::Acquire) {
         if previous.is_none() && !p.stopping.load(Ordering::Acquire) {
-            return check_stop(stop);
+            check_stop(stop)?;
+            return Ok(Some(current));
         }
         return Err("ComfyUI 正在运行但未响应，请稍后重试".into());
     }
-    report_start(http, c, &p, stop, stage)
+    report_start(http, c, &p, stop, stage)?;
+    Ok(Some(current))
 }
 fn report_start(
     http: &Client,
@@ -669,6 +756,14 @@ mod tests {
     }
 
     #[test]
+    fn unmanaged_process_survives_idle_check() {
+        let p = sleeper();
+        p.ready.store(true, Ordering::Release);
+        assert!(!reclaim_idle("http://127.0.0.1:1", &p, Duration::ZERO).unwrap());
+        assert!(!p.exited().unwrap());
+        p.terminate().unwrap();
+    }
+    #[test]
     fn managed_lifecycle() {
         let (base, server) = crate::ai::integration::server(3, |i, raw, _| {
             match i {
@@ -693,7 +788,17 @@ mod tests {
         c.base_url = format!("{base}/");
         assert_eq!(managed_comfy_state(&base), Starting);
         assert_eq!(start_managed_comfy(&c, &[]).unwrap(), ManagedRunning);
-        assert!(stop_managed_comfy(&c.base_url).unwrap());
+        let alias = base.replace("127.0.0.1", "localhost");
+        assert!(Arc::ptr_eq(&p, &ready_peer(&alias).unwrap()));
+        let lease = acquire_lease(&p).unwrap();
+        let second = acquire_lease(&p).unwrap();
+        drop(second);
+        assert!(!reclaim_idle(&base, &p, Duration::ZERO).unwrap());
+        drop(lease);
+        assert!(!reclaim_idle(&base, &p, DEFAULT_IDLE_TIMEOUT).unwrap());
+        *p.last_active.lock().unwrap() = Instant::now() - DEFAULT_IDLE_TIMEOUT;
+        assert!(reclaim_idle(&base, &p, DEFAULT_IDLE_TIMEOUT).unwrap());
+        assert!(!stop_managed_comfy(&base).unwrap());
         assert!(p.exited().unwrap());
         assert_eq!(managed_comfy_state(&base), Idle);
         server.join().unwrap();
@@ -718,7 +823,7 @@ mod tests {
                 stop.store(true, Ordering::Release)
             }
         });
-        assert_eq!(result.unwrap_err(), "已停止");
+        assert_eq!(result.err().unwrap(), "已停止");
         assert_eq!(stages, vec![Some("正在后台启动 ComfyUI…"), None]);
         assert!(p.exited().unwrap());
         assert_eq!(managed_comfy_state(&c.base_url), Idle);

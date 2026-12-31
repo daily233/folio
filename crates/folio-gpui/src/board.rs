@@ -356,6 +356,9 @@ enum Gesture {
 #[derive(Default)]
 pub struct CanvasState {
     canvas_pick: Option<CanvasPick>,
+    pick_hover: bool,
+    pick_light: f32,
+    pick_glow: std::cell::RefCell<Option<(String, std::time::Instant)>>,
     arrange_menu: Option<hud::ArrangeMenu>,
     guides: [Option<Guide>; 2],
     drag_origin: Point<Pixels>,

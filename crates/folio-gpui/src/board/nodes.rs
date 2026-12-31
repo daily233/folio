@@ -2639,6 +2639,8 @@ impl Studio {
         cx: &mut Context<Self>,
     ) {
         let Some(b) = &self.board.active else { return };
+        self.board.pick_hover = false;
+        self.board.pick_light = 0.;
         self.board.category = match &target {
             CanvasPick::AgentRef
                 if self.agent.dialogue() && b.items.iter().any(|i| agent::attachable(&i.kind)) =>
@@ -2802,6 +2804,12 @@ impl Studio {
             )
         }
         let comparing = matches!(target, CanvasPick::Compare { .. });
+        let t = st.pick_light;
+        let light = t * t * (3. - 2. * t);
+        let tint = rgb(0x9ca6ba).blend(Rgba {
+            a: light,
+            ..rgb(0x8be0ff)
+        });
         let mut panel = ui::inset()
             .overflow_hidden()
             .min_h_0()
@@ -2830,24 +2838,39 @@ impl Studio {
             .child(tabs)
             .child(
                 Input::new(&self.field).suffix(
-                    button("canvas-pick", "", cx, |s, w, cx| {
-                        s.finish_note();
-                        s.end_drag();
-                        s.board.start_canvas_pick();
-                        w.focus(&s.focus);
-                    })
-                    .size(px(22.))
-                    .p_0()
-                    .justify_center()
-                    .child(icon("cursor"))
-                    .tooltip(move |w, cx| {
-                        gpui_component::tooltip::Tooltip::new(if comparing {
-                            "从画布点选对比图"
-                        } else {
-                            "从画布点选参考素材"
-                        })
-                        .build(w, cx)
-                    }),
+                    bar()
+                        .id("canvas-pick")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgba(0x7dd3fc00 | (102. * light) as u32))
+                        .bg(rgba(0x38bdf800 | (36. * light) as u32))
+                        .text_color(tint)
+                        .on_hover(cx.listener(|s, hovered: &bool, _, cx| {
+                            s.board.pick_hover = *hovered;
+                            cx.notify()
+                        }))
+                        .on_click(cx.listener(|s, _, w, cx| {
+                            cx.stop_propagation();
+                            s.finish_note();
+                            s.end_drag();
+                            s.board.start_canvas_pick();
+                            w.focus(&s.focus);
+                            cx.notify();
+                        }))
+                        .size(px(22.))
+                        .p_0()
+                        .justify_center()
+                        .child(icon("cursor").text_color(tint).size(px(14. + light * 2.)))
+                        .tooltip(move |w, cx| {
+                            gpui_component::tooltip::Tooltip::new(if comparing {
+                                "从画布点选对比图"
+                            } else {
+                                "从画布点选参考素材"
+                            })
+                            .build(w, cx)
+                        }),
                 ),
             );
         let q = self.value(cx).to_lowercase();

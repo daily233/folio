@@ -2211,33 +2211,75 @@ impl Studio {
                 .bg(rgb(0x264b6b)),
             )
             .child(
-                button(
-                    "send-agent",
-                    if busy {
-                        "■"
-                    } else if upscale.is_some() {
-                        "开始放大"
-                    } else {
-                        "↑"
-                    },
-                    cx,
-                    |s, w, cx| {
+                bar()
+                    .id("send-agent")
+                    .group("agent-action")
+                    .tooltip({
+                        let enlarge = upscale.is_some();
+                        move |w, cx| {
+                            gpui_component::tooltip::Tooltip::new(if busy {
+                                "停止"
+                            } else if enlarge {
+                                "开始放大"
+                            } else {
+                                "发送"
+                            })
+                            .build(w, cx)
+                        }
+                    })
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .on_click(cx.listener(|s, _, w, cx| {
+                        cx.stop_propagation();
+                        w.focus(&s.focus);
                         if s.agent.chat().busy() {
                             s.agent.chats[s.agent.current].stop();
                             s.save_agent()
                         } else {
                             s.agent_send(w, cx)
                         }
-                    },
-                )
-                .size(px(32.))
-                .rounded_full()
-                .px_0()
-                .justify_center()
-                .text_lg()
-                .when(upscale.is_some() && !busy, |d| d.w(px(68.)).text_xs())
-                .bg(rgb(0xe2f2ff))
-                .text_color(rgb(0x15161a)),
+                        cx.notify();
+                    }))
+                    .h(px(30.))
+                    .rounded_full()
+                    .justify_center()
+                    .border_1()
+                    .when_else(
+                        busy,
+                        |d| {
+                            d.bg(rgba(0xfb718520))
+                                .border_color(rgba(0xfb718550))
+                                .text_color(rgb(0xfda4af))
+                                .hover(|d| {
+                                    d.bg(rgba(0xfb718534))
+                                        .border_color(rgba(0xfb718580))
+                                        .text_color(rgb(0xffc7ce))
+                                })
+                        },
+                        |d| {
+                            d.bg(rgb(0x213648))
+                                .border_color(rgba(0x7dd3fc42))
+                                .text_color(rgb(0x8fd6ff))
+                                .hover(|d| {
+                                    d.bg(rgb(0x2a4963))
+                                        .border_color(rgba(0x7dd3fc78))
+                                        .text_color(rgb(0xd4f1ff))
+                                })
+                        },
+                    )
+                    .when_else(
+                        upscale.is_some() && !busy,
+                        |d| d.px_2p5().text_xs().child("开始放大"),
+                        |d| {
+                            d.size(px(30.)).child(
+                                icon(if busy { "stop" } else { "send" })
+                                    .text_color(rgb(if busy { 0xfda4af } else { 0x8fd6ff }))
+                                    .group_hover("agent-action", move |d| {
+                                        d.text_color(rgb(if busy { 0xffc7ce } else { 0xd4f1ff }))
+                                    }),
+                            )
+                        },
+                    ),
             );
         let mut panel = stack()
             .relative()
