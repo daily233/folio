@@ -1,5 +1,15 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2026-12-31] v0.6.2 — 画布边缘缩放与便签标注
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.2-resize-and-note-polish) 基于 origin/main 的 dcca6f58。六份清单和四份锁文件同步到 0.6.2，UA 随包版本更新。未新增 Cargo 依赖，冻结 src/ 未改，src-tauri/ 仅同步版本。
+
+- GPUI board.rs 用按下时的世界坐标和所选非笔画项的原始矩形计算总位移。便签边单轴拉伸，媒体边与各类角点等比缩放，角点沿原对角线投影。八个热区跨越真实屏幕边缘，预览按钮内收。board/nodes.rs 将画布项拖线限制在端口圆内。移除未入库文字角标，保留琥珀边框、顶栏提示和右键入库。
+- shortcuts.rs、main.rs、controls.rs 与 board.rs 共用快捷键设置、输入焦点保护和便签创建逻辑。旧配置缺项补 T，若已占用优先用 Shift+T。选中项或组合选区左上角置顶新便签，无选区沿用光标位置，立即编辑。
+- board/notes.rs、external.rs 和 collage.rs 覆盖快捷键、右键、粘贴、拖线便签和拼图、全景导出。新便签写入透明底、白字、微软雅黑，保留旧 JSON 样式。透明便签静止与导出无灰框。七款双字字体菜单复用滚动视口，支持 Esc 和外部点击收起。
+- Linux 已加载环境脚本并按锁文件补齐缓存。三 crate 的 cargo fmt --check 和 cargo metadata --offline --locked、剪藏回归、三份 JS 语法、98 个 SVG、三份工作流 YAML（无 actionlint）、版本与 git diff --check 通过。独立 rustc --test 提取实际计算代码，以简化结构验证五档缩放触底回拖、热区和便签落位层级共三项。人工复核 Rust 类型、借用、Windows 光标分支与测试签名。
+- 缺共享目标缓存及 Linux 开发库，按授权跳过冷编译，未跑完整 cargo check/test。未打包、打标签或发布。待 CI 运行完整测试，Windows 实机复测 20% 至 800% 缩放、端口与预览避让、输入焦点、字体菜单滚轮隔离及透明文字导出。
+
 ## [2026-12-31] v0.6.1 — Agent 读文档、便签直发、模型思考等级与提示词输入修复
 
 - **正式发布（已完成）**：合并提交 `fdfad588`（含 `20124baa` 读文档与便签直发、`9b828419` 思考等级滑块、`88c80736` 输入框全宽与换行修复，一次全绿合入） · Tag `v0.6.1` · https://github.com/daily233/folio/releases/tag/v0.6.1 · 单次快速发布通道 `Folio GPUI Windows`（Run `52881379961`，总耗时 10 分 31 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `52881367870`，3 分 54 秒）双绿通过；已发布 `Folio_0.6.1_x64-setup.exe`（17.62 MB，`sha256:2978c22ae698ec838233f88a0d5f6da7c1d1d5f983c4f1a7ea773cd0425c25d1`）与 `Folio-Clipper-Extension_0.6.1.zip`（0.02 MB，`sha256:01c02a1384af4696b1a4266840a0457660af02aea691bfec20f3f0c37c3e64a4`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。

@@ -4,14 +4,20 @@ const BACK: [u32; 7] = [
     0xffdf91ff, 0x30303aff, 0x353876ff, 0x126052ff, 0x863751ff, 0x643a92ff, 0x00000000,
 ];
 const TEXT: [u32; 5] = [0x302821, 0xffffff, 0xffca54, 0xff8080, 0x74d5ff];
-const FONTS: [(&str, &str); 4] = [
-    ("无衬线", "Segoe UI"),
-    ("Serif", "Georgia"),
-    ("等宽", "Consolas"),
+const FONTS: [(&str, &str); 7] = [
     ("雅黑", "Microsoft YaHei"),
+    ("黑体", "SimHei"),
+    ("宋体", "SimSun"),
+    ("楷体", "KaiTi"),
+    ("仿宋", "FangSong"),
+    ("等线", "DengXian"),
+    ("等宽", "Consolas"),
 ];
+pub(super) fn default_json() -> String {
+    serde_json::to_string(&Style::default()).expect("serializable note style")
+}
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
-#[serde(default)]
+#[serde(default = "legacy_style")]
 struct Style {
     font_family: String,
     font_size: u8,
@@ -20,13 +26,21 @@ struct Style {
     bold: bool,
     align: u8,
 }
+fn legacy_style() -> Style {
+    Style {
+        font_family: "Segoe UI".into(),
+        text_color: TEXT[0],
+        bg_color: BACK[0],
+        ..Style::default()
+    }
+}
 impl Default for Style {
     fn default() -> Self {
         Self {
             font_family: FONTS[0].1.into(),
             font_size: 17,
-            text_color: TEXT[0],
-            bg_color: BACK[0],
+            text_color: TEXT[1],
+            bg_color: 0x00000000,
             bold: false,
             align: 0,
         }
@@ -56,19 +70,25 @@ impl Style {
             .when(self.align == 2, |v| v.text_right())
     }
 }
-pub(super) fn card(card: Div, i: &BoardItem, editor: Option<&Entity<InputState>>, k: f64) -> Div {
+pub(super) fn card(
+    card: Div,
+    i: &BoardItem,
+    editor: Option<&Entity<InputState>>,
+    k: f64,
+) -> (Div, bool) {
     let style = Style::parse(i.crop_json.as_deref());
     let card = card
         .bg(rgba(style.bg_color))
         .p(px((8. * k).min(i.width.min(i.height) * k * 0.2) as f32));
-    if let Some(input) = editor {
+    let card = if let Some(input) = editor {
         card.child(style.format(Input::new(input).appearance(false).p_0().size_full(), k))
     } else {
         style
             .format(card, k)
             .whitespace_normal()
             .child(i.note_text.clone())
-    }
+    };
+    (card, style.bg_color & 0xff == 0)
 }
 impl Studio {
     pub(super) fn start_note(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -143,10 +163,7 @@ impl CanvasState {
 }
 pub(super) fn toolbar(area: Div, i: &BoardItem, st: &CanvasState, cx: &Context<Studio>) -> Div {
     let style = Style::parse(i.crop_json.as_deref());
-    let index = FONTS
-        .iter()
-        .position(|f| f.1 == style.font_family)
-        .unwrap_or_default();
+    let index = FONTS.iter().position(|f| f.1 == style.font_family);
     // Apply commands on mouse-down without moving focus out of the multiline editor.
     let change = |id: usize, edit: Format| {
         bar()
@@ -183,12 +200,15 @@ pub(super) fn toolbar(area: Div, i: &BoardItem, st: &CanvasState, cx: &Context<S
     let id = i.id.clone();
     let trigger = hud::pill()
         .id("note-font")
+        .w(px(74.))
+        .flex_shrink_0()
+        .justify_between()
         .h(px(30.))
         .px_2()
         .gap_2()
         .cursor_pointer()
         .hover(|b| b.bg(rgb(0x30313b)))
-        .child(FONTS[index].0)
+        .child(index.map_or("原有", |n| FONTS[n].0))
         .child(icon("down").size(px(13.)))
         .on_mouse_down(
             MouseButton::Left,
@@ -271,25 +291,34 @@ pub(super) fn toolbar(area: Div, i: &BoardItem, st: &CanvasState, cx: &Context<S
         return area;
     }
     // A sibling of the scrolling toolbar so the list is never clipped by its viewport.
-    let menu_top = if top + 188. <= height {
+    let menu_height = height.clamp(0., 206.);
+    let menu_top = if top + 50. + menu_height <= height {
         top + 50.
     } else {
-        (top - 142.).max(0.)
+        (top - menu_height - 4.).max(0.)
     };
-    let mut menu = stack()
+    let menu_width = width.min(116.);
+    let menu = stack()
         .absolute()
+        .overflow_hidden()
+        .min_h_0()
+        .min_w_0()
         .occlude()
-        .left(px(left + 6.))
+        .left(px(
+            (left + 6.).min((f32::from(size.width) - menu_width).max(0.))
+        ))
         .top(px(menu_top))
-        .w(px(148.))
+        .w(px(menu_width))
+        .h(px(menu_height))
         .p_1()
-        .gap_0p5()
         .rounded_lg()
         .shadow_2xl()
         .bg(rgb(0x1e1f27))
         .border_1()
         .border_color(rgba(0xffffff1a))
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
         .on_mouse_down_out(cx.listener(|s, _, w, cx| {
             s.board.font_menu = None;
             w.prevent_default();
@@ -300,20 +329,32 @@ pub(super) fn toolbar(area: Div, i: &BoardItem, st: &CanvasState, cx: &Context<S
             w.prevent_default();
             cx.stop_propagation()
         });
+    let mut rows = stack()
+        .id("note-font-list")
+        .overflow_hidden()
+        .min_h_0()
+        .min_w_0();
     for (n, (label, family)) in FONTS.into_iter().enumerate() {
-        menu = menu.child(
-            hud::active(change(30 + n, Format::Font(n)), index == n)
+        let active = index == Some(n);
+        rows = rows.child(
+            hud::active(change(30 + n, Format::Font(n)), active)
                 .w_full()
-                .h(px(30.))
+                .h(px(28.))
                 .px_2()
                 .justify_between()
                 .child(div().font_family(family).child(label))
-                .when(index == n, |d| {
-                    d.child(div().text_color(rgb(0x7dd3fc)).child("✓"))
-                }),
+                .child(div().w(px(16.)).text_color(rgb(0x7dd3fc)).child(if active {
+                    "✓"
+                } else {
+                    ""
+                })),
         );
     }
-    area.child(menu)
+    area.child(menu.child(ui::vertical(
+        stack().h(px((menu_height - 10.).max(0.))),
+        &st.font_scroll,
+        rows,
+    )))
 }
 
 #[core::prelude::v1::test]
@@ -355,7 +396,7 @@ fn toolbar_styles_and_dismissal() {
         ],
     });
     st.selected.current = Some("id".into());
-    st.format_note(Format::Font(2));
+    st.format_note(Format::Font(6));
     let note = st.current().unwrap();
     assert_eq!(
         Style::parse(note.crop_json.as_deref()).font_family,
@@ -367,6 +408,43 @@ fn toolbar_styles_and_dismissal() {
 }
 #[core::prelude::v1::test]
 fn note_styles() {
+    let fresh = Style::parse(Some(&default_json()));
+    assert_eq!(
+        (fresh.bg_color, fresh.text_color, fresh.font_family.as_str()),
+        (0, 0xffffff, "Microsoft YaHei")
+    );
+    assert_eq!(
+        FONTS.map(|f| f.0),
+        ["雅黑", "黑体", "宋体", "楷体", "仿宋", "等线", "等宽"]
+    );
+    assert_eq!(
+        FONTS.map(|f| f.1),
+        [
+            "Microsoft YaHei",
+            "SimHei",
+            "SimSun",
+            "KaiTi",
+            "FangSong",
+            "DengXian",
+            "Consolas"
+        ]
+    );
+    let mut note = external::item("note", String::new(), 32., 32.);
+    assert!(
+        raster(&note, 32, 32, 1., &mut None)
+            .pixels()
+            .all(|p| p[3] == 0)
+    );
+    note.crop_json = Some(r#"{"font_family":"Georgia","bg_color":255,"text_color":42}"#.into());
+    let old = Style::parse(note.crop_json.as_deref());
+    assert_eq!(
+        (old.font_family.as_str(), old.bg_color, old.text_color),
+        ("Georgia", 255, 42)
+    );
+    assert_eq!(
+        raster(&note, 32, 32, 1., &mut None).get_pixel(0, 0).0,
+        [48, 48, 56, 255]
+    );
     assert_eq!(Style::parse(None), Style::default());
     let s = Style::parse(Some(
         r#"{"font_family":"Consolas","font_size":99,"align":2,"bold":true,"bg_color":0}"#,
@@ -389,7 +467,7 @@ pub(super) fn raster(
     use image::{Pixel, Rgba, RgbaImage};
     let s = Style::parse(i.crop_json.as_deref());
     let mut img = RgbaImage::from_fn(w, h, |x, y| {
-        if x == 0 || y == 0 || x == w - 1 || y == h - 1 {
+        if s.bg_color & 0xff != 0 && (x == 0 || y == 0 || x == w - 1 || y == h - 1) {
             Rgba([48, 48, 56, 255])
         } else {
             Rgba(s.bg_color.to_be_bytes())

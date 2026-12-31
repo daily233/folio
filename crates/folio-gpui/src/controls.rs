@@ -1053,6 +1053,7 @@ impl Studio {
                     "复制原图" => "copy",
                     "从画布移除" | "删除到回收站" | "彻底删除" => "delete",
                     "添加素材" => "focus",
+                    "新建便签" => "note",
                     "水平翻转" => "flip",
                     "黑白灰度" => "gray",
                     "裁切" => "crop",
@@ -1583,6 +1584,7 @@ fn board_entries(
     if selected.len() == 1 && asset {
         entries.push("在资源管理器定位")
     }
+    entries.push("新建便签");
     entries.push("从画布移除");
     entries
 }
@@ -1664,6 +1666,7 @@ fn board_menu_groups() {
         assert!(board::layout::ACTIONS.iter().all(|a| labels.contains(a)));
     }
     let single = board_entries("画布项", &[&photo], true, Some(&photo), true, false);
+    assert!(single.contains(&"新建便签"));
     assert_eq!(&single[..2], ["复制原图", "复制文件"]);
     assert!(!single.contains(&"导出拼图 PNG…"));
     let quick = board_quick(&[&photo], false);

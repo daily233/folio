@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::{Value, json};
 
-const DEFAULTS: [(&str, &str, &str); 18] = [
+const DEFAULTS: [(&str, &str, &str); 19] = [
     ("focus", "聚焦检索", "ctrl-f"),
     ("preview", "预览 / 播放暂停", "space"),
     ("back", "后退", "alt-left"),
@@ -16,6 +16,7 @@ const DEFAULTS: [(&str, &str, &str); 18] = [
     ("gray", "黑白灰度", "g"),
     ("crop", "裁切", "c"),
     ("pack", "自动排布", "ctrl-p"),
+    ("note", "新建便签", "t"),
     ("pen", "绘制标注", "b"),
     ("erase", "橡皮擦", "e"),
     ("undo", "撤销", "ctrl-z"),
@@ -72,6 +73,14 @@ impl Keys {
                 )
             })
             .collect();
+        // Old configs may already use T. Keep every existing binding.
+        if data["note"].is_null() && bindings.iter().any(|(&id, k)| id != "note" && k == "t") {
+            let spare = std::iter::once("shift-t".to_owned())
+                .chain(('a'..='z').map(|c| format!("ctrl-alt-{c}")))
+                .find(|k| !bindings.values().any(|v| v == k))
+                .unwrap();
+            bindings.insert("note", spare);
+        }
         if bindings.values().collect::<HashSet<_>>().len() != DEFAULTS.len() {
             bindings = DEFAULTS
                 .iter()
@@ -212,6 +221,12 @@ fn shortcuts_roundtrip() {
         legacy.action(&Keystroke::parse("ctrl-shift-c").unwrap()),
         None
     );
+    assert_eq!(keys.hint("note"), "T");
+    assert_eq!(legacy.action(&Keystroke::parse("t").unwrap()), Some("note"));
+    let occupied = Keys::from_config(json!({"pen":"t","focus":"ctrl-k"}));
+    assert_eq!(occupied.hint("pen"), "T");
+    assert_eq!(occupied.hint("note"), "Shift+T");
+    assert_eq!(occupied.hint("focus"), "Ctrl+K");
     assert_eq!(legacy.hint("focus"), "Ctrl+K");
     let old = Keystroke::parse("ctrl-shift-c").unwrap();
     let explicit = keys.change("copy", &old).unwrap();

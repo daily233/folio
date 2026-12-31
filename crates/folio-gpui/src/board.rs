@@ -172,6 +172,50 @@ fn apply_crop(i: &mut BoardItem, [l, t, r, b]: [f64; 4]) {
     i.width *= r - l;
     i.height *= b - t;
 }
+fn insert_item(
+    b: &mut Board,
+    selected: &HashSet<String>,
+    selected_nodes: &HashSet<String>,
+    cursor: (f64, f64),
+    a: Option<&Asset>,
+) -> String {
+    let (width, height) = a
+        .filter(|a| matches!(a.file_type.as_str(), "image" | "video"))
+        .map_or((220., 135.), initial_size);
+    let mut item = external::item(
+        a.map_or("note", |a| &a.file_type),
+        String::new(),
+        width,
+        height,
+    );
+    item.asset_id = a.map(|a| a.id.clone());
+    (item.x, item.y) = if a.is_none() {
+        b.items
+            .iter()
+            .filter(|i| selected.contains(&i.id))
+            .map(|i| (i.x, i.y))
+            .chain(
+                b.nodes
+                    .iter()
+                    .filter(|n| selected_nodes.contains(&n.id))
+                    .map(|n| (n.x, n.y)),
+            )
+            .reduce(|(x, y), (u, v)| (x.min(u), y.min(v)))
+            .unwrap_or(cursor)
+    } else {
+        cursor
+    };
+    item.z_index = b
+        .items
+        .iter()
+        .map(|i| i.z_index)
+        .max()
+        .map_or(0, |z| z.saturating_add(1));
+    let id = item.id.clone();
+    b.items.push(item);
+    id
+}
+
 fn resize(i: &mut BoardItem, dx: f64, dy: f64, x: i8, y: i8) {
     let (w, h) = (i.width, i.height);
     let (u, v) = (x as f64, y as f64);
@@ -202,12 +246,12 @@ const RESIZE_ZONES: [(i8, i8); 8] = [
 ];
 
 fn resize_zone(w: f64, h: f64, x: i8, y: i8) -> (f64, f64, f64, f64) {
-    let corner = 14_f64.min(w.min(h) * 0.25);
-    let edge = 9_f64.min(w.min(h) * 0.18);
+    let corner = 10_f64.min(w.min(h) * 0.25);
+    let edge = 6_f64.min(w.min(h) * 0.18);
     let depth = if x != 0 && y != 0 { corner } else { edge };
     let span = |len: f64, axis: i8| match axis {
-        -1 => (0., depth),
-        1 => (len - depth, depth),
+        -1 => (-4., depth + 4.),
+        1 => (len - depth, depth + 4.),
         _ => (corner, len - 2. * corner),
     };
     let (left, width) = span(w, x);
@@ -346,20 +390,51 @@ pub struct CanvasState {
     base: HashSet<String>,
     region: Region,
     point: (f64, f64),
+    resize_start: (f64, f64),
+    resize_rects: HashMap<String, (f64, f64, f64, f64)>,
     drag: Option<(Gesture, Point<Pixels>)>,
     pub panel: &'static str,
     category: String,
     pub(crate) category_open: bool,
     pub editing: Option<String>,
-    font_menu: Option<String>,
+    font_scroll: ScrollHandle,
+    pub(crate) font_menu: Option<String>,
 }
 impl CanvasState {
     fn begin_drag(&mut self, mode: Gesture, p: Point<Pixels>, button: MouseButton) {
         self.guides = Default::default();
+        self.resize_rects.clear();
+        if matches!(mode, Gesture::Resize(..)) {
+            self.stop_focus();
+            self.resize_start = self.view.world(self.local(p));
+            if let Some(b) = &self.active {
+                for i in &b.items {
+                    if i.kind != "stroke" && self.selected.ids.contains(&i.id) {
+                        self.resize_rects
+                            .insert(i.id.clone(), (i.x, i.y, i.width, i.height));
+                    }
+                }
+            }
+        }
         self.drag = Some((mode, p));
         self.drag_button = Some(button);
         self.drag_origin = p;
         self.drag_moved = false;
+    }
+    fn resize_to(&mut self, cur: (f64, f64), x: i8, y: i8) {
+        let Some(b) = &mut self.active else { return };
+        for i in &mut b.items {
+            if let Some(&rect) = self.resize_rects.get(&i.id) {
+                (i.x, i.y, i.width, i.height) = rect;
+                resize(
+                    i,
+                    cur.0 - self.resize_start.0,
+                    cur.1 - self.resize_start.1,
+                    x,
+                    y,
+                );
+            }
+        }
     }
     fn moving(&self) -> bool {
         self.drag.is_some() && self.drag_moved
@@ -825,27 +900,13 @@ impl Studio {
         let Some(b) = &mut self.board.active else {
             return;
         };
-        let id = uuid::Uuid::new_v4().to_string();
-        let (width, height) = a
-            .filter(|a| matches!(a.file_type.as_str(), "image" | "video"))
-            .map_or((220., 135.), initial_size);
-        b.items.push(BoardItem {
-            id: id.clone(),
-            kind: a.map_or("note", |a| &a.file_type).into(),
-            asset_id: a.map(|a| a.id.clone()),
-            x,
-            y,
-            width,
-            height,
-            z_index: b.items.last().map_or(0, |v| v.z_index + 1),
-            flip_x: false,
-            flip_y: false,
-            grayscale: false,
-            crop_json: None,
-            depth_json: None,
-            grade_json: None,
-            note_text: String::new(),
-        });
+        let id = insert_item(
+            b,
+            &self.board.selected.ids,
+            &self.board.graph.selected,
+            (x, y),
+            a,
+        );
         self.board.graph.dismiss();
         self.board.selected.select(id, false);
         self.board.panel = "";
@@ -1494,8 +1555,10 @@ impl Studio {
                     }),
                 );
             let asset = external::resolve(i, &self.library);
+            let mut transparent_note = false;
             if is_note {
-                card = notes::card(card, i, editing.then_some(&self.note_input), v.k);
+                (card, transparent_note) =
+                    notes::card(card, i, editing.then_some(&self.note_input), v.k);
             } else if let Some(a) = asset.as_ref() {
                 let movie = state.movie.as_ref().filter(|m| m.item == i.id);
                 let processed = depth::preview(
@@ -1554,19 +1617,24 @@ impl Studio {
                     );
                 }
             }
+            let bare = transparent_note && !chosen && !editing;
             card = card.child(
                 div()
                     .absolute()
                     .inset_0()
                     .border_1()
                     .when(external::external(i) || chosen, |d| d.border_2())
-                    .border_color(rgb(if chosen {
+                    .border_color(rgb(if chosen || editing {
                         0x38bdf8
                     } else if external::external(i) {
                         0xf59e0b
                     } else {
                         0x303038
-                    })),
+                    }))
+                    .when(bare, |d| {
+                        d.border_color(rgba(0))
+                            .hover(|d| d.border_color(rgb(0x38bdf8)))
+                    }),
             );
             if chosen
                 && state.selected.ids.len() == 1
@@ -1577,28 +1645,19 @@ impl Studio {
                 && let Some(a) = external::resolve(i, &self.library)
             {
                 let fx = media::Effects::from_item(i, b.global_grayscale);
-                card = card.child(generation::expand(cx, move |s| {
-                    s.preview_outputs(vec![a.clone()], 0);
-                    if let Some(view) = s.lightbox.as_mut() {
-                        view.effects = fx.clone();
-                    }
-                }))
-            }
-            if external::external(i) && w >= 64. && h >= 44. {
                 card = card.child(
-                    div()
-                        .absolute()
-                        .top_1()
-                        .left_1()
-                        .rounded_md()
-                        .px_1p5()
-                        .py_0p5()
-                        .text_xs()
-                        .bg(rgba(0x432a0be8))
-                        .text_color(rgb(0xffcd79))
-                        .child("未入库"),
-                );
+                    generation::expand(cx, move |s| {
+                        s.preview_outputs(vec![a.clone()], 0);
+                        if let Some(view) = s.lightbox.as_mut() {
+                            view.effects = fx.clone();
+                        }
+                    })
+                    .top(px(12.))
+                    .right(px(12.)),
+                )
             }
+            let (origin_x, origin_y) = (x, y);
+            let mut handles = Vec::new();
             if chosen && !editing {
                 let cropping = state.draft.is_some();
                 let [l, t, r, b] = state.draft.unwrap_or([0., 0., 1., 1.]);
@@ -1616,7 +1675,7 @@ impl Studio {
                     );
                 }
                 for (x, y) in RESIZE_ZONES {
-                    if w.min(h) < 8. {
+                    if cropping && w.min(h) < 8. {
                         continue;
                     }
                     let zone = if cropping {
@@ -1639,15 +1698,15 @@ impl Studio {
                             .border_color(rgb(0x111116))
                             .bg(rgb(0x7dd3fc))
                     } else {
-                        let (left, top, width, height) = resize_zone(w - 2., h - 2., x, y);
+                        let (left, top, width, height) = resize_zone(w, h, x, y);
                         div()
                             .absolute()
-                            .left(coord(left))
-                            .top(coord(top))
+                            .left(coord(origin_x + left))
+                            .top(coord(origin_y + top))
                             .w(coord(width))
                             .h(coord(height))
                     };
-                    card = card.child(resize_cursor(zone, x, y).on_mouse_down(
+                    let handle = resize_cursor(zone, x, y).on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |s, e: &MouseDownEvent, w, cx| {
                             cx.stop_propagation();
@@ -1664,7 +1723,12 @@ impl Studio {
                                 MouseButton::Left,
                             )
                         }),
-                    ));
+                    );
+                    if cropping {
+                        card = card.child(handle);
+                    } else {
+                        handles.push(handle);
+                    }
                 }
             }
             if i.kind == "video"
@@ -1686,7 +1750,7 @@ impl Studio {
             {
                 card = grading::outline(card, i, cx);
             }
-            area = area.child(card);
+            area = area.child(card).children(handles);
         }
         area = Self::node_layer(
             window,
@@ -2004,6 +2068,8 @@ impl Studio {
                 st.stop_focus();
                 st.view.x += x;
                 st.view.y += y;
+            } else if let Gesture::Resize(x, y) = mode {
+                st.resize_to(st.view.world(st.local(e.position)), x, y);
             } else if let Some(b) = &mut st.active {
                 for i in b
                     .items
@@ -2014,9 +2080,7 @@ impl Studio {
                     if i.kind == "stroke" {
                         continue;
                     }
-                    if let Gesture::Resize(x, y) = mode {
-                        resize(i, dx, dy, x, y)
-                    } else if let Gesture::Crop(x, y) = mode {
+                    if let Gesture::Crop(x, y) = mode {
                         if let Some([l, t, r, b]) = &mut st.draft {
                             if x < 0 {
                                 *l = (*l + dx / i.width).clamp(0., *r - 0.02)
@@ -2193,15 +2257,23 @@ fn crop_roundtrip() {
 
 #[core::prelude::v1::test]
 fn border_hit_zones_leave_center_free() {
-    for (w, h) in [(200., 120.), (8., 10.)] {
+    for (w, h) in [(200., 120.), (8., 10.), (3.2, 3.2)] {
         for (x, y) in RESIZE_ZONES {
             let (l, t, a, b) = resize_zone(w, h, x, y);
-            assert!(l >= 0. && t >= 0. && l + a <= w && t + b <= h);
+            assert!(a > 0. && b > 0.);
+            if x != 0 {
+                let edge = if x < 0 { 0. } else { w };
+                assert!(l < edge && l + a > edge);
+            }
+            if y != 0 {
+                let edge = if y < 0 { 0. } else { h };
+                assert!(t < edge && t + b > edge);
+            }
             assert!(l > w / 2. || l + a < w / 2. || t > h / 2. || t + b < h / 2.);
         }
     }
-    assert_eq!(resize_zone(200., 120., 1, 1), (186., 106., 14., 14.));
-    assert_eq!(resize_zone(200., 120., 0, -1), (14., 0., 172., 9.));
+    assert_eq!(resize_zone(200., 120., 1, 1), (190., 110., 14., 14.));
+    assert_eq!(resize_zone(200., 120., 0, -1), (10., -4., 180., 10.));
 }
 
 #[core::prelude::v1::test]
@@ -2312,13 +2384,13 @@ fn picker_priority() {
     assert_eq!(picker_rank("folder:A", false, "doc", "A/b.txt"), Some(0));
 }
 
-#[core::prelude::v1::test]
-fn focus_and_restore() {
+#[cfg(test)]
+fn photo_state() -> CanvasState {
     let photo:BoardItem=serde_json::from_value(json!({"id":"p","kind":"image","x":40,"y":-13,"width":220,"height":123.75,"z_index":0,"flip_x":false,"grayscale":false,"note_text":""})).unwrap();
     let mut other = photo.clone();
     other.id = "other".into();
     other.x = 10000.;
-    let mut st = CanvasState {
+    CanvasState {
         active: Some(Board {
             nodes: vec![],
             edges: vec![],
@@ -2332,7 +2404,70 @@ fn focus_and_restore() {
             items: vec![photo, other],
         }),
         ..Default::default()
-    };
+    }
+}
+#[core::prelude::v1::test]
+fn note_insert_position_and_layer() {
+    let mut st = photo_state();
+    let b = st.active.as_mut().unwrap();
+    b.items[0].z_index = 17;
+    b.items[1].y = -40.;
+    let cursor = (11., 22.);
+    for (ids, expected, z) in [
+        (HashSet::from(["p".into()]), (40., -13.), 18),
+        (HashSet::from(["p".into(), "other".into()]), (40., -40.), 19),
+        (HashSet::new(), cursor, 20),
+    ] {
+        let id = insert_item(b, &ids, &HashSet::new(), cursor, None);
+        let i = b.items.last().unwrap();
+        assert_eq!(i.id, id);
+        assert_eq!((i.x, i.y), expected);
+        assert_eq!(i.z_index, z);
+        assert_eq!(i.crop_json.as_deref(), Some(notes::default_json().as_str()));
+    }
+}
+#[core::prelude::v1::test]
+fn resize_returns_from_minimum_at_every_zoom() {
+    for k in [0.2, 0.25, 1., 4., 8.] {
+        for (x, y) in RESIZE_ZONES {
+            for kind in ["image", "note"] {
+                let mut st = photo_state();
+                st.view = View { x: 33., y: -42., k };
+                st.active.as_mut().unwrap().items[0].kind = kind.into();
+                st.selected.select("p".into(), false);
+                let original = st.current().unwrap().clone();
+                let (u, v) = (x as f64, y as f64);
+                let handle = |i: &BoardItem| {
+                    (
+                        i.x + i.width * (1. + u) / 2.,
+                        i.y + i.height * (1. + v) / 2.,
+                    )
+                };
+                let (a, b) = handle(&original);
+                let start = point(coord(a * k + 33.), coord(b * k - 42.));
+                st.begin_drag(Gesture::Resize(x, y), start, MouseButton::Left);
+                let (sx, sy) = st.local(start);
+                st.resize_to(
+                    st.view.world((sx - u * 1000. * k, sy - v * 1000. * k)),
+                    x,
+                    y,
+                );
+                let i = st.current().unwrap();
+                assert!((i.width.min(i.height) - 16.).abs() < 1e-7);
+                let (dx, dy) = (
+                    u * original.width * 0.25 * k,
+                    v * original.height * 0.25 * k,
+                );
+                st.resize_to(st.view.world((sx + dx, sy + dy)), x, y);
+                let (r, t) = handle(st.current().unwrap());
+                assert!(((r - a) * k - dx).abs() < 1e-6 && ((t - b) * k - dy).abs() < 1e-6);
+            }
+        }
+    }
+}
+#[core::prelude::v1::test]
+fn focus_and_restore() {
+    let mut st = photo_state();
     st.region.set(Bounds::new(
         point(px(0.), px(0.)),
         size(px(2560.), px(1440.)),
