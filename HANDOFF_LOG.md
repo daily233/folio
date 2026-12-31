@@ -2,6 +2,8 @@
 
 ## [2026-12-31] v0.6.1 — Agent 读文档、便签直发、模型思考等级与提示词输入修复
 
+- **正式发布（已完成）**：合并提交 `fdfad588`（含 `20124baa` 读文档与便签直发、`9b828419` 思考等级滑块、`88c80736` 输入框全宽与换行修复，一次全绿合入） · Tag `v0.6.1` · https://github.com/daily233/folio/releases/tag/v0.6.1 · 单次快速发布通道 `Folio GPUI Windows`（Run `52881379961`，总耗时 10 分 31 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `52881367870`，3 分 54 秒）双绿通过；已发布 `Folio_0.6.1_x64-setup.exe`（17.62 MB，`sha256:2978c22ae698ec838233f88a0d5f6da7c1d1d5f983c4f1a7ea773cd0425c25d1`）与 `Folio-Clipper-Extension_0.6.1.zip`（0.02 MB，`sha256:01c02a1384af4696b1a4266840a0457660af02aea691bfec20f3f0c37c3e64a4`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.1-agent-docs-and-notes) 基于 origin/main 的 92b99866，第二项改动追加在 [文档与便签提交 20124baa](https://github.com/daily233/folio/commit/20124baaee47627148746d6cdee5553311c8764b) 之上。第三项基于 [思考等级提交 9b828419](https://github.com/daily233/folio/commit/9b82841944a003e4ee1e216db7bee703962fa1ab)。已同步六份清单、四份锁文件与版本派生 UA。无新增 Cargo 依赖，冻结 src/ 未改，src-tauri/ 仅同步版本。
 
 - folio-core 的 documents.rs、ai.rs 在后台提取 Office、表格、文本和 PDF，单份 4 万字，单次附件及历史片段共 8 万字。保留现有 Office 单 XML 8 MiB 保护，XLSX 每表最多分配 200 万个单元格。PDF 有效字符少于 40 且有页面时按扫描件处理，极短的文字 PDF 也可能触发此规则。GPUI pdf.rs 在 Windows MTA 线程渲染前 6 页，最长边 1536。DeepSeek 和自定义 CLI 遇到扫描件会提示切换接口。
