@@ -85,6 +85,8 @@ impl AssetSource for Icons {
             "project" => include_bytes!("../icons/project.svg"),
             "audio" => include_bytes!("../icons/audio.svg"),
             "folder" => include_bytes!("../icons/folder.svg"),
+            "star-fill" => include_bytes!("../icons/star-fill.svg"),
+            "star-half" => include_bytes!("../icons/star-half.svg"),
             "star" => include_bytes!("../icons/star.svg"),
             "pin" => include_bytes!("../icons/pin.svg"),
             "delete" => include_bytes!("../icons/delete.svg"),

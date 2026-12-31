@@ -205,7 +205,37 @@ impl<C: Cleanup> Database<C> {
                 .map_err(|e| e.to_string())?;
         }
         self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS assets_source ON assets(source_url) WHERE source_url IS NOT NULL",[]).map_err(|e|e.to_string())?;
-        Ok(())
+        // Most opens (including background readers) need no write lock.
+        if self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM settings WHERE key='rating_half_star_v1')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(());
+        }
+        // Claim the migration under the same immediate transaction as the update.
+        self.batch(|| {
+            let first = self
+                .conn
+                .execute(
+                    "INSERT OR IGNORE INTO settings(key,value) VALUES ('rating_half_star_v1','1')",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+            if first == 1 {
+                self.conn
+                    .execute(
+                        "UPDATE assets SET rating = rating * 2 WHERE rating BETWEEN 1 AND 5",
+                        [],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
     }
 
     pub fn upsert_folder(
@@ -488,7 +518,7 @@ impl<C: Cleanup> Database<C> {
                 asset.duration_sec,
                 asset.fps,
                 asset.codec,
-                asset.rating,
+                asset.rating.min(10),
                 asset.pinned,
                 serde_json::json!(asset.tags).to_string(),
                 asset.note,
@@ -650,7 +680,7 @@ impl<C: Cleanup> Database<C> {
             self.conn
                 .execute(
                     "UPDATE assets SET rating = ?1 WHERE id = ?2",
-                    params![rt.min(5), asset_id],
+                    params![rt.min(10), asset_id],
                 )
                 .map_err(|e| e.to_string())?;
         }
@@ -1052,6 +1082,36 @@ mod tests {
         db.add_assets_to_board(id.clone(), vec![reference]).unwrap();
         db.prune_missing_assets(&[]).unwrap();
         assert_eq!(db.get_board_detail(id).unwrap().items, [note]);
+    }
+
+    #[test]
+    fn half_star_migration_and_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("library.db");
+        {
+            let db = VaultDb::open(&path).unwrap();
+            db.conn
+                .execute("DELETE FROM settings WHERE key='rating_half_star_v1'", [])
+                .unwrap();
+            for n in 0u8..=5 {
+                db.conn.execute("INSERT INTO assets(id,name,relative_path,abs_path,file_type,format,rating,modified_at)
+                    VALUES (?1,?1,?1,?1,'image','PNG',?2,'today')", params![n.to_string(),n]).unwrap();
+            }
+        }
+        for _ in 0..2 {
+            let db = VaultDb::open(&path).unwrap();
+            for n in 0u8..=5 {
+                assert_eq!(db.get_asset(&n.to_string()).unwrap().unwrap().rating, n * 2);
+            }
+        }
+        for rating in (0u8..=10).chain([255]) {
+            let db = VaultDb::open(&path).unwrap();
+            db.update_asset_meta("0", None, None, None, None, None, Some(rating), None)
+                .unwrap();
+            drop(db);
+            let db = VaultDb::open(&path).unwrap();
+            assert_eq!(db.get_asset("0").unwrap().unwrap().rating, rating.min(10));
+        }
     }
 
     #[test]

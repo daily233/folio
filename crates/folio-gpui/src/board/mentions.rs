@@ -333,7 +333,7 @@ fn wrap(
     }))
 }
 impl Studio {
-    fn mention_menu(&mut self, node: bool) -> &mut Menu {
+    pub(super) fn mention_menu(&mut self, node: bool) -> &mut Menu {
         if node {
             &mut self.board.graph.mentions
         } else {
@@ -342,6 +342,12 @@ impl Studio {
     }
     fn choose_mention(&mut self, node: bool, j: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.mention_menu(node).close();
+        if self.board.graph.expanded == Some(node)
+            && let Some(field) = &self.prompt_expanded
+        {
+            insert(field, j, false, w, cx);
+            return;
+        }
         if node {
             if let Some(id) = self
                 .board
@@ -616,6 +622,44 @@ const SOFT_WRAP: bool = true;
 pub(crate) fn prompt_state(w: &mut Window, cx: &mut Context<InputState>) -> InputState {
     InputState::new(w, cx).multi_line(true).soft_wrap(SOFT_WRAP)
 }
+// Every opening starts with a fresh layout, undo stack and IME state.
+pub(crate) fn expanded_field(
+    source: &Entity<InputState>,
+    w: &mut Window,
+    cx: &mut Context<Studio>,
+) -> Entity<InputState> {
+    let text = source.read(cx).value();
+    cx.new(|cx| prompt_state(w, cx).default_value(text))
+}
+
+fn pending_text<'a>(expanded: &'a str, small: &str) -> Option<&'a str> {
+    (expanded != small).then_some(expanded)
+}
+
+pub(crate) fn mirror(
+    expanded: &Entity<InputState>,
+    small: &Entity<InputState>,
+    w: &mut Window,
+    cx: &mut Context<Studio>,
+) {
+    let text = expanded.read(cx).value();
+    if let Some(changed) = pending_text(&text, &small.read(cx).value()) {
+        small.update(cx, |i, cx| i.set_value(changed.to_owned(), w, cx));
+    }
+}
+
+#[core::prelude::v1::test]
+fn expanded_text_sync() {
+    let mut small = String::from("原文");
+    let mut expanded = small.clone();
+    expanded.push_str("\n@图1 中文");
+    assert_eq!(small, "原文");
+    small = pending_text(&expanded, &small).unwrap().to_owned();
+    assert_eq!(small, expanded);
+    assert_eq!(pending_text(&expanded, &small), None);
+    assert_eq!(pending_text("", &small), Some(""));
+}
+
 pub(super) fn prompt_frame(focused: bool) -> Div {
     stack()
         .w_full()
@@ -626,7 +670,9 @@ pub(super) fn prompt_frame(focused: bool) -> Div {
         .bg(rgb(0x12141a))
         .border_1()
         .border_color(rgba(if focused { 0x70c5ff99 } else { 0xffffff12 }))
-        .px_2()
+        // Input already reserves 10px on the right when soft wrapping.
+        .pl(px(10.))
+        .pr_0()
         .pt_2()
         .pb_1()
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
@@ -636,11 +682,24 @@ pub(super) fn prompt_tools() -> Div {
     bar()
         .w_full()
         .h(px(TOOL_SIDE))
+        .pr_2()
         .justify_end()
         .gap_0p5()
         .flex_shrink_0()
 }
-fn text_slot() -> Div {
+// The active thumb is 8px wide, inset 4px. Input anchors it outside
+// its padding, so reserve only the 2px beyond its own 10px wrap margin.
+const THUMB_CLEARANCE: f32 = 8. + 4. - 10.;
+fn text_slot(field: &Entity<InputState>) -> Div {
+    slot_bounds().child(
+        Input::new(field)
+            .appearance(false)
+            .p_0()
+            .pr(px(THUMB_CLEARANCE))
+            .size_full(),
+    )
+}
+fn slot_bounds() -> Div {
     div()
         .flex_1()
         .w_full()
@@ -652,7 +711,7 @@ pub(super) fn input_frame(
     editor: Editor,
     menu: &Menu,
     field: &Entity<InputState>,
-    visible: bool,
+    interactive: bool,
     assets: &[Preview],
     decoder: &mut Decoder,
     cx: &Context<Studio>,
@@ -691,23 +750,22 @@ pub(super) fn input_frame(
             .flex_shrink_0()
             .text_sm(),
     };
-    // The expanded editor owns the same field, so never mount a second
-    // input, completion menu or key handler behind it.
-    if !visible {
+    let frame = frame.child(text_slot(field)).child(tools);
+    // Keep the compact layout mounted, but only the front editor owns completion.
+    if !interactive {
         return frame;
     }
-    let input = Input::new(field).appearance(false).p_0().size_full();
-    let frame = frame.child(text_slot().child(input)).child(tools);
     wrap(frame, menu, editor, field, assets, decoder, cx)
 }
 #[core::prelude::v1::test]
 fn prompt_layout() {
     let mut frame = prompt_frame(false);
     let padding = &frame.style().padding;
-    assert_eq!(padding.left, padding.right);
-    assert_eq!(padding.right, div().px_2().style().padding.right);
+    assert_eq!(padding.left, div().pl(px(10.)).style().padding.left);
+    assert_eq!(padding.right, div().pr_0().style().padding.right);
+    assert_eq!(THUMB_CLEARANCE, 2.);
     assert_eq!(
-        text_slot().style().size.width,
+        slot_bounds().style().size.width,
         div().w_full().style().size.width
     );
     assert_eq!(
@@ -980,34 +1038,47 @@ pub(crate) fn editor_card() -> Div {
         .bg(rgb(0x1c1e26))
 }
 pub(crate) fn note_frame(field: &Entity<InputState>, expanded: bool, cx: &Context<Studio>) -> Div {
-    let input = Input::new(field).appearance(false).p_0().size_full();
+    let input = text_slot(field);
     let field = field.clone();
     let tools = prompt_tools()
         .child(copy_control(
-            "note-copy",
+            if expanded {
+                "note-copy-expanded"
+            } else {
+                "note-copy"
+            },
             "复制备注",
             "已复制",
             move |cx| field.read(cx).value().to_string(),
             cx,
         ))
         .child(
-            button("note-full", "", cx, |s, w, cx| s.toggle_notes(w, cx))
-                .size(px(TOOL_SIDE))
-                .px_0()
-                .justify_center()
-                .child(icon(if expanded { "restore" } else { "expand-output" }))
-                .tooltip(move |w, cx| {
-                    gpui_component::tooltip::Tooltip::new(if expanded {
-                        "收起"
-                    } else {
-                        "浮起编辑"
-                    })
-                    .build(w, cx)
-                }),
+            button(
+                if expanded {
+                    "note-restore"
+                } else {
+                    "note-full"
+                },
+                "",
+                cx,
+                |s, w, cx| s.toggle_notes(w, cx),
+            )
+            .size(px(TOOL_SIDE))
+            .px_0()
+            .justify_center()
+            .child(icon(if expanded { "restore" } else { "expand-output" }))
+            .tooltip(move |w, cx| {
+                gpui_component::tooltip::Tooltip::new(if expanded {
+                    "收起"
+                } else {
+                    "浮起编辑"
+                })
+                .build(w, cx)
+            }),
         );
     prompt_frame(expanded)
         .when(expanded, |d| d.flex_1().text_lg())
         .when(!expanded, |d| d.h(px(108.)).text_sm().flex_shrink_0())
-        .child(text_slot().child(input))
+        .child(input)
         .child(tools)
 }

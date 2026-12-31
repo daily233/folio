@@ -118,7 +118,7 @@ impl Filters {
     pub fn accepts(&self, a: &Asset) -> bool {
         self.color.is_none_or(|f| f.score(&a.palette).is_some())
             && (self.format.is_empty() || a.format == self.format)
-            && (self.stars == 0 || a.rating >= self.stars)
+            && (self.stars == 0 || a.rating >= self.stars * 2)
             && (self.tag.is_empty() || a.tags.contains(&self.tag))
     }
 }
@@ -1146,7 +1146,11 @@ impl Studio {
                     toggle_value(&mut s.filters.stars, &(i as u8));
                     s.refresh()
                 })
-                .child(icon("star"))
+                .child(if self.filters.stars == i as u8 {
+                    icon("star-fill").text_color(rgb(0xfbbf24))
+                } else {
+                    icon("star").text_color(rgb(0x868691))
+                })
                 .child(format!("{i}+"))
                 .when(self.filters.stars == i as u8, |b| {
                     b.text_color(rgb(0xfbbf24))
@@ -1402,14 +1406,19 @@ fn filter_threshold_and_toggle() {
     folio_core::scanner::scan_import(tmp.path(), &db, &HashSet::from(["example.txt".into()]))
         .unwrap();
     let mut a = db.list_assets().unwrap().pop().unwrap();
-    a.rating = 4;
+    a.rating = 7;
     a.tags = vec!["标签".into()];
     let mut filters = Filters::default();
     toggle_value(&mut filters.stars, &3);
     toggle_value(&mut filters.tag, &a.tags[0]);
     toggle_value(&mut filters.format, &a.format);
     assert!(filters.active() && filters.accepts(&a));
-    a.rating = 2;
+    filters.stars = 4;
+    assert!(!filters.accepts(&a));
+    filters.stars = 3;
+    a.rating = 6;
+    assert!(filters.accepts(&a));
+    a.rating = 5;
     assert!(!filters.accepts(&a));
     toggle_value(&mut filters.stars, &3);
     toggle_value(&mut filters.tag, &a.tags[0]);

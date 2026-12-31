@@ -1,6 +1,35 @@
 use super::*;
 use folio_core::models::FolderNode;
 
+fn star_icon(rating: u8, n: u8) -> &'static str {
+    if rating >= n * 2 {
+        "star-fill"
+    } else if rating == n * 2 - 1 {
+        "star-half"
+    } else {
+        "star"
+    }
+}
+fn click_rating(current: u8, target: u8) -> u8 {
+    if current == target { 0 } else { target }
+}
+
+#[core::prelude::v1::test]
+fn half_stars() {
+    let row = |rating| [1, 2, 3, 4, 5].map(|n| star_icon(rating, n));
+    assert_eq!(row(0), ["star"; 5]);
+    assert_eq!(
+        row(7),
+        ["star-fill", "star-fill", "star-fill", "star-half", "star"]
+    );
+    assert_eq!(row(10), ["star-fill"; 5]);
+    for value in 1..=10 {
+        assert_eq!(click_rating(0, value), value);
+        assert_eq!(click_rating(value, value), 0);
+    }
+    assert_eq!(click_rating(7, 8), 8);
+}
+
 fn drive_web_url(asset: &Asset, folders: &[FolderNode], root_folder_id: Option<&str>) -> String {
     fn folder<'a>(nodes: &'a [FolderNode], id: &str) -> Option<&'a str> {
         nodes.iter().find_map(|n| {
@@ -352,17 +381,55 @@ impl Studio {
                 );
             }
         }
-        let mut stars = bar();
-        for n in 1usize..=5 {
-            let id = a.id.clone();
-            let active = n <= a.rating as usize;
-            let rating = if n as u8 == a.rating { 0 } else { n as u8 };
+        let mut stars = bar().gap_0();
+        for n in 1u8..=5 {
+            let glyph = star_icon(a.rating, n);
+            let mut halves = bar().absolute().inset_0().gap_0();
+            for target in [n * 2 - 1, n * 2] {
+                let id = a.id.clone();
+                let rating = click_rating(a.rating, target);
+                halves = halves.child(
+                    button(
+                        ("rate-star", usize::from(target)),
+                        "",
+                        cx,
+                        move |s, _, _| s.send(Command::Meta(id.clone(), None, None, Some(rating))),
+                    )
+                    .px_0()
+                    .w(px(12.))
+                    .h_full()
+                    .rounded_none()
+                    .hover(|b| b.bg(rgba(0xfbbf2420)))
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(format!(
+                            "{} 星",
+                            f32::from(target) / 2.
+                        ))
+                        .build(w, cx)
+                    }),
+                );
+            }
             stars = stars.child(
-                button(("rate-star", n), "", cx, move |s, _, _| {
-                    s.send(Command::Meta(id.clone(), None, None, Some(rating)))
-                })
-                .px_1()
-                .child(icon("star").text_color(rgb(if active { 0xfbbf24 } else { 0x868691 }))),
+                bar()
+                    .relative()
+                    .w(px(24.))
+                    .h(px(28.))
+                    .justify_center()
+                    .child(
+                        icon(glyph)
+                            .size(px(18.))
+                            .text_color(rgb(if glyph == "star" { 0x868691 } else { 0xfbbf24 })),
+                    )
+                    .child(halves),
+            );
+        }
+        if a.rating > 0 {
+            stars = stars.child(
+                div()
+                    .ml_1()
+                    .text_xs()
+                    .text_color(rgb(0xf5d692))
+                    .child(format!("{:.1}", f32::from(a.rating) / 2.)),
             );
         }
         let pin = a.clone();
@@ -500,9 +567,7 @@ impl Studio {
                     .gap_1()
                     .flex_shrink_0()
                     .child(ui::heading("备注"))
-                    .when(!self.details.expanded, |d| {
-                        d.child(board::mentions::note_frame(&self.notes, false, cx))
-                    }),
+                    .child(board::mentions::note_frame(&self.notes, false, cx)),
             )
             .child(div().flex_shrink_0().h(px(1.)).bg(rgba(0xffffff14)));
         let mut table = stack()
@@ -763,7 +828,13 @@ impl Studio {
         cx.notify()
     }
     pub(crate) fn save_notes(&mut self, cx: &Context<Self>) {
-        let value = self.notes.read(cx).value().to_string();
+        let value = self
+            .notes_expanded
+            .as_ref()
+            .unwrap_or(&self.notes)
+            .read(cx)
+            .value()
+            .to_string();
         if value == self.details.saved {
             return;
         }
@@ -783,6 +854,7 @@ impl Studio {
             return;
         }
         self.save_notes(cx);
+        self.notes_expanded = None;
         if self.details.renaming {
             self.end_rename(true, cx)
         }
@@ -790,10 +862,25 @@ impl Studio {
         self.details = Default::default();
     }
     pub(crate) fn toggle_notes(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if ime::marked(w, cx) {
+            return;
+        }
         self.details.hover = false;
         if toggle_expansion(&mut self.details.expanded) {
-            self.notes.update(cx, |i, cx| i.focus(w, cx));
+            let field = board::mentions::expanded_field(&self.notes, w, cx);
+            cx.subscribe_in(&field, w, |s, input, event: &InputEvent, w, cx| {
+                if matches!(event, InputEvent::Change) && s.notes_expanded.as_ref() == Some(input) {
+                    board::mentions::mirror(input, &s.notes, w, cx);
+                }
+            })
+            .detach();
+            self.notes_expanded = Some(field.clone());
+            let cursor = self.notes.read(cx).cursor_position();
+            field.update(cx, |i, cx| i.set_cursor_position(cursor, w, cx));
         } else {
+            if let Some(field) = self.notes_expanded.take() {
+                board::mentions::mirror(&field, &self.notes, w, cx);
+            }
             self.save_notes(cx);
             w.focus(&self.focus)
         }

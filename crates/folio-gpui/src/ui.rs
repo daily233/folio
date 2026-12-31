@@ -1421,7 +1421,7 @@ impl Render for Studio {
                 }
                 if s.board.graph.expanded.is_some() {
                     if e.keystroke.key == "escape" {
-                        s.close_prompt(w);
+                        s.close_prompt(w, cx);
                         cx.stop_propagation();
                         w.prevent_default();
                         cx.notify()
@@ -1676,14 +1676,11 @@ impl Render for Studio {
             }
             root = root.child(panel);
         }
-        if self.details.expanded {
+        if let Some(notes) = &self.notes_expanded {
             root = root.child(
                 board::mentions::editor_mask(cx, Studio::toggle_notes).child(
-                    board::mentions::editor_card().child(board::mentions::note_frame(
-                        &self.notes,
-                        true,
-                        cx,
-                    )),
+                    board::mentions::editor_card()
+                        .child(board::mentions::note_frame(notes, true, cx)),
                 ),
             );
         }

@@ -1,16 +1,18 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
-## [2027-01-01] v0.6.9 — Midlibrary 公开提示词与 SREF 自动收录、官方色板和八色提取、灯箱剪藏与视频菜单修复
+## [2027-01-01] v0.6.9 — Midlibrary 提示词与八色板、灯箱剪藏、全屏编辑和半星评分
 
-[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.9-midlibrary-prompt-and-palette) 基于 origin/main 的 bcd71100。六份清单、四份锁文件与 CARGO_PKG_VERSION 派生 UA 同步至 0.6.9。冻结的 src/ 未改动，src-tauri/ 仅同步版本及锁文件，无新增 Cargo 依赖。
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.9-midlibrary-prompt-and-palette) 基于 origin/main 的 bcd71100。六份清单、四份锁文件与 CARGO_PKG_VERSION 派生 UA 同步至 0.6.9。冻结的 src/ 未改动，src-tauri/ 仅同步版本及锁文件，无新增 Cargo 依赖。 第四、五项从 bf50469e 继续，未调整版本或兼容层。
 
-- 第三项在 16ad9db4 上追加，保持 0.6.9。content.js 在右键时按坐标探测直接图片、遮罩下可见大图、灯箱容器图片和 CSS 背景，忽略 dp-cloud、BMP 占位和小图标。Chrome 未给 srcUrl 时复用命中的节点和 HTTP(S) 地址，保留 Midlibrary 提示词、色板和直投目标。空白处只提示「当前位置未检测到图片」。background.js 将两个图片入口扩展至 image、page、frame、link，按标签页汇总各框架的视频状态。初始化、焦点、右键和 DOM 变动时上报，切页、导航、关闭及服务工作线程重启时刷新，保留视频快捷键和开放 Shadow DOM 抓帧。
-- 追加验证覆盖遮罩、对话框、CSS 背景、BMP 占位、无图提示、动态视频增删、子框架及多标签页菜单切换。剪藏回归、三个 JS 语法检查、三个清单格式及离线锁定元数据检查、差异检查通过。未在真实 Chrome 中验证菜单刷新时序，需重新加载扩展并刷新已打开的网页，实测 Midlibrary、Pinterest 灯箱和 B 站、YouTube 播放页。
-- manifest.json 增加 clipboardRead。content.js 仅在 Midlibrary 显式收录且定位到公开按钮时读取基线并代点。覆盖列表、分类、SREF、相关推荐、当前平台顶图和各示例图，保留悬浮收录、右键入库、直投当前画布及 403 重试。短轮询等待文本变化或成功状态，剔除占位符，超时或受限回退 DOM。网站复制会改变系统剪贴板。详情页和同源抓取页优先按可见平台的 sp-colour 顺序取前八个不同颜色。
-- folio-core 的 clip.rs、db.rs 对旧 JSON 缺省兼容，严格清洗六位十六进制颜色。普通及云盘优先入库共用剪藏标注流程。enrichment.rs 跳过已有色板，SQLite 写入时再次保护，避免过期任务覆盖。普通图片以 32×32 最近邻采样，过滤近透明像素，按量化桶频率和均色距离筛选，最多八色，不重复补位。未批量重算历史非空色板。
-- GPUI 的 board/external.rs 与 backend.rs 保留暂存记录中的提示词和色板，画布导入后按素材 ID 保存备注和颜色。drawer.rs 色条等分并去除横向内边距，保留悬停、左键同色搜索和右键复制。search.rs 验证第八格参与匹配。
-- 本容器无共享 CARGO_TARGET_DIR，缺 ALSA 与 xkbcommon-x11 开发库。按旧快照方案补齐 rustfmt 和锁定依赖缓存，人工核对改动。三个清单的 cargo fmt --check、cargo metadata --offline --locked 均通过。独立 rustc --test -D warnings 五项通过，覆盖颜色清洗、色距、渐变、少色和第八色搜索。内存 SQLite 验证更新保护。node tests/clipper.mjs 模拟回归、三个扩展 JS 语法检查、102 个 SVG、三个工作流 YAML 解析和 git diff --check 通过。
-- 未冷编译，未执行完整 cargo check/test。新增 JSON、Drive 模拟入库、图片解码与画布落盘集成用例待完整构建验证。未打包或触发发布。维护者审核后按单次 Windows 工作流验证，重新加载扩展并确认剪贴板权限，实测站点复制、不同平台切换、直投再入库与窄抽屉点选。
+1. manifest.json 增加 clipboardRead。content.js 仅在 Midlibrary 显式收录且定位到公开按钮时读取基线并代点。覆盖列表、分类、SREF、相关推荐、当前平台顶图和各示例图，保留悬浮收录、右键入库、直投当前画布及 403 重试。短轮询等待文本变化或成功状态，剔除占位符，超时或受限回退 DOM。网站复制会改变系统剪贴板。详情页和同源抓取页优先按可见平台的 sp-colour 顺序取前八个不同颜色。
+2. folio-core 的 clip.rs、db.rs 对旧 JSON 缺省兼容，严格清洗六位十六进制颜色。普通及云盘优先入库共用剪藏标注流程。enrichment.rs 跳过已有色板，SQLite 写入时再次保护，避免过期任务覆盖。普通图片以 32×32 最近邻采样，过滤近透明像素，按量化桶频率和均色距离筛选，最多八色，不重复补位。未批量重算历史非空色板。GPUI 的 board/external.rs 与 backend.rs 保留暂存记录中的提示词和色板，画布导入后按素材 ID 保存备注和颜色。drawer.rs 色条等分并去除横向内边距，保留悬停、左键同色搜索和右键复制。search.rs 验证第八格参与匹配。
+3. 灯箱修复在 16ad9db4 上追加，保持 0.6.9。content.js 在右键时按坐标探测直接图片、遮罩下可见大图、灯箱容器图片和 CSS 背景，忽略 dp-cloud、BMP 占位和小图标。Chrome 未给 srcUrl 时复用命中的节点和 HTTP(S) 地址，保留 Midlibrary 提示词、色板和直投目标。空白处只提示「当前位置未检测到图片」。background.js 将两个图片入口扩展至 image、page、frame、link，按标签页汇总各框架的视频状态。初始化、焦点、右键和 DOM 变动时上报，切页、导航、关闭及服务工作线程重启时刷新，保留视频快捷键和开放 Shadow DOM 抓帧。
+4. main.rs、drawer.rs、ui.rs 和 board/{mentions,nodes,agent}.rs 保持备注、节点提示词、Agent 小框挂载。打开时独立创建软换行输入状态并带入文字与光标，变更仅在文本不同时回写，保留原框排版缓存。全屏处理 @图、参考图点击和输入法保护。Esc、遮罩和收起共用关闭逻辑，备注在关闭、切换素材和进入画布时合并只读元信息保存。节点和会话草稿随变更同步，关闭时保存。按 gpui-component 0.5.1 的 10px 折行余量、8px 活动滑块和 4px 内缩移除外框重复右边距，输入区额外留 2px，工具栏单独缩进。
+5. folio-core 的 db.rs、models.rs 用 u8 的 0–10 表示半星单位，写入上限 10。首次打开时用立即事务登记 settings.rating_half_star_v1 并把旧 1–5 整星翻倍，失败一起回滚。旧版客户端无法识别新评分单位，避免交替使用旧版写入。GPUI 的 icons.rs 注册 star-fill 和 star-half，drawer.rs 的五颗星各有左右两个点击区、悬停分数和重复点击清零，右侧显示一位小数。controls.rs 保留整星门槛并换算半星，选中使用实心金星。网格和预览没有额外星级渲染入口。
+
+- 本容器无共享 CARGO_TARGET_DIR，缺 ALSA 和 xkbcommon-x11 开发库，按旧快照方案人工核对 Rust 接口与组件源码。三个清单的 cargo fmt --check 和 cargo metadata --offline --locked 通过。独立 rustc --test -D warnings 覆盖色板、搜索、半星映射与清零、筛选阈值、文本差异同步、输入法及 Enter 优先级（筛选用精简 Asset）。内存 SQLite 执行实际 SQL 验证色板保护、迁移回滚、重复执行和 0–10 读写。104 个 SVG 解析通过，GPUI 103 个图标与注册项逐一匹配。三个扩展 JS 语法检查、三个工作流 YAML 解析和 git diff --check 通过。
+- node tests/clipper.mjs 模拟回归覆盖 Midlibrary、图片重试、灯箱遮罩、对话框、CSS 背景、BMP 占位、无图提示、动态视频增删、子框架及多标签页菜单切换。
+- 未冷编译，未执行完整 cargo check/test，未打包或触发发布。维护者审核后按单次 Windows 工作流验证，重点检查 SQLite 与画布集成测试、三处全屏长文切换首帧、中文输入、@图补全、滚动条及半星左右点击。真实 Chrome 需重新加载扩展并刷新网页，实测剪贴板权限、平台切换、直投再入库、Midlibrary 和 Pinterest 灯箱及 B 站、YouTube 菜单时序。
 
 ## [2027-01-01] v0.6.8 — AI 成图提示词入库、抽屉文件名与备注编辑、批量 AI 命名
 
