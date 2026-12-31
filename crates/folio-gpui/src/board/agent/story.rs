@@ -152,6 +152,21 @@ impl Story {
         copy.name = self.plan.title.clone();
         copy
     }
+    pub(super) fn prompt_for(&self, id: &str) -> Option<String> {
+        let (_, shot) = self
+            .rows
+            .iter()
+            .zip(&self.plan.shots)
+            .find(|(r, _)| r.asset.as_deref() == Some(id))?;
+        Some(
+            if shot.prompt.trim().is_empty() {
+                &shot.note
+            } else {
+                &shot.prompt
+            }
+            .to_owned(),
+        )
+    }
     pub fn missing(&self) -> bool {
         self.rows.iter().any(|r| r.asset.is_none())
     }
@@ -327,6 +342,7 @@ fn paired_rows() {
         }
         s.place(&mut b, &outputs, (0., 0.));
         s.place(&mut b, &outputs, (0., 0.));
+        assert_eq!(s.prompt_for("1").as_deref(), Some("shot 2"));
         s.place(&mut second, &outputs, (0., 0.));
         assert!(
             second

@@ -1003,7 +1003,7 @@ impl Studio {
                         if token.load(std::sync::atomic::Ordering::Acquire) {
                             break;
                         }
-                        assets.push(external::generated(&root, &bytes)?);
+                        assets.push(external::generated(&root, &bytes, &prompt)?);
                         let key = id.clone();
                         let signal = token.clone();
                         let _ = done.send(Box::new(move |s, cx| {
@@ -1850,10 +1850,11 @@ mod tests {
             .unwrap();
         let images = (0..2)
             .map(|_| {
-                external::stage_generated(
+                external::stage_prompt(
                     &tmp.path().join("board-external"),
                     &root,
                     bytes.get_ref(),
+                    "原始节点输入",
                 )
                 .unwrap()
             })
@@ -1890,6 +1891,10 @@ mod tests {
         assert!(b.items[2].asset_id.is_none());
         assert_eq!(b.items[2].width, 2. * b.items[2].height);
         b.recipes[0].prompt = "修改".into();
+        assert_eq!(
+            external::stored_prompt(&b.items[2]).as_deref(),
+            Some("原始节点输入")
+        );
         let next = branch(&mut b, &ids[0]).unwrap();
         assert_eq!(b.edges.len(), 6);
         assert!(editable(&b, &ids[0]).is_none());
@@ -3801,53 +3806,20 @@ impl Studio {
             &mut self.decoder,
             cx,
         );
-        div()
-            .absolute()
-            .inset_0()
-            .overflow_hidden()
-            .min_w_0()
-            .min_h_0()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|s, _, w, cx| {
-                    cx.stop_propagation();
-                    s.close_prompt(w);
-                    cx.notify();
-                }),
-            )
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(0x000000c8))
-            .occlude()
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .child(
-                stack()
-                    .overflow_hidden()
-                    .min_w_0()
-                    .min_h_0()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                    .w(px(680.))
-                    .max_w_full()
-                    .h(px(440.))
-                    .max_h_full()
-                    .p_4()
-                    .gap_3()
-                    .rounded_2xl()
-                    .bg(rgb(0x1c1e26))
-                    .when(!assets.is_empty(), |d| {
-                        d.child(ui::horizontal(mentions::tray(), &self.bars.prompt, refs))
-                    })
-                    .child(input)
-                    .child(
-                        bar().justify_end().child(
-                            button("prompt-done", "完成", cx, |s, w, _| s.close_prompt(w))
-                                .bg(rgb(0xa6dfff))
-                                .text_color(rgb(0x102030)),
-                        ),
+        mentions::editor_mask(cx, |s, w, _| s.close_prompt(w)).child(
+            mentions::editor_card()
+                .when(!assets.is_empty(), |d| {
+                    d.child(ui::horizontal(mentions::tray(), &self.bars.prompt, refs))
+                })
+                .child(input)
+                .child(
+                    bar().justify_end().child(
+                        button("prompt-done", "完成", cx, |s, w, _| s.close_prompt(w))
+                            .bg(rgb(0xa6dfff))
+                            .text_color(rgb(0x102030)),
                     ),
-            )
+                ),
+        )
     }
 }
 

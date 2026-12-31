@@ -1517,7 +1517,15 @@ impl Studio {
                         }));
                     },
                     |prompt, bytes, tool, settings, call, original| {
-                        let item = external::generated(&root, &bytes)?;
+                        let item = external::generated(
+                            &root,
+                            &bytes,
+                            if tool.upscale_only().is_some() {
+                                ""
+                            } else {
+                                prompt
+                            },
+                        )?;
                         let asset = external::cached_asset(&item).ok_or("暂存成图不可用")?;
                         let mut recipe = BoardNode {
                             upscale: settings.upscale,
@@ -2919,7 +2927,42 @@ impl Panel {
 
 impl Panel {
     pub(super) fn prompt_for(&self, id: &str) -> Option<String> {
-        self.outputs.get(id).map(|o| o.recipe.prompt.clone())
+        let output = self.outputs.get(id);
+        let prompt = output.and_then(|o| {
+            external::stored_prompt(&o.item).or_else(|| Some(o.recipe.prompt.clone()))
+        });
+        if output.is_some_and(|o| o.recipe.upscale_model.is_some()) {
+            return Some(String::new());
+        }
+        prompt
+            .filter(|p| !p.trim().is_empty())
+            .or_else(|| {
+                self.chats
+                    .iter()
+                    .flat_map(|c| c.stories.values())
+                    .find_map(|story| story.prompt_for(id))
+            })
+            .or_else(|| output.map(|_| String::new()))
+    }
+    pub(crate) fn refresh_assets(&mut self, lib: &Library) {
+        let assets: HashMap<_, _> = lib.assets.iter().map(|a| (a.id.as_str(), a)).collect();
+        for chat in &mut self.chats {
+            for r in chat
+                .refs
+                .iter_mut()
+                .chain(chat.turns.iter_mut().flat_map(|t| &mut t.refs))
+                .chain(chat.stories.values_mut().flat_map(|s| &mut s.refs))
+            {
+                if let Some(a) = assets.get(r.asset.id.as_str()) {
+                    r.asset = Arc::clone(a)
+                }
+            }
+            for image in chat.turns.iter_mut().flat_map(|t| &mut t.images) {
+                if let Some(a) = assets.get(image.id.as_str()) {
+                    *image = Arc::clone(a)
+                }
+            }
+        }
     }
     pub(super) fn imported(&mut self, id: &str, asset: &Arc<Asset>) {
         for chat in &mut self.chats {
@@ -2953,9 +2996,17 @@ fn staged_output_recipe_and_history() {
     image::DynamicImage::new_rgba8(16, 9)
         .write_to(&mut bytes, image::ImageFormat::Png)
         .unwrap();
-    let item =
-        external::stage_generated(&tmp.path().join("board-external"), &vault, bytes.get_ref())
-            .unwrap();
+    let item = external::stage_prompt(
+        &tmp.path().join("board-external"),
+        &vault,
+        bytes.get_ref(),
+        "生成时原文",
+    )
+    .unwrap();
+    assert_eq!(
+        external::stored_prompt(&item).as_deref(),
+        Some("生成时原文")
+    );
     assert!(external::external(&item));
     assert_eq!(std::fs::read_dir(&vault).unwrap().count(), 0);
     let mut b: Board = serde_json::from_value(

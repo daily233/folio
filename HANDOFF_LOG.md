@@ -1,14 +1,14 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
-## [2027-01-01 · 待开发] v0.6.8 已确认需求清单（下次会话新开干净线程推进）
 
-- **当前基线**：`origin/main` 已发布 `v0.6.7`（合并提交 `b7e0493c`，Tag `v0.6.7`）。下一版严格按 `AGENTS.md` 新开干净 Codex Cloud 线程（严禁复用旧线程），发版同步 6 份清单 + 4 份锁文件至 `0.6.8`，走单次快速 Windows 发布通道。
+## [2027-01-01] v0.6.8 — AI 成图提示词入库、抽屉文件名与备注编辑、批量 AI 命名
 
-1. **收录 AI 图片到素材库时，把提示词自动写入素材备注**
-   - 覆盖全部 3 条 AI 生图来源路径：画布 AI 生图节点、右侧 Agent 生图、故事板分镜图（同时兼容画布上已存在但尚未入库的旧 AI 成图：点击「导入到素材库」时从画布配方 `recipe` / `agent.outputs` / `Source` 取回提示词并随 `BoardImport` 写入素材库备注，保留手动编辑空间不破坏只读元信息格式）。
-2. **右侧详情抽屉的文件名平时非编辑态 + 超长平滑慢滚动展示完整名称**
-   - `crates/folio-gpui/src/drawer.rs`：文件名平时不再常驻输入框编辑态，改以清晰静态文本展示；当文件名超出抽屉宽度时，自动以克制速度平滑慢滚动展示完整名称（带首尾短停顿与悬停暂停），短文件名静止不滚；需要改名时双击文件名（或右键「重命名」）再切入输入框编辑态，回车或失焦自动保存并退出编辑态。
-3. **右侧详情抽屉「备注」框新增全屏展开与复制按钮（与提示词/Agent 输入框同逻辑复用）**
-   - `crates/folio-gpui/src/drawer.rs` + `board/mentions.rs`：复用提示词框与 Agent 输入框现成的底部内嵌微工具栏与居中大框浮起编辑弹窗逻辑，在备注框内部右下角并排放「复制 + 全屏展开」按钮（复制在全屏左边，点击一键复制备注并轻提示已复制；点击全屏弹出同款暗色大框编辑器，支持 `Esc`/点外部自动保存关闭）。
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.8-ai-prompt-note-drawer-rename) 从 origin/main 的 6c780508 创建。六份版本清单、四份锁文件及 CARGO_PKG_VERSION 派生 UA 同步至 0.6.8。冻结的 src/ 未动，src-tauri/ 仅同步版本与锁文件，未新增 Cargo 依赖。
+
+- board/external.rs、nodes.rs、agent.rs 和 agent/story.rs 在节点、Agent 对话和故事板补图共用的暂存记录中保存可选 prompt。旧图回查画布配方、Agent 输出及分镜。画布多选、Agent 和预览收录保留已有云盘优先队列、去重和跨画布关联。backend.rs、cloud.rs 和核心 clip.rs 合并剪藏正文，纯放大图不写空提示词，普通 BoardImport 在索引后按新素材 ID 写备注。
+- drawer.rs、main.rs、controls.rs 和 ui.rs 默认显示单行文件名，按 Region 和 layout_line 测量，溢出时以 26 px/s 往返，两端各停 1.5 秒，悬停暂停。双击或当前项重命名进入输入框，回车或失焦提交，Esc 取消。备注与节点及 Agent 复用 mentions.rs 的软换行输入、22 px 框内工具栏、复制反馈、居中遮罩和滚轮隔离。收起、切换素材及切入画布前保存正文并保留只读元信息。
+- batch.rs 默认勾选同时命名，运行时锁定。视觉输入改为最长边 768 px、中性底 RGB8 JPEG 质量 85。核心 ai.rs 按字节选择 MIME 和文件后缀。backend.rs 容错解析可选 title，先保存标签与摘要，再清洗名称、保留原扩展名、同目录顺延重名，复用 relocate 保持 ID 并登记 Drive mirror。刷新 Agent 历史图片及引用，分别反馈更新和命名数量。
+- 本容器未设置共享 CARGO_TARGET_DIR，缺少 ALSA 和 xkbcommon-x11 开发库。按旧快照策略跳过冷编译，补齐 rustfmt 和锁定依赖缓存后，三个清单的 cargo fmt --check、cargo metadata --offline --locked 均通过。人工核对 Rust 接口，独立 rustc --test -D warnings 提取逻辑验证 7 项通过（含简化 Clip 结构）。102 个 SVG 全部解析，101 个 GPUI 图标注册一致。剪藏回归、扩展 JS 语法、三个工作流 YAML 解析和 git diff --check 通过。
+- 未运行完整 cargo check/test，新增的 SQLite、JPEG 编解码、JSON 和画布集成测试待完整构建验证。未实测 Windows 中文输入、交互、在线模型及 Drive，未打包、打标签或触发发布。下一步由维护者审核后按单次 Windows 工作流验证，重点实测旧画布收录、备注切换保存及批量同名改名后的引用与镜像。
 
 ## [2027-01-01] v0.6.7 — Agent 暗色操作、画布点选动效、ComfyUI 空闲回收与离线模型、批量分析反馈
 

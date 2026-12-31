@@ -362,6 +362,10 @@ impl Clip {
             .map_err(|e| e.to_string())
     }
     pub fn note(&self) -> String {
+        // The synthetic URL is a deduplication key, not a browser attribution.
+        if self.image_url.starts_with("folio:generated/") && self.source_site == "Folio" {
+            return self.prompt.trim().to_owned();
+        }
         let mut parts = vec![];
         for (k, v) in [
             ("标题", &self.title),
@@ -974,6 +978,20 @@ mod tests {
             assert_eq!(pending.save(&root, &db).unwrap(), (id, true));
             assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1)
         }
+    }
+    #[test]
+    fn staged_notes() {
+        let mut clip = Clip {
+            image_url: "folio:generated/1".into(),
+            source_site: "Folio".into(),
+            ..Default::default()
+        };
+        assert!(clip.note().is_empty());
+        clip.prompt = "夜色".into();
+        assert_eq!(clip.note(), "夜色");
+        clip.image_url = "https://example.org/image".into();
+        clip.author = "作者名".into();
+        assert!(clip.note().contains("Prompt 夜色\n作者 作者名"));
     }
     #[test]
     fn readable_stems() {

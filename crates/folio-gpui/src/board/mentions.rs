@@ -572,6 +572,15 @@ pub(super) fn copy_button(
     prompt: impl Fn(&App) -> String + 'static,
     cx: &Context<Studio>,
 ) -> Stateful<Div> {
+    copy_control(id, "复制提示词", "已复制提示词", prompt, cx)
+}
+fn copy_control(
+    id: &'static str,
+    label: &'static str,
+    feedback: &'static str,
+    prompt: impl Fn(&App) -> String + 'static,
+    cx: &Context<Studio>,
+) -> Stateful<Div> {
     bar()
         .id(id)
         .cursor_pointer()
@@ -581,7 +590,7 @@ pub(super) fn copy_button(
             cx.stop_propagation();
             let text = prompt(cx);
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-            s.toast = Some(("已复制提示词".into(), std::time::Instant::now()));
+            s.toast = Some((feedback, std::time::Instant::now()));
             cx.notify();
         }))
         .child(icon("copy"))
@@ -592,7 +601,7 @@ pub(super) fn copy_button(
             w.prevent_default();
             cx.stop_propagation()
         })
-        .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("复制提示词").build(w, cx))
+        .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(label).build(w, cx))
 }
 fn field_copy(id: &'static str, field: &Entity<InputState>, cx: &Context<Studio>) -> Stateful<Div> {
     let field = field.clone();
@@ -604,7 +613,7 @@ fn field_copy(id: &'static str, field: &Entity<InputState>, cx: &Context<Studio>
 }
 const TOOL_SIDE: f32 = 22.;
 const SOFT_WRAP: bool = true;
-pub(super) fn prompt_state(w: &mut Window, cx: &mut Context<InputState>) -> InputState {
+pub(crate) fn prompt_state(w: &mut Window, cx: &mut Context<InputState>) -> InputState {
     InputState::new(w, cx).multi_line(true).soft_wrap(SOFT_WRAP)
 }
 pub(super) fn prompt_frame(focused: bool) -> Div {
@@ -926,4 +935,79 @@ fn document_row(d: Stateful<Div>, a: &Asset, picker: bool) -> Stateful<Div> {
         })
         .into()
     })
+}
+
+pub(crate) fn editor_mask(
+    cx: &Context<Studio>,
+    close: fn(&mut Studio, &mut Window, &mut Context<Studio>),
+) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .overflow_hidden()
+        .min_w_0()
+        .min_h_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |s, _, w, cx| {
+                cx.stop_propagation();
+                close(s, w, cx);
+                cx.notify();
+            }),
+        )
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x000000c8))
+        .occlude()
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+}
+pub(crate) fn editor_card() -> Div {
+    stack()
+        .overflow_hidden()
+        .min_w_0()
+        .min_h_0()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .w(px(680.))
+        .max_w_full()
+        .h(px(440.))
+        .max_h_full()
+        .p_4()
+        .gap_3()
+        .rounded_2xl()
+        .bg(rgb(0x1c1e26))
+}
+pub(crate) fn note_frame(field: &Entity<InputState>, expanded: bool, cx: &Context<Studio>) -> Div {
+    let input = Input::new(field).appearance(false).p_0().size_full();
+    let field = field.clone();
+    let tools = prompt_tools()
+        .child(copy_control(
+            "note-copy",
+            "复制备注",
+            "已复制",
+            move |cx| field.read(cx).value().to_string(),
+            cx,
+        ))
+        .child(
+            button("note-full", "", cx, |s, w, cx| s.toggle_notes(w, cx))
+                .size(px(TOOL_SIDE))
+                .px_0()
+                .justify_center()
+                .child(icon(if expanded { "restore" } else { "expand-output" }))
+                .tooltip(move |w, cx| {
+                    gpui_component::tooltip::Tooltip::new(if expanded {
+                        "收起"
+                    } else {
+                        "浮起编辑"
+                    })
+                    .build(w, cx)
+                }),
+        );
+    prompt_frame(expanded)
+        .when(expanded, |d| d.flex_1().text_lg())
+        .when(!expanded, |d| d.h(px(108.)).text_sm().flex_shrink_0())
+        .child(text_slot().child(input))
+        .child(tools)
 }

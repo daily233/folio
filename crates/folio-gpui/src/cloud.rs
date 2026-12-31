@@ -204,12 +204,7 @@ impl Queue {
         bytes: Vec<u8>,
         original: Option<Clip>,
     ) -> Result<Asset, String> {
-        let clip = original.unwrap_or_else(|| Clip {
-            image_url: format!("folio:generated/{id}"),
-            prompt: prompt.into(),
-            source_site: "Folio".into(),
-            ..Default::default()
-        });
+        let clip = backend::board_clip(id, prompt, original);
         let (tx, rx) = oneshot::channel();
         self.send(root.clone(), Job::Clip(clip, bytes, policy(&root)?, tx))?;
         let response = rx.blocking_recv().map_err(|_| "收录服务已停止")??;
