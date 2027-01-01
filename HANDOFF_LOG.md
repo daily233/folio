@@ -2,6 +2,8 @@
 
 ## [2027-01-01] v0.6.17 — 独立画布工程格式 (.folio) 导出与跨电脑导入
 
+- **正式发布（已完成）**：合并提交 `1024d6aa`（含全新 `.folio` 独立画布工程格式无损 ZIP 打包与 SHA-256 去重原子写入、跨电脑导入方案 A 同哈希复用与外部缓存零污染素材库、六类媒体右键入库索引修复、双右键菜单/侧栏按钮/拖放打开与 Windows NSIS `.folio` 双击文件关联，385 项测试一次全绿合入） · Tag `v0.6.17` · https://github.com/daily233/folio/releases/tag/v0.6.17 · 单次快速发布通道 `Folio GPUI Windows`（Run `53123149669`，总耗时 10 分 00 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `53123151409`，2 分 59 秒）双绿通过；已发布 `Folio_0.6.17_x64-setup.exe`（17.99 MB，`sha256:b0a8ef6000b61eedc704630f6b387c45d43f4b10e52fc15790b93ce84493e01b`）与 `Folio-Clipper-Extension_0.6.17.zip`（0.02 MB，`sha256:addff186da704ab118eaf881aaf798f3c9675257b33f4240d70128295367de54`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.17-portable-folio-board) 基于 origin/main 的 96cd7cb，保留 v0.6.16 发布记录。六份清单和四份锁文件同步 0.6.17，UA 随版本更新。未改冻结的 src/，src-tauri/ 仅同步版本，未新增依赖。
 
 - board/archive.rs、archive_rules.rs 实现 ZIP v1。JSON 压缩，原件按 SHA-256 去重并原样存储，临时文件完成后原子替换，缺失原件按画布项提示。导出不写本机素材路径或接口配置。导入校验路径、文件类型、清单、大小、引用和内容哈希，失败清理临时缓存。单份 JSON 上限 32 MiB，单原件 16 GiB，合计 64 GiB，最多 10000 个媒体条目。
