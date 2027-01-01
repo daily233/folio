@@ -236,15 +236,11 @@ impl Studio {
                 }
                 let ids = Arc::new(ids);
                 let mut actions = ui::inset().p_2();
-                for (label, key) in [("添加至文件夹", "folder"), ("加入画布", "board")] {
+                for label in ["添加至文件夹", "加入画布"] {
                     let target = ids.clone();
-                    actions = actions.child(
-                        button(label, "", cx, move |s, w, cx| {
-                            s.destination(label, target.clone(), w, cx)
-                        })
-                        .child(icon(key))
-                        .child(label),
-                    )
+                    actions = actions.child(ui::action_button(label, label, cx, move |s, w, cx| {
+                        s.destination(label, target.clone(), w, cx)
+                    }))
                 }
                 return shell
                     .child(ui::vertical(
@@ -457,7 +453,10 @@ impl Studio {
                     button("pin", "", cx, move |s, _, _| {
                         s.send(Command::Pin(pin.id.clone(), !pin.pinned))
                     })
-                    .child(icon("pin").when(a.pinned, |i| i.text_color(rgb(0x38bdf8)))),
+                    .child(
+                        icon(controls::action_icon("置顶"))
+                            .when(a.pinned, |i| i.text_color(rgb(0x38bdf8))),
+                    ),
                 ),
             )
             .child(
@@ -475,7 +474,7 @@ impl Studio {
                     .flex_1()
                     .min_w_0()
                     .bg(rgb(0x15151a))
-                    .child(icon("folder"))
+                    .child(icon(controls::action_icon("添加至文件夹")))
                     .child(
                         div().flex_1().min_w_0().truncate().child(
                             a.relative_path
@@ -653,6 +652,7 @@ impl Studio {
                     .min_w_0()
                     .h(px(20.))
                     .px_0()
+                    .child(icon(controls::action_icon("复制文件路径")))
                     .child(
                         div()
                             .min_w_0()
@@ -691,7 +691,7 @@ impl Studio {
                             s.toast = Some(("已复制路径", std::time::Instant::now()))
                         })
                         .px_1()
-                        .child(icon("copy")),
+                        .child(icon(controls::action_icon("复制文件路径"))),
                     ),
             );
         if !meta.original.is_empty() {
@@ -716,7 +716,7 @@ impl Studio {
                         button("copy-url", "", cx, move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
                         })
-                        .child(icon("copy")),
+                        .child(icon(controls::action_icon("复制链接"))),
                     ),
             );
         }

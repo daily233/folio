@@ -15,7 +15,7 @@ fn pin_badge(label: bool) -> Div {
         .px_1()
         .py_0p5()
         .text_xs()
-        .child(icon("pin"))
+        .child(icon(controls::action_icon("置顶")))
         .when(label, |b| b.child("置顶"))
 }
 fn line() -> Rgba {
@@ -27,6 +27,17 @@ pub(crate) fn bar() -> Div {
 pub(crate) fn stack() -> Div {
     div().flex().flex_col().min_h_0()
 }
+pub(crate) fn action_button(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    cx: &Context<Studio>,
+    action: impl Fn(&mut Studio, &mut Window, &mut Context<Studio>) + 'static,
+) -> Stateful<Div> {
+    button(id, "", cx, action)
+        .child(icon(controls::action_icon(label)))
+        .child(label)
+}
+
 pub(crate) fn button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -159,7 +170,7 @@ pub fn fallback(a: &Asset, n: usize, cx: &Context<Studio>) -> Div {
                     s.error(e)
                 }
             })
-            .child(icon("open"))
+            .child(icon(controls::action_icon("在默认应用打开")))
             .child("在默认应用打开"),
         ))
 }
@@ -382,7 +393,7 @@ impl Studio {
                     .all(|a| matches!(a.file_type.as_str(), "image" | "video"))
             {
                 header = header.child(
-                    button("compare", "双屏对比", cx, |s, _, _| {
+                    action_button("compare", "双屏对比", cx, |s, _, _| {
                         s.leave();
                         s.player.compare = true;
                     })
@@ -460,7 +471,7 @@ impl Studio {
                         button("gear", "", cx, |s, w, cx| s.settings_tab(0, w, cx))
                             .occlude()
                             .relative()
-                            .child(icon("settings"))
+                            .child(icon(controls::action_icon("打开设置")))
                             .when(self.update_available(), |b| b.child(dot())),
                     )
                     .child(caption("min", WindowControlArea::Min, "min"))
@@ -817,7 +828,7 @@ impl Studio {
                         .child(div().flex_1().child("文件夹"))
                         .child(
                             button("new", "", cx, |s, w, cx| s.folder_dialog("", false, w, cx))
-                                .child(icon("add")),
+                                .child(icon(controls::action_icon("新建文件夹"))),
                         ),
                 )
                 .children(self.folders(&self.library.folders, 0., cx))
@@ -1038,7 +1049,9 @@ impl Studio {
                 .child(
                     bar()
                         .px_1()
-                        .when(a.pinned, |d| d.child(icon("pin").text_color(rgb(0xfbbf24))))
+                        .when(a.pinned, |d| {
+                            d.child(icon(controls::action_icon("置顶")).text_color(rgb(0xfbbf24)))
+                        })
                         .child(div().flex_1().min_w_0().truncate().child(a.name.clone()))
                         .when(big, |b| b.child(format_badge(&a))),
                 )
@@ -1074,7 +1087,7 @@ impl Studio {
                         }
                     },
                 )
-                .child(icon("open"))
+                .child(icon(controls::action_icon("在默认应用打开")))
                 .child("打开")
                 .bg(rgb(CARD))
                 .text_color(rgb(BLUE)),
@@ -1086,7 +1099,7 @@ impl Studio {
                     cx,
                     move |_, _, cx| cx.reveal_path(std::path::Path::new(&reveal)),
                 )
-                .child(icon("locate"))
+                .child(icon(controls::action_icon("在资源管理器定位")))
                 .child("定位")
                 .bg(rgb(CARD)),
             )

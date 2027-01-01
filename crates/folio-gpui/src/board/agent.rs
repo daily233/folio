@@ -1732,7 +1732,7 @@ impl Studio {
             .bg(rgb(0x1d1d22))
             .border_b_1()
             .border_color(rgba(0xffffff0e))
-            .child(icon("nodes").text_color(rgb(0x93d7ff)))
+            .child(icon(controls::action_icon("发给右侧 Agent")).text_color(rgb(0x93d7ff)))
             .child(
                 div()
                     .flex_1()
@@ -1785,7 +1785,11 @@ impl Studio {
                     .items_center()
                     .gap_2()
                     .text_color(rgb(0x9498a7))
-                    .child(icon("nodes").size(px(30.)).text_color(rgb(0x87c9ef)))
+                    .child(
+                        icon(controls::action_icon("发给右侧 Agent"))
+                            .size(px(30.))
+                            .text_color(rgb(0x87c9ef)),
+                    )
                     .child(div().text_sm().child("从一个想法开始"))
                     .child(if image {
                         "点击附件区 + 添加参考图"
@@ -1894,7 +1898,7 @@ impl Studio {
                                     gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
                                 })
                             } else {
-                                row.child(icon("nodes"))
+                                row.child(icon(controls::action_icon("发给右侧 Agent")))
                             }
                         })
                         .child(div().flex_1().whitespace_normal().child(t.meta.clone())),
@@ -1965,7 +1969,7 @@ impl Studio {
                 let mut tools = bar();
                 if !self.board.active.as_ref().is_some_and(|b| story.placed(b)) {
                     let key = id.clone();
-                    tools = tools.child(button(
+                    tools = tools.child(ui::action_button(
                         "place-story",
                         "放到画布",
                         cx,
@@ -2001,7 +2005,7 @@ impl Studio {
                         .child(generation::expand(cx, move |s| s.preview_turn(i, j)))
                         .when(a.relative_path.is_empty(), |d| {
                             d.child(
-                                button(
+                                ui::action_button(
                                     ("import-output", j),
                                     "导入到素材库",
                                     cx,
@@ -2035,12 +2039,12 @@ impl Studio {
                 }
                 if story.is_none() && !t.images.is_empty() {
                     let images = t.images.clone();
-                    actions = actions.child(
-                        button("place", "放到画布", cx, move |s, _, _| {
-                            s.place_results(&images)
-                        })
-                        .child(icon("board")),
-                    )
+                    actions = actions.child(ui::action_button(
+                        "place",
+                        "放到画布",
+                        cx,
+                        move |s, _, _| s.place_results(&images),
+                    ))
                 }
                 turn = turn.child(actions)
             }
@@ -2161,7 +2165,14 @@ impl Studio {
                 .rounded_full()
                 .bg(rgb(0x30333e))
                 .gap_1()
-                .child(icon(if image { "image" } else { "nodes" }).size(px(14.)))
+                .child(
+                    icon(if image {
+                        "image"
+                    } else {
+                        controls::action_icon("发给右侧 Agent")
+                    })
+                    .size(px(14.)),
+                )
                 .when(image || p.width >= 310. || levels.is_empty(), |d| {
                     d.child(mode.label())
                 })
@@ -2180,7 +2191,7 @@ impl Studio {
                     .gap_1()
                     .bg(rgb(0x233747))
                     .text_color(rgb(0x9dddff))
-                    .child(icon("nodes").size(px(12.)))
+                    .child(icon(controls::action_icon("发给右侧 Agent")).size(px(12.)))
                     .child(if p.width < 310. {
                         format!("思考 {}", ui::effort_label(effective))
                     } else {

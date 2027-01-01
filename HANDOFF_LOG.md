@@ -1,5 +1,15 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2027-01-01] v0.6.14 — 右键菜单图标重设计与全局同功能图标统一
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.14-unified-menu-icons) 基于 origin/main 的 d8e7463。六份清单和四份锁文件同步至 0.6.14，UA 随包版本更新。冻结的 src/ 未动，src-tauri/ 仅同步版本与锁文件，未新增依赖。
+
+- crates/folio-gpui/icons/ 与 src/icons.rs 新增并注册 10 个细线图标。controls.rs 的 action_icon 统一素材、预览素材、视频帧、文件夹、空白区、分类区、画布与画布项、画布管理、连线及快捷操作的图标。board_symbol 保留分组，is_danger 统一删除图标和红色样式，补齐彻底删除。
+- ui.rs、drawer.rs、board.rs、board/hud.rs、board/agent.rs、generation.rs 对齐双屏对比、侧栏新建文件夹、卡片与抽屉置顶、打开与定位、路径复制、多选归档与加入画布、画布工具栏与选区排布、右侧 Agent 和生成结果灯箱。保留原有点击处理和菜单检索。
+- Linux 旧快照无共享 CARGO_TARGET_DIR，补齐 rustfmt 与锁定依赖缓存后，三个项目 cargo fmt --check 和 cargo metadata --offline --locked（含依赖）通过。提取 controls.rs 实际映射、危险判定、分组函数与新增测试，rustc --edition=2024 --test -D warnings 两项通过，覆盖已知文案、跨区同义项、危险项和素材相邻项区分。
+- node tests/clipper.mjs、三个扩展 JS 语法、115 个仓库 SVG 解析、114 个 GPUI 图标与注册表一一匹配、新图标属性、三个工作流 YAML 解析（无 actionlint）、版本和 git diff --check 均通过。
+- 按旧快照策略未冷编译或运行完整 cargo check/test，未触发 Windows 构建，未合并、打标签、打包或发布。下一步在 Windows 编译并实测 14–16px 图标辨识度、窄窗口顶栏与抽屉布局、永久删除红色提示。
+
 ## [2027-01-01] v0.6.13 — 光标锚定缩放、1600% 放大、中键移图与左键放大镜 Alt 吸色
 
 - **正式发布（已完成）**：合并提交 `9f217f4a`（含文件管理预览与对比、画布画面对比、全屏灯箱与 CG 探索大图四大入口统一接入光标锚定缩放、放大上限提至 1600% 并随倍率动态升档解码、鼠标中键流畅移图、左键 6× 局部高清放大镜与配合 Alt 精准吸色复制并兼容画布翻转/调色/灰度效果，一次全绿合入） · Tag `v0.6.13` · https://github.com/daily233/folio/releases/tag/v0.6.13 · 单次快速发布通道 `Folio GPUI Windows`（Run `53098976975`，总耗时 14 分 44 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `53098977340`，2 分 52 秒）双绿通过；已发布 `Folio_0.6.13_x64-setup.exe`（17.85 MB，`sha256:72a7cb3f1e409467dcc32cdbaaef88e29c09b2f751120c87c7a3d99a64caa90b`）与 `Folio-Clipper-Extension_0.6.13.zip`（0.02 MB，`sha256:907f7afce50901185e73f58441684831dadfbf4d194b740104b55ed0bf449df5`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。

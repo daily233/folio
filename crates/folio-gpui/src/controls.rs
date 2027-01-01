@@ -709,7 +709,7 @@ impl Studio {
                     .flex_1()
                     .justify_center()
                     .when(active, |d| d.bg(rgb(0x22445c)))
-                    .child(icon(board_symbol(name).1).when(active, |d| d.text_color(rgb(0x7dd3fc))))
+                    .child(icon(action_icon(name)).when(active, |d| d.text_color(rgb(0x7dd3fc))))
                     .tooltip(move |w, cx| {
                         gpui_component::tooltip::Tooltip::new(label).build(w, cx)
                     }),
@@ -964,14 +964,16 @@ impl Studio {
             let mut previous = "";
             let mut any = false;
             for (n, label) in entries.into_iter().enumerate().filter(|(_, l)| matches(l)) {
-                let danger =
-                    label.starts_with("删除") || matches!(label, "确认移至回收站" | "从画布移除");
-                let (group, symbol) = if m.kind == "画布" && label.contains("画笔") {
-                    ("创建与标注", "brush")
-                } else if board_menu {
+                let danger = is_danger(label);
+                let (group, symbol) = if board_menu {
                     board_symbol(label)
                 } else {
-                    ("", "")
+                    ("", action_icon(label))
+                };
+                let group = if m.kind == "画布" && symbol == "brush" {
+                    "创建与标注"
+                } else {
+                    group
                 };
                 if group != previous {
                     height += 25.;
@@ -1012,26 +1014,6 @@ impl Studio {
                 }
                 any = true;
                 height += 32.;
-                let glyph = if board_menu {
-                    symbol
-                } else if danger {
-                    "delete"
-                } else {
-                    match label {
-                        "复制原图" | "水平翻转" | "黑白灰度" => "image",
-                        "添加素材" | "新建便签" | "导入文件" => "add",
-                        "在资源管理器定位" => "locate",
-                        "置顶" => "pin",
-                        "打开设置" => "settings",
-                        "预览" | "对比图片…" => "image",
-                        "对比视频…" => "video",
-                        v if v.contains("画面") => "video",
-                        "在默认应用打开" => "open",
-                        "适应全部" | "重置 100%" => "board",
-                        v if v.contains("文件夹") => "folder",
-                        _ => "doc",
-                    }
-                };
                 let shortcut = self.keys.hint(match label {
                     "预览" => "preview",
                     "重命名" if m.asset.is_some() => "rename",
@@ -1057,11 +1039,12 @@ impl Studio {
                     .h(px(32.))
                     .gap_2()
                     .child(
-                        icon(glyph)
+                        icon(symbol)
                             .when(board_menu, |i| {
                                 i.text_color(rgb(match symbol {
                                     "import" => 0x6ee7b7,
-                                    "palette" | "depth" | "collage" | "copy" | "image" => 0x7dd3fc,
+                                    "palette" | "depth" | "collage" | "copy" | "copy-image"
+                                    | "compare" | "slides" | "export" => 0x7dd3fc,
                                     "brush" | "note" => 0xc4b5fd,
                                     _ => 0xb3bfce,
                                 }))
@@ -1553,53 +1536,214 @@ fn single_story_export() {
     for q in ["故事板", "png", "pdf", "长图"] {
         assert!(menu_match(SHEET, q));
     }
-    assert_eq!(board_symbol(SHEET), ("导出与入库", "collage"));
+    assert_eq!(board_symbol(SHEET), ("导出与入库", "slides"));
 }
-pub(crate) fn board_symbol(label: &str) -> (&'static str, &'static str) {
+
+fn is_danger(label: &str) -> bool {
+    label.starts_with("删除") || matches!(label, "彻底删除" | "确认移至回收站" | "从画布移除")
+}
+
+pub(crate) fn action_icon(label: &str) -> &'static str {
+    if is_danger(label) {
+        return "delete";
+    }
     match label {
-        "导入到素材库" => ("导出与入库", "import"),
-        SHEET | "导出画布全景图 PNG…" | "导出拼图 PNG…" => ("导出与入库", "collage"),
-        "复制原图" => ("导出与入库", "image"),
-        "复制文件" => ("导出与入库", "copy"),
-        "调色盘…" => ("调色与编辑", "palette"),
-        "深度贴图…" => ("调色与编辑", "depth"),
-        "裁切" => ("调色与编辑", "crop"),
-        "还原裁切" => ("调色与编辑", "crop"),
-        "水平翻转" => ("调色与编辑", "flip"),
-        "垂直翻转" => ("调色与编辑", "flip-v"),
-        "黑白灰度" => ("调色与编辑", "grayscale"),
-        "编辑便签" => ("调色与编辑", "note"),
-        "画笔标注 (B)" => ("调色与编辑", "brush"),
-        "退出画笔 (Esc)" => ("调色与编辑", "brush"),
-        "对比画面" => ("导出与入库", "image"),
-        "打组" | "取消打组" => ("分组", "group"),
-        "选区紧密排布" => ("排列与对齐", "compact"),
-        "横向排成一行" => ("排列与对齐", "arrange-row"),
-        "竖向排成一列" => ("排列与对齐", "arrange-col"),
-        "左对齐" => ("排列与对齐", "align-left"),
-        "水平居中" => ("排列与对齐", "align-center-h"),
-        "右对齐" => ("排列与对齐", "align-right"),
-        "顶对齐" => ("排列与对齐", "align-top"),
-        "垂直居中" => ("排列与对齐", "align-center-v"),
-        "底对齐" => ("排列与对齐", "align-bottom"),
-        "在资源管理器定位" => ("图层与定位", "locate"),
-        "从画布移除" => ("移除", "delete"),
-        "添加素材" => ("创建与标注", "add"),
-        "添加 AI 生图节点" | "作为参考图发到 AI 生图节点" | "发给右侧 Agent" => {
-            ("节点", "nodes")
+        "预览" => "preview",
+        "对比图片…" | "对比视频…" | "对比画面" | "双屏对比" => "compare",
+        "在默认应用打开" => "open",
+        "在资源管理器定位" => "locate",
+        "添加至文件夹" => "folder",
+        "新建文件夹" | "新建子文件夹" | "新建同级文件夹" | "新建分类文件夹" => {
+            "folder-add"
         }
-        "新建便签" => ("创建与标注", "note"),
-        "适应全部" => ("视图与排布", "fit"),
-        "重置 100%" | "重置视图" => ("视图与排布", "reset"),
-        "聚焦选中项" => ("视图与排布", "focus-item"),
-        "紧密排布" => ("视图与排布", "compact"),
-        "全局黑白灰度" => ("视图与排布", "grayscale"),
-        "全局黑白灰度  ✓" => ("视图与排布", "grayscale"),
-        "重命名画布" => ("画布管理", "nib"),
-        "删除画布" => ("画布管理", "delete"),
-        _ => ("", "doc"),
+        "打开当前目录" => "folder-open",
+        "置顶" | "取消置顶" => "pin",
+        "加入画布" | "放到画布" => "board",
+        "重命名" | "重命名画布" => "nib",
+        "修改图标与颜色" | "调色盘…" => "palette",
+        "设为文件夹封面" | "设置当前画面为视频封面" => "cover",
+        "AI 批量打标与摘要…" => "ai-tag",
+        "添加 AI 生图节点" | "作为参考图发到 AI 生图节点" => "nodes",
+        "发给右侧 Agent" => "agent",
+        "复制原图" | "拷贝当前画面" => "copy-image",
+        "复制文件" => "copy",
+        "复制文件路径" | "复制链接" => "link",
+        "保存当前画面" | "导出画布全景图 PNG…" => "export",
+        "导出拼图 PNG…" => "collage",
+        SHEET => "slides",
+        "导入文件" | "导入到此文件夹" | "导入到素材库" => "import",
+        "刷新素材库" => "refresh",
+        "打开设置" => "settings",
+        "添加素材" => "add",
+        "新建便签" | "编辑便签" => "note",
+        "画笔标注 (B)" | "退出画笔 (Esc)" => "brush",
+        "深度贴图…" => "depth",
+        "裁切" | "还原裁切" => "crop",
+        "水平翻转" => "flip",
+        "垂直翻转" => "flip-v",
+        "黑白灰度" | "全局黑白灰度" | "全局黑白灰度  ✓" => "grayscale",
+        "打组" | "取消打组" => "group",
+        "紧密排布" | "选区紧密排布" => "compact",
+        "横向排成一行" => "arrange-row",
+        "竖向排成一列" => "arrange-col",
+        "左对齐" => "align-left",
+        "水平居中" => "align-center-h",
+        "右对齐" => "align-right",
+        "顶对齐" => "align-top",
+        "垂直居中" => "align-center-v",
+        "底对齐" => "align-bottom",
+        "适应全部" => "fit",
+        "重置 100%" | "重置视图" => "reset",
+        "聚焦选中项" => "focus-item",
+        "撤销" => "nav-back",
+        "重做" => "nav-forward",
+        _ => "doc",
     }
 }
+
+pub(crate) fn board_symbol(label: &str) -> (&'static str, &'static str) {
+    let group = match label {
+        "导入到素材库"
+        | SHEET
+        | "导出画布全景图 PNG…"
+        | "导出拼图 PNG…"
+        | "复制原图"
+        | "复制文件"
+        | "对比画面" => "导出与入库",
+        "调色盘…" | "深度贴图…" | "裁切" | "还原裁切" | "水平翻转" | "垂直翻转" | "黑白灰度"
+        | "编辑便签" | "画笔标注 (B)" | "退出画笔 (Esc)" => "调色与编辑",
+        "打组" | "取消打组" => "分组",
+        "选区紧密排布" | "横向排成一行" | "竖向排成一列" | "左对齐" | "水平居中" | "右对齐"
+        | "顶对齐" | "垂直居中" | "底对齐" => "排列与对齐",
+        "在资源管理器定位" => "图层与定位",
+        "从画布移除" => "移除",
+        "添加素材" | "新建便签" => "创建与标注",
+        "添加 AI 生图节点" | "作为参考图发到 AI 生图节点" | "发给右侧 Agent" => {
+            "节点"
+        }
+        "适应全部"
+        | "重置 100%"
+        | "重置视图"
+        | "聚焦选中项"
+        | "紧密排布"
+        | "全局黑白灰度"
+        | "全局黑白灰度  ✓" => "视图与排布",
+        "重命名画布" | "删除画布" => "画布管理",
+        _ => "",
+    };
+    (group, action_icon(label))
+}
+
+#[core::prelude::v1::test]
+fn menu_icons_cover_all_actions_and_aliases() {
+    let cases: &[(&str, &[&str])] = &[
+        ("preview", &["预览"]),
+        (
+            "compare",
+            &["对比图片…", "对比视频…", "对比画面", "双屏对比"],
+        ),
+        ("open", &["在默认应用打开"]),
+        ("locate", &["在资源管理器定位"]),
+        ("folder", &["添加至文件夹"]),
+        (
+            "folder-add",
+            &[
+                "新建文件夹",
+                "新建子文件夹",
+                "新建同级文件夹",
+                "新建分类文件夹",
+            ],
+        ),
+        ("folder-open", &["打开当前目录"]),
+        ("pin", &["置顶", "取消置顶"]),
+        ("board", &["加入画布", "放到画布"]),
+        ("nib", &["重命名", "重命名画布"]),
+        ("palette", &["修改图标与颜色", "调色盘…"]),
+        ("cover", &["设为文件夹封面", "设置当前画面为视频封面"]),
+        ("ai-tag", &["AI 批量打标与摘要…"]),
+        ("nodes", &["添加 AI 生图节点", "作为参考图发到 AI 生图节点"]),
+        ("agent", &["发给右侧 Agent"]),
+        ("copy-image", &["复制原图", "拷贝当前画面"]),
+        ("copy", &["复制文件"]),
+        ("link", &["复制文件路径", "复制链接"]),
+        ("export", &["保存当前画面", "导出画布全景图 PNG…"]),
+        ("collage", &["导出拼图 PNG…"]),
+        ("slides", &["导出故事板…"]),
+        ("import", &["导入文件", "导入到此文件夹", "导入到素材库"]),
+        ("refresh", &["刷新素材库"]),
+        ("settings", &["打开设置"]),
+        ("add", &["添加素材"]),
+        ("note", &["新建便签", "编辑便签"]),
+        ("brush", &["画笔标注 (B)", "退出画笔 (Esc)"]),
+        ("depth", &["深度贴图…"]),
+        ("crop", &["裁切", "还原裁切"]),
+        ("flip", &["水平翻转"]),
+        ("flip-v", &["垂直翻转"]),
+        (
+            "grayscale",
+            &["黑白灰度", "全局黑白灰度", "全局黑白灰度  ✓"],
+        ),
+        ("group", &["打组", "取消打组"]),
+        ("compact", &["紧密排布", "选区紧密排布"]),
+        ("arrange-row", &["横向排成一行"]),
+        ("arrange-col", &["竖向排成一列"]),
+        ("align-left", &["左对齐"]),
+        ("align-center-h", &["水平居中"]),
+        ("align-right", &["右对齐"]),
+        ("align-top", &["顶对齐"]),
+        ("align-center-v", &["垂直居中"]),
+        ("align-bottom", &["底对齐"]),
+        ("fit", &["适应全部"]),
+        ("reset", &["重置 100%", "重置视图"]),
+        ("focus-item", &["聚焦选中项"]),
+        ("nav-back", &["撤销"]),
+        ("nav-forward", &["重做"]),
+        (
+            "delete",
+            &[
+                "删除画布",
+                "删除连线",
+                "删除文件夹",
+                "删除到回收站",
+                "彻底删除",
+                "确认移至回收站",
+                "从画布移除",
+            ],
+        ),
+    ];
+    for &(expected, labels) in cases {
+        for &label in labels {
+            let key = action_icon(label);
+            assert_ne!(key, "doc", "{label}");
+            assert_eq!(key, expected, "{label}");
+            assert_eq!(is_danger(label), expected == "delete", "{label}");
+        }
+    }
+    assert_eq!(board_symbol(SHEET).1, "slides");
+    assert_eq!(board_symbol("复制原图").1, "copy-image");
+    assert_eq!(board_symbol("对比画面").1, "compare");
+}
+
+#[core::prelude::v1::test]
+fn asset_menu_icons_are_distinct() {
+    for delete in ["删除到回收站", "彻底删除"] {
+        let mut seen = std::collections::HashSet::new();
+        for label in [
+            "预览",
+            "对比图片…",
+            "加入画布",
+            "重命名",
+            "AI 批量打标与摘要…",
+            "复制原图",
+            "复制文件",
+            "复制文件路径",
+            delete,
+        ] {
+            assert!(seen.insert(action_icon(label)), "{label}");
+        }
+    }
+}
+
 #[core::prelude::v1::test]
 fn board_menu_groups() {
     let mut photo:folio_core::models::BoardItem=serde_json::from_value(serde_json::json!({
@@ -1688,6 +1832,7 @@ fn board_menu_groups() {
     {
         let (group, key) = board_symbol(label);
         assert!(!group.is_empty());
+        assert_ne!(key, "doc", "{label}");
         assert!(
             AssetSource::load(&crate::icons::Icons, key)
                 .unwrap()

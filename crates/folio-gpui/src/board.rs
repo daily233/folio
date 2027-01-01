@@ -1427,14 +1427,17 @@ impl Studio {
                 .bg(rgb(0x292932)),
             )
             .child(hud::line_toggle(state.line_mode, cx))
-            .child(button("pick", "", cx, |s, w, cx| s.pick(w, cx)).child(icon("add")));
+            .child(
+                button("pick", "", cx, |s, w, cx| s.pick(w, cx))
+                    .child(icon(controls::action_icon("添加素材"))),
+            );
         #[cfg(windows)]
         let tools = tools.child(
             button("topmost", "", cx, |s, w, _| match pin(w, !s.pinned) {
                 Ok(()) => s.pinned ^= true,
                 Err(e) => s.error(e),
             })
-            .child(icon("pin"))
+            .child(icon(controls::action_icon("置顶")))
             .when(self.pinned, |d| d.bg(rgb(0x285579))),
         );
         let tools = if state.draft.is_some() {
