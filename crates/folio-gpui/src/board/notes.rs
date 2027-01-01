@@ -120,6 +120,9 @@ fn minimum_width(size: f32, k: f64) -> f64 {
 fn wrap_width(width: f64, k: f64) -> f32 {
     (((width - 16.) * k) as f32 - 2.).floor().max(1.)
 }
+fn editor_width(display: Pixels) -> Pixels {
+    display + px(INPUT_MARGIN + SCROLLBAR_GUTTER)
+}
 fn visual_rows(text: &str, mut wraps: impl FnMut(&str) -> usize) -> usize {
     text.split('\n').map(|line| 1 + wraps(line)).sum()
 }
@@ -189,6 +192,18 @@ pub(super) fn inherit(i: &mut BoardItem, raw: Option<&str>) {
 }
 
 pub(super) fn fit(i: &mut BoardItem, k: f64, w: Option<&Window>, cx: &App) {
+    fit_layout(i, k, w, cx, false)
+}
+
+fn grow_width(current: f64, needed: f64) -> f64 {
+    if needed > current {
+        (needed + 24.).min(AUTO_MAX).max(current)
+    } else {
+        current
+    }
+}
+
+pub(super) fn fit_layout(i: &mut BoardItem, k: f64, w: Option<&Window>, cx: &App, typing: bool) {
     if i.kind != "note" {
         return;
     }
@@ -201,6 +216,8 @@ pub(super) fn fit(i: &mut BoardItem, k: f64, w: Option<&Window>, cx: &App) {
     } else {
         FontWeight::NORMAL
     };
+    let previous = i.width;
+    let mut measured = None;
     fit_width(i, s.fixed_width, |text| {
         let advance = if let Some(w) = w {
             f32::from(
@@ -219,9 +236,17 @@ pub(super) fn fit(i: &mut BoardItem, k: f64, w: Option<&Window>, cx: &App) {
                 })
                 .sum::<f32>()
         };
+        measured = Some(advance);
         advance as f64 / k
     });
+    if typing && !s.fixed_width {
+        i.width = grow_width(previous, i.width);
+    }
     i.width = i.width.max(minimum_width(size, k));
+    if typing && measured.is_some_and(|advance| advance + 2. <= wrap_width(i.width, k)) {
+        fit_height(i, 1, size, k);
+        return;
+    }
     let width = px(wrap_width(i.width, k));
     // InputState counts rows with LineWrapper, while painting shapes WrappedLines.
     let mut wrapper = cx.text_system().line_wrapper(style.font(), px(size));
@@ -249,13 +274,15 @@ pub(super) fn card(
     i: &BoardItem,
     editor: Option<&Entity<InputState>>,
     hud: &note_hud::Hud,
+    window: &Window,
     k: f64,
 ) -> (Div, bool) {
     let mut style = Style::parse(i.crop_json.as_deref());
     (style.text_color, style.bg_color) = hud.preview(&i.id, style.text_color, style.bg_color);
     let size = (style.font_size as f32 * k as f32).clamp(1., 512.);
     let width = px(wrap_width(i.width.max(minimum_width(size, k)), k));
-    let column = div()
+    let column = style
+        .format(div(), k)
         .relative()
         .w(width + px(2.))
         .h_full()
@@ -265,6 +292,29 @@ pub(super) fn card(
         .min_h_0();
     let column = if let Some(input) = editor {
         let paste = input.clone();
+        // Component 0.5.1 paints ShapedLine at the editor origin. For an aligned
+        // single line, move the input and its hit testing together with the glyphs.
+        let offset = if style.align != 0 && !i.note_text.contains('\n') {
+            let mut text = window.text_style();
+            text.font_family = style.font_family.clone().into();
+            text.font_weight = if style.bold {
+                FontWeight::BOLD
+            } else {
+                FontWeight::NORMAL
+            };
+            let advance = window
+                .text_system()
+                .layout_line(
+                    &i.note_text,
+                    px(size),
+                    &[text.to_run(i.note_text.len())],
+                    None,
+                )
+                .width;
+            (width - advance).max(px(0.)) * if style.align == 1 { 0.5 } else { 1. }
+        } else {
+            px(0.)
+        };
         // Input subtracts RIGHT_MARGIN for wrapping. Keep the caret inside
         // the clip and the vertical scrollbar outside it. An extra line
         // below the clip absorbs cursor tracking during a wrap transition.
@@ -283,8 +333,8 @@ pub(super) fn card(
                 div()
                     .absolute()
                     .top_0()
-                    .left_0()
-                    .w(width + px(INPUT_MARGIN + SCROLLBAR_GUTTER))
+                    .left(offset)
+                    .w(editor_width(width))
                     .h(height)
                     .child(
                         style.format(
@@ -303,7 +353,16 @@ pub(super) fn card(
     } else {
         column.child(
             style
-                .format(div().w(width).min_w_0().whitespace_normal(), k)
+                .format(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(width)
+                        .min_w_0()
+                        .whitespace_normal(),
+                    k,
+                )
                 .child(i.note_text.clone()),
         )
     };
@@ -316,11 +375,9 @@ pub(super) fn card(
 }
 impl Studio {
     pub(super) fn start_note(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let k = self.board.view.k;
-        let Some(i) = self.board.current_mut().filter(|i| i.kind == "note") else {
+        let Some(i) = self.board.current().filter(|i| i.kind == "note") else {
             return;
         };
-        fit(i, k, Some(w), cx);
         let text = i.note_text.clone();
         self.board.editing = Some(i.id.clone());
         self.board.ink.tool = Tool::Off;
@@ -328,7 +385,10 @@ impl Studio {
         self.board.drag = None;
         self.note_input.update(cx, |state, cx| {
             state.set_value(text, w, cx);
-            state.focus(w, cx)
+            state.focus(w, cx);
+            use gpui_component::input::RopeExt;
+            let end = state.text().offset_to_position(state.text().len());
+            state.set_cursor_position(end, w, cx);
         });
     }
     // set_soft_wrap also clears scroll_handle.x without touching the
@@ -354,8 +414,11 @@ impl Studio {
                 .as_mut()
                 .and_then(|b| b.items.iter_mut().find(|i| i.id == *id))
         {
+            if i.note_text == text {
+                return;
+            }
             i.note_text = text;
-            fit(i, self.board.view.k, Some(w), cx);
+            fit_layout(i, self.board.view.k, Some(w), cx, true);
         }
     }
 }
@@ -973,4 +1036,31 @@ pub(super) fn raster(
         },
     );
     img
+}
+
+#[core::prelude::v1::test]
+fn first_line_grows_in_steps() {
+    let mut width = 92.;
+    for needed in [64., 92., 93., 98., 104., 94.] {
+        width = grow_width(width, needed);
+        assert!(width >= needed);
+    }
+    assert_eq!(width, 117.);
+    assert_eq!(grow_width(width, 316.), AUTO_MAX);
+}
+#[core::prelude::v1::test]
+fn editor_matches_display_width_and_unicode_end() {
+    use gpui_component::input::{Rope, RopeExt};
+    for k in [0.25, 1., 3.] {
+        let display = wrap_width(190., k);
+        let editor = f32::from(editor_width(px(display)));
+        assert_eq!(editor - SCROLLBAR_GUTTER - INPUT_MARGIN, display);
+    }
+    for text in ["", "a\n镜🙂", "abc\n"] {
+        let rope = Rope::from(text);
+        assert_eq!(
+            rope.position_to_offset(&rope.offset_to_position(text.len())),
+            text.len()
+        );
+    }
 }

@@ -4,9 +4,7 @@ use std::time::Instant;
 use viewer::Pair;
 
 fn contraction(seconds: f32) -> f32 {
-    (std::f32::consts::PI * (seconds / 0.38).clamp(0., 1.))
-        .sin()
-        .max(0.)
+    0.5 - 0.5 * (std::f32::consts::TAU * (seconds % 0.76) / 0.76).cos()
 }
 
 pub fn badge(count: usize) -> Option<Div> {
@@ -33,7 +31,7 @@ pub fn corner(count: usize) -> Option<Div> {
 type Rect = [f32; 4];
 
 #[derive(Clone, Copy)]
-struct Mapping {
+pub(crate) struct Mapping {
     crop: Rect,
     turns: u8,
     flip_x: bool,
@@ -41,7 +39,7 @@ struct Mapping {
 }
 
 impl Mapping {
-    fn from(fx: &media::Effects) -> Self {
+    pub(crate) fn from(fx: &media::Effects) -> Self {
         let [x, y, w, h] = fx
             .crop
             .as_deref()
@@ -77,7 +75,7 @@ impl Mapping {
         }
         self.mirror((x, y))
     }
-    fn visible(self, [l, t, r, b]: Rect) -> Option<Rect> {
+    pub(crate) fn visible(self, [l, t, r, b]: Rect) -> Option<Rect> {
         let [x, y, u, v] =
             ordered(self.to_view((l, t)), self.to_view((r, b))).map(|v| v.clamp(0., 1.));
         (x < u && y < v).then_some([x, y, u, v])
@@ -109,6 +107,45 @@ impl Frame {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Adjustment {
+    id: i64,
+    direction: (i8, i8),
+    original: Rect,
+}
+
+impl Adjustment {
+    fn bounds(self, map: Mapping, size: Pair, (a, b): (Pair, Pair)) -> Rect {
+        if a == b {
+            return self.original;
+        }
+        let [l, t, r, d] = self.original;
+        let [x, y, u, v] = ordered(map.to_view((l, t)), map.to_view((r, d)));
+        // Use the full rectangle so clipping at a crop edge never discards hidden pixels.
+        let axis = |lo: f32, hi: f32, delta: f32, dir: i8, pixels: f32| {
+            let min = (8. / pixels).clamp(0.01, 1.);
+            match dir {
+                -1 => (
+                    (lo.max(0.) + delta).clamp(0., (hi.min(1.) - min).max(0.)),
+                    hi,
+                ),
+                1 => (
+                    lo,
+                    (hi.min(1.) + delta).clamp((lo.max(0.) + min).min(1.), 1.),
+                ),
+                _ if self.direction == (0, 0) => {
+                    let shift = delta.clamp((-lo).min(0.), (1. - hi).max(0.));
+                    (lo + shift, hi + shift)
+                }
+                _ => (lo, hi),
+            }
+        };
+        let (x, u) = axis(x, u, b.0 - a.0, self.direction.0, size.0);
+        let (y, v) = axis(y, v, b.1 - a.1, self.direction.1, size.1);
+        ordered(map.to_image((x, y)), map.to_image((u, v)))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Editor {
     asset: String,
@@ -124,18 +161,16 @@ pub(crate) struct Editor {
     selected: Option<i64>,
     focus: Option<i64>,
     region: board::Region,
+    adjustment: Option<Adjustment>,
     pub drag: Option<(Pair, Pair)>,
 }
 
 impl Editor {
     pub fn tick(&mut self) -> bool {
-        let Some(start) = self.pulse else {
-            return false;
-        };
-        if start.elapsed().as_secs_f32() >= 0.38 {
-            self.pulse = None
+        if self.hovered.is_none() {
+            self.pulse = None;
         }
-        true
+        self.pulse.is_some()
     }
     pub fn stop(&mut self) {
         if self.board_item.is_some() {
@@ -143,6 +178,7 @@ impl Editor {
         }
         self.hovered = None;
         self.pulse = None;
+        self.adjustment = None;
         self.drawing = false;
         self.drag = None;
     }
@@ -154,6 +190,7 @@ impl Editor {
         picture: Option<(Arc<RenderImage>, (u32, u32))>,
         zoom: f32,
         pan: Pair,
+        clip: Option<Rect>,
         cx: &Context<Studio>,
     ) -> Div {
         let region = self.region.clone();
@@ -208,6 +245,7 @@ impl Editor {
                         let p = frame.at(viewer::xy(e.position - s.marks.region.get().origin));
                         if (0.0..=1.).contains(&p.0) && (0.0..=1.).contains(&p.1) {
                             s.viewer.cancel();
+                            s.marks.adjustment = None;
                             s.marks.drag = Some((p, p));
                             s.marks.selected = None;
                         }
@@ -217,8 +255,13 @@ impl Editor {
                 .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
                     if let Some((start, _)) = s.marks.drag {
                         let (x, y) = frame.at(viewer::xy(e.position - s.marks.region.get().origin));
-                        s.marks.drag = (e.pressed_button == Some(MouseButton::Left))
-                            .then_some((start, (x.clamp(0., 1.), y.clamp(0., 1.))));
+                        let end = if s.marks.adjustment.is_some() {
+                            (x, y)
+                        } else {
+                            (x.clamp(0., 1.), y.clamp(0., 1.))
+                        };
+                        s.marks.drag =
+                            (e.pressed_button == Some(MouseButton::Left)).then_some((start, end));
                         cx.stop_propagation();
                         cx.notify();
                     }
@@ -231,7 +274,15 @@ impl Editor {
                     cx.stop_propagation();
                     let (x, y) = frame.at(viewer::xy(e.position - s.marks.region.get().origin));
                     let b = (x.clamp(0., 1.), y.clamp(0., 1.));
-                    if (a.0 - b.0).abs() * frame.size.0 >= 4.
+                    if let Some(edit) = s.marks.adjustment.take() {
+                        if ((x - a.0) * frame.size.0).hypot((y - a.1) * frame.size.1) < 2. {
+                            s.right = true;
+                            s.single = true;
+                            s.marks.focus = Some(edit.id);
+                        } else {
+                            s.update_mark(edit.id, edit.bounds(map, frame.size, (a, (x, y))));
+                        }
+                    } else if (a.0 - b.0).abs() * frame.size.0 >= 4.
                         && (a.1 - b.1).abs() * frame.size.1 >= 4.
                     {
                         s.add_mark(ordered(map.to_image(a), map.to_image(b)));
@@ -243,7 +294,9 @@ impl Editor {
                 .on_mouse_up(MouseButton::Left, cx.listener(finish))
                 .on_mouse_up_out(MouseButton::Left, cx.listener(finish));
         }
-        if let Some((a, b)) = self.drag {
+        if let Some((a, b)) = self.drag
+            && self.adjustment.is_none()
+        {
             let [l, t, r, b] = ordered(a, b);
             layer = layer.child(outline(
                 (
@@ -254,7 +307,14 @@ impl Editor {
                 true,
             ));
         }
-        layer.children(frame.boxes(&self.rows, map, extent, "preview", Some(self), cx))
+        layer.children(frame.boxes(
+            &self.rows,
+            map,
+            clip.unwrap_or([0., 0., extent.0, extent.1]),
+            "preview",
+            Some(self),
+            cx,
+        ))
     }
 }
 
@@ -276,14 +336,20 @@ impl Frame {
         self,
         rows: &[Annotation],
         map: Mapping,
-        extent: Pair,
+        [left_edge, top_edge, right, bottom]: Rect,
         key: &str,
         editor: Option<&Editor>,
         cx: &Context<Studio>,
     ) -> Vec<Stateful<Div>> {
         let mut boxes = Vec::new();
+        let editing = editor.is_some_and(|e| e.drawing);
         for (n, row) in rows.iter().enumerate() {
-            let Some([l, t, r, b]) = map.visible(row.bounds) else {
+            let adjustment = editor
+                .and_then(|e| e.adjustment.zip(e.drag))
+                .filter(|(edit, _)| edit.id == row.id);
+            let bounds =
+                adjustment.map_or(row.bounds, |(edit, drag)| edit.bounds(map, self.size, drag));
+            let Some([l, t, r, b]) = map.visible(bounds) else {
                 continue;
             };
             let id = row.id;
@@ -291,11 +357,11 @@ impl Frame {
             let y = self.origin.1 + t * self.size.1;
             let w = (r - l) * self.size.0;
             let h = (b - t) * self.size.1;
-            if x + w <= 0. || y + h <= 0. || x >= extent.0 || y >= extent.1 {
+            if x + w <= left_edge || y + h <= top_edge || x >= right || y >= bottom {
                 continue;
             }
             let hover = editor.filter(|e| e.hovered == Some(id));
-            let show = hover.is_some() || editor.is_some_and(|e| e.drawing);
+            let show = hover.is_some() || editing;
             let active = hover.is_some() || editor.is_some_and(|e| e.selected == Some(id));
             let inset = hover.and_then(|e| e.pulse).map_or(0., |start| {
                 contraction(start.elapsed().as_secs_f32()) * (w.min(h) * 0.13).min(14.)
@@ -314,60 +380,120 @@ impl Frame {
                     (w - 2. * inset, h - 2. * inset),
                     active,
                 ));
-            let ax = (x + inset).max(11.).min((extent.0 - 12.).max(11.));
-            let ay = (y + inset).max(11.).min((extent.1 - 12.).max(11.));
+            let ax = (x + w * 0.5).clamp(left_edge + 17., (right - 17.).max(left_edge + 17.));
+            let ay = (y + h * 0.5).clamp(top_edge + 17., (bottom - 17.).max(top_edge + 17.));
             let name = row.text.trim();
-            if !name.is_empty() && extent.0 > 56. {
-                let width = (extent.0 - 8.).min(220.);
-                let align_right = ax + 16. + width > extent.0 - 4.;
-                let end = (ax + w - 2. * inset).min(extent.0 - 4.).max(width + 4.);
-                let top = if ay >= 41. { ay - 40. } else { ay + 14. };
+            if !name.is_empty() && right - left_edge > 56. {
+                let width = (right - left_edge - 8.)
+                    .min(300.)
+                    .min(32. + 17. * name.chars().take(16).count() as f32);
+                let left = (ax - width * 0.5)
+                    .clamp(left_edge + 4., (right - width - 4.).max(left_edge + 4.));
+                let top = if ay + 56. <= bottom {
+                    ay + 20.
+                } else {
+                    (ay - 56.).max(top_edge)
+                };
                 hit = hit.child(
-                    div()
+                    bar()
                         .absolute()
-                        .when(align_right, |d| d.right(px(x + w - end)))
-                        .when(!align_right, |d| d.left(px(ax + 16. - x)))
+                        .left(px(left - x))
                         .top(px(top - y))
-                        .max_w(px(width))
-                        .rounded_md()
-                        .px_2()
-                        .py_1()
-                        .bg(rgba(0x121921ef))
-                        .text_color(rgb(0xffffff))
-                        .text_xs()
-                        .truncate()
-                        .child(name.to_owned()),
+                        .w(px(width))
+                        .justify_center()
+                        .child(
+                            div()
+                                .max_w(px(width))
+                                .rounded_full()
+                                .px_3()
+                                .py_1()
+                                .border_1()
+                                .border_color(rgba(0xffffff38))
+                                .shadow_md()
+                                .bg(rgba(0x0f1722f2))
+                                .text_color(rgb(0xffffff))
+                                .text_size(px(16.))
+                                .line_height(px(24.))
+                                .truncate()
+                                .child(name.to_owned()),
+                        ),
                 );
             }
-            hit = hit.child(
-                bar()
+            let badge = bar()
+                .absolute()
+                .left(px(ax - x - 17.))
+                .top(px(ay - y - 17.))
+                .size(px(34.))
+                .rounded_full()
+                .border_2()
+                .border_color(rgb(0xffffff))
+                .bg(rgb(0x0a84ff))
+                .text_color(rgb(0xffffff))
+                .text_size(px(17.))
+                .font_weight(FontWeight::BOLD)
+                .justify_center()
+                .shadow_md()
+                .child((n + 1).to_string());
+            if editing {
+                let original = row.bounds;
+                let begin = move |direction| {
+                    cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                        if e.modifiers.alt || s.board.space {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        w.focus(&s.focus);
+                        s.viewer.cancel();
+                        let p = self.at(viewer::xy(e.position - s.marks.region.get().origin));
+                        s.marks.drag = Some((p, p));
+                        s.marks.adjustment = Some(Adjustment {
+                            id,
+                            direction,
+                            original,
+                        });
+                        s.marks.selected = Some(id);
+                        cx.notify();
+                    })
+                };
+                hit = hit
+                    .cursor(if adjustment.is_some() {
+                        CursorStyle::ClosedHand
+                    } else {
+                        CursorStyle::OpenHand
+                    })
+                    .on_mouse_down(MouseButton::Left, begin((0, 0)));
+                let mut handles = div()
                     .absolute()
-                    .left(px(ax - x - 11.))
-                    .top(px(ay - y - 11.))
-                    .size(px(23.))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(rgb(0xffffff))
-                    .bg(rgb(0x087bf5))
-                    .text_color(rgb(0xffffff))
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .justify_center()
-                    .shadow_sm()
-                    .child((n + 1).to_string())
-                    .when(editor.is_some_and(|e| e.drawing), |d| {
-                        d.cursor_pointer().on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |s, _, _, cx| {
-                                cx.stop_propagation();
-                                s.right = true;
-                                s.single = true;
-                                s.marks.focus = Some(id);
-                                cx.notify()
-                            }),
-                        )
-                    }),
-            );
+                    .inset_0()
+                    .when(!active, |d| d.opacity(0.).hover(|d| d.opacity(1.)));
+                for (dx, dy) in board::RESIZE_ZONES {
+                    let (left, top, zw, zh) = board::resize_zone(w.into(), h.into(), dx, dy);
+                    let zone = bar()
+                        .absolute()
+                        .left(px(left as f32))
+                        .top(px(top as f32))
+                        .w(px(zw as f32))
+                        .h(px(zh as f32))
+                        .justify_center()
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .rounded_sm()
+                                .bg(rgb(0xffffff))
+                                .border_1()
+                                .border_color(rgb(0x0a84ff)),
+                        );
+                    handles = handles.child(
+                        board::resize_cursor(zone, dx, dy)
+                            .on_mouse_down(MouseButton::Left, begin((dx, dy))),
+                    );
+                }
+                hit = hit
+                    .child(badge.on_mouse_down(MouseButton::Left, begin((0, 0))))
+                    .child(handles);
+            } else {
+                hit = hit.child(badge);
+            }
             boxes.push(hit);
         }
         boxes
@@ -378,6 +504,7 @@ pub fn passive(
     rows: &[Annotation],
     item: &folio_core::models::BoardItem,
     size: Pair,
+    clip: Rect,
     cx: &Context<Studio>,
 ) -> Vec<Stateful<Div>> {
     let map = Mapping::from(&media::Effects::from_item(item, false));
@@ -385,7 +512,7 @@ pub fn passive(
         origin: (0., 0.),
         size,
     }
-    .boxes(rows, map, size, &item.id, None, cx)
+    .boxes(rows, map, clip, &item.id, None, cx)
 }
 
 impl Studio {
@@ -485,6 +612,20 @@ impl Studio {
             if !editing {
                 self.flush_mark_text();
             }
+        }
+    }
+    fn update_mark(&mut self, id: i64, bounds: Rect) {
+        if !self.marks.local {
+            let Some(db) = &self.db else {
+                return self.error("素材库不可用");
+            };
+            if let Err(e) = db.update_annotation_bounds(&self.marks.asset, id, bounds) {
+                return self.error(e);
+            }
+        }
+        if let Some(row) = self.marks.rows.iter_mut().find(|row| row.id == id) {
+            row.bounds = bounds;
+            self.store_marks(false);
         }
     }
     fn add_mark(&mut self, bounds: Rect) {
@@ -777,8 +918,53 @@ mod tests {
     #[core::prelude::v1::test]
     fn pulse_returns_to_original_bounds() {
         assert_eq!(contraction(0.), 0.);
-        assert_eq!(contraction(0.19), 1.);
-        assert_eq!(contraction(0.5), 0.);
+        assert_eq!(contraction(0.38), 1.);
+        assert_eq!(contraction(0.76), 0.);
+    }
+    #[core::prelude::v1::test]
+    fn pulse_repeats_until_leave() {
+        for i in 1..6 {
+            assert!((contraction(i as f32 * 0.76 + 0.38) - 1.).abs() < 0.0001);
+        }
+        let mut e = Editor {
+            hovered: Some(1),
+            pulse: Some(Instant::now()),
+            ..Default::default()
+        };
+        assert!(e.tick());
+        e.hovered = None;
+        assert!(!e.tick());
+    }
+    #[core::prelude::v1::test]
+    fn move_and_eight_handles_follow_view_axes() {
+        let mut fx = media::Effects::default();
+        fx.turns = 1;
+        fx.flip_y = true;
+        fx.crop = Some(r#"{"x":0.25,"y":0.1,"w":0.5,"h":0.8}"#.into());
+        let map = Mapping::from(&fx);
+        let original = ordered(map.to_image((0.2, 0.2)), map.to_image((0.6, 0.6)));
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let edit = Adjustment {
+                    id: 1,
+                    original,
+                    direction: (dx, dy),
+                };
+                let result = edit.bounds(map, (100., 100.), ((0., 0.), (1., 1.)));
+                let view = map.visible(result).unwrap();
+                let axis = |d| match d {
+                    -1 => (0.52, 0.6),
+                    1 => (0.2, 1.),
+                    _ if dx == dy => (0.6, 1.),
+                    _ => (0.2, 0.6),
+                };
+                let (l, r) = axis(dx);
+                let (t, b) = axis(dy);
+                for (a, b) in view.into_iter().zip([l, t, r, b]) {
+                    assert!((a - b).abs() < 0.0001);
+                }
+            }
+        }
     }
     #[core::prelude::v1::test]
     fn letterbox_and_pan() {

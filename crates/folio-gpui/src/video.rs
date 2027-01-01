@@ -1430,7 +1430,7 @@ impl Studio {
                             .unwrap_or((i32::from(dim.width) as u32, i32::from(dim.height) as u32));
                         if single_image {
                             self.marks
-                                .layer(Some((pic, dimensions)), p.zoom, p.pan, cx)
+                                .layer(Some((pic, dimensions)), p.zoom, p.pan, None, cx)
                                 .into_any_element()
                         } else {
                             visual

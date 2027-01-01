@@ -257,7 +257,7 @@ fn resize(i: &mut BoardItem, dx: f64, dy: f64, x: i8, y: i8) {
     i.height = nh;
 }
 
-const RESIZE_ZONES: [(i8, i8); 8] = [
+pub(crate) const RESIZE_ZONES: [(i8, i8); 8] = [
     (0, -1),
     (0, 1),
     (-1, 0),
@@ -268,7 +268,7 @@ const RESIZE_ZONES: [(i8, i8); 8] = [
     (1, 1),
 ];
 
-fn resize_zone(w: f64, h: f64, x: i8, y: i8) -> (f64, f64, f64, f64) {
+pub(crate) fn resize_zone(w: f64, h: f64, x: i8, y: i8) -> (f64, f64, f64, f64) {
     let corner = 10_f64.min(w.min(h) * 0.25);
     let edge = 6_f64.min(w.min(h) * 0.18);
     let depth = if x != 0 && y != 0 { corner } else { edge };
@@ -282,7 +282,7 @@ fn resize_zone(w: f64, h: f64, x: i8, y: i8) -> (f64, f64, f64, f64) {
     (left, top, width, height)
 }
 
-fn resize_cursor(d: Div, x: i8, y: i8) -> Div {
+pub(crate) fn resize_cursor(d: Div, x: i8, y: i8) -> Div {
     let d = d.cursor(match (x, y) {
         (0, _) => CursorStyle::ResizeUpDown,
         (_, 0) => CursorStyle::ResizeLeftRight,
@@ -1645,13 +1645,14 @@ impl Studio {
         for i in &b.items {
             let id = i.id.clone();
             let editing = state.editing.as_deref() == Some(&i.id);
-            // Measure current composition and zoom before Input prepaint.
-            // Never persist provisional IME text or zoom-only dimensions.
+            // Committed text was already fitted on Change. Only measure provisional IME text.
             let mut preview;
-            let i = if editing {
+            let i = if let Some(value) = editing.then(|| self.note_input.read(cx).value())
+                && value.as_ref() != i.note_text.as_str()
+            {
                 preview = i.clone();
-                preview.note_text = self.note_input.read(cx).value().to_string();
-                notes::fit(&mut preview, v.k, Some(window), cx);
+                preview.note_text = value.to_string();
+                notes::fit_layout(&mut preview, v.k, Some(window), cx, true);
                 &preview
             } else {
                 i
@@ -1747,6 +1748,7 @@ impl Studio {
                     i,
                     editing.then_some(&self.note_input),
                     &state.note_popup,
+                    window,
                     v.k,
                 );
             } else if let Some(a) = asset.as_ref() {
@@ -1847,6 +1849,13 @@ impl Studio {
                 )
             }
             let (origin_x, origin_y) = (x, y);
+            // Visible canvas in card-local pixels, including partially panned images.
+            let clip = [
+                (-x as f32).max(0.),
+                (-y as f32).max(0.),
+                (f32::from(size.width) - x as f32).min(w as f32),
+                (f32::from(size.height) - y as f32).min(h as f32),
+            ];
             let mut handles = Vec::new();
             if i.kind == "image"
                 && self.marks.board_item.as_deref() != Some(&i.id)
@@ -1856,10 +1865,16 @@ impl Studio {
                 && !state.drawing_active()
                 && let Some(rows) = regions(i)
             {
-                card = card.children(annotations::passive(rows, i, (w as f32, h as f32), cx));
+                card = card.children(annotations::passive(
+                    rows,
+                    i,
+                    (w as f32, h as f32),
+                    clip,
+                    cx,
+                ));
             }
             if self.marks.board_item.as_deref() == Some(&i.id) {
-                card = card.child(self.marks.layer(None, 1., (0., 0.), cx));
+                card = card.child(self.marks.layer(None, 1., (0., 0.), Some(clip), cx));
             } else if chosen && !editing {
                 let cropping = state.draft.is_some();
                 let [l, t, r, b] = state.draft.unwrap_or([0., 0., 1., 1.]);

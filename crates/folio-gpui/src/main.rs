@@ -221,11 +221,9 @@ impl Studio {
             match event {
                 InputEvent::Change => {
                     let text = input.read(cx).value().to_string();
-                    // set_value already resets both axes on entry.
-                    if s.board.current().is_some_and(|i| i.note_text != text) {
-                        s.reset_note_scroll(w, cx);
-                    }
+                    // The observer above invalidates once for committed and marked text.
                     s.note_changed(text, w, cx);
+                    return;
                 }
                 InputEvent::Blur => s.finish_note(),
                 _ => return,

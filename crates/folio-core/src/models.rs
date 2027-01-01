@@ -274,6 +274,8 @@ pub struct BoardNode {
     pub h: f64,
     pub title: String,
     pub provider_id: Option<String>,
+    #[serde(default)]
+    pub use_annotations: bool,
     pub prompt: String,
     pub aspect_ratio: String,
     pub quality: String,
@@ -297,6 +299,7 @@ impl Default for BoardNode {
             h: 330.,
             title: "AI 生图".into(),
             provider_id: None,
+            use_annotations: false,
             prompt: String::new(),
             aspect_ratio: "auto".into(),
             quality: "medium".into(),

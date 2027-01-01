@@ -1,5 +1,5 @@
 use super::{Cleanup, Database};
-use rusqlite::{params, Result};
+use rusqlite::{Result, params};
 
 #[derive(Debug, PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Annotation {
@@ -49,6 +49,15 @@ impl<C: Cleanup> Database<C> {
         Ok(self.conn.last_insert_rowid())
     }
 
+    pub fn update_annotation_bounds(&self, asset: &str, id: i64, bounds: [f32; 4]) -> Result<()> {
+        let [l, t, r, b] = bounds;
+        self.conn.execute(
+            "UPDATE image_annotations SET x0=?,y0=?,x1=?,y1=? WHERE asset_id=? AND id=?",
+            params![l, t, r, b, asset, id],
+        )?;
+        Ok(())
+    }
+
     pub fn edit_annotation(&self, asset: &str, id: i64, text: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE image_annotations SET text=? WHERE asset_id=? AND id=?",
@@ -75,7 +84,10 @@ fn regions_survive_reopen_and_follow_asset_lifetime() {
     db.conn.execute("INSERT INTO assets(id,name,relative_path,abs_path,file_type,format,modified_at) VALUES('a','A','A','A','image','PNG','today')", []).unwrap();
     let bounds = [0.1, 0.25, 0.4, 1.];
     assert!(db.add_annotation("a", [0., 0., 0., 1.]).is_err());
-    let id = db.add_annotation("a", bounds).unwrap();
+    let id = db.add_annotation("a", [0., 0., 1., 1.]).unwrap();
+    db.update_annotation_bounds("a", id, bounds).unwrap();
+    db.update_annotation_bounds("b", id, [0., 0., 1., 1.])
+        .unwrap();
     let next = db.add_annotation("a", bounds).unwrap();
     db.edit_annotation("a", id, "眼睛").unwrap();
     db.remove_annotation("b", id).unwrap();
