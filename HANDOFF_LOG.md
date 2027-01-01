@@ -2,6 +2,8 @@
 
 ## [2027-01-01] v0.6.12 — AI 批量解析并发提速与小窗口文档排版修复
 
+- **正式发布（已完成）**：合并提交 `724cd9ec`（含 AI 批量解析保持一图一请求与 768px 画质升级 HTTP 四路并发共享连接池及 Codex CLI 两路并发、批量打标显式压低/关闭思考档并带 400/422 批次级无感自动回退、全面修复六类文档小窗口行高叠压/DOCX 宽表独立横滚/PPTX 页内纵滚与窄窗工具栏，一次全绿合入） · Tag `v0.6.12` · https://github.com/daily233/folio/releases/tag/v0.6.12 · 单次快速发布通道 `Folio GPUI Windows`（Run `53097484380`，总耗时 13 分 43 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `53097484926`，2 分 43 秒）双绿通过；已发布 `Folio_0.6.12_x64-setup.exe`（17.81 MB，`sha256:2970fec9ab2adeb50342f2d63e2177da1bf4ea26292dfbd883cf773b8ece0952`）与 `Folio-Clipper-Extension_0.6.12.zip`（0.02 MB，`sha256:411fc6c2d26e4c287ce9f9f08f5796cba3cc0f12a1a4373e0f3c3d2970fa54dd`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.12-fast-batch-and-doc-layout) 基于 origin/main 的 959384c。六份清单、四份锁文件同步至 0.6.12，UA 随包版本更新。未新增依赖，冻结目录未动，Tauri 仅同步版本。
 
 - crates/folio-gpui/src/batch.rs 与 crates/folio-core/src/ai.rs 覆盖素材右键批量打标、摘要和可选重命名。HTTP 最多四路共享客户端，Codex CLI 最多两路。保持一图一请求及 768px JPEG Q85，逐项更新进度，按输入顺序汇总成功与失败。仅批次内压低思考档，带参数请求遇 400/422 后清除参数重发一次，同批发送前复查共享标志。取消后停止领取新图，已发送的阻塞 HTTP 请求仍可能等到返回或超时。
