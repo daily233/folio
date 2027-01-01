@@ -6,6 +6,16 @@ impl AssetSource for Icons {
     }
     fn load(&self, path: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
         let data: &'static [u8] = match path {
+            "preview" => include_bytes!("../icons/preview.svg"),
+            "compare" => include_bytes!("../icons/compare.svg"),
+            "copy-image" => include_bytes!("../icons/copy-image.svg"),
+            "link" => include_bytes!("../icons/link.svg"),
+            "ai-tag" => include_bytes!("../icons/ai-tag.svg"),
+            "folder-add" => include_bytes!("../icons/folder-add.svg"),
+            "folder-open" => include_bytes!("../icons/folder-open.svg"),
+            "cover" => include_bytes!("../icons/cover.svg"),
+            "agent" => include_bytes!("../icons/agent.svg"),
+            "refresh" => include_bytes!("../icons/refresh.svg"),
             "send" => include_bytes!("../icons/send.svg"),
             "stop" => include_bytes!("../icons/stop.svg"),
             "cursor" => include_bytes!("../icons/cursor.svg"),
@@ -407,7 +417,21 @@ fn brand_versions() {
 
 #[core::prelude::v1::test]
 fn studio_action_icons() {
-    for key in ["send", "stop", "cursor"] {
+    for key in [
+        "send",
+        "stop",
+        "cursor",
+        "preview",
+        "compare",
+        "copy-image",
+        "link",
+        "ai-tag",
+        "folder-add",
+        "folder-open",
+        "cover",
+        "agent",
+        "refresh",
+    ] {
         let bytes = Icons.load(key).unwrap().unwrap();
         let svg = std::str::from_utf8(&bytes).unwrap();
         assert!(svg.contains("fill=\"none\"") && svg.contains("stroke=\"white\""));

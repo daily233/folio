@@ -228,7 +228,7 @@ impl Studio {
         }
         if self.output_prompt(&a).is_some() {
             let output = a.clone();
-            tools = tools.child(button(
+            tools = tools.child(ui::action_button(
                 "import-preview",
                 "导入到素材库",
                 cx,
@@ -236,16 +236,22 @@ impl Studio {
             ));
         }
         tools = tools
-            .child(button("copy-output", "复制原图", cx, move |s, _, _| {
-                let paths = vec![path.clone()];
-                s.background(
-                    move || {
-                        controls::copy(paths, true, Default::default()).map_err(|e| e.to_string())
-                    },
-                    |s, _, _| s.toast = Some(("已复制原图".into(), Instant::now())),
-                )
-            }))
-            .child(button(
+            .child(ui::action_button(
+                "copy-output",
+                "复制原图",
+                cx,
+                move |s, _, _| {
+                    let paths = vec![path.clone()];
+                    s.background(
+                        move || {
+                            controls::copy(paths, true, Default::default())
+                                .map_err(|e| e.to_string())
+                        },
+                        |s, _, _| s.toast = Some(("已复制原图".into(), Instant::now())),
+                    )
+                },
+            ))
+            .child(ui::action_button(
                 "place-output",
                 "放到画布",
                 cx,

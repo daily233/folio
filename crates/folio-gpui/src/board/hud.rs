@@ -209,7 +209,7 @@ pub(super) fn selection(area: Div, st: &CanvasState, cx: &Context<Studio>) -> Di
             button("selection-group", "", cx, move |s, _, _| {
                 s.group_action(grouped)
             }),
-            "group",
+            controls::action_icon("打组"),
             if grouped { "取消打组" } else { "打组" },
             grouped,
         ));
@@ -263,7 +263,7 @@ pub(super) fn selection(area: Div, st: &CanvasState, cx: &Context<Studio>) -> Di
             .rounded_lg()
             .text_size(px(17.))
             .overflow_hidden()
-            .child(icon(controls::board_symbol(op).1).size(px(22.)))
+            .child(icon(controls::action_icon(op)).size(px(22.)))
             .child(div().min_w_0().truncate().child(label)),
         );
     }
