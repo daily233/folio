@@ -1488,6 +1488,12 @@ impl Studio {
             .child(icon(controls::action_icon("置顶")))
             .when(self.pinned, |d| d.bg(rgb(0x285579))),
         );
+        let index = &self.annotation_index;
+        let regions = |item: &BoardItem| {
+            b.annotations
+                .get(&item.id)
+                .or_else(|| index.get(item.asset_id.as_ref()?))
+        };
         let tools = tools.when(
             state.selected.ids.len() == 1
                 && state.current().is_some_and(|i| i.kind == "image")
@@ -1495,14 +1501,20 @@ impl Studio {
                 && !state.workbench()
                 && !state.drawing_active(),
             |d| {
-                d.child(annotations::tool(
-                    "board-annotate",
-                    "annotate",
-                    "框选标注",
-                    self.marks.board_item.is_some(),
-                    cx,
-                    |s, _, _| s.board_marks(),
-                ))
+                d.child(
+                    annotations::tool(
+                        "board-annotate",
+                        "annotate",
+                        "框选标注",
+                        self.marks.board_item.is_some(),
+                        cx,
+                        |s, _, _| s.board_marks(),
+                    )
+                    .relative()
+                    .children(annotations::corner(
+                        state.current().and_then(regions).map_or(0, Vec::len),
+                    )),
+                )
             },
         );
         let tools = if state.draft.is_some() {
@@ -1836,6 +1848,16 @@ impl Studio {
             }
             let (origin_x, origin_y) = (x, y);
             let mut handles = Vec::new();
+            if i.kind == "image"
+                && self.marks.board_item.as_deref() != Some(&i.id)
+                && !editing
+                && state.draft.is_none()
+                && !state.workbench()
+                && !state.drawing_active()
+                && let Some(rows) = regions(i)
+            {
+                card = card.children(annotations::passive(rows, i, (w as f32, h as f32), cx));
+            }
             if self.marks.board_item.as_deref() == Some(&i.id) {
                 card = card.child(self.marks.layer(None, 1., (0., 0.), cx));
             } else if chosen && !editing {

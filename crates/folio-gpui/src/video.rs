@@ -1175,24 +1175,28 @@ impl Studio {
             if single_image {
                 use annotations::tool;
                 head = head
-                    .child(tool(
-                        "mark-image",
-                        "annotate",
-                        "框选标注",
-                        self.marks.drawing,
-                        cx,
-                        |s, _, _| {
-                            if s.marks.drawing {
-                                s.marks.stop()
-                            } else {
-                                s.marks.drawing = true;
-                                s.right = true;
-                                s.single = true;
-                                s.viewer.cancel();
-                                s.player.zoom_start = None
-                            }
-                        },
-                    ))
+                    .child(
+                        tool(
+                            "mark-image",
+                            "annotate",
+                            "框选标注",
+                            self.marks.drawing,
+                            cx,
+                            |s, _, _| {
+                                if s.marks.drawing {
+                                    s.marks.stop()
+                                } else {
+                                    s.marks.drawing = true;
+                                    s.right = true;
+                                    s.single = true;
+                                    s.viewer.cancel();
+                                    s.player.zoom_start = None
+                                }
+                            },
+                        )
+                        .relative()
+                        .children(annotations::corner(self.marks.rows.len())),
+                    )
                     .child(tool(
                         "mirror-image",
                         "flip",

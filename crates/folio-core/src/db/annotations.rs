@@ -10,6 +10,22 @@ pub struct Annotation {
 }
 
 impl<C: Cleanup> Database<C> {
+    pub fn annotation_index(&self) -> Result<std::collections::HashMap<String, Vec<Annotation>>> {
+        let mut index = std::collections::HashMap::<String, Vec<Annotation>>::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT asset_id,id,x0,y0,x1,y1,text FROM image_annotations ORDER BY id")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            index.entry(row.get(0)?).or_default().push(Annotation {
+                id: row.get(1)?,
+                bounds: [row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?],
+                text: row.get(6)?,
+            });
+        }
+        Ok(index)
+    }
+
     pub fn annotations(&self, asset: &str) -> Result<Vec<Annotation>> {
         self.conn
             .prepare(
@@ -74,11 +90,13 @@ fn regions_survive_reopen_and_follow_asset_lifetime() {
             text: "眼睛".into()
         }
     );
+    assert_eq!(db.annotation_index().unwrap()["a"], list);
     assert_eq!(list[1].id, next);
     db.remove_annotation("a", id).unwrap();
     assert_eq!(db.annotations("a").unwrap().len(), 1);
     db.conn
         .execute("DELETE FROM assets WHERE id='a'", [])
         .unwrap();
+    assert!(db.annotation_index().unwrap().is_empty());
     assert!(db.annotations("a").unwrap().is_empty());
 }
