@@ -2,6 +2,8 @@
 
 ## [2027-01-01] v0.6.16 — 识别模型下拉菜单支持框内实时搜索
 
+- **正式发布（已完成）**：合并提交 `27637f44`（含 AI 设置页识别模型框内实时多关键词搜索、相关性排序、防误关、Enter 确认与全量浏览切换，以及画布 AI 生图节点与右侧 Agent 同步按模型自适应画质、支持 GPT Image 2.x/Sunburst/Flare 真实下发 `xhigh` 极高画质并自动隐藏无画质模型行与旧模型优雅降级，一次全绿合入） · Tag `v0.6.16` · https://github.com/daily233/folio/releases/tag/v0.6.16 · 单次快速发布通道 `Folio GPUI Windows`（Run `53121478840`，总耗时 9 分 42 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `53121479232`，2 分 48 秒）双绿通过；已发布 `Folio_0.6.16_x64-setup.exe`（17.85 MB，`sha256:3bd1f9a3a1b1c211a536217af9be26237c99d250a8a71af2759a4f7e33ea13d2`）与 `Folio-Clipper-Extension_0.6.16.zip`（0.02 MB，`sha256:4c54cb1f96f846fc4a5c197f019447ed125ec50cd7ccb609db674112b72af733`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.16-model-dropdown-search) 基于 origin/main 的 d8f128b。六份清单与四份锁文件同步 0.6.16，UA 随包版本更新。冻结的 src/ 未改，src-tauri/ 仅同步版本和锁文件，未增加依赖。
 
 - settings_ai.rs 复用模型输入框。识别完成或手动展开时显示全部模型，输入时按 ID 和标签跨字段匹配全部关键词，按精确、前缀（含短名）、子串稳定排序。更新计数并滚回顶部，无匹配时保留自定义名称。Enter 确认首项或保留精确 ID 和自定义名称，回填后不重开。
