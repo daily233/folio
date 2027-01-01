@@ -8,17 +8,24 @@ pub fn zoom_around(
     cursor_from_center: Pair,
     stage: Pair,
 ) -> Pair {
-    if new_zoom <= 1. {
-        return (0., 0.);
-    }
-    let axis = |p: f32, c: f32, n: f32| {
-        let b = (new_zoom - 1.) * n / 2.;
-        (c - (c - p) * (new_zoom / old_zoom.max(f32::EPSILON))).clamp(-b, b)
-    };
-    (
-        axis(pan.0, cursor_from_center.0, stage.0),
-        axis(pan.1, cursor_from_center.1, stage.1),
+    let ratio = new_zoom / old_zoom.max(f32::EPSILON);
+    let axis = |p: f32, c: f32| c - (c - p) * ratio;
+    clamp_pan(
+        (
+            axis(pan.0, cursor_from_center.0),
+            axis(pan.1, cursor_from_center.1),
+        ),
+        new_zoom,
+        stage,
     )
+}
+
+pub fn clamp_pan(pan: Pair, zoom: f32, stage: Pair) -> Pair {
+    let axis = |p: f32, n: f32| {
+        let bound = (n * (zoom + 1.) / 2. - 48.).max(0.);
+        p.clamp(-bound, bound)
+    };
+    (axis(pan.0, stage.0), axis(pan.1, stage.1))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -77,7 +84,7 @@ mod tests {
         let c = (75., -55.);
         let mut p = (20., -10.);
         let mut z = 2.;
-        for next in [MAX, 4., 2.] {
+        for next in [MAX, 4., 2., 1., 0.5, 0.25, 1., 2.] {
             let q = zoom_around(p, z, next, c, (500., 300.));
             assert_eq!(
                 ((c.0 - p.0) / z, (c.1 - p.1) / z),
@@ -87,13 +94,25 @@ mod tests {
             z = next;
         }
         assert_eq!(zoom_around(p, z, 4., (0., 0.), (500., 300.)), (40., -20.));
-        for k in [1., 0.5, 0.25] {
-            assert_eq!(zoom_around(p, z, k, c, (500., 300.)), (0., 0.))
+    }
+    #[test]
+    fn free_pan_and_sample() {
+        let pane = Pane::new((200., 200.), (120., 105.), false, 1.);
+        for z in [1., 0.5] {
+            let p = clamp_pan((10., -5.), z, pane.size);
+            assert_eq!(p, (10., -5.));
+            let q = zoom_around(p, z, z / 2., pane.cursor, pane.size);
+            assert_eq!(q, (15., 0.));
+            assert_eq!(
+                pane.pixel(p, z, (400, 200)),
+                pane.pixel(q, z / 2., (400, 200))
+            );
+            assert_eq!(
+                pane.pixel(p, z, (400, 200)),
+                Some(if z == 1. { (220, 120) } else { (240, 140) })
+            );
         }
-        assert_eq!(
-            zoom_around((500., -500.), 2., 2., c, (500., 300.)),
-            (250., -150.)
-        );
+        assert_eq!(clamp_pan((900., -900.), 2., (500., 300.)), (702., -402.));
     }
     #[test]
     fn contain() {

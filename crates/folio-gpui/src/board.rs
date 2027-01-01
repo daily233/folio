@@ -100,6 +100,19 @@ impl Default for View {
         }
     }
 }
+fn in_viewport(item: &BoardItem, view: View, size: (f32, f32)) -> bool {
+    // Keep the HUD available until the canvas has been measured.
+    if size.0 <= 0. || size.1 <= 0. {
+        return true;
+    }
+    let x = item.x * view.k + view.x;
+    let y = item.y * view.k + view.y;
+    x + item.width * view.k > 0.
+        && x < f64::from(size.0)
+        && y + item.height * view.k > 0.
+        && y < f64::from(size.1)
+}
+
 impl View {
     fn fit(
         mut items: impl Iterator<Item = (f64, f64, f64, f64)>,
@@ -595,8 +608,12 @@ impl CanvasState {
         {
             return None;
         }
-        self.current()
-            .filter(|i| i.kind == "note" && self.selected.ids.contains(&i.id))
+        let size = self.region.get().size;
+        self.current().filter(|i| {
+            i.kind == "note"
+                && self.selected.ids.contains(&i.id)
+                && in_viewport(i, self.view, (size.width.into(), size.height.into()))
+        })
     }
     fn sync_note_popup(&mut self) {
         let visible = self.note_hud().map(|i| i.id.clone());
@@ -2547,6 +2564,52 @@ fn photo_state() -> CanvasState {
         }),
         ..Default::default()
     }
+}
+#[core::prelude::v1::test]
+fn note_hud_viewport() {
+    use note_hud::Menu::*;
+    let mut st = photo_state();
+    let item = &mut st.active.as_mut().unwrap().items[0];
+    item.kind = "note".into();
+    (item.x, item.y, item.width, item.height) = (20., 10., 40., 30.);
+    st.selected.select("p".into(), false);
+    st.region
+        .set(Bounds::new(Point::default(), size(px(200.), px(100.))));
+    assert!(st.note_hud().is_some());
+
+    for (x, y, menu) in [
+        (-60., 0., TextColor),
+        (180., 0., Font),
+        (0., -40., Size),
+        (0., 90., BgColor),
+    ] {
+        st.note_popup.toggle("p", menu);
+        st.note_popup.hover("p", menu, 3, true);
+        st.sync_note_popup();
+        assert_eq!(st.note_popup.popup("p").unwrap().hover, Some(3));
+        st.view = View { x, y, k: 1. };
+        st.sync_note_popup();
+        assert!(st.note_hud().is_none());
+        assert!(st.note_popup.popup("p").is_none());
+        assert_eq!(st.note_popup.preview("p", 1, 2), (1, 2));
+
+        st.view = View::default();
+        st.sync_note_popup();
+        assert!(st.note_hud().is_some());
+        assert!(st.note_popup.popup("p").is_none());
+    }
+
+    st.view = View {
+        x: -119.,
+        y: -79.,
+        k: 2.,
+    };
+    assert!(st.note_hud().is_some()); // Only one pixel remains on each axis.
+    st.view.k = 0.5;
+    assert!(st.note_hud().is_none());
+    let item = st.current().unwrap();
+    assert!(in_viewport(item, st.view, (0., 100.)));
+    assert!(in_viewport(item, st.view, (200., -1.)));
 }
 #[core::prelude::v1::test]
 fn note_hud_selection() {

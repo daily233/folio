@@ -692,12 +692,10 @@ pub(super) fn stored_prompt(i: &BoardItem) -> Option<String> {
         .filter(|p| !p.trim().is_empty())
 }
 fn board_prompt(b: &Board, i: &BoardItem) -> Option<String> {
-    stored_prompt(i).or_else(|| {
-        b.recipes
-            .iter()
-            .find(|n| n.id == i.id)
-            .map(|n| n.prompt.trim().to_owned())
-    })
+    match b.recipes.iter().find(|n| n.id == i.id) {
+        Some(recipe) => Some(super::nodes::recipe_prompt(b, i, recipe)),
+        None => stored_prompt(i),
+    }
 }
 pub(super) fn generated(root: &Path, bytes: &[u8], prompt: &str) -> Result<BoardItem, String> {
     let dir = directory().ok_or("画布缓存目录不可用")?;

@@ -85,6 +85,20 @@ impl Studio {
             .min_h_0()
             .w_full()
             .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                    if e.click_count == 2
+                        && !e.modifiers.alt
+                        && let Some(v) = &mut s.board.graph.compare
+                    {
+                        v.zoom = 1.;
+                        v.pan = Default::default();
+                        cx.stop_propagation();
+                        cx.notify()
+                    }
+                }),
+            )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|s, _, _, _| {
