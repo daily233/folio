@@ -1,4 +1,5 @@
 use super::*;
+use board::archive::ExportState;
 use drag_out::{Badge, Originals};
 use folio_core::models::FolderNode;
 use gpui_component::input::Input;
@@ -1718,20 +1719,64 @@ impl Render for Studio {
         if let Some(tab) = self.settings {
             root = root.child(self.settings_panel(tab, cx));
         }
-        let popup = stack()
-            .occlude()
-            .absolute()
-            .bottom_4()
-            .right_4()
-            .w(px(280.))
-            .p_3()
-            .rounded_lg()
-            .bg(rgb(CARD))
-            .border_1()
-            .border_color(line())
-            .shadow_lg();
+        let popup = || {
+            stack()
+                .occlude()
+                .absolute()
+                .bottom_4()
+                .right_4()
+                .w(px(280.))
+                .p_3()
+                .rounded_lg()
+                .bg(rgb(CARD))
+                .border_1()
+                .border_color(line())
+                .shadow_lg()
+        };
+        if let Some(state) = &self.folio_export {
+            let mut panel = popup()
+                .when(self.status.is_some(), |v| v.bottom(px(128.)))
+                .min_w_0()
+                .overflow_hidden()
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            let (label, detail) = match state {
+                ExportState::Choosing => ("请选择保存位置", None),
+                ExportState::Packing => ("正在打包画布原件…", None),
+                ExportState::Saved(path, count) => {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    let detail = if *count == 0 {
+                        name.into_owned()
+                    } else {
+                        format!("{count} 项原件缺失 · {name}")
+                    };
+                    ("画布已导出", Some(detail))
+                }
+                ExportState::Failed(e) => ("导出画布失败", Some(e.clone())),
+            };
+            let mut title = bar().child(div().flex_1().child(label));
+            if let ExportState::Saved(path, _) = state {
+                let path = path.clone();
+                title = title.child(button(
+                    "folio-reveal",
+                    "定位文件",
+                    cx,
+                    move |_, _, cx| cx.reveal_path(&path),
+                ));
+            }
+            if let Some(detail) = detail {
+                title = title.child(
+                    button("folio-dismiss", "", cx, |s, _, _| s.folio_export = None)
+                        .child(icon("close")),
+                );
+                panel = panel.child(title).child(div().text_sm().child(detail));
+            } else {
+                panel = panel.child(title);
+            }
+            root = root.child(panel);
+        }
         if let Some((label, n, total)) = &self.status {
-            let mut panel = popup.child(
+            let mut panel = popup().child(
                 bar()
                     .child(
                         div()

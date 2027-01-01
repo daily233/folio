@@ -1,5 +1,15 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2027-01-01] v0.6.17 追补 — 修复画布保存后未生成 .folio 文件
+
+[修复分支](https://github.com/daily233/folio/tree/codex/v0.6.17-export-fix) 基于 origin/main 的 6f92c2c，维持 0.6.17。未修改已发布的包或标签。
+
+- 在旧导出逻辑复现：磁盘原件为 PNG，素材显示名没有后缀，保存报“缺少扩展名”，整个工程未生成。原有短时状态还可能被后台 Idle 清除。没有用户的原始画布，尚不能确认其机器上的具体原因。
+- board/archive.rs 统一处理侧栏画布管理和画布空白区右键导出。按原件后缀及当前素材类型校验，兼容旧画布分类，保留安全名称检查和文档白名单。补后缀保留多点文件名，防止隐式覆盖。同步后关闭临时文件再提交，核对最终文件大小。main.rs、ui.rs 单独显示打包、失败详情和成功定位，支持关闭和 Esc。
+- board/archive/tests.rs 增加旧分类及无后缀显示名往返、中文多点文件名及覆盖保护、目标为目录时失败清理三个用例。
+- Linux 验证通过。核心 138 项通过、1 项按声明忽略，GPUI 库 18 项、客户端 232 项通过。三个项目 cargo check --locked、cargo fmt --check、剪藏测试、三份扩展脚本语法、三份工作流 YAML 解析和 git diff --check 通过。
+- 下一步在 Windows 用实际画布复核两处菜单、保存对话框、本机和同步目录、定位文件、文件占用提示和跨机导入。未触发 Windows 工作流、合并、打标签或发布。
+
 ## [2027-01-01] v0.6.17 — 独立画布工程格式 (.folio) 导出与跨电脑导入
 
 - **正式发布（已完成）**：合并提交 `1024d6aa`（含全新 `.folio` 独立画布工程格式无损 ZIP 打包与 SHA-256 去重原子写入、跨电脑导入方案 A 同哈希复用与外部缓存零污染素材库、六类媒体右键入库索引修复、双右键菜单/侧栏按钮/拖放打开与 Windows NSIS `.folio` 双击文件关联，385 项测试一次全绿合入） · Tag `v0.6.17` · https://github.com/daily233/folio/releases/tag/v0.6.17 · 单次快速发布通道 `Folio GPUI Windows`（Run `53123149669`，总耗时 10 分 00 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `53123151409`，2 分 59 秒）双绿通过；已发布 `Folio_0.6.17_x64-setup.exe`（17.99 MB，`sha256:b0a8ef6000b61eedc704630f6b387c45d43f4b10e52fc15790b93ce84493e01b`）与 `Folio-Clipper-Extension_0.6.17.zip`（0.02 MB，`sha256:addff186da704ab118eaf881aaf798f3c9675257b33f4240d70128295367de54`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。

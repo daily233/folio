@@ -91,6 +91,7 @@ struct Studio {
     marquee: Option<marquee::Marquee>,
     scroll: UniformListScrollHandle,
     reveal: bool,
+    folio_export: Option<board::archive::ExportState>,
     toast_message: String,
     toast: Option<(&'static str, std::time::Instant)>,
     name: Entity<InputState>,
@@ -537,6 +538,7 @@ impl Studio {
             marquee: None,
             scroll: Default::default(),
             reveal: false,
+            folio_export: None,
             toast_message: String::new(),
             toast: None,
             name,
@@ -806,6 +808,14 @@ impl Studio {
                     self.finish_note()
                 } else if !self.board.panel.is_empty() {
                     self.cancel_board_panel()
+                } else if matches!(
+                    self.folio_export,
+                    Some(
+                        board::archive::ExportState::Saved(..)
+                            | board::archive::ExportState::Failed(_)
+                    )
+                ) {
+                    self.folio_export = None;
                 } else if self.board.active.is_some() {
                     if self.board.grading.take().is_some() {
                         self.end_drag();
