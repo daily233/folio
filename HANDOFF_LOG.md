@@ -1,5 +1,13 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2027-01-01] v0.6.20 — 素材库与画布的图片框选标注、预览变换
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.20-preview-annotations) 基于 31ded52。六份清单与四份锁文件同步 0.6.20。冻结的 src/ 未改，兼容层仅同步版本。
+
+- GPUI annotations.rs、video.rs、drawer.rs、media.rs、icons.rs 共用原图归一化坐标。单图顶部依次为框选标注、水平翻转、顺时针 90°、原像素、适应。保留切图、滚轮、中键及吸色。预览变换不写原件。右栏显示局部图、序号、编辑与删除，点击编号可定位。
+- board.rs、controls.rs、ui.rs 接入画布单图工具栏及右键菜单，退出恢复 Agent。core/db/annotations.rs 按素材 ID 共享本机标注。外部图片和导入工程的标注副本由 board_graphs 持久化。board/archive.rs 导出携带标注，导入重映射画布项 ID，不覆盖目标机素材库标注。修复抽屉及 Agent 添加参考按钮的重复 hover 调试断言。
+- Linux 核心 139 项通过、1 项按声明忽略，GPUI 19 + 241 项通过，覆盖持久化、删除、旋转翻转裁切、留白、平移、工程往返。三项目 cargo check --locked、格式、扩展测试和脚本语法、SVG 与工作流 YAML 解析、版本与差异检查通过。隔离 Xvfb 和软件 Vulkan 下实测图片及画布多框选、文字、删除、重启读取、预览翻转旋转与两处同步。Windows 实机仍需复测高 DPI、中文输入及外部图片。
+
 ## [2027-01-01] v0.6.19 — .fol 画布与无后缀原件存储
 
 - **正式发布（已完成）**：合并提交 `3a212c49`（全新 `.fol` 精简后缀与 PureRef 式无扩展名 `blobs/<sha256>` 无损 Stored ZIP 打包、文件头魔数识别、未知类型安全 `.blob` 保留并拦截默认应用直开、显式入库安全文件名清洗与 Windows NSIS `.fol` 关联并清理旧 `.folio`，Core 138 + GPUI 257 项测试一次全绿合入） · Tag `v0.6.19` · https://github.com/daily233/folio/releases/tag/v0.6.19 · 单次快速发布通道 `Folio GPUI Windows`（Run `53145506176`，总耗时 12 分 03 秒，一次全绿）与 `CI`（Run `53145506340`，2 分 30 秒）双绿通过；已发布 `Folio_0.6.19_x64-setup.exe`（18.01 MB，`sha256:28606841e351c66acb11a4b1a8c87deda7bd0d98dffc70b26f3049f00ece7bb8`）与 `Folio-Clipper-Extension_0.6.19.zip`（0.02 MB，`sha256:2caae2c0ef1c7fdfb517179a7d72df80238f014f40779311c8318c7f4c4022da`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。

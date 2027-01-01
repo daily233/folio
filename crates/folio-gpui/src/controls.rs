@@ -568,6 +568,10 @@ impl Studio {
             }
             return;
         }
+        if action == "框选标注" {
+            self.board_marks();
+            return;
+        }
         if action == IMPORT_BOARD {
             self.import_fols(vec![]);
             return;
@@ -1537,7 +1541,8 @@ fn board_entries(
     }
     if let [i] = selected {
         match i.kind.as_str() {
-            "image" | "video" => entries.extend(["调色盘…", "深度贴图…"]),
+            "image" => entries.extend(["框选标注", "调色盘…", "深度贴图…"]),
+            "video" => entries.extend(["调色盘…", "深度贴图…"]),
             "note" => entries.push("编辑便签"),
             _ => (),
         }
@@ -1611,6 +1616,7 @@ pub(crate) fn action_icon(label: &str) -> &'static str {
         "画笔标注 (B)" | "退出画笔 (Esc)" => "brush",
         "深度贴图…" => "depth",
         "裁切" | "还原裁切" => "crop",
+        "框选标注" => "annotate",
         "水平翻转" => "flip",
         "垂直翻转" => "flip-v",
         "黑白灰度" | "全局黑白灰度" | "全局黑白灰度  ✓" => "grayscale",
@@ -1642,8 +1648,10 @@ pub(crate) fn board_symbol(label: &str) -> (&'static str, &'static str) {
         | "复制原图"
         | "复制文件"
         | "对比画面" => "导出与入库",
-        "调色盘…" | "深度贴图…" | "裁切" | "还原裁切" | "水平翻转" | "垂直翻转" | "黑白灰度"
-        | "编辑便签" | "画笔标注 (B)" | "退出画笔 (Esc)" => "调色与编辑",
+        "框选标注" | "调色盘…" | "深度贴图…" | "裁切" | "还原裁切" | "水平翻转" | "垂直翻转"
+        | "黑白灰度" | "编辑便签" | "画笔标注 (B)" | "退出画笔 (Esc)" => {
+            "调色与编辑"
+        }
         "打组" | "取消打组" => "分组",
         "选区紧密排布" | "横向排成一行" | "竖向排成一列" | "左对齐" | "水平居中" | "右对齐"
         | "顶对齐" | "垂直居中" | "底对齐" => "排列与对齐",
@@ -1715,6 +1723,7 @@ fn menu_icons_cover_all_actions_and_aliases() {
         ("brush", &["画笔标注 (B)", "退出画笔 (Esc)"]),
         ("depth", &["深度贴图…"]),
         ("crop", &["裁切", "还原裁切"]),
+        ("annotate", &["框选标注"]),
         ("flip", &["水平翻转"]),
         ("flip-v", &["垂直翻转"]),
         (

@@ -418,6 +418,7 @@ fn stroke_world_roundtrip() {
             edges: vec![],
             groups: vec![],
             recipes: vec![],
+            annotations: Default::default(),
             defaults: Default::default(),
             id: "b".into(),
             name: "demo".into(),

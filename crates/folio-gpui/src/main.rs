@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod annotations;
 mod audio;
 mod batch;
 mod cloud;
@@ -58,6 +59,7 @@ struct PendingDelete {
     boards: usize,
 }
 struct Studio {
+    marks: annotations::Editor,
     viewer: viewer::Viewer,
     effort_drag: Option<ui::EffortDrag>,
     batch: Option<batch::Panel>,
@@ -142,6 +144,7 @@ impl Studio {
             if !w.is_window_active() {
                 s.viewer.cancel();
                 s.player.cancel_gesture();
+                s.marks.drag = None;
                 if let Some(v) = &mut s.board.graph.compare {
                     v.cancel_drag()
                 }
@@ -517,6 +520,7 @@ impl Studio {
             keys: shortcuts::Keys::load(),
             settings: None,
             lightbox: None,
+            marks: Default::default(),
             viewer: Default::default(),
             effort_drag: None,
             agent: board::agent::Panel::new(w, cx),
@@ -790,6 +794,16 @@ impl Studio {
             return;
         }
         if e.keystroke.key == "escape" {
+            if self.marks.drawing
+                && self.popup.is_none()
+                && self.settings.is_none()
+                && self.lightbox.is_none()
+            {
+                self.marks.stop();
+                w.focus(&self.focus);
+                cx.notify();
+                return;
+            }
             if self.marquee.take().is_some() {
                 cx.notify();
                 return;

@@ -1138,8 +1138,15 @@ impl Studio {
         }
         let p = &self.player;
         let audio_only = items[0].file_type == "audio";
+        let single_image = !p.compare && items[0].file_type == "image";
+        let fx = if single_image {
+            self.marks.fx.clone()
+        } else {
+            media::Effects::default()
+        };
+        let native_size = fx.dimensions(&items[0]);
         let mut head = bar()
-            .flex_wrap()
+            .when(!single_image, |d| d.flex_wrap())
             .flex_shrink_0()
             .min_h(px(40.))
             .px_2()
@@ -1165,6 +1172,77 @@ impl Studio {
                     s.player.swapped ^= true
                 }));
         } else if !p.has_video() {
+            if single_image {
+                use annotations::tool;
+                head = head
+                    .child(tool(
+                        "mark-image",
+                        "annotate",
+                        "框选标注",
+                        self.marks.drawing,
+                        cx,
+                        |s, _, _| {
+                            if s.marks.drawing {
+                                s.marks.stop()
+                            } else {
+                                s.marks.drawing = true;
+                                s.right = true;
+                                s.single = true;
+                                s.viewer.cancel();
+                                s.player.zoom_start = None
+                            }
+                        },
+                    ))
+                    .child(tool(
+                        "mirror-image",
+                        "flip",
+                        "水平翻转",
+                        fx.flip_x,
+                        cx,
+                        |s, _, _| {
+                            s.marks.fx.flip_x ^= true;
+                            s.viewer.cancel()
+                        },
+                    ))
+                    .child(tool(
+                        "rotate-image",
+                        "rotate-right",
+                        "顺时针旋转 90°",
+                        false,
+                        cx,
+                        |s, _, _| {
+                            s.marks.rotate();
+                            s.player.fit();
+                            s.viewer.cancel()
+                        },
+                    ))
+                    .child(tool(
+                        "actual-image",
+                        "actual-size",
+                        "原始大小 1:1",
+                        false,
+                        cx,
+                        move |s, w, _| {
+                            let (x, y) = s.player.pane(Default::default()).size;
+                            if let Some((a, b)) = native_size
+                                && x > 0.
+                                && y > 0.
+                            {
+                                s.player.fit();
+                                s.player.zoom = (a as f32 / x).max(b as f32 / y) / w.scale_factor();
+                            }
+                        },
+                    ))
+                    .child(tool(
+                        "fit-image",
+                        "fit",
+                        "适应窗口",
+                        false,
+                        cx,
+                        |s, _, _| s.player.fit(),
+                    ))
+                    .child(div().w(px(1.)).h(px(16.)).bg(rgba(0xffffff20)));
+            }
             for (i, delta) in [-1, 1].into_iter().enumerate() {
                 head = head.child(
                     button(("image-step", i), "", cx, move |s, _, _| {
@@ -1174,31 +1252,33 @@ impl Studio {
                 );
             }
         }
-        let native = items[usize::from(p.swapped)]
-            .width
-            .zip(items[usize::from(p.swapped)].height);
-        head = head
-            .child(button("fit-media", "适应", cx, |s, _, _| s.player.fit()))
-            .child(button("zoom-out", "−", cx, |s, _, _| {
-                s.player.zoom_to(s.player.zoom / 1.2)
-            }))
-            .child(
-                div()
-                    .w(px(60.))
-                    .text_center()
-                    .child(format!("{:.0}%", p.zoom * 100.)),
-            )
-            .child(button("zoom-in", "+", cx, |s, _, _| {
-                s.player.zoom_to(s.player.zoom * 1.2)
-            }))
-            .child(button("native", "1:1", cx, move |s, w, _| {
-                let stage = s.player.pane(Default::default()).size;
-                if let Some((x, y)) = native {
-                    let scale = w.scale_factor();
-                    s.player
-                        .zoom_to((x as f32 / stage.0).max(y as f32 / stage.1) / scale)
-                }
-            }));
+        if !single_image {
+            let native = items[usize::from(p.swapped)]
+                .width
+                .zip(items[usize::from(p.swapped)].height);
+            head = head
+                .child(button("fit-media", "适应", cx, |s, _, _| s.player.fit()))
+                .child(button("zoom-out", "−", cx, |s, _, _| {
+                    s.player.zoom_to(s.player.zoom / 1.2)
+                }))
+                .child(
+                    div()
+                        .w(px(60.))
+                        .text_center()
+                        .child(format!("{:.0}%", p.zoom * 100.)),
+                )
+                .child(button("zoom-in", "+", cx, |s, _, _| {
+                    s.player.zoom_to(s.player.zoom * 1.2)
+                }))
+                .child(button("native", "1:1", cx, move |s, w, _| {
+                    let stage = s.player.pane(Default::default()).size;
+                    if let Some((x, y)) = native {
+                        let scale = w.scale_factor();
+                        s.player
+                            .zoom_to((x as f32 / stage.0).max(y as f32 / stage.1) / scale)
+                    }
+                }));
+        }
         let split = p.compare && p.split;
         let swapped = p.swapped;
         let ratio = p.ratio;
@@ -1337,17 +1417,29 @@ impl Studio {
                 let picture = if video {
                     Some(media::Media::Fallback)
                 } else {
-                    self.decoder.effects(a, tier, Default::default())
+                    self.decoder.effects(a, tier, fx.clone())
                 };
-                surface = surface.child(match picture {
-                    Some(media::Media::Picture(pic)) => visual
-                        .child(img(pic).size_full().object_fit(ObjectFit::Contain))
-                        .into_any_element(),
+                let content = match picture {
+                    Some(media::Media::Picture(pic)) => {
+                        let dim = pic.size(0);
+                        let dimensions = native_size
+                            .unwrap_or((i32::from(dim.width) as u32, i32::from(dim.height) as u32));
+                        if single_image {
+                            self.marks
+                                .layer(Some((pic, dimensions)), p.zoom, p.pan, cx)
+                                .into_any_element()
+                        } else {
+                            visual
+                                .child(img(pic).size_full().object_fit(ObjectFit::Contain))
+                                .into_any_element()
+                        }
+                    }
                     Some(media::Media::Fallback) => ui::fallback(a, n, cx)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .into_any_element(),
                     None => div().child("…").into_any_element(),
-                });
+                };
+                surface = surface.child(content);
             }
             if split {
                 let width = if n == 0 { ratio } else { 1. - ratio };
@@ -1429,10 +1521,7 @@ impl Studio {
         }
         let mut sources: Vec<_> = items
             .iter()
-            .map(|a| {
-                (a.file_type == "image")
-                    .then(|| viewer::Source::File(a.clone(), Default::default()))
-            })
+            .map(|a| (a.file_type == "image").then(|| viewer::Source::File(a.clone(), fx.clone())))
             .collect();
         if swapped {
             sources.reverse()
@@ -1457,6 +1546,9 @@ impl Studio {
             .child(
                 views.on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
                     cx.stop_propagation();
+                    if s.marks.drag.is_some() {
+                        return;
+                    }
                     s.player
                         .zoom_at(viewer::wheel(s.player.zoom, e, 0.5), e.position);
                     cx.notify()

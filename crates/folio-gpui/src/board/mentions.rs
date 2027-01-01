@@ -513,7 +513,7 @@ pub(super) fn plus(id: Option<String>, dialogue: bool, cx: &Context<Studio>) -> 
     let area = Region::default();
     let anchor = area.clone();
     let side = tile_side(id.is_some());
-    button(
+    ui::button_base(
         if id.is_some() {
             "node-add-ref"
         } else {

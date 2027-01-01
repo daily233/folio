@@ -329,7 +329,7 @@ impl Studio {
                 let bright = code.to_be_bytes().map(|v| v.saturating_add(20));
                 let value = hex.clone();
                 palette = palette.child(
-                    button(("hex", i), "", cx, move |s, w, cx| {
+                    ui::button_base(("hex", i), "", cx, move |s, w, cx| {
                         s.leave();
                         s.filter = Filter::All;
                         s.title = "全部".into();
@@ -585,6 +585,15 @@ impl Studio {
                     .child(board::mentions::note_frame(&self.notes, false, cx)),
             )
             .child(div().flex_shrink_0().h(px(1.)).bg(rgba(0xffffff14)));
+        if !board
+            && self.preview
+            && !self.player.compare
+            && let Some(list) = self.mark_list(a, w, cx)
+        {
+            panel = panel
+                .child(list)
+                .child(div().flex_shrink_0().h(px(1.)).bg(rgba(0xffffff14)));
+        }
         let mut table = stack()
             .gap_2()
             .flex_shrink_0()
@@ -748,7 +757,7 @@ fn footer(
         .border_color(rgba(0xffffff14))
         .p_2()
         .child(
-            button("trash-asset", "", cx, action)
+            ui::button_base("trash-asset", "", cx, action)
                 .justify_center()
                 .text_color(rgb(0xfb7185))
                 .hover(|b| b.bg(rgba(0xfb718518)).text_color(rgb(0xfda4af)))

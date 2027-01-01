@@ -3,6 +3,7 @@ use crate::models::{Board, BoardItem};
 #[derive(serde::Deserialize, Default)]
 #[serde(default)]
 struct Graph {
+    annotations: HashMap<String, Vec<super::annotations::Annotation>>,
     nodes: Vec<crate::models::BoardNode>,
     edges: Vec<crate::models::BoardEdge>,
     recipes: Vec<crate::models::BoardNode>,
@@ -11,7 +12,7 @@ struct Graph {
 }
 fn encode_graph(board: &Board) -> serde_json::Result<String> {
     serde_json::to_string(
-        &serde_json::json!({"nodes":board.nodes,"edges":board.edges,"recipes":board.recipes,"groups":board.groups,"defaults":board.defaults}),
+        &serde_json::json!({"annotations":board.annotations,"nodes":board.nodes,"edges":board.edges,"recipes":board.recipes,"groups":board.groups,"defaults":board.defaults}),
     )
 }
 fn decode_graph(raw: &str) -> serde_json::Result<Graph> {
@@ -46,6 +47,7 @@ fn summary(r: &rusqlite::Row) -> rusqlite::Result<Board> {
         edges: vec![],
         groups: vec![],
         recipes: vec![],
+        annotations: Default::default(),
         defaults: Default::default(),
     })
 }
@@ -214,6 +216,7 @@ impl<C: Cleanup> Database<C> {
                     Box::new(e),
                 )
             })?;
+            board.annotations = graph.annotations;
             board.nodes = graph.nodes;
             board.edges = graph.edges;
             board.recipes = graph.recipes;

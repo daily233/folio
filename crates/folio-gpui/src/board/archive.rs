@@ -128,6 +128,14 @@ fn export(
     let mut packed = HashSet::new();
     let mut missing = 0;
     let mut total = 0;
+    // Exclude annotation records left behind by a removed placement.
+    let images: HashSet<_> = b
+        .items
+        .iter()
+        .filter(|i| i.kind == "image")
+        .map(|i| i.id.as_str())
+        .collect();
+    b.annotations.retain(|id, _| images.contains(id.as_str()));
     let recipes: HashMap<_, _> = b
         .recipes
         .iter()
@@ -433,6 +441,23 @@ fn load(path: &Path, dir: &Path, local: &[Arc<Asset>]) -> Result<Pending> {
             id.clone_from(new)
         }
     };
+    let mut annotations = HashMap::new();
+    for (mut id, mut rows) in b.annotations {
+        ensure!(
+            ids.contains_key(&id)
+                && rows.iter().all(|r| {
+                    let [x, y, u, v] = r.bounds;
+                    0. <= x && x < u && u <= 1. && 0. <= y && y < v && v <= 1.
+                }),
+            "标注坐标或引用无效"
+        );
+        remap(&mut id);
+        for (n, row) in rows.iter_mut().enumerate() {
+            row.id = n as i64 + 1;
+        }
+        annotations.insert(id, rows);
+    }
+    b.annotations = annotations;
     for i in &mut b.items {
         remap(&mut i.id)
     }
@@ -543,7 +568,7 @@ impl Studio {
             return;
         }
         self.flush_view();
-        let board = if let Some(id) = target {
+        let mut board = if let Some(id) = target {
             let Some(db) = &self.db else { return };
             match db.get_board_detail(id) {
                 Ok(b) => b,
@@ -555,6 +580,22 @@ impl Studio {
             };
             b
         };
+        if let Some(db) = &self.db {
+            for item in &board.items {
+                if item.kind == "image"
+                    && !board.annotations.contains_key(&item.id)
+                    && let Some(id) = &item.asset_id
+                {
+                    match db.annotations(id) {
+                        Ok(rows) if !rows.is_empty() => {
+                            board.annotations.insert(item.id.clone(), rows);
+                        }
+                        Ok(_) => (),
+                        Err(e) => return self.error(e),
+                    }
+                }
+            }
+        }
         let lib = Library {
             root: self.library.root.clone(),
             assets: self.library.assets.clone(),
