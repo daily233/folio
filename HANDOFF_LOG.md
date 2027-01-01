@@ -7,6 +7,7 @@
 - pdf.rs 让 TXT、Markdown、PDF 正文、DOCX 和 PPTX 复用 ui::vertical，PDF 页面和 XLSX 使用双轴滚动。表格与工具栏保留横滚，移除滚轮拦截。幻灯片按最小高度自然伸展，整篇共用一个纵向滚动区。
 - board/nodes.rs、board/external.rs 优先读取生成时保存的提示词，缺失时按连线顺序合并便签和节点提示词。暗态窗显示只读便签，展示与复制使用同一文本。原节点仍选中时单选首张结果，重新生成沿用原始配方及连线。
 - viewer.rs、viewer_math.rs 统一中键拖动、光标锚定和边界约束。video.rs、board/compare.rs、generation.rs、discover_ui.rs 覆盖文件预览与对比、画布对比、全屏灯箱、CG 探索，区分普通缩放与主动复位。
+- 追加第 4 项。board.rs 按平移、缩放后的便签矩形判断可见性，完全离屏时隐藏文字 HUD、关闭浮层并清除悬停预览，移回时保留选中并恢复工具栏。首次测量前保持原行为。三个项目 cargo fmt --check、独立 rustc --test -D warnings 的 6 项 HUD 测试（精简画布夹具，含四边离屏、移回和缩放）及 git diff --check 通过。
 - Linux 旧快照补齐 rustfmt 和依赖缓存，三个项目 cargo fmt --check、cargo metadata --offline --locked（含依赖）通过。独立 rustc --edition=2024 --test -D warnings 共 14 项通过，含 viewer_math 7 项、媒体和探索缩放 2 项、文档排版与分页 3 项、节点链路与多图选择 2 项。独立测试使用源码函数，桌面状态、存储和数据模型以精简夹具替代。
 - node tests/clipper.mjs、三个扩展 JS 语法、115 个 SVG 解析、114 个 GPUI 图标与注册表逐项匹配、三个工作流 YAML 解析（无 actionlint）、版本及 git diff --check 通过。
 - 旧快照无共享构建缓存，按约定未冷编完整 cargo check/test。未触发 Windows 构建、合并、打标签、打包或发布。下一步在 Windows 编译并实测窄窗口滚轮和拖条、便签单图与多图生成后复制及重新生成、四入口低倍率拖动与 Alt 吸色。
