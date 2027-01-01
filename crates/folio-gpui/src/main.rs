@@ -28,6 +28,8 @@ mod pdf;
 mod selectable;
 mod selection;
 mod video;
+mod viewer;
+mod viewer_math;
 type Completion = Box<dyn FnOnce(&mut Studio, &mut Context<Studio>) + Send>;
 use folio_core::db::VaultDb;
 use gpui_component::input::Input;
@@ -56,6 +58,7 @@ struct PendingDelete {
     boards: usize,
 }
 struct Studio {
+    viewer: viewer::Viewer,
     effort_drag: Option<ui::EffortDrag>,
     batch: Option<batch::Panel>,
     lightbox: Option<generation::Lightbox>,
@@ -134,7 +137,13 @@ struct Studio {
 impl Studio {
     fn new(w: &mut Window, cx: &mut Context<Self>, note_style: Option<String>) -> Self {
         cx.observe_window_activation(w, |s, w, cx| {
-            if !w.is_window_active() && s.board.note_popup.dismiss() {
+            if !w.is_window_active() {
+                s.viewer.cancel();
+                s.player.cancel_gesture();
+                if let Some(v) = &mut s.board.graph.compare {
+                    v.cancel_drag()
+                }
+                s.board.note_popup.dismiss();
                 cx.notify();
             }
         })
@@ -292,6 +301,7 @@ impl Studio {
                 if view
                     .update_in(cx, |s, w, cx| {
                         let mut changed = s.decoder.poll(cx);
+                        changed |= s.viewer.tick();
                         changed |= s.details.tick();
                         changed |= s.marquee_tick(w);
                         changed |= s.batch.as_mut().is_some_and(batch::Panel::poll);
@@ -506,6 +516,7 @@ impl Studio {
             keys: shortcuts::Keys::load(),
             settings: None,
             lightbox: None,
+            viewer: Default::default(),
             effort_drag: None,
             agent: board::agent::Panel::new(w, cx),
             ai: settings_ai::Panel::new(done.clone(), w, cx),

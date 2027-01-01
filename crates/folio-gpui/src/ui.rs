@@ -1360,7 +1360,11 @@ impl Render for Studio {
             .text_color(rgb(0xe4e4ed))
             .text_size(px(13.))
             .track_focus(&self.focus)
+            .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                if matches!(e.keystroke.key.as_str(), "escape" | "left" | "right") {
+                    s.viewer.cancel();
+                }
                 if s.board.note_popup.escape(&e.keystroke.key)
                     || s.board.escape_arrange_menu(&e.keystroke.key)
                 {
@@ -1879,6 +1883,9 @@ impl Render for Studio {
                             .child(actions),
                     ),
             )
+        }
+        if let Some(d) = self.viewer.overlay(w) {
+            root = root.child(d)
         }
         ime::guard(root, cx)
     }

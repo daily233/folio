@@ -534,6 +534,10 @@ fn full_resolution_copy() {
     fx.grayscale = true;
     let gray = fx.original(path.to_str().unwrap()).unwrap();
     assert_eq!(gray.get_pixel(0, 0).0, [76, 76, 76, 144]);
+    let pane = crate::viewer::Pane::new((3200., 3.), (0.5, 0.5), false, 1.);
+    let pos = pane.pixel((0., 0.), 1., out.dimensions()).unwrap();
+    assert_eq!(crate::viewer::hex(out[pos].0), "#C62850");
+    assert_eq!(crate::viewer::hex(gray[pos].0), "#4C4C4C");
     assert_eq!(std::fs::read(path).unwrap(), bytes);
 }
 

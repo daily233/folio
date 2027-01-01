@@ -29,6 +29,7 @@ pub struct Explore {
     searching: bool,
     items: Arc<Vec<Item>>,
     zoom: Zoom,
+    stage: board::Region,
     thumbnails: HashMap<String, Option<Arc<RenderImage>>>,
     loading: HashSet<String>,
     min: Option<u32>,
@@ -60,8 +61,8 @@ pub(super) struct ResultsView {
 struct Zoom {
     percent: i32,
     native: bool,
-    pan: Point<Pixels>,
-    drag: Option<Point<Pixels>>,
+    pan: viewer::Pair,
+    native_size: viewer::Pair,
 }
 impl Default for Zoom {
     fn default() -> Self {
@@ -69,7 +70,7 @@ impl Default for Zoom {
             percent: 100,
             native: false,
             pan: Default::default(),
-            drag: None,
+            native_size: Default::default(),
         }
     }
 }
@@ -110,13 +111,31 @@ impl Explore {
         self.zoom = Zoom::default()
     }
     fn scale(&mut self, delta: i32) {
-        self.zoom.native = false;
-        self.zoom.percent = (self.zoom.percent + delta).clamp(50, 500);
-        if self.zoom.percent <= 100 {
-            self.zoom.pan = Default::default()
-        }
+        self.scale_at(delta, None)
     }
-
+    fn factor(&self) -> f32 {
+        let z = &self.zoom;
+        if !z.native {
+            return z.percent as f32 / 100.;
+        }
+        let b = self.stage.get().size;
+        (z.native_size.0 / f32::from(b.width).max(1.))
+            .max(z.native_size.1 / f32::from(b.height).max(1.))
+    }
+    fn scale_at(&mut self, delta: i32, pos: Option<Point<Pixels>>) {
+        let old = self.factor();
+        let p = viewer::pane(self.stage.get(), pos.unwrap_or_default(), false, 1.);
+        let z = &mut self.zoom;
+        z.native = false;
+        z.percent = ((old * 100.).round() as i32 + delta).clamp(50, (viewer::MAX * 100.) as i32);
+        z.pan = viewer::zoom_around(
+            z.pan,
+            old,
+            z.percent as f32 / 100.,
+            if pos.is_some() { p.cursor } else { (0., 0.) },
+            p.size,
+        );
+    }
     pub fn empty(&self) -> bool {
         self.items.is_empty() && !self.searching
     }
@@ -294,8 +313,8 @@ impl Studio {
                         })
                         .when(!z.native, |im| im.w(factor).h(factor))
                         .relative()
-                        .left(z.pan.x)
-                        .top(z.pan.y);
+                        .left(px(z.pan.0))
+                        .top(px(z.pan.1));
                     panel.child(picture)
                 }
                 Some(pic) => panel.child(img(pic.clone()).size_full().object_fit(ObjectFit::Cover)),
@@ -548,16 +567,40 @@ impl Studio {
                 .truncate(),
             );
         }
+        let large_pic = self
+            .cg
+            .thumbnails
+            .get(&format!("true:{url}"))
+            .cloned()
+            .flatten();
+        let native_size = large_pic.as_ref().map(|pic| {
+            let b = pic.size(0);
+            (
+                i32::from(b.width) as f32 / scale,
+                i32::from(b.height) as f32 / scale,
+            )
+        });
         let stage = if let Some(asset) = self.explore_video() {
             self.cinema(vec![asset], cx).size_full()
         } else if discover::video_extension(&url).is_some() {
             bar().size_full().justify_center().child(icon("video"))
         } else {
-            self.thumbnail(url, Some(scale), cx)
+            let surface = viewer::Surface {
+                region: self.cg.stage.clone(),
+                fit_size: None,
+                side: false,
+                split: 1.,
+                zoom: self.cg.factor(),
+                pan: self.cg.zoom.pan,
+                sources: vec![large_pic.map(viewer::Source::Online)],
+            };
+            let d = self.thumbnail(url, Some(scale), cx).relative();
+            surface
+                .bind(d, cx, |s, p| s.cg.zoom.pan = p)
                 .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
                     let delta = f32::from(e.delta.pixel_delta(px(20.)).y);
                     if delta != 0. {
-                        s.cg.scale(if delta > 0. { 10 } else { -10 });
+                        s.cg.scale_at(if delta > 0. { 10 } else { -10 }, Some(e.position));
                         cx.notify()
                     }
                     cx.stop_propagation();
@@ -565,32 +608,15 @@ impl Studio {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|s, e: &MouseDownEvent, _, cx| {
-                        if e.click_count == 2 {
-                            let zoomed = s.cg.zoom.percent > 100 || s.cg.zoom.native;
-                            s.cg.reset_zoom();
-                            if !zoomed {
-                                s.cg.scale(100)
+                        if e.click_count == 2 && !e.modifiers.alt {
+                            if s.cg.factor() > 1. {
+                                s.cg.reset_zoom()
+                            } else {
+                                s.cg.scale_at(200 - s.cg.zoom.percent, Some(e.position))
                             }
-                        } else if s.cg.zoom.percent > 100 || s.cg.zoom.native {
-                            s.cg.zoom.drag = Some(e.position)
+                            cx.notify()
                         }
-                        cx.notify();
                     }),
-                )
-                .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
-                    let z = &mut s.cg.zoom;
-                    if e.pressed_button != Some(MouseButton::Left) {
-                        z.drag = None
-                    }
-                    if let Some(last) = z.drag {
-                        z.pan += e.position - last;
-                        z.drag = Some(e.position);
-                        cx.notify()
-                    }
-                }))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|s, _, _, _| s.cg.zoom.drag = None),
                 )
         };
         let controls = bar()
@@ -610,9 +636,16 @@ impl Studio {
                     }),
             )
             .child(button("cg-plus", "+", cx, |s, _, _| s.cg.scale(25)))
-            .child(button("cg-native", "1:1 原像素", cx, |s, _, _| {
-                s.cg.reset_zoom();
-                s.cg.zoom.native = true
+            .child(button("cg-native", "1:1 原像素", cx, move |s, _, _| {
+                if let Some(size) = native_size {
+                    s.cg.reset_zoom();
+                    s.cg.zoom.native_size = size;
+                    s.cg.zoom.native = true;
+                    let factor = s.cg.factor();
+                    if !(0.5..=viewer::MAX).contains(&factor) {
+                        s.cg.scale(0)
+                    }
+                }
             }));
         let actions = bar()
             .flex_wrap()
@@ -1076,12 +1109,12 @@ fn cloud_guard() {
 #[core::prelude::v1::test]
 fn detail_scale_limits() {
     let mut cg = Explore::default();
-    cg.scale(400);
-    assert_eq!(cg.zoom.percent, 500);
-    cg.zoom.pan = point(px(20.), px(15.));
-    cg.scale(-500);
+    cg.scale(2000);
+    assert_eq!(cg.zoom.percent, 1600);
+    cg.zoom.pan = (20., 15.);
+    cg.scale(-2000);
     assert_eq!(cg.zoom.percent, 50);
-    assert_eq!(cg.zoom.pan, Point::default());
+    assert_eq!(cg.zoom.pan, (0., 0.));
     cg.reset_zoom();
     assert_eq!(cg.zoom.percent, 100);
 }
