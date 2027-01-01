@@ -2,6 +2,8 @@
 
 ## [2027-01-01] v0.6.11 — 画布文字 HUD 双色板重构与评分星星防跳动修复
 
+- **正式发布（已完成）**：合并提交 `12743c91`（含画布文字 HUD 收紧至 355px、新增细线油漆桶 `fill.svg` 与 `A̲` 对称双独立色盘触发器、12 色文字圆形与 14 色深/浅背景方形色板、悬停实时预览、浅深背景智能黑白字适配、7 档快捷字号与 `Esc`/失焦互斥浮层收起，以及彻底移除抽屉评分星星右侧分值数字根治悬停跳动与点不中，一次全绿合入） · Tag `v0.6.11` · https://github.com/daily233/folio/releases/tag/v0.6.11 · 单次快速发布通道 `Folio GPUI Windows`（Run `53092116823`，总耗时 14 分 48 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `53092117446`，2 分 46 秒）双绿通过；已发布 `Folio_0.6.11_x64-setup.exe`（17.80 MB，`sha256:51a6c8a867f501ac122b61f677d618a14ad437aeb68706fa141fdbb95d4710a6`）与 `Folio-Clipper-Extension_0.6.11.zip`（0.02 MB，`sha256:9c8a216717f4cd54dc634c7e379a7e713a141e3bb23bbb999cd79b1e291156b6`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.11-text-hud-and-rating-fix) 基于 origin/main 的 0d04b39。六份清单与四份锁文件的 Folio 版本同步到 0.6.11，UA 随包版本更新。未改冻结的 src/，src-tauri/ 仅同步版本与锁文件，未新增 Cargo 依赖。
 
 - 画布便签。crates/folio-gpui/src/board.rs、board/{notes,note_hud}.rs、main.rs、ui.rs 为单选只读卡片与原地编辑共用 355px 工具栏，字体、七档快捷字号、12 色圆形文字色盘与 14 色分组方形背景色盘互斥。icons.rs 注册 fill.svg。触发器显示实际颜色，旧色值继续渲染。悬停只改变渲染，点击沿用便签样式与画布保存路径。背景预览与应用共用 sRGB 相对亮度判断，阈值 0.5，透明按深色处理，保留彩色文字。切换对象、失焦、退出编辑、进入其他模式、点击外部或 Esc 清理浮层和预览。
