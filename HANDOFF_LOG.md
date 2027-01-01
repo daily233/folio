@@ -2,6 +2,8 @@
 
 ## [2027-01-01] v0.6.22 — 框选编辑、便签输入与 AI 编号参考图
 
+- **正式发布（已完成）**：合并提交 `c91e4334`（含框选标注拖动移动与八向拉伸落盘、抽屉悬停持续循环收缩动画、1.5x 居中醒目气泡、画布便签去闪烁防跳动与双击光标置尾、AI 生图节点缩短模型下拉栏并新增数字框选局部改图开关且不传标注文字，Core 139 + GPUI 266 共 405 项测试全绿合入） · Tag `v0.6.22` · https://github.com/daily233/folio/releases/tag/v0.6.22 · 单次快速发布通道 `Folio GPUI Windows`（Run `53180314725`，总耗时 15 分 17 秒，一次全绿）与 `CI`（Run `53180314770`，2 分 54 秒）双绿通过；已发布 `Folio_0.6.22_x64-setup.exe`（18.09 MB，`sha256:5ff97701fec94c8970c61cdb5ae95910d7ced01a6d3a2ac929703d8fe7ef145f`）与 `Folio-Clipper-Extension_0.6.22.zip`（0.02 MB，`sha256:20b563e01d89a44f2f8b88e6c80886ad91d50df6f09fd6d685f8c87e69210f92`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.22-annotation-edit-and-ai) 基于 45586f7。预览与画布共用标注移动和八向缩放，松手保存。编号与名称居中放大，抽屉悬停连续回弹。便签减少重复排版，进入编辑时保留尺寸并定位到文末。生图节点可选框选引用，按画布副本优先读取坐标，只合成数字和框线，保留原提示词。清单与锁文件同步，兼容层仅改版本。
 
 Linux 验证通过，core 139 通过、1 忽略，GPUI 19 + 247 通过，含 .fol 开关往返。三处 cargo check、剪藏测试、JS 语法、工作流 YAML 和 git diff --check 通过。未打包发布。Windows 待回归高 DPI 拖动、中文输入与多行居中或右对齐便签，未调用在线生图接口。
