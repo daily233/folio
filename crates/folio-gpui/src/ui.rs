@@ -671,7 +671,7 @@ impl Studio {
                 .on_drop(cx.listener(move |s, paths: &ExternalPaths, w, cx| {
                     cx.stop_propagation();
                     s.external = None;
-                    let files = s.route_folio_drop(paths.paths());
+                    let files = s.route_fol_drop(paths.paths());
                     if files.is_empty() {
                         cx.notify();
                         return;
@@ -1609,7 +1609,7 @@ impl Render for Studio {
             }))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, w, cx| {
                 s.external = None;
-                let files = s.route_folio_drop(paths.paths());
+                let files = s.route_fol_drop(paths.paths());
                 if files.is_empty() {
                     cx.notify();
                     return;

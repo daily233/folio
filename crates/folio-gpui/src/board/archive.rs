@@ -1,3 +1,4 @@
+mod sniff;
 use super::{archive_rules::*, *};
 use anyhow::{Context as _, Result, ensure};
 use folio_core::models::NodeEndpoint::*;
@@ -11,16 +12,15 @@ use std::{
 use uuid::Uuid;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-pub(crate) const IMPORT: &str = "导入画布文件 (.folio)…";
-pub(crate) const EXPORT: &str = "导出画布文件 (.folio)…";
+pub(crate) const IMPORT: &str = "导入画布文件 (.fol)…";
+pub(crate) const EXPORT: &str = "导出画布文件 (.fol)…";
 const JSON_LIMIT: u64 = 32 << 20;
 const FILE_LIMIT: u64 = 16 << 30;
 const TOTAL_LIMIT: u64 = 64 << 30;
 const MAX_FILES: usize = 10003;
 
-pub(crate) fn is_folio(p: &Path) -> bool {
-    p.extension()
-        .is_some_and(|s| s.eq_ignore_ascii_case("folio"))
+pub(crate) fn is_fol(p: &Path) -> bool {
+    p.extension().is_some_and(|s| s.eq_ignore_ascii_case("fol"))
 }
 #[derive(Serialize, Deserialize)]
 struct Manifest {
@@ -40,7 +40,7 @@ pub(super) struct Entry {
     sha256: String,
     pub(super) name: String,
     kind: String,
-    format: String,
+    pub(super) format: String,
     pub(super) bytes: u64,
     pub(super) width: Option<u32>,
     pub(super) height: Option<u32>,
@@ -69,27 +69,12 @@ fn public_source(raw: &str) -> bool {
                 || key.ends_with("-signature")
         })
 }
-fn extension(name: &str, kind: &str) -> Result<String> {
-    ensure!(valid_name(name), "非法素材名");
-    let ext = name
-        .rsplit_once('.')
-        .context("缺少扩展名")?
-        .1
-        .to_ascii_lowercase();
-    ensure!(
-        folio_core::scanner::classify_extension(&ext).0 == kind,
-        "素材类型不匹配"
-    );
-    // Unknown extensions default to doc in the scanner. Never unpack executable types.
-    if kind == "doc" {
-        ensure!(
-            "pdf xlsx xls csv pptx ppt txt md docx doc ods xml log ini toml rtf json yaml yml"
-                .split_whitespace()
-                .any(|v| v == ext),
-            "不支持的文档类型"
-        )
-    }
-    Ok(ext)
+fn cache_extension(name: &str, kind: &str) -> String {
+    name.rsplit_once('.')
+        .map(|(_, ext)| ext)
+        .filter(|ext| backend::board_names::safe_extension(ext, kind))
+        .unwrap_or("blob")
+        .to_ascii_lowercase()
 }
 fn transfer(mut input: impl Read, mut out: impl Write, size: u64) -> Result<String> {
     ensure!(size <= FILE_LIMIT, "原件过大");
@@ -119,26 +104,11 @@ fn put(z: &mut ZipWriter<&mut File>, name: &str, value: &impl Serialize) -> Resu
     ensure!(bytes.len() as u64 <= JSON_LIMIT, "画布数据过大");
     z.start_file(
         name,
-        SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+        SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
     )?;
     z.write_all(&bytes)?;
     Ok(bytes.len() as u64)
 }
-// Older boards can retain the original classification (e.g. OPUS as a document).
-// Keep display names when valid, but never use them to authorize a file type.
-fn media_name(a: &Asset) -> Result<(&str, String)> {
-    ensure!(valid_name(&a.name), "非法素材名");
-    let disk = Path::new(&a.abs_path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .context("原件文件名无效")?;
-    let ext = extension(disk, &a.file_type)?;
-    if extension(&a.name, &a.file_type).is_ok_and(|e| e == ext) {
-        return Ok((&a.name, ext));
-    }
-    Ok((disk, ext))
-}
-
 fn export(
     selected: &Path,
     mut b: Board,
@@ -155,7 +125,7 @@ fn export(
     let mut z = ZipWriter::new(tmp.as_file_mut());
     let mut assets: Vec<Entry> = vec![];
     let mut paths = HashMap::<String, usize>::new();
-    let mut packed = HashMap::new();
+    let mut packed = HashSet::new();
     let mut missing = 0;
     let mut total = 0;
     let recipes: HashMap<_, _> = b
@@ -176,19 +146,6 @@ fn export(
             missing += 1;
             continue;
         };
-        i.kind.clone_from(&a.file_type);
-        if let Some(&index) = paths.get(&a.abs_path) {
-            let previous = &assets[index];
-            if previous.prompt == prompt
-                && previous.name == a.name
-                && previous.note == a.note
-                && previous.palette == a.palette
-                && previous.source_url == a.source_url
-            {
-                assets[index].item_ids.push(i.id.clone());
-                continue;
-            }
-        }
         let mut f = match File::open(&a.abs_path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -197,21 +154,58 @@ fn export(
             }
             Err(e) => return Err(e).with_context(|| format!("打不开原件「{}」", a.name)),
         };
-        let (name, ext) = media_name(&a).with_context(|| format!("无法打包「{}」", a.name))?;
+        let name = if a.name.is_empty() {
+            Path::new(&a.abs_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("未命名素材")
+        } else {
+            &a.name
+        };
+        let detected = sniff::detect(&mut f)?;
+        if !a.file_type.is_empty() {
+            i.kind.clone_from(&a.file_type)
+        } else if i.kind.is_empty() {
+            i.kind = detected.map_or("doc", |m| m.0).into()
+        }
+        let format = match detected {
+            Some((_, format, _)) => format,
+            None if a.format.is_empty() => "FILE",
+            None => &a.format,
+        };
+        let source_url = a.source_url.clone().filter(|s| public_source(s));
         let bytes = f.metadata()?.len();
+        if let Some(&index) = paths.get(&a.abs_path) {
+            let previous = &mut assets[index];
+            if previous.prompt == prompt
+                && previous.name == name
+                && previous.kind == i.kind
+                && previous.format == format
+                && previous.bytes == bytes
+                && previous.width == a.width
+                && previous.height == a.height
+                && previous.duration == a.duration_sec
+                && previous.fps == a.fps
+                && previous.codec == a.codec
+                && previous.note == a.note
+                && previous.palette == a.palette
+                && previous.source_url == source_url
+            {
+                previous.item_ids.push(i.id.clone());
+                continue;
+            }
+        }
         let key =
             transfer(&mut f, io::sink(), bytes).with_context(|| format!("读取「{name}」失败"))?;
-        let archive_path = if let Some(p) = packed.get(&key) {
-            String::clone(p)
-        } else {
-            let p = format!("media/{key}.{ext}");
+        let archive_path = format!("blobs/{key}");
+        if packed.insert(key.clone()) {
             total += bytes;
             ensure!(
-                total <= TOTAL_LIMIT && packed.len() + 3 < MAX_FILES,
+                total <= TOTAL_LIMIT && packed.len() + 3 <= MAX_FILES,
                 "画布工程过大"
             );
             z.start_file(
-                &p,
+                &archive_path,
                 SimpleFileOptions::default()
                     .compression_method(CompressionMethod::Stored)
                     .large_file(bytes >= u32::MAX as u64),
@@ -221,9 +215,7 @@ fn export(
                 transfer(f, &mut z, bytes).with_context(|| format!("写入「{name}」失败"))? == key,
                 "原件「{name}」已更改"
             );
-            packed.insert(key.clone(), p.clone());
-            p
-        };
+        }
         paths.insert(a.abs_path.clone(), assets.len());
         assets.push(Entry {
             sha256: key.clone(),
@@ -231,7 +223,7 @@ fn export(
             archive_path,
             name: name.to_owned(),
             kind: i.kind.clone(),
-            format: a.format.clone(),
+            format: format.into(),
             bytes,
             width: a.width,
             height: a.height,
@@ -241,13 +233,13 @@ fn export(
             prompt,
             note: a.note.clone(),
             palette: a.palette.clone(),
-            source_url: a.source_url.clone().filter(|s| public_source(s)),
+            source_url,
             item_ids: vec![i.id.clone()],
         });
     }
     let manifest = Manifest {
         format: "folio-board".into(),
-        schema_version: 1,
+        schema_version: 2,
         app_version: env!("CARGO_PKG_VERSION").into(),
         exported_at: std::time::UNIX_EPOCH.elapsed()?.as_secs(),
         board_name: b.name.clone(),
@@ -312,10 +304,14 @@ fn load(path: &Path, dir: &Path, local: &[Arc<Asset>]) -> Result<Pending> {
             "非法路径"
         );
         if matches!(name, "manifest.json" | "board.json" | "assets.json") {
-            ensure!(f.size() <= JSON_LIMIT, "画布数据过大")
+            ensure!(f.size() <= JSON_LIMIT, "画布数据过大");
+            ensure!(
+                f.compression() == CompressionMethod::Stored && f.size() == f.compressed_size(),
+                "画布数据格式错误"
+            );
         } else {
             ensure!(
-                media_path(name)
+                blob_path(name)
                     && media.insert(name.to_owned())
                     && f.compression() == CompressionMethod::Stored
                     && f.size() == f.compressed_size()
@@ -328,7 +324,7 @@ fn load(path: &Path, dir: &Path, local: &[Arc<Asset>]) -> Result<Pending> {
     }
     let m: Manifest = read_json(&mut z, "manifest.json")?;
     ensure!(
-        m.format == "folio-board" && m.schema_version == 1,
+        m.format == "folio-board" && m.schema_version == 2,
         "不支持的画布工程版本"
     );
     let mut b: Board = read_json(&mut z, "board.json")?;
@@ -363,26 +359,21 @@ fn load(path: &Path, dir: &Path, local: &[Arc<Asset>]) -> Result<Pending> {
     }
     let mut hits = HashMap::new();
     // One ZIP member can have several display names or even extensions.
-    // A cache filename must retain the extension expected by Source::asset.
     let mut cache = HashMap::new();
     let mut files = vec![];
     let mut expanded = 0usize;
     for mut a in assets {
         a.source_url = a.source_url.filter(|s| public_source(s));
-        let ext = extension(&a.name, &a.kind)?;
         ensure!(
             a.sha256 == a.key
-                && a.archive_path.starts_with(&format!("media/{}.", a.key))
-                && a.key.len() == 64
+                && blob_path(&a.archive_path)
+                && a.archive_path == format!("blobs/{}", a.key)
                 && !a.item_ids.is_empty(),
             "媒体清单错误"
         );
-        let cache_key = (a.archive_path.clone(), ext.clone());
+        let cache_key = a.archive_path.clone();
         if !cache.contains_key(&cache_key) {
-            if !media.remove(&a.archive_path) {
-                total = total.checked_add(a.bytes).context("工程过大")?;
-                ensure!(total <= TOTAL_LIMIT, "工程过大");
-            }
+            ensure!(media.remove(&cache_key), "缺少原件");
             let f = z.by_name(&a.archive_path)?;
             ensure!(f.size() == a.bytes, "媒体大小错误");
             if let Some(list) = candidates.get_mut(&a.bytes) {
@@ -402,10 +393,13 @@ fn load(path: &Path, dir: &Path, local: &[Arc<Asset>]) -> Result<Pending> {
                 String::new()
             } else {
                 fs::create_dir_all(dir)?;
-                let name = format!("{}.{ext}", Uuid::new_v4());
                 let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
                 ensure!(transfer(f, &mut tmp, a.bytes)? == a.key, "媒体校验失败");
-                tmp.persist_noclobber(dir.join(&name))?;
+                let ext = sniff::detect(tmp.as_file_mut())?
+                    .map(|m| m.2.to_owned())
+                    .unwrap_or_else(|| cache_extension(&a.name, &a.kind));
+                let name = format!("{}.{ext}", Uuid::new_v4());
+                tmp.into_temp_path().persist_noclobber(dir.join(&name))?;
                 files.push(tempfile::TempPath::try_from_path(dir.join(&name))?);
                 name
             };
@@ -517,14 +511,14 @@ pub(crate) enum ExportState {
 
 fn destination(selected: &Path) -> PathBuf {
     let mut path = selected.to_owned();
-    if !is_folio(selected) {
-        path.as_mut_os_string().push(".folio");
+    if !is_fol(selected) {
+        path.as_mut_os_string().push(".fol");
     }
     path
 }
 
 fn dialog() -> rfd::FileDialog {
-    rfd::FileDialog::new().add_filter("Folio 画布工程", &["folio"])
+    rfd::FileDialog::new().add_filter("Folio 画布文件", &["fol"])
 }
 fn notice(message: String, missing: usize) -> String {
     if missing == 0 {
@@ -534,14 +528,14 @@ fn notice(message: String, missing: usize) -> String {
     }
 }
 impl Studio {
-    pub(crate) fn route_folio_drop(&mut self, paths: &[PathBuf]) -> Vec<PathBuf> {
-        let (boards, files): (Vec<_>, Vec<_>) = paths.iter().cloned().partition(|p| is_folio(p));
+    pub(crate) fn route_fol_drop(&mut self, paths: &[PathBuf]) -> Vec<PathBuf> {
+        let (boards, files): (Vec<_>, Vec<_>) = paths.iter().cloned().partition(|p| is_fol(p));
         if !boards.is_empty() {
-            self.import_folios(boards)
+            self.import_fols(boards)
         }
         files
     }
-    pub(crate) fn export_folio(&mut self, target: Option<String>) {
+    pub(crate) fn export_fol(&mut self, target: Option<String>) {
         if matches!(
             self.folio_export,
             Some(ExportState::Choosing | ExportState::Packing)
@@ -586,7 +580,7 @@ impl Studio {
             }));
         });
     }
-    pub(crate) fn import_folios(&mut self, mut paths: Vec<PathBuf>) {
+    pub(crate) fn import_fols(&mut self, mut paths: Vec<PathBuf>) {
         if self.db.is_none() {
             return self.error("请先打开素材库");
         }

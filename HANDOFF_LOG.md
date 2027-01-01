@@ -1,5 +1,10 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2027-01-01] v0.6.19 — .fol 画布与无后缀原件存储
+
+- [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.19-fol-blob-archive) 基于 2bf9c4b。board/archive.rs 使用 v2 Stored ZIP，原件按 SHA-256 去重，显示名仅作元数据。按内容识别缓存后缀，未知类型回退 .blob，显式入库由 backend/board_names.rs 清理文件名。更新界面、启动、拖放与 NSIS 关联，不读取旧版画布文件。
+- Linux 核心 138 项通过、1 项忽略，GPUI 19 + 237 项通过。三项目检查、格式、剪藏测试、脚本语法、工作流 YAML 和差异检查通过。makensis 用占位程序验证脚本，未正式打包或发布。下一步在 Windows 实测升级关联、跨机导入与大视频导出。
+
 ## [2027-01-01] v0.6.18 — 修复画布保存后未生成 .folio 文件
 
 - **已正式发布** [v0.6.18](https://github.com/daily233/folio/releases/tag/v0.6.18)。合并提交 `46fe610c`，标签与提交一致。[Windows 测试、构建和发布](https://github.com/daily233/folio/actions/runs/53126918470) 和 [CI](https://github.com/daily233/folio/actions/runs/53126916593) 均通过。已更新中文说明并确认最新正式版。已下载并校验以下两个附件，扩展 ZIP 完整、清单版本正确。

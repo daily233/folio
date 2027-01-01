@@ -544,11 +544,11 @@ impl Studio {
             return;
         }
         if action == IMPORT_BOARD {
-            self.import_folios(vec![]);
+            self.import_fols(vec![]);
             return;
         }
         if action == EXPORT_BOARD {
-            self.export_folio((m.kind == "画布管理").then_some(m.path));
+            self.export_fol((m.kind == "画布管理").then_some(m.path));
             return;
         }
         if m.kind == "画布管理" {

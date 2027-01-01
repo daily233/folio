@@ -465,7 +465,7 @@ impl Studio {
                                     s.library = lib;
                                     if s.db.is_some() && !s.pending_folios.is_empty() {
                                         let paths = std::mem::take(&mut s.pending_folios);
-                                        s.import_folios(paths);
+                                        s.import_fols(paths);
                                     }
                                     s.refresh();
                                 }
@@ -553,7 +553,7 @@ impl Studio {
             pending_folios: std::env::args_os()
                 .skip(1)
                 .map(std::path::PathBuf::from)
-                .filter(|p| board::archive::is_folio(p) && p.is_file())
+                .filter(|p| board::archive::is_fol(p) && p.is_file())
                 .collect(),
             db: None,
             tag_colors: Default::default(),

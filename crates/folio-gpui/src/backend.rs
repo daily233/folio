@@ -1,3 +1,4 @@
+pub mod board_names;
 use crate::search::Index;
 use anyhow::{Result, anyhow, ensure};
 use folio_core::{
@@ -663,12 +664,7 @@ pub fn import_board_files(
     let mut jobs = vec![];
     let mut mapping = vec![];
     for (item, src, name, note, palette) in files {
-        if Path::new(&name).file_name().and_then(|n| n.to_str()) != Some(&name)
-            || name.contains(['/', '\\', ':'])
-            || name.starts_with('.')
-        {
-            return Err("文件名无效".into());
-        }
+        let name = board_names::library_filename(&name, &src);
         let dst = import::unique_dest_path(root, &name, &mut reserved);
         mapping.push((
             (item, note, palette),

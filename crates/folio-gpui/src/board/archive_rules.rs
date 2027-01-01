@@ -1,39 +1,8 @@
-pub(super) fn valid_name(name: &str) -> bool {
-    let base = name
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_uppercase();
-    !base.is_empty()
-        && !name.ends_with([' ', '.'])
-        && !name
-            .chars()
-            .any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c))
-        && !matches!(
-            base.as_str(),
-            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-        )
-        && !((base.starts_with("COM") || base.starts_with("LPT"))
-            && base.chars().count() == 4
-            && base.ends_with([
-                '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '¹', '²', '³',
-            ]))
-}
 pub(super) fn filename(name: &str) -> String {
-    let clean: String = name
-        .chars()
-        .take(100)
-        .map(|c| {
-            if c.is_control() || r#"<>:"/\|?*"#.contains(c) {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let stem = clean.trim_matches([' ', '.']);
-    format!("{}.folio", if valid_name(stem) { stem } else { "画布" })
+    format!(
+        "{}.fol",
+        super::backend::board_names::clean_name(name, "画布")
+    )
 }
 pub(super) fn unique(name: &str, taken: impl Fn(&str) -> bool) -> String {
     let mut next = name.to_owned();
@@ -45,34 +14,33 @@ pub(super) fn unique(name: &str, taken: impl Fn(&str) -> bool) -> String {
     }
     next
 }
-pub(super) fn media_path(path: &str) -> bool {
-    let Some((hash, ext)) = path.strip_prefix("media/").and_then(|s| s.split_once('.')) else {
-        return false;
-    };
-    hash.len() == 64
-        && hash.bytes().all(|c| c.is_ascii_hexdigit())
-        && (1..=16).contains(&ext.len())
-        && ext.bytes().all(|c| c.is_ascii_alphanumeric())
+pub(super) fn blob_path(path: &str) -> bool {
+    path.strip_prefix("blobs/").is_some_and(|hash| {
+        hash.len() == 64
+            && hash
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    })
 }
 #[test]
 fn paths() {
     let hash = "a".repeat(64);
-    assert!(media_path(&format!("media/{hash}.png")));
+    assert!(blob_path(&format!("blobs/{hash}")));
     for p in [
         "",
         "../evil.png",
         "C:/evil",
         "/root",
-        "media/../x",
-        &format!("media/{hash}.x/y"),
+        "blobs/../x",
+        &format!("blobs/{hash}.png"),
+        &format!("blobs/{}", hash.to_uppercase()),
+        &format!("media/{hash}"),
     ] {
-        assert!(!media_path(p))
+        assert!(!blob_path(p))
     }
-    for p in ["NUL.jpg", "com1.png", "a:b", "foo.", "../x", ".."] {
-        assert!(!valid_name(p))
-    }
-    assert_eq!(filename("a:b"), "a_b.folio");
-    assert_eq!(filename("CON"), "画布.folio");
+    assert_eq!(filename("场景.v1"), "场景.v1.fol");
+    assert_eq!(filename("a:b"), "a_b.fol");
+    assert_eq!(filename("CON"), "画布.fol");
 }
 #[test]
 fn names() {

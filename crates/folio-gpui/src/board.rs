@@ -916,7 +916,7 @@ impl Studio {
                 .child(icon("board"))
                 .child(div().flex_1())
                 .child(
-                    button("import-board", "", cx, |s, _, _| s.import_folios(vec![]))
+                    button("import-board", "", cx, |s, _, _| s.import_fols(vec![]))
                         .child(icon(controls::action_icon(archive::IMPORT)))
                         .tooltip(|w, cx| {
                             gpui_component::tooltip::Tooltip::new(archive::IMPORT).build(w, cx)
