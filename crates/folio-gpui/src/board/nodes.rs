@@ -1,3 +1,4 @@
+mod regions;
 use super::*;
 use NodeKind::*;
 use Port::*;
@@ -775,12 +776,23 @@ pub(super) fn lines(area: Div, st: &CanvasState) -> Div {
 }
 
 pub(super) fn reference(a: Arc<Asset>, item: BoardItem, gray: bool) -> Result<Vec<u8>, String> {
-    let rgba = depth::collage_pixels(a, item, None, gray)
+    numbered_reference(a, item, gray, &[]).map(|(png, _)| png)
+}
+
+fn numbered_reference(
+    a: Arc<Asset>,
+    item: BoardItem,
+    gray: bool,
+    regions: &[[f32; 4]],
+) -> Result<(Vec<u8>, bool), String> {
+    let fx = media::Effects::from_item(&item, gray);
+    let mut rgba = depth::collage_pixels(a, item, None, gray)
         .map_err(|e| format!("参考图原图处理失败：{e}"))?;
+    let marked = regions::draw(&mut rgba, &fx, regions);
     let mut png = std::io::Cursor::new(vec![]);
     rgba.write_to(&mut png, image::ImageFormat::Png)
         .map_err(|_| "参考图编码失败")?;
-    Ok(png.into_inner())
+    Ok((png.into_inner(), marked))
 }
 pub(super) fn recipe_prompt(b: &Board, item: &BoardItem, recipe: &Node) -> String {
     external::stored_prompt(item).unwrap_or_else(|| {
@@ -982,9 +994,21 @@ impl Studio {
                 .insert(id, "请输入提示词或连接上游输出".into());
             return;
         }
+        let enabled = n.use_annotations && n.kind == ImageGen && upscale.is_none();
         let refs = items
             .into_iter()
-            .map(|i| (external::resolve(&i, &self.library), i))
+            .map(|i| {
+                let asset = external::resolve(&i, &self.library);
+                let boxes = regions::bounds(
+                    enabled,
+                    b.annotations.get(&i.id).or_else(|| {
+                        asset
+                            .as_ref()
+                            .and_then(|a| self.annotation_index.get(&a.id))
+                    }),
+                );
+                (asset, i, boxes)
+            })
             .collect::<Vec<_>>();
         let gray = b.global_grayscale;
         let board_id = b.id.clone();
@@ -1013,15 +1037,22 @@ impl Studio {
             let mut assets = vec![];
             let mut text = String::new();
             let result = (|| -> Result<(), String> {
+                let mut marked = false;
                 let refs = refs
                     .into_iter()
-                    .map(|(a, i)| reference(a.ok_or("找不到参考图原文件")?, i, gray))
+                    .map(|(a, i, boxes)| {
+                        let (png, visible) =
+                            numbered_reference(a.ok_or("找不到参考图原文件")?, i, gray, &boxes)?;
+                        marked |= visible;
+                        Ok(png)
+                    })
                     .collect::<Result<Vec<_>, String>>()?;
+                let outgoing = regions::prompt(&prompt, marked);
                 let options = agent::record_upscale(&mut recipe, &c, &refs);
                 for _ in 0..count {
                     let out = ai::run_with_runtime(
                         &c,
-                        &prompt,
+                        &outgoing,
                         &refs,
                         &ratio,
                         &quality,
@@ -3161,6 +3192,24 @@ fn model_info(n: &Node, providers: &[ai::ApiProviderConfig]) -> (String, String)
     };
     (label, key)
 }
+fn region_toggle(n: &Node, cx: &Context<Studio>) -> Stateful<Div> {
+    const TIP: &str = "引用框选标注：将参考图上的数字编号框传给 AI，可在提示词中用「1号框」「2号框」指定修改区域（不传入标注文字）";
+    chip(n, "regions", "框选", 1., cx, |s, id, _, _| {
+        if let Some(node) = s.board.active.as_mut().and_then(|b| node_mut(b, &id)) {
+            node.use_annotations ^= true;
+            s.save_board();
+        }
+    })
+    .rounded_full()
+    .flex_shrink_0()
+    .bg(rgb(if n.use_annotations {
+        0x0a84ff
+    } else {
+        0x2d303a
+    }))
+    .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new(TIP).build(w, cx))
+}
+
 fn creation(
     window: &mut Window,
     st: &CanvasState,
@@ -3503,7 +3552,8 @@ fn creation(
                         }
                     }
                 })
-                .flex_1()
+                .w(px(136.))
+                .truncate()
                 .min_w_0()
                 .rounded_full()
                 .bg(rgb(0x2d303a))
@@ -3517,6 +3567,9 @@ fn creation(
                 })
                 .child("▾"),
             )
+            .when(n.kind == ImageGen && upscale.is_none(), |d| {
+                d.child(region_toggle(n, cx))
+            })
             .child(
                 chip(
                     n,
@@ -3973,6 +4026,7 @@ fn old_recipe_and_snapshot() {
     let mut p = ai::ApiProviderConfig::new(ai::ProviderKind::OpenAiImage);
     p.model = "gpt-image-1".into();
     let mut n: Node = serde_json::from_value(json!({"provider_id":p.id})).unwrap();
+    assert!(!n.use_annotations);
     assert!(n.model_label.is_empty() && n.model_brand.is_empty());
     let old = model_info(&n, std::slice::from_ref(&p));
     assert_eq!(old.0, icons::friendly_model_name(&p));

@@ -45,6 +45,7 @@ fn roundtrip_and_reimport() -> Result<()> {
     b.viewport_json = r#"{"x":12,"k":2}"#.into();
     b.global_grayscale = true;
     let mut node = BoardNode {
+        use_annotations: true,
         id: "node".into(),
         provider_id: Some("provider".into()),
         model_label: "Model".into(),
@@ -161,6 +162,7 @@ fn roundtrip_and_reimport() -> Result<()> {
     assert_eq!(new.recipes[0].id, new.items[2].id);
     assert!(new.defaults.provider_id.is_none());
     for n in new.nodes.iter().chain(&new.recipes) {
+        assert!(n.use_annotations);
         assert!(n.provider_id.is_none());
         assert_eq!(n.model_label, "Model");
         assert_eq!(n.model_brand, "Brand");
