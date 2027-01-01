@@ -1,5 +1,15 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2027-01-01] v0.6.11 — 画布文字 HUD 双色板重构与评分星星防跳动修复
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.11-text-hud-and-rating-fix) 基于 origin/main 的 0d04b39。六份清单与四份锁文件的 Folio 版本同步到 0.6.11，UA 随包版本更新。未改冻结的 src/，src-tauri/ 仅同步版本与锁文件，未新增 Cargo 依赖。
+
+- 画布便签。crates/folio-gpui/src/board.rs、board/{notes,note_hud}.rs、main.rs、ui.rs 为单选只读卡片与原地编辑共用 355px 工具栏，字体、七档快捷字号、12 色圆形文字色盘与 14 色分组方形背景色盘互斥。icons.rs 注册 fill.svg。触发器显示实际颜色，旧色值继续渲染。悬停只改变渲染，点击沿用便签样式与画布保存路径。背景预览与应用共用 sRGB 相对亮度判断，阈值 0.5，透明按深色处理，保留彩色文字。切换对象、失焦、退出编辑、进入其他模式、点击外部或 Esc 清理浮层和预览。
+- 右抽屉。drawer.rs 删除动态评分数字，未评分、悬停和已评分共用固定五星条。沿用暖金动画、42% 半星区、58% 整星区、同分清零和连续评分写回保护。
+- 本地验证。加载环境脚本后无共享 CARGO_TARGET_DIR，ALSA 与 xkbcommon-x11 联合探测未通过，按旧快照策略跳过 Linux 冷编译及完整 cargo check/test。补齐 rustfmt 和锁定依赖缓存，三个项目 cargo fmt --check、cargo metadata --offline --locked（含依赖）通过。rustc --edition=2024 --test -D warnings 独立运行 note_hud.rs 4 项和 interaction.rs 5 项通过，覆盖亮度、旧色、互斥与关闭、预览、浮层边界及评分命中、动画和连续点击。
+- node tests/clipper.mjs、三个扩展 JS 语法检查通过。105 个 SVG 解析通过，104 个 GPUI 图标与注册逐一相符。无 actionlint，三个工作流 YAML 解析通过。版本核对及 git diff --check 通过。
+- 未合并、打标签、打包或发布。待 Windows 编译与实机验证多行编辑焦点、窄画布滚动与翻转、旧便签预览及保存重开、未评分首次悬停和连续半星点击。
+
 ## [2027-01-01] v0.6.10 — 主界面框选多选、评分星星交互修复与剪藏抗谷歌翻译
 
 - **正式发布（已完成）**：合并提交 `0de70877`（含主界面网格/大网格/列表鼠标框选多选及增量/边缘自动滚动、右侧评分星星去除黄框并加入暖金呼吸闪烁/第4星中心精准命中/连续点击防回跳及顶部筛选暖金呼应、浏览器剪藏抗谷歌自动翻译抓取同源原文 HTML 与 Midlibrary 去文案依赖原生复制，一次全绿合入） · Tag `v0.6.10` · https://github.com/daily233/folio/releases/tag/v0.6.10 · 单次快速发布通道 `Folio GPUI Windows`（Run `53018509838`，总耗时 13 分 59 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `53018509732`，2 分 54 秒）双绿通过；已发布 `Folio_0.6.10_x64-setup.exe`（17.85 MB，`sha256:8934297713a37b38d292a0df82867428172deade9231184a6e4ee49de89867df`）与 `Folio-Clipper-Extension_0.6.10.zip`（0.02 MB，`sha256:1f542592f239d1e62fd1ee9344e8e8336bf530582b0b07f164d70b511e193305`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。

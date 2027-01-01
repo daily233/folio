@@ -133,6 +133,12 @@ struct Studio {
 }
 impl Studio {
     fn new(w: &mut Window, cx: &mut Context<Self>, note_style: Option<String>) -> Self {
+        cx.observe_window_activation(w, |s, w, cx| {
+            if !w.is_window_active() && s.board.note_popup.dismiss() {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.on_release(|s, cx| {
             s.close_explore_preview(cx);
             s.finish_note();
@@ -763,10 +769,6 @@ impl Studio {
         }
         if e.keystroke.key == "escape" {
             if self.marquee.take().is_some() {
-                cx.notify();
-                return;
-            }
-            if self.board.font_menu.take().is_some() {
                 cx.notify();
                 return;
             }

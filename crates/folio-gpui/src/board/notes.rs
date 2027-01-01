@@ -1,9 +1,42 @@
 use super::*;
+use note_hud::Menu;
 use serde::{Deserialize, Serialize};
-const BACK: [u32; 7] = [
-    0xffdf91ff, 0x30303aff, 0x353876ff, 0x126052ff, 0x863751ff, 0x643a92ff, 0x00000000,
+const TEXT: &[(u32, &str)] = &[
+    (0xffffff, "纯白"),
+    (0xcbd5e1, "雾灰"),
+    (0x1e1e24, "炭黑"),
+    (0x302821, "深棕墨"),
+    (0xffca54, "暖金"),
+    (0xfb923c, "琥珀橙"),
+    (0xff7a7a, "珊瑚红"),
+    (0xf472b6, "玫瑰粉"),
+    (0xc084fc, "柔紫"),
+    (0x38bdf8, "天青"),
+    (0x2dd4bf, "薄荷青"),
+    (0x4ade80, "嫩绿"),
 ];
-const TEXT: [u32; 5] = [0x302821, 0xffffff, 0xffca54, 0xff8080, 0x74d5ff];
+const BACK: &[(u32, &str)] = &[
+    (0, "透明无底"),
+    (0x2a2b36ff, "深炭灰"),
+    (0x253759ff, "深海蓝"),
+    (0x353876ff, "靛紫蓝"),
+    (0x145349ff, "深墨绿"),
+    (0x7c2d46ff, "酒红"),
+    (0x5b3385ff, "暗紫"),
+    (0xf5f3eeff, "米白纸"),
+    (0xffdf91ff, "经典暖黄"),
+    (0xffd0b5ff, "蜜桃杏"),
+    (0xfbcfe8ff, "樱花粉"),
+    (0xddd6feff, "薰衣草"),
+    (0xbae6fdff, "冰天蓝"),
+    (0xbbf7d0ff, "薄荷纸"),
+];
+fn color_name(colors: &[(u32, &'static str)], value: u32) -> &'static str {
+    colors
+        .iter()
+        .find(|c| c.0 == value)
+        .map_or("自定义", |c| c.1)
+}
 const FONTS: [(&str, &str); 7] = [
     ("雅黑", "Microsoft YaHei"),
     ("黑体", "SimHei"),
@@ -31,8 +64,8 @@ struct Style {
 fn legacy_style() -> Style {
     Style {
         font_family: "Segoe UI".into(),
-        text_color: TEXT[0],
-        bg_color: BACK[0],
+        text_color: 0x302821,
+        bg_color: 0xffdf91ff,
         ..Style::default()
     }
 }
@@ -41,7 +74,7 @@ impl Default for Style {
         Self {
             font_family: FONTS[0].1.into(),
             font_size: 17,
-            text_color: TEXT[1],
+            text_color: 0xffffff,
             bg_color: 0x00000000,
             bold: false,
             align: 0,
@@ -215,9 +248,11 @@ pub(super) fn card(
     card: Div,
     i: &BoardItem,
     editor: Option<&Entity<InputState>>,
+    hud: &note_hud::Hud,
     k: f64,
 ) -> (Div, bool) {
-    let style = Style::parse(i.crop_json.as_deref());
+    let mut style = Style::parse(i.crop_json.as_deref());
+    (style.text_color, style.bg_color) = hud.preview(&i.id, style.text_color, style.bg_color);
     let size = (style.font_size as f32 * k as f32).clamp(1., 512.);
     let width = px(wrap_width(i.width.max(minimum_width(size, k)), k));
     let column = div()
@@ -306,7 +341,7 @@ impl Studio {
         }
     }
     pub(crate) fn finish_note(&mut self) {
-        self.board.font_menu = None;
+        self.board.note_popup.dismiss();
         if self.board.editing.take().is_some() {
             self.save_board()
         }
@@ -341,11 +376,7 @@ impl Format {
             Self::Bold => s.bold = !s.bold,
             Self::Align(align) => s.align = align,
             Self::Background(c) => {
-                if s.text_color == TEXT[0] && c != BACK[0] {
-                    s.text_color = TEXT[1]
-                } else if s.text_color == TEXT[1] && c == BACK[0] {
-                    s.text_color = TEXT[0]
-                }
+                s.text_color = note_hud::adapt_text(s.text_color, c);
                 s.bg_color = c;
             }
             Self::Text(c) => s.text_color = c,
@@ -354,7 +385,7 @@ impl Format {
 }
 impl CanvasState {
     fn format_note(&mut self, edit: Format) {
-        self.font_menu = None;
+        self.note_popup.dismiss();
         if let Some(item) = self.current_mut().filter(|i| i.kind == "note") {
             let mut style = Style::parse(item.crop_json.as_deref());
             edit.apply(&mut style);
@@ -398,7 +429,7 @@ pub(super) fn toolbar(area: Div, i: &BoardItem, st: &CanvasState, cx: &Context<S
             )
     };
     let size = st.region.get().size;
-    let width = f32::from(size.width).clamp(1., 720.);
+    let width = f32::from(size.width).clamp(1., 355.);
     let height = f32::from(size.height);
     let x = (i.x * st.view.k + st.view.x) as f32;
     let y = (i.y * st.view.k + st.view.y) as f32;
@@ -409,37 +440,42 @@ pub(super) fn toolbar(area: Div, i: &BoardItem, st: &CanvasState, cx: &Context<S
         y + (i.height * st.view.k) as f32 + 6.
     };
     let top = top.clamp(0., (height - 48.).max(0.));
-    let id = i.id.clone();
-    let trigger = hud::pill()
-        .id("note-font")
-        .w(px(74.))
-        .flex_shrink_0()
-        .justify_between()
+    let popup = st.note_popup.popup(&i.id);
+    let trigger = |kind: Menu, key: &'static str| {
+        let id = i.id.clone();
+        hud::active(
+            bar()
+                .id(key)
+                .flex_shrink_0()
+                .cursor_pointer()
+                .hover(|b| b.bg(rgb(0x353744)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |s, _, w, cx| {
+                        w.prevent_default();
+                        cx.stop_propagation();
+                        s.board.note_popup.toggle(&id, kind);
+                        s.board.font_scroll.set_offset(Point::default());
+                        cx.notify();
+                    }),
+                ),
+            popup.is_some_and(|p| p.kind == kind),
+        )
+    };
+    let font = trigger(Menu::Font, "note-font")
+        .w(px(66.))
         .h(px(30.))
-        .px_2()
-        .gap_2()
-        .cursor_pointer()
-        .hover(|b| b.bg(rgb(0x30313b)))
+        .rounded_lg()
         .child(index.map_or("原有", |n| FONTS[n].0))
-        .child(icon("down").size(px(13.)))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |s, _, w, cx| {
-                w.prevent_default();
-                cx.stop_propagation();
-                s.board.font_menu = Some(id.clone());
-                cx.notify();
-            }),
-        );
+        .child(icon("down").size(px(13.)));
     let stepper = hud::pill()
         .child(change(1, Format::Size(-1)).text_base().child("−"))
         .child(
-            div()
+            trigger(Menu::Size, "note-size")
                 .font_family("Consolas")
                 .text_center()
                 .w(px(28.))
                 .rounded_md()
-                .bg(rgb(0x282933))
                 .py_0p5()
                 .child(style.font_size.to_string()),
         )
@@ -454,28 +490,61 @@ pub(super) fn toolbar(area: Div, i: &BoardItem, st: &CanvasState, cx: &Context<S
             style.align as usize == n,
         ));
     }
-    let mut backgrounds = bar().gap_0p5().flex_shrink_0();
-    for (n, c) in BACK.into_iter().enumerate() {
-        backgrounds = backgrounds.child(hud::swatch(
-            change(n + 10, Format::Background(c)),
-            c,
-            c == style.bg_color,
-        ));
-    }
-    let mut text = bar().gap_0p5().flex_shrink_0();
-    for (n, c) in TEXT.into_iter().enumerate() {
-        text = text.child(hud::swatch(
-            change(n + 20, Format::Text(c)),
-            c << 8 | 255,
-            c == style.text_color,
-        ));
-    }
+    let color_button = |bg: bool| {
+        let (kind, key, label, colors, value) = if bg {
+            (Menu::BgColor, "note-bg", "背景颜色", BACK, style.bg_color)
+        } else {
+            (
+                Menu::TextColor,
+                "note-text",
+                "文字颜色",
+                TEXT,
+                style.text_color,
+            )
+        };
+        let tip = format!("{label}：{}", color_name(colors, value));
+        let color = if bg { value } else { value << 8 | 255 };
+        let line = bar()
+            .relative()
+            .justify_center()
+            .w(px(16.))
+            .h(px(3.))
+            .rounded_full()
+            .bg(rgba(if color & 255 == 0 { 0x52525bff } else { color }))
+            .when(color & 255 == 0, |b| {
+                b.child(
+                    icon("transparent")
+                        .absolute()
+                        .top(px(-4.))
+                        .size(px(11.))
+                        .text_color(rgb(0xfda4af)),
+                )
+            });
+        trigger(kind, key)
+            .w(px(30.))
+            .h(px(28.))
+            .flex_col()
+            .gap(px(3.))
+            .child(
+                bar()
+                    .h(px(13.))
+                    .justify_center()
+                    .when(bg, |b| b.child(icon("fill").size(px(13.))))
+                    .when(!bg, |b| b.font_weight(FontWeight::BOLD).child("A")),
+            )
+            .child(line)
+            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+    };
     let tools = hud::toolbar("note-toolbar")
-        .max_w(px(width))
-        .child(trigger)
-        .child(hud::divider())
+        .overflow_hidden()
+        .min_h_0()
+        .min_w_0()
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .w(px(width))
+        .gap(px(3.))
+        .px(px(4.))
+        .child(font)
         .child(stepper)
-        .child(hud::divider())
         .child(hud::active(
             change(3, Format::Bold)
                 .font_weight(FontWeight::BOLD)
@@ -483,10 +552,11 @@ pub(super) fn toolbar(area: Div, i: &BoardItem, st: &CanvasState, cx: &Context<S
             style.bold,
         ))
         .child(align)
-        .child(hud::divider())
-        .child(backgrounds)
-        .child(hud::divider())
-        .child(text);
+        .child(
+            hud::pill()
+                .child(color_button(false))
+                .child(color_button(true)),
+        );
     let area = area.child(
         stack()
             .absolute()
@@ -494,22 +564,25 @@ pub(super) fn toolbar(area: Div, i: &BoardItem, st: &CanvasState, cx: &Context<S
             .top(px(top))
             .max_w(px(width))
             .child(ui::horizontal(
-                stack().max_w(px(width)),
+                stack()
+                    .overflow_hidden()
+                    .min_h_0()
+                    .min_w_0()
+                    .max_w(px(width)),
                 &st.note_bar,
                 tools,
             )),
     );
-    if st.font_menu.as_ref() != Some(&i.id) {
-        return area;
-    }
-    // A sibling of the scrolling toolbar so the list is never clipped by its viewport.
-    let menu_height = height.clamp(0., 206.);
-    let menu_top = if top + 50. + menu_height <= height {
-        top + 50.
-    } else {
-        (top - menu_height - 4.).max(0.)
+    let Some(popup) = popup else { return area };
+    let kind = popup.kind;
+    let (desired_width, desired_height, offset) = match kind {
+        Menu::Font => (116., 206., 0.),
+        Menu::Size => (78., 206., 77.),
+        Menu::TextColor => (186., 100., 169.),
+        Menu::BgColor => (214., 148., 141.),
     };
-    let menu_width = width.min(116.);
+    let menu_width = width.min(desired_width);
+    let (menu_top, menu_height) = note_hud::menu_position(top, height, desired_height);
     let menu = stack()
         .absolute()
         .overflow_hidden()
@@ -517,7 +590,7 @@ pub(super) fn toolbar(area: Div, i: &BoardItem, st: &CanvasState, cx: &Context<S
         .min_w_0()
         .occlude()
         .left(px(
-            (left + 6.).min((f32::from(size.width) - menu_width).max(0.))
+            (left + offset).min((f32::from(size.width) - menu_width).max(0.))
         ))
         .top(px(menu_top))
         .w(px(menu_width))
@@ -531,36 +604,126 @@ pub(super) fn toolbar(area: Div, i: &BoardItem, st: &CanvasState, cx: &Context<S
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down_out(cx.listener(|s, _, w, cx| {
-            s.board.font_menu = None;
-            w.prevent_default();
-            cx.stop_propagation();
-            cx.notify();
+        .on_mouse_down_out(cx.listener(|s, e: &MouseDownEvent, _, cx| {
+            // Capture runs before trigger mouse-down. Let triggers toggle their own menu.
+            if !s.board.note_bar.bounds().contains(&e.position) {
+                s.board.note_popup.dismiss();
+                cx.notify();
+            }
         }))
         .on_mouse_down(MouseButton::Left, |_, w, cx| {
             w.prevent_default();
             cx.stop_propagation()
         });
     let mut rows = stack()
-        .id("note-font-list")
+        .id("note-popup-list")
         .overflow_hidden()
         .min_h_0()
         .min_w_0();
-    for (n, (label, family)) in FONTS.into_iter().enumerate() {
-        let active = index == Some(n);
-        rows = rows.child(
-            hud::active(change(30 + n, Format::Font(n)), active)
-                .w_full()
-                .h(px(28.))
-                .px_2()
-                .justify_between()
-                .child(div().font_family(family).child(label))
-                .child(div().w(px(16.)).text_color(rgb(0x7dd3fc)).child(if active {
-                    "✓"
+    match kind {
+        Menu::Font | Menu::Size => {
+            for (n, size) in [12, 14, 17, 20, 24, 32, 40].into_iter().enumerate() {
+                let (label, family) = FONTS[n];
+                let (edit, active, title) = if kind == Menu::Font {
+                    (
+                        Format::Font(n),
+                        index == Some(n),
+                        div().font_family(family).child(label),
+                    )
                 } else {
-                    ""
-                })),
-        );
+                    (
+                        Format::Size(size - style.font_size as i8),
+                        size == style.font_size as i8,
+                        div().child(size.to_string()),
+                    )
+                };
+                rows = rows.child(
+                    hud::active(change(30 + n, edit), active)
+                        .w_full()
+                        .h(px(28.))
+                        .px_2()
+                        .justify_between()
+                        .child(title)
+                        .when(active, |b| {
+                            b.child(div().text_color(rgb(0x7dd3fc)).child("✓"))
+                        }),
+                );
+            }
+        }
+        Menu::TextColor | Menu::BgColor => {
+            let bg = kind == Menu::BgColor;
+            let (title, colors, current, cols) = if bg {
+                ("便签背景", BACK, style.bg_color, 7)
+            } else {
+                ("文字颜色", TEXT, style.text_color, 6)
+            };
+            rows = rows.text_xs().gap_1().child(
+                bar()
+                    .h(px(22.))
+                    .flex_shrink_0()
+                    .px_1()
+                    .justify_between()
+                    .child(title)
+                    .child(
+                        div()
+                            .text_color(rgb(0xcbd5e1))
+                            .child(color_name(colors, popup.hover.unwrap_or(current))),
+                    ),
+            );
+            for (r, group) in colors.chunks(cols).enumerate() {
+                if bg {
+                    rows = rows.child(
+                        div()
+                            .px_1()
+                            .h(px(18.))
+                            .flex_shrink_0()
+                            .text_color(rgb(0x9ca3af))
+                            .child(["无底 / 深色卡片", "浅色便签纸"][r]),
+                    );
+                }
+                let mut row = bar().flex_shrink_0().justify_between().gap_0().flex_wrap();
+                for (n, &(color, _)) in group.iter().enumerate() {
+                    let id = i.id.clone();
+                    let edit = if bg {
+                        Format::Background(color)
+                    } else {
+                        Format::Text(color)
+                    };
+                    let button = change(40 + r * cols + n, edit).on_hover(cx.listener(
+                        move |s, over: &bool, _, cx| {
+                            s.board.note_popup.hover(&id, kind, color, *over);
+                            cx.notify();
+                        },
+                    ));
+                    let selected = current == color;
+                    row = row.child(if bg {
+                        button
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgba(if selected { 0x7dd3fcff } else { 0 }))
+                            .child(
+                                bar()
+                                    .justify_center()
+                                    .size(px(20.))
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgba(0xffffff40))
+                                    .bg(rgba(color))
+                                    .when(color == 0, |b| {
+                                        b.child(
+                                            icon("transparent")
+                                                .size(px(16.))
+                                                .text_color(rgb(0xfb7185)),
+                                        )
+                                    }),
+                            )
+                    } else {
+                        hud::swatch(button, color << 8 | 255, selected).size(px(26.))
+                    });
+                }
+                rows = rows.child(row);
+            }
+        }
     }
     area.child(menu.child(ui::vertical(
         stack().h(px((menu_height - 10.).max(0.))),
@@ -573,8 +736,8 @@ pub(super) fn toolbar(area: Div, i: &BoardItem, st: &CanvasState, cx: &Context<S
 fn inherited_style_roundtrip() {
     let mut style = Style::default();
     for edit in [
-        Format::Background(BACK[2]),
-        Format::Text(TEXT[3]),
+        Format::Background(0x353876ff),
+        Format::Text(0xff8080),
         Format::Font(6),
         Format::Size(4),
         Format::Bold,
@@ -664,10 +827,9 @@ fn toolbar_styles_and_dismissal() {
     Format::Background(0).apply(&mut style);
     assert_eq!(
         (style.align, style.bg_color, style.text_color),
-        (2, 0, TEXT[1])
+        (2, 0, 0xffffff)
     );
     let mut st = CanvasState {
-        font_menu: Some("id".into()),
         editing: Some("id".into()),
         ..Default::default()
     };
@@ -690,6 +852,7 @@ fn toolbar_styles_and_dismissal() {
         ],
     });
     st.selected.current = Some("id".into());
+    st.note_popup.toggle("id", Menu::Font);
     st.format_note(Format::Font(6));
     let note = st.current().unwrap();
     assert_eq!(
@@ -697,7 +860,7 @@ fn toolbar_styles_and_dismissal() {
         "Consolas"
     );
     assert_eq!(note.note_text, "first\nsecond");
-    assert!(st.font_menu.is_none());
+    assert!(st.note_popup.popup("id").is_none());
     assert_eq!(st.editing.as_deref(), Some("id"));
 }
 #[core::prelude::v1::test]
