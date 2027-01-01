@@ -10,6 +10,7 @@ mod hud;
 pub(crate) mod layout;
 pub(crate) mod mentions;
 mod nodes;
+mod note_hud;
 mod notes;
 mod paint;
 mod picking;
@@ -412,7 +413,7 @@ pub struct CanvasState {
     pub(crate) category_open: bool,
     pub editing: Option<String>,
     font_scroll: ScrollHandle,
-    pub(crate) font_menu: Option<String>,
+    pub(crate) note_popup: note_hud::Hud,
 }
 impl CanvasState {
     fn begin_drag(&mut self, mode: Gesture, p: Point<Pixels>, button: MouseButton) {
@@ -579,19 +580,27 @@ impl CanvasState {
         self.active.as_ref()?.items.iter().find(|i| &i.id == id)
     }
     fn note_hud(&self) -> Option<&BoardItem> {
-        if self.selected.ids.len() != 1 || !self.graph.selected.is_empty() || !self.panel.is_empty()
+        if self.selected.ids.len() != 1
+            || !self.graph.selected.is_empty()
+            || !self.panel.is_empty()
+            || self.graph.compare.is_some()
+            || self.graph.expanded.is_some()
+            || self.picking()
+            || self.drawing_active()
+            || self.draft.is_some()
+            || self.graph.wire.is_some()
+            || self.naming.is_some()
+            || self.right.is_some()
+            || !self.conflicts.is_empty()
         {
             return None;
         }
         self.current()
             .filter(|i| i.kind == "note" && self.selected.ids.contains(&i.id))
     }
-    fn sync_font_menu(&mut self) {
-        if self.font_menu.is_some()
-            && self.font_menu.as_deref() != self.note_hud().map(|i| i.id.as_str())
-        {
-            self.font_menu = None;
-        }
+    fn sync_note_popup(&mut self) {
+        let visible = self.note_hud().map(|i| i.id.clone());
+        self.note_popup.sync(visible.as_deref());
     }
     fn current_mut(&mut self) -> Option<&mut BoardItem> {
         let id = self.selected.current.as_ref()?;
@@ -1374,7 +1383,7 @@ impl Studio {
         cx.notify();
     }
     pub fn board_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        self.board.sync_font_menu();
+        self.board.sync_note_popup();
         let show_selection = self.board.sync_selection_hud(
             self.popup.is_some()
                 || self.settings.is_some()
@@ -1653,8 +1662,13 @@ impl Studio {
             let asset = external::resolve(i, &self.library);
             let mut transparent_note = false;
             if is_note {
-                (card, transparent_note) =
-                    notes::card(card, i, editing.then_some(&self.note_input), v.k);
+                (card, transparent_note) = notes::card(
+                    card,
+                    i,
+                    editing.then_some(&self.note_input),
+                    &state.note_popup,
+                    v.k,
+                );
             } else if let Some(a) = asset.as_ref() {
                 let movie = state.movie.as_ref().filter(|m| m.item == i.id);
                 let processed = depth::preview(
@@ -2536,12 +2550,12 @@ fn note_hud_selection() {
     let mut st = photo_state();
     st.active.as_mut().unwrap().items[0].kind = "note".into();
     st.selected.select("p".into(), false);
-    st.font_menu = Some("p".into());
-    st.sync_font_menu();
-    assert!(st.note_hud().is_some() && st.font_menu.is_some());
+    st.note_popup.toggle("p", note_hud::Menu::Font);
+    st.sync_note_popup();
+    assert!(st.note_hud().is_some() && st.note_popup.popup("p").is_some());
     st.selected.ids.insert("other".into());
-    st.sync_font_menu();
-    assert!(st.note_hud().is_none() && st.font_menu.is_none());
+    st.sync_note_popup();
+    assert!(st.note_hud().is_none() && st.note_popup.popup("p").is_none());
     st.active.as_mut().unwrap().items[1].kind = "note".into();
     assert!(st.note_hud().is_none());
     st.selected.ids.remove("other");

@@ -53,6 +53,7 @@ impl AssetSource for Icons {
             "arrow" => include_bytes!("../icons/arrow.svg"),
             "rect" => include_bytes!("../icons/rect.svg"),
             "eraser" => include_bytes!("../icons/eraser.svg"),
+            "fill" => include_bytes!("../icons/fill.svg"),
             "transparent" => include_bytes!("../icons/transparent.svg"),
             "brush" => include_bytes!("../icons/brush.svg"),
             "copy" => include_bytes!("../icons/copy.svg"),

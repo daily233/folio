@@ -1264,6 +1264,15 @@ impl Studio {
 }
 impl Render for Studio {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.board.active.is_none()
+            || self.preview
+            || self.popup.is_some()
+            || self.settings.is_some()
+            || self.confirm.is_some()
+            || self.lightbox.is_some()
+        {
+            self.board.note_popup.dismiss();
+        }
         if self.board.picking()
             && (!self.board.panel.is_empty()
                 || self.popup.is_some()
@@ -1352,7 +1361,9 @@ impl Render for Studio {
             .text_size(px(13.))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
-                if s.board.escape_arrange_menu(&e.keystroke.key) {
+                if s.board.note_popup.escape(&e.keystroke.key)
+                    || s.board.escape_arrange_menu(&e.keystroke.key)
+                {
                     cx.stop_propagation();
                     w.prevent_default();
                     cx.notify();

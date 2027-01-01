@@ -448,15 +448,6 @@ impl Studio {
                 ),
             );
         }
-        let stars = bar().child(strip).when(preview > 0, |row| {
-            row.child(
-                div()
-                    .ml_1()
-                    .text_xs()
-                    .text_color(rgb(0xf5d692))
-                    .child(format!("{:.1}", f32::from(preview) / 2.)),
-            )
-        });
         let pin = a.clone();
         let folder = a.clone();
         panel = panel
@@ -602,7 +593,7 @@ impl Studio {
                 bar()
                     .justify_between()
                     .child(ui::heading("评分"))
-                    .child(stars),
+                    .child(strip),
             )
             .child(
                 bar()
