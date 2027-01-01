@@ -2,6 +2,8 @@
 
 ## [2027-01-01] v0.6.19 — .fol 画布与无后缀原件存储
 
+- **正式发布（已完成）**：合并提交 `3a212c49`（全新 `.fol` 精简后缀与 PureRef 式无扩展名 `blobs/<sha256>` 无损 Stored ZIP 打包、文件头魔数识别、未知类型安全 `.blob` 保留并拦截默认应用直开、显式入库安全文件名清洗与 Windows NSIS `.fol` 关联并清理旧 `.folio`，Core 138 + GPUI 257 项测试一次全绿合入） · Tag `v0.6.19` · https://github.com/daily233/folio/releases/tag/v0.6.19 · 单次快速发布通道 `Folio GPUI Windows`（Run `53145506176`，总耗时 12 分 03 秒，一次全绿）与 `CI`（Run `53145506340`，2 分 30 秒）双绿通过；已发布 `Folio_0.6.19_x64-setup.exe`（18.01 MB，`sha256:28606841e351c66acb11a4b1a8c87deda7bd0d98dffc70b26f3049f00ece7bb8`）与 `Folio-Clipper-Extension_0.6.19.zip`（0.02 MB，`sha256:2caae2c0ef1c7fdfb517179a7d72df80238f014f40779311c8318c7f4c4022da`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。
+
 - 在 bfe37f87 上追加默认应用保护。controls.rs 与 ui.rs 的三处素材打开入口统一拦截 .blob（忽略大小写），保留定位、入库和再导出。Linux 复测 GPUI 19 + 238 项通过，待 Windows 实测。
 - [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.19-fol-blob-archive) 基于 2bf9c4b。board/archive.rs 使用 v2 Stored ZIP，原件按 SHA-256 去重，显示名仅作元数据。按内容识别缓存后缀，未知类型回退 .blob，显式入库由 backend/board_names.rs 清理文件名。更新界面、启动、拖放与 NSIS 关联，不读取旧版画布文件。
 - Linux 核心 138 项通过、1 项忽略，GPUI 19 + 237 项通过。三项目检查、格式、剪藏测试、脚本语法、工作流 YAML 和差异检查通过。makensis 用占位程序验证脚本，未正式打包或发布。下一步在 Windows 实测升级关联、跨机导入与大视频导出。
