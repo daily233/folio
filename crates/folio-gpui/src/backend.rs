@@ -680,14 +680,19 @@ pub fn import_board_files(
         return Err("外部缓存不可用".into());
     }
     import::transfer_all(&jobs, ImportMode::Copy, report)?;
-    let indexed =
-        scanner::scan_import(root, db, &mapping.iter().map(|(_, p)| p.clone()).collect())?;
+    let paths = mapping.iter().map(|(_, p)| p.clone()).collect();
+    // scan_import returns only image/video analysis jobs. Read all indexed kinds by path.
+    scanner::scan_import(root, db, &paths)?;
+    let indexed: std::collections::HashMap<_, _> = db
+        .assets_at(&paths)?
+        .into_iter()
+        .map(|a| (a.relative_path.clone(), a))
+        .collect();
     mapping
         .into_iter()
         .map(|((item, note, palette), path)| {
             let a = indexed
-                .iter()
-                .find(|a| a.relative_path == path)
+                .get(&path)
                 .ok_or_else(|| format!("未能索引 {path}"))?;
             db.save_palette(&a.id, &palette)?;
             if !note.trim().is_empty() {

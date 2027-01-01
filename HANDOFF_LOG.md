@@ -1,5 +1,16 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2027-01-01] v0.6.17 — 独立画布工程格式 (.folio) 导出与跨电脑导入
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.17-portable-folio-board) 基于 origin/main 的 96cd7cb，保留 v0.6.16 发布记录。六份清单和四份锁文件同步 0.6.17，UA 随版本更新。未改冻结的 src/，src-tauri/ 仅同步版本，未新增依赖。
+
+- board/archive.rs、archive_rules.rs 实现 ZIP v1。JSON 压缩，原件按 SHA-256 去重并原样存储，临时文件完成后原子替换，缺失原件按画布项提示。导出不写本机素材路径或接口配置。导入校验路径、文件类型、清单、大小、引用和内容哈希，失败清理临时缓存。单份 JSON 上限 32 MiB，单原件 16 GiB，合计 64 GiB，最多 10000 个媒体条目。
+- 按大小筛选本机素材后比对内容。未命中项存入 board-external，右键才入库。external.rs 保留提示词、备注、色板、来源和媒体规格。backend.rs 按路径查询全部已索引类型，修复此前只从图片和视频分析队列查找入库结果的问题。
+- 新建画布自动去重命名，重建全库唯一的画布项 ID，同步分组、配方和连线。清理目标机未配置的接口 ID，保留模型标签和品牌。board.rs、controls.rs、ui.rs、main.rs 接入侧栏、两处菜单、拖放、启动参数和轻提示。installer.nsi 注册并卸载当前用户文件关联。
+- Linux 三项目 cargo fmt --check、cargo metadata --offline --locked、cargo check 通过。核心测试 138 项通过，原有 sleeping_child 辅助用例按声明忽略 1 项。GPUI 库 18 项、客户端 229 项全部通过，含真实 ZIP 与 SQLite 往返、重复引用、同尺寸异内容、空库导入、六类媒体入库、损坏和越界路径拒绝、失败清理。独立 rustc --edition=2024 --test -D warnings 通过 3 项，覆盖文件名、路径、重名和菜单图标。
+- node tests/clipper.mjs、三个扩展 JS 语法、115 个 SVG 解析、114 个图标注册、三个工作流 YAML 解析、十份版本文件和 git diff --check 均通过。人工复核 NSIS 并在 Linux 临时目录以占位程序执行 makensis -WX 通过。未生成正式安装包，未触发 Windows 构建、合并、打标签或发布。
+- 下一步在 Windows 实机验证安装与卸载关联、双击冷启动、混合多文件拖入、原生对话框和跨机多媒体预览。六类媒体测试使用字节夹具验证复制和索引，实际解码与播放仍需实测。
+
 ## [2027-01-01] v0.6.16 — 识别模型下拉菜单支持框内实时搜索
 
 - **正式发布（已完成）**：合并提交 `27637f44`（含 AI 设置页识别模型框内实时多关键词搜索、相关性排序、防误关、Enter 确认与全量浏览切换，以及画布 AI 生图节点与右侧 Agent 同步按模型自适应画质、支持 GPT Image 2.x/Sunburst/Flare 真实下发 `xhigh` 极高画质并自动隐藏无画质模型行与旧模型优雅降级，一次全绿合入） · Tag `v0.6.16` · https://github.com/daily233/folio/releases/tag/v0.6.16 · 单次快速发布通道 `Folio GPUI Windows`（Run `53121478840`，总耗时 9 分 42 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `53121479232`，2 分 48 秒）双绿通过；已发布 `Folio_0.6.16_x64-setup.exe`（17.85 MB，`sha256:3bd1f9a3a1b1c211a536217af9be26237c99d250a8a71af2759a4f7e33ea13d2`）与 `Folio-Clipper-Extension_0.6.16.zip`（0.02 MB，`sha256:4c54cb1f96f846fc4a5c197f019447ed125ec50cd7ccb609db674112b72af733`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。

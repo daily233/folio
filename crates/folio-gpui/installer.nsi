@@ -33,6 +33,10 @@ Section
   WriteRegStr HKCU "${KEY}" "DisplayIcon" "$INSTDIR\Folio.exe"
   WriteRegStr HKCU "${KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
+  WriteRegStr HKCU "Software\Classes\.folio" "" "Folio.Board"
+  WriteRegStr HKCU "Software\Classes\Folio.Board" "" "Folio 画布工程"
+  WriteRegStr HKCU "Software\Classes\Folio.Board\DefaultIcon" "" "$INSTDIR\Folio.exe,0"
+  WriteRegStr HKCU "Software\Classes\Folio.Board\shell\open\command" "" '"$INSTDIR\Folio.exe" "%1"'
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
   ; The installer is 32-bit even on x64. Avoid WOW64 redirection.
   IfFileExists "$WINDIR\Sysnative\ie4uinit.exe" 0 +3
@@ -47,5 +51,8 @@ Section "Uninstall"
   Delete "$INSTDIR\Folio.exe"
   Delete "$INSTDIR\uninstall.exe"
   DeleteRegKey HKCU "${KEY}"
+  DeleteRegKey HKCU "Software\Classes\.folio"
+  DeleteRegKey HKCU "Software\Classes\Folio.Board"
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
   RMDir "$INSTDIR"
 SectionEnd

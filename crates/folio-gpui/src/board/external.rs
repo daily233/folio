@@ -21,12 +21,20 @@ pub(crate) fn external(i: &BoardItem) -> bool {
             "image" | "video" | "doc" | "audio" | "model3d" | "project"
         )
 }
-fn directory() -> Option<PathBuf> {
+pub(super) fn directory() -> Option<PathBuf> {
     media::cache_child("board-external")
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Source {
+    #[serde(default)]
+    portable: bool,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    palette: Vec<String>,
+    #[serde(default)]
+    source_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -39,6 +47,24 @@ struct Source {
     duration: Option<f64>,
     fps: Option<String>,
     codec: Option<String>,
+}
+pub(super) fn portable_source(asset: &super::archive::Entry, file: String) -> Result<String> {
+    Ok(serde_json::to_string(&Source {
+        file,
+        name: asset.name.clone(),
+        bytes: asset.bytes,
+        width: asset.width,
+        height: asset.height,
+        duration: asset.duration,
+        fps: asset.fps.clone(),
+        codec: asset.codec.clone(),
+        portable: true,
+        note: asset.note.clone(),
+        palette: asset.palette.clone(),
+        source_url: asset.source_url.clone(),
+        prompt: asset.prompt.clone(),
+        clip: None,
+    })?)
 }
 impl Source {
     fn asset(self, dir: &Path, kind: &str) -> Option<Arc<Asset>> {
@@ -54,6 +80,9 @@ impl Source {
             return None;
         }
         let mut a = media::local_record(&dir.join(p), self.name, kind, format, self.bytes);
+        a.note = self.note;
+        a.palette = self.palette;
+        a.source_url = self.source_url;
         if let Some(clip) = self.clip {
             a.note = clip.note();
             a.palette = folio_core::clip::clean_palette(&clip.palette);
@@ -68,13 +97,22 @@ impl Source {
     }
 }
 pub(crate) fn resolve(i: &BoardItem, lib: &Library) -> Option<Arc<Asset>> {
+    resolve_in(i, lib, directory)
+}
+pub(super) fn resolve_in(
+    i: &BoardItem,
+    lib: &Library,
+    dir: impl FnOnce() -> Option<PathBuf>,
+) -> Option<Arc<Asset>> {
     if let Some(id) = &i.asset_id {
         return lib.assets.iter().find(|a| &a.id == id).cloned();
     }
     if !external(i) {
         return None;
     }
-    cached_asset(i)
+    serde_json::from_str::<Source>(&i.note_text)
+        .ok()?
+        .asset(&dir()?, &i.kind)
 }
 pub(super) fn cached_asset(i: &BoardItem) -> Option<Arc<Asset>> {
     serde_json::from_str::<Source>(&i.note_text)
@@ -155,6 +193,10 @@ fn stage(
     let meta = Source {
         prompt: None,
         clip: None,
+        portable: false,
+        note: String::new(),
+        palette: vec![],
+        source_url: None,
         file: file.clone(),
         name: a.name,
         width: a.width,
@@ -255,6 +297,10 @@ fn preserve_in(dir: &Path, asset: &Asset, note: &str) -> Result<String> {
     let source = Source {
         prompt: None,
         clip: None,
+        portable: false,
+        note: String::new(),
+        palette: vec![],
+        source_url: None,
         file: file.clone(),
         name: asset.name.clone(),
         width: asset.width,
@@ -474,14 +520,16 @@ impl Studio {
             .filter(|i| external(i) && self.board.selected.ids.contains(&i.id))
         {
             if let Some(a) = resolve(i, &self.library) {
-                if self.output_prompt(&a).is_some() {
+                let portable =
+                    serde_json::from_str::<Source>(&i.note_text).is_ok_and(|s| s.portable);
+                if !portable && a.file_type == "image" && self.output_prompt(&a).is_some() {
                     outputs.push(a)
                 } else {
                     jobs.push((
                         i.id.clone(),
                         PathBuf::from(&a.abs_path),
                         a.name.clone(),
-                        board_prompt(b, i).unwrap_or_else(|| a.note.clone()),
+                        import_note(b, i, &a),
                         a.palette.clone(),
                     ));
                 }
@@ -690,6 +738,22 @@ pub(super) fn stored_prompt(i: &BoardItem) -> Option<String> {
         .ok()?
         .prompt
         .filter(|p| !p.trim().is_empty())
+}
+pub(super) fn import_note(b: &Board, i: &BoardItem, a: &Asset) -> String {
+    let mut lines = vec![a.note.clone()];
+    if let Some(prompt) = board_prompt(b, i)
+        && !prompt.is_empty()
+        && !a.note.contains(&prompt)
+    {
+        lines.push(prompt)
+    }
+    if let Some(url) = &a.source_url
+        && !a.note.contains(url)
+    {
+        lines.push(format!("原图 {url}"))
+    }
+    lines.retain(|s| !s.is_empty());
+    lines.join("\n")
 }
 fn board_prompt(b: &Board, i: &BoardItem) -> Option<String> {
     match b.recipes.iter().find(|n| n.id == i.id) {
