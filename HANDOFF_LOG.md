@@ -8,6 +8,9 @@
 - ui.rs 复用浮层并隔离点击和滚轮。模型菜单对输入框与计数按钮排除外部按下事件，保留 Esc 和外部点击关闭。预设和画布分类菜单仍按原范围关闭。
 - Linux 旧快照补齐 rustfmt 和锁定依赖。三个项目 cargo fmt --check、cargo metadata --offline --locked（含依赖）通过。独立 rustc --edition=2024 --test -D warnings 通过 5 项，使用源码匹配函数、状态方法和模型类型，以精简夹具替代 GPUI 滚动句柄及无关状态。
 - node tests/clipper.mjs、三个扩展 JS 语法、115 个 SVG 解析、114 个 GPUI 图标注册一致性、三个工作流 YAML 解析（无 actionlint）、十份版本文件与 git diff --check 均通过。
+- 追加第 2 项。folio-core/src/ai.rs 按去掉厂商前缀的模型短名统一画质档位和请求值。新版 OpenAI 兼容生图支持 xhigh，GPT Image 1 系列回落 high，DALL·E 3 映射 standard / hd，DALL·E 2 固定 standard。Seedream、Gemini 和 ComfyUI 隐藏画质。生成 JSON 和编辑 multipart 复用同一请求值。
+- board/agent.rs、board/nodes.rs 共用动态画质行。画布读取当前节点接口，右侧 Agent 读取选定或默认生图接口，保留用户原始档位，切换模型即时调整高亮。对话指定其他生图工具时按实际调用接口归一化。
+- 第 2 项复验通过，版本仍为 0.6.16。三项目 cargo fmt --check、cargo metadata --offline --locked、git diff --check 通过。独立 rustc --test -D warnings 通过画质 3 项及搜索 5 项。画质测试使用源码 image_body、真实 serde_json 和 base64，接口配置与聊天能力使用精简夹具。仓库 multipart 集成测试已增强 xhigh 字段断言，未运行 HTTP 集成测试。下一步在 Windows 核对两处四档布局、切换高亮及真实接口的生成和参考图编辑。
 - 无共享构建缓存，按旧快照方案未冷编完整 cargo check/test。未触发 Windows 构建、合并、打标签、打包或发布。下一步在 Windows 编译并实测输入焦点、长列表滚动、鼠标选择与推理档位联动、Enter 和 Esc。
 
 ## [2027-01-01] v0.6.15 — 修复文档滚动、便签生图暗态窗可见与看图中键自由移图

@@ -949,6 +949,119 @@ fn seedream(c: &ApiProviderConfig) -> bool {
             || m.contains("seedream")
             || m.contains("jimeng"))
 }
+enum ImageQuality {
+    Omitted,
+    Dalle2,
+    Dalle3,
+    GptImage1,
+    Extended,
+}
+
+fn image_quality_mode(c: &ApiProviderConfig) -> ImageQuality {
+    if c.kind != OpenAiImage || seedream(c) {
+        return ImageQuality::Omitted;
+    }
+    match short_model_name(c).as_str() {
+        "dall-e-2" => ImageQuality::Dalle2,
+        "dall-e-3" => ImageQuality::Dalle3,
+        id if id.starts_with("gpt-image-1") => ImageQuality::GptImage1,
+        _ => ImageQuality::Extended,
+    }
+}
+
+/// Selectable UI levels. DALL·E 2 has a fixed wire value and no selector.
+pub fn image_qualities(c: &ApiProviderConfig) -> &'static [&'static str] {
+    use ImageQuality::*;
+    match image_quality_mode(c) {
+        Omitted | Dalle2 => &[],
+        Dalle3 => &["medium", "high"],
+        GptImage1 => &["low", "medium", "high"],
+        Extended => &["low", "medium", "high", "xhigh"],
+    }
+}
+
+/// Wire value for generation and edits. Empty means the provider omits quality.
+pub fn effective_image_quality(c: &ApiProviderConfig, quality: &str) -> &'static str {
+    use ImageQuality::*;
+    match (image_quality_mode(c), quality) {
+        (Omitted, _) => "",
+        (Dalle3, "high" | "xhigh" | "hd") => "hd",
+        (Dalle2 | Dalle3, _) => "standard",
+        (Extended, "xhigh") => "xhigh",
+        (_, "high" | "xhigh") => "high",
+        (_, "low") => "low",
+        _ => "medium",
+    }
+}
+
+#[test]
+fn image_quality_matrix() {
+    let levels = &["low", "medium", "high", "xhigh"];
+    let mut c = ApiProviderConfig::new(OpenAiImage);
+    for (models, options, expected) in [
+        (
+            &[
+                "gpt-image-2.6-sunburst",
+                "openai/gpt-image-2.5",
+                "gpt-image-2",
+                "sunburst",
+                "flare",
+                "gpt-image-3",
+                "custom",
+            ][..],
+            &levels[..],
+            ["low", "medium", "high", "xhigh", "medium", "medium"],
+        ),
+        (
+            &["gpt-image-1", "gpt-image-1.5", "OpenAI/GPT-IMAGE-1-MINI"][..],
+            &levels[..3],
+            ["low", "medium", "high", "high", "medium", "medium"],
+        ),
+        (
+            &["dall-e-3", "openai/DALL-E-3"][..],
+            &levels[1..3],
+            ["standard", "standard", "hd", "hd", "hd", "standard"],
+        ),
+        (&["dall-e-2"][..], &levels[..0], ["standard"; 6]),
+    ] {
+        for &model in models {
+            c.model = model.into();
+            assert_eq!(image_qualities(&c), options, "{model}");
+            for (q, wire) in ["low", "medium", "high", "xhigh", "hd", ""]
+                .into_iter()
+                .zip(expected)
+            {
+                assert_eq!(effective_image_quality(&c, q), wire, "{model} {q}");
+                for refs in [vec![], vec![vec![1]]] {
+                    let (_, body) = image_body(&c, "p", &refs, "auto", q, "2K").unwrap();
+                    assert_eq!(body["model"], model);
+                    assert_eq!(body["quality"], wire, "{model} {q}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn image_quality_omitted() {
+    for (kind, model) in [
+        (OpenAiImage, "seedream"),
+        (GeminiImage, "gemini-2.5-flash-image"),
+        (ComfyUi, "workflow"),
+    ] {
+        let mut c = ApiProviderConfig::new(kind);
+        c.model = model.into();
+        assert!(image_qualities(&c).is_empty());
+        for q in ["low", "medium", "high", "xhigh", "hd", ""] {
+            assert_eq!(effective_image_quality(&c, q), "");
+            if kind != ComfyUi {
+                let (_, body) = image_body(&c, "p", &[], "auto", q, "2K").unwrap();
+                assert!(body.get("quality").is_none());
+            }
+        }
+    }
+}
+
 pub fn resolution(raw: &str) -> &'static str {
     match raw {
         "1K" => "1K",
@@ -1000,12 +1113,6 @@ fn image_body(
         return Ok(("images/generations".into(), v));
     }
     let dalle = model.starts_with("dall-e");
-    let quality = match (dalle, quality) {
-        (true, "high") if !model.starts_with("dall-e-2") => "hd",
-        (true, _) => "standard",
-        (_, "high" | "low") => quality,
-        _ => "medium",
-    };
     let size = match ratio {
         _ if model.starts_with("dall-e-2") => "1024x1024",
         "16:9" | "21:9" | "3:2" | "4:3" if dalle => "1792x1024",
@@ -1018,7 +1125,7 @@ fn image_body(
     match c.kind {
         OpenAiImage => Ok((
             "images/generations".into(),
-            json!({"model":model,"prompt":prompt,"size":size,"quality":quality}),
+            json!({"model":model,"prompt":prompt,"size":size,"quality":effective_image_quality(c, quality)}),
         )),
         OpenAiChat => {
             if !refs.is_empty() && !supports_vision(c) {
@@ -1070,7 +1177,7 @@ fn image_body(
                 v["systemInstruction"] = json!({"parts":[{"text":system}]})
             }
             if let Some(level) = http_effort(c) {
-                let config = if reasoning_model(c).starts_with("gemini-3") {
+                let config = if short_model_name(c).starts_with("gemini-3") {
                     json!({"thinkingLevel":level.to_ascii_uppercase()})
                 } else {
                     let budget = match level {
@@ -1783,7 +1890,7 @@ mod integration {
                 assert!(raw.contains("multipart/form-data"));
                 assert!(raw.contains("image/png"));
                 assert!(raw.contains("sample prompt"));
-                assert!(raw.contains("name=\"quality\"") && raw.contains("high"));
+                assert!(raw.contains("name=\"quality\"\r\n\r\nxhigh\r\n"));
                 assert!(raw.contains("auto"));
                 assert!(raw.contains("reference-image"));
                 assert!(raw.contains("Bearer mock-key"));
@@ -1795,6 +1902,7 @@ mod integration {
             }
         });
         let mut c = ApiProviderConfig::new(OpenAiImage);
+        c.model = "gpt-image-2.6-sunburst".into();
         c.base_url = base;
         c.api_key = "mock-key".into();
         assert_eq!(
@@ -1803,7 +1911,7 @@ mod integration {
                 "sample prompt",
                 &[b"reference-image".to_vec()],
                 "auto",
-                "high"
+                "xhigh"
             )
             .unwrap()
             .images[0],
@@ -2332,7 +2440,7 @@ fn deepseek(c: &ApiProviderConfig) -> bool {
     c.base_url.to_ascii_lowercase().contains("deepseek.com")
         || c.model.to_ascii_lowercase().contains("deepseek")
 }
-fn reasoning_model(c: &ApiProviderConfig) -> String {
+fn short_model_name(c: &ApiProviderConfig) -> String {
     c.model
         .trim()
         .rsplit('/')
@@ -2341,7 +2449,7 @@ fn reasoning_model(c: &ApiProviderConfig) -> String {
         .to_ascii_lowercase()
 }
 pub fn reasoning_levels(c: &ApiProviderConfig) -> &'static [&'static str] {
-    let id = reasoning_model(c);
+    let id = short_model_name(c);
     match c.kind {
         CodexCli => &["", "low", "medium", "high", "xhigh"],
         OpenAiChat if deepseek(c) || id.starts_with("gpt-4") || id.starts_with("gpt-3") => &[],

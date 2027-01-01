@@ -3426,6 +3426,7 @@ fn creation(
     if st.graph.params && upscale.is_none() {
         let id = n.id.clone();
         menu = Some(agent::params(
+            current,
             &n.quality,
             &n.resolution,
             &n.aspect_ratio,
