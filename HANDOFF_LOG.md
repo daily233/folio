@@ -2,6 +2,8 @@
 
 ## [2027-01-01] v0.6.13 — 光标锚定缩放、1600% 放大、中键移图与左键放大镜 Alt 吸色
 
+- **正式发布（已完成）**：合并提交 `9f217f4a`（含文件管理预览与对比、画布画面对比、全屏灯箱与 CG 探索大图四大入口统一接入光标锚定缩放、放大上限提至 1600% 并随倍率动态升档解码、鼠标中键流畅移图、左键 6× 局部高清放大镜与配合 Alt 精准吸色复制并兼容画布翻转/调色/灰度效果，一次全绿合入） · Tag `v0.6.13` · https://github.com/daily233/folio/releases/tag/v0.6.13 · 单次快速发布通道 `Folio GPUI Windows`（Run `53098976975`，总耗时 14 分 44 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `53098977340`，2 分 52 秒）双绿通过；已发布 `Folio_0.6.13_x64-setup.exe`（17.85 MB，`sha256:72a7cb3f1e409467dcc32cdbaaef88e29c09b2f751120c87c7a3d99a64caa90b`）与 `Folio-Clipper-Extension_0.6.13.zip`（0.02 MB，`sha256:907f7afce50901185e73f58441684831dadfbf4d194b740104b55ed0bf449df5`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.13-viewer-zoom-loupe-eyedropper) 基于 origin/main 的 724cd9e。六份清单、四份锁文件同步 0.6.13，UA 随包版本更新。未改冻结的 src/，src-tauri/ 仅同步版本与锁文件，未新增依赖。
 
 - crates/folio-gpui/src/viewer_math.rs、viewer.rs 统一光标锚定、平移边界、并排与卷帘坐标、Contain 黑边判断和中键拖动。左键按住显示 149px 的 6 倍原图放大镜，按 Alt 高亮准星并显示色号，松开左键复制并提示。main.rs、ui.rs 处理失焦、修饰键、顶层浮窗与提示消退。
