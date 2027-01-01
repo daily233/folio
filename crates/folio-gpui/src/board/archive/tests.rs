@@ -333,3 +333,65 @@ fn reject_unsafe_names_and_credentials() {
     assert!(transfer(io::empty(), io::sink(), FILE_LIMIT + 1).is_err());
     assert!(transfer(&b"extra"[..], io::sink(), 4).is_err());
 }
+
+#[core::prelude::v1::test]
+fn export_uses_real_media_when_display_metadata_is_stale() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = vault(tmp.path());
+    let mut b = db.get_board_detail(db.create_board("中文画布".into())?)?;
+    let mut lib = library(tmp.path());
+    for (name, label, old, kind) in [
+        ("原图.png", "示意图", "image", "image"),
+        ("声音.opus", "声音.opus", "doc", "audio"),
+    ] {
+        let path = tmp.path().join(name);
+        fs::write(&path, name.as_bytes())?;
+        let mut a =
+            media::local_record(&path, label.into(), kind, String::new(), name.len() as u64);
+        a.id = Uuid::new_v4().to_string();
+        let mut i = external::item(old, String::new(), 1., 1.);
+        i.asset_id = Some(a.id.clone());
+        b.items.push(i);
+        lib.assets.push(Arc::new(a));
+    }
+    let file = tmp.path().join("中文画布.folio");
+    assert_eq!(export(&file, b, |i| external::resolve(i, &lib))?, 0);
+    let pending = load(&file, &tmp.path().join("cache"), &[])?;
+    assert_eq!(pending.files.len(), 2);
+    assert_eq!(pending.board.items[1].kind, "audio");
+    Ok(())
+}
+
+#[core::prelude::v1::test]
+fn saved_path_keeps_versions_and_requires_explicit_overwrite() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = vault(tmp.path());
+    let b = db.get_board_detail(db.create_board("草稿".into())?)?;
+    let target = tmp.path().join("草稿.v2.folio");
+    let selected = tmp.path().join("草稿.v2");
+    export(&selected, b.clone(), |_| None)?;
+    assert!(target.is_file());
+    fs::write(&target, b"old")?;
+    assert!(export(&selected, b.clone(), |_| None).is_err());
+    assert_eq!(fs::read(&target)?, b"old");
+    export(&target, b, |_| None)?;
+    let pending = load(&target, &tmp.path().join("cache"), &[])?;
+    assert_eq!(pending.board.name, "草稿");
+    assert_eq!(pending.missing, 0);
+    Ok(())
+}
+
+#[core::prelude::v1::test]
+fn failed_publish_cleans_temp_and_identifies_failure() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = vault(tmp.path());
+    let b = db.get_board_detail(db.create_board("草稿".into())?)?;
+    let target = tmp.path().join("目录.folio");
+    fs::create_dir(&target)?;
+    let before = fs::read_dir(tmp.path())?.count();
+    let err = export(&target, b, |_| None).unwrap_err();
+    assert!(err.to_string().contains("无法保存工程"));
+    assert!(target.is_dir());
+    assert_eq!(before, fs::read_dir(tmp.path())?.count());
+    Ok(())
+}

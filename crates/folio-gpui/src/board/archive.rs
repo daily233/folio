@@ -124,12 +124,34 @@ fn put(z: &mut ZipWriter<&mut File>, name: &str, value: &impl Serialize) -> Resu
     z.write_all(&bytes)?;
     Ok(bytes.len() as u64)
 }
+// Older boards can retain the original classification (e.g. OPUS as a document).
+// Keep display names when valid, but never use them to authorize a file type.
+fn media_name(a: &Asset) -> Result<(&str, String)> {
+    ensure!(valid_name(&a.name), "非法素材名");
+    let disk = Path::new(&a.abs_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("原件文件名无效")?;
+    let ext = extension(disk, &a.file_type)?;
+    if extension(&a.name, &a.file_type).is_ok_and(|e| e == ext) {
+        return Ok((&a.name, ext));
+    }
+    Ok((disk, ext))
+}
+
 fn export(
-    path: &Path,
+    selected: &Path,
     mut b: Board,
     resolve: impl Fn(&BoardItem) -> Option<Arc<Asset>>,
 ) -> Result<usize> {
-    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("无效路径")?)?;
+    let path = destination(selected);
+    let replace = path.try_exists().context("无法检查保存路径")?;
+    ensure!(
+        !replace || path == selected,
+        "同名画布文件已存在，请选择其他文件名"
+    );
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("无效路径")?)
+        .context("无法在目标目录创建临时文件")?;
     let mut z = ZipWriter::new(tmp.as_file_mut());
     let mut assets: Vec<Entry> = vec![];
     let mut paths = HashMap::<String, usize>::new();
@@ -154,6 +176,7 @@ fn export(
             missing += 1;
             continue;
         };
+        i.kind.clone_from(&a.file_type);
         if let Some(&index) = paths.get(&a.abs_path) {
             let previous = &assets[index];
             if previous.prompt == prompt
@@ -172,11 +195,12 @@ fn export(
                 missing += 1;
                 continue;
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e).with_context(|| format!("打不开原件「{}」", a.name)),
         };
+        let (name, ext) = media_name(&a).with_context(|| format!("无法打包「{}」", a.name))?;
         let bytes = f.metadata()?.len();
-        let key = transfer(&mut f, io::sink(), bytes)?;
-        let ext = extension(&a.name, &i.kind)?;
+        let key =
+            transfer(&mut f, io::sink(), bytes).with_context(|| format!("读取「{name}」失败"))?;
         let archive_path = if let Some(p) = packed.get(&key) {
             String::clone(p)
         } else {
@@ -193,7 +217,10 @@ fn export(
                     .large_file(bytes >= u32::MAX as u64),
             )?;
             f.rewind()?;
-            ensure!(transfer(f, &mut z, bytes)? == key, "原件已更改");
+            ensure!(
+                transfer(f, &mut z, bytes).with_context(|| format!("写入「{name}」失败"))? == key,
+                "原件「{name}」已更改"
+            );
             packed.insert(key.clone(), p.clone());
             p
         };
@@ -202,7 +229,7 @@ fn export(
             sha256: key.clone(),
             key,
             archive_path,
-            name: a.name.clone(),
+            name: name.to_owned(),
             kind: i.kind.clone(),
             format: a.format.clone(),
             bytes,
@@ -232,8 +259,23 @@ fn export(
     total += put(&mut z, "board.json", &b)?;
     total += put(&mut z, "assets.json", &assets)?;
     ensure!(total <= TOTAL_LIMIT, "画布工程过大");
-    z.finish()?.sync_all()?;
-    tmp.persist(path)?;
+    let file = z.finish().context("工程打包未完成")?;
+    file.sync_all().context("无法写入磁盘")?;
+    let size = file.metadata()?.len();
+    // Close the writer before renaming, including on Windows and synced folders.
+    let tmp = tmp.into_temp_path();
+    if replace {
+        tmp.persist(&path)
+    } else {
+        tmp.persist_noclobber(&path)
+    }
+    .map_err(|e| e.error)
+    .context("无法保存工程，请检查目录权限或文件占用")?;
+    let saved = fs::metadata(path).context("保存后找不到工程文件")?;
+    ensure!(
+        saved.is_file() && saved.len() == size,
+        "保存后的工程大小异常"
+    );
     Ok(missing)
 }
 
@@ -466,6 +508,21 @@ fn commit(
     }
     Ok((id, name))
 }
+pub(crate) enum ExportState {
+    Choosing,
+    Packing,
+    Saved(PathBuf, usize),
+    Failed(String),
+}
+
+fn destination(selected: &Path) -> PathBuf {
+    let mut path = selected.to_owned();
+    if !is_folio(selected) {
+        path.as_mut_os_string().push(".folio");
+    }
+    path
+}
+
 fn dialog() -> rfd::FileDialog {
     rfd::FileDialog::new().add_filter("Folio 画布工程", &["folio"])
 }
@@ -485,6 +542,12 @@ impl Studio {
         files
     }
     pub(crate) fn export_folio(&mut self, target: Option<String>) {
+        if matches!(
+            self.folio_export,
+            Some(ExportState::Choosing | ExportState::Packing)
+        ) {
+            return;
+        }
         self.flush_view();
         let board = if let Some(id) = target {
             let Some(db) = &self.db else { return };
@@ -505,25 +568,21 @@ impl Studio {
             index: vec![],
         };
         let done = self.done.clone();
+        self.folio_export = Some(ExportState::Choosing);
         std::thread::spawn(move || {
-            let Some(mut path) = dialog().set_file_name(filename(&board.name)).save_file() else {
+            let Some(selected) = dialog().set_file_name(filename(&board.name)).save_file() else {
+                let _ = done.send(Box::new(|s, _| {
+                    s.folio_export = None;
+                    s.show_message("未选择保存路径，画布未导出".into());
+                }));
                 return;
             };
-            if !is_folio(&path) {
-                path.set_extension("folio");
-                if path.exists() {
-                    let _ = done.send(Box::new(|s, _| {
-                        s.error("同名画布文件已存在，请选择其他文件名")
-                    }));
-                    return;
-                }
-            }
-            let result = export(&path, board, |i| external::resolve(i, &lib));
-            let _ = done.send(Box::new(move |s, _| match result {
-                Ok(count) => {
-                    s.show_message(notice(format!("已导出画布 {}", path.display()), count))
-                }
-                Err(e) => s.error(format!("导出画布失败：{e}")),
+            let _ = done.send(Box::new(|s, _| s.folio_export = Some(ExportState::Packing)));
+            let result = export(&selected, board, |i| external::resolve(i, &lib))
+                .map(|count| ExportState::Saved(destination(&selected), count));
+            let _ = done.send(Box::new(move |s, _| {
+                s.folio_export =
+                    Some(result.unwrap_or_else(|e| ExportState::Failed(format!("{e:#}"))));
             }));
         });
     }
