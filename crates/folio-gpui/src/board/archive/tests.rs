@@ -77,8 +77,10 @@ fn roundtrip_and_reimport() -> Result<()> {
         external::item("stroke", "墨迹".into(), 3., 4.),
     ];
     db.save_board_state(b.clone())?;
-    let file = tmp.path().join("test.FOLIO");
-    assert!(is_folio(&file));
+    let file = tmp.path().join("test.FOL");
+    assert!(is_fol(&file));
+    assert_eq!(destination(&file), file);
+    assert_eq!(destination(Path::new("场景.v1")), Path::new("场景.v1.fol"));
     assert_eq!(
         export(&file, b.clone(), |i| external::resolve_in(
             i,
@@ -178,7 +180,7 @@ fn roundtrip_and_reimport() -> Result<()> {
     let original = fs::read(&file)?;
     let count = fs::read_dir(tmp.path())?.count();
     let mut invalid = (*lib.assets[0]).clone();
-    invalid.name = "../escape.png".into();
+    invalid.abs_path = tmp.path().to_string_lossy().into_owned();
     assert!(export(&file, b, |_| Some(Arc::new(invalid.clone()))).is_err());
     assert_eq!(fs::read(file)?, original);
     assert_eq!(fs::read_dir(tmp.path())?.count(), count);
@@ -187,13 +189,13 @@ fn roundtrip_and_reimport() -> Result<()> {
 #[core::prelude::v1::test]
 fn reject_invalid_archives() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let path = tmp.path().join("bad.folio");
+    let path = tmp.path().join("bad.fol");
     fs::write(&path, b"bad zip")?;
     assert!(load(&path, tmp.path(), &[]).is_err());
     for (format, version, evil) in [
-        ("other", 1, false),
-        ("folio-board", 2, false),
-        ("folio-board", 1, true),
+        ("other", 2, false),
+        ("folio-board", 1, false),
+        ("folio-board", 2, true),
     ] {
         let mut f = File::create(&path)?;
         let mut z = ZipWriter::new(&mut f);
@@ -236,7 +238,7 @@ fn missing_and_corrupt_media() -> Result<()> {
     ));
     b.items.push(external::item("doc", String::new(), 1., 1.));
     b.items.push(external::item("audio", String::new(), 2., 2.));
-    let file = tmp.path().join("test.folio");
+    let file = tmp.path().join("test.fol");
     assert_eq!(
         export(&file, b, |i| (i.kind == "doc").then(|| asset.clone()))?,
         1
@@ -282,7 +284,7 @@ fn every_media_kind_can_be_added_later() -> Result<()> {
         lib.assets.push(Arc::new(asset));
         b.items.push(item);
     }
-    let file = tmp.path().join("media.folio");
+    let file = tmp.path().join("media.fol");
     export(&file, b, |i| external::resolve(i, &lib))?;
     let dest = tmp.path().join("dest");
     let db = vault(&dest);
@@ -327,8 +329,14 @@ fn reject_unsafe_names_and_credentials() {
     ] {
         assert!(!public_source(url))
     }
-    for name in ["program.exe", "a.cmd", "x.pdf:stream", "../x.pdf", "a.lnk"] {
-        assert!(extension(name, "doc").is_err())
+    for ext in "exe bat cmd com msi ps1 vbs js wsf scr lnk dll pif hta reg jar".split_whitespace() {
+        assert_eq!(
+            cache_extension(&format!("x.{}", ext.to_uppercase()), "doc"),
+            "blob"
+        );
+    }
+    for name in ["x.pdf:stream", "noext", "test.srt"] {
+        assert_eq!(cache_extension(name, "doc"), "blob")
     }
     assert!(transfer(io::empty(), io::sink(), FILE_LIMIT + 1).is_err());
     assert!(transfer(&b"extra"[..], io::sink(), 4).is_err());
@@ -354,7 +362,7 @@ fn export_uses_real_media_when_display_metadata_is_stale() -> Result<()> {
         b.items.push(i);
         lib.assets.push(Arc::new(a));
     }
-    let file = tmp.path().join("中文画布.folio");
+    let file = tmp.path().join("中文画布.fol");
     assert_eq!(export(&file, b, |i| external::resolve(i, &lib))?, 0);
     let pending = load(&file, &tmp.path().join("cache"), &[])?;
     assert_eq!(pending.files.len(), 2);
@@ -367,7 +375,7 @@ fn saved_path_keeps_versions_and_requires_explicit_overwrite() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let db = vault(tmp.path());
     let b = db.get_board_detail(db.create_board("草稿".into())?)?;
-    let target = tmp.path().join("草稿.v2.folio");
+    let target = tmp.path().join("草稿.v2.fol");
     let selected = tmp.path().join("草稿.v2");
     export(&selected, b.clone(), |_| None)?;
     assert!(target.is_file());
@@ -386,12 +394,205 @@ fn failed_publish_cleans_temp_and_identifies_failure() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let db = vault(tmp.path());
     let b = db.get_board_detail(db.create_board("草稿".into())?)?;
-    let target = tmp.path().join("目录.folio");
+    let target = tmp.path().join("目录.fol");
     fs::create_dir(&target)?;
     let before = fs::read_dir(tmp.path())?.count();
     let err = export(&target, b, |_| None).unwrap_err();
     assert!(err.to_string().contains("无法保存工程"));
     assert!(target.is_dir());
     assert_eq!(before, fs::read_dir(tmp.path())?.count());
+    Ok(())
+}
+
+#[core::prelude::v1::test]
+fn names_are_metadata_and_bytes_determine_cache_files() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let db = vault(root);
+    let mut board = db.get_board_detail(db.create_board("场景.v1".into())?)?;
+    let mut lib = library(root);
+    let pixels = image::RgbaImage::from_pixel(3, 2, image::Rgba([8, 9, 10, 255]));
+    let cases = [
+        ("clip_no_ext", "概念图:01?测试/草稿", "png"),
+        ("photo.jfif", "NUL.png", "webp"),
+        ("notes.epub", "notes.epub", "blob"),
+        ("rawdata", "evil.exe", "blob"),
+        ("file1", "CON", "blob"),
+        ("file2", "a:b?c*", "blob"),
+        ("file3", "trailing. ", "blob"),
+        ("file4", r"..\foo|bar", "blob"),
+    ];
+    for (disk, name, ext) in cases {
+        let path = root.join(disk);
+        let kind = if ext == "blob" {
+            fs::write(&path, disk)?;
+            "doc"
+        } else {
+            pixels.save_with_format(&path, image::ImageFormat::from_extension(ext).unwrap())?;
+            "image"
+        };
+        let mut a = media::local_record(
+            &path,
+            name.into(),
+            kind,
+            String::new(),
+            path.metadata()?.len(),
+        );
+        if disk == "clip_no_ext" {
+            a.file_type.clear()
+        }
+        let mut item = external::item(kind, String::new(), 1., 1.);
+        item.asset_id = Some(a.id.clone());
+        lib.assets.push(Arc::new(a));
+        board.items.push(item);
+    }
+    let path = root.join("test.fol");
+    assert_eq!(export(&path, board, |i| external::resolve(i, &lib))?, 0);
+    let mut z = ZipArchive::new(File::open(&path)?)?;
+    assert_eq!(
+        read_json::<Manifest>(&mut z, "manifest.json")?.schema_version,
+        2
+    );
+    assert_eq!(z.len(), cases.len() + 3);
+    for idx in 0..z.len() {
+        let f = z.by_index(idx)?;
+        assert!(
+            matches!(f.name(), "manifest.json" | "board.json" | "assets.json")
+                || blob_path(f.name())
+        );
+        assert_eq!(f.compression(), CompressionMethod::Stored);
+    }
+    let disguised = root.join("png.blob");
+    fs::copy(root.join("clip_no_ext"), &disguised)?;
+    assert_eq!(
+        media::Effects::default().original(disguised.to_str().unwrap())?,
+        pixels
+    );
+    let cache = root.join("cache");
+    let pending = load(&path, &cache, &[])?;
+    let dest = root.join("dest");
+    let target = vault(&dest);
+    let mut jobs = vec![];
+    for (i, (disk, name, ext)) in pending.board.items.iter().zip(cases) {
+        let a = external::resolve_in(i, &library(&dest), || Some(cache.clone())).unwrap();
+        assert_eq!(a.name, name);
+        assert!(a.abs_path.ends_with(&format!(".{ext}")));
+        assert_eq!(fs::read(&a.abs_path)?, fs::read(root.join(disk))?);
+        if ext != "blob" {
+            assert_eq!(a.format, ext.to_uppercase());
+            assert_eq!(media::Effects::default().original(&a.abs_path)?, pixels);
+        } else {
+            assert_eq!(a.format, "FILE")
+        }
+        jobs.push((
+            i.id.clone(),
+            PathBuf::from(&a.abs_path),
+            a.name.clone(),
+            String::new(),
+            vec![],
+        ));
+    }
+    assert!(target.list_assets().unwrap().is_empty());
+    let links = backend::import_board_files(&dest, &target, jobs, |_| {}).unwrap();
+    assert_eq!(links.len(), cases.len());
+    for ((_, id), (_, _, ext)) in links.iter().zip(cases) {
+        let a = target.get_asset(id).unwrap().unwrap();
+        assert_eq!(Path::new(&a.abs_path).parent(), Some(dest.as_path()));
+        assert!(
+            a.name
+                .ends_with(&format!(".{}", if ext == "blob" { "bin" } else { ext }))
+        );
+    }
+    let mut local = (*lib.assets[0]).clone();
+    let other = root.join("different.xyz");
+    fs::copy(&local.abs_path, &other)?;
+    local.abs_path = other.to_string_lossy().into();
+    lib.assets[0] = Arc::new(local);
+    let reused = load(&path, &cache, &lib.assets)?;
+    assert!(reused.files.is_empty());
+    assert!(reused.board.items.iter().all(|i| i.asset_id.is_some()));
+    Ok(())
+}
+
+#[core::prelude::v1::test]
+fn reject_forged_blob_with_valid_zip_checksum() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let db = vault(root);
+    let mut board = db.get_board_detail(db.create_board("A".into())?)?;
+    board
+        .items
+        .push(external::item("doc", String::new(), 1., 1.));
+    let src = root.join("raw");
+    fs::write(&src, b"good")?;
+    let file = root.join("good.fol");
+    export(&file, board, |_| {
+        Some(Arc::new(media::local_record(
+            &src,
+            "".into(),
+            "doc",
+            "".into(),
+            4,
+        )))
+    })?;
+    let mut original = ZipArchive::new(File::open(file)?)?;
+    let entries: Vec<Entry> = read_json(&mut original, "assets.json")?;
+    assert_eq!(entries[0].name, "raw");
+    let blob = &entries[0].archive_path;
+    let path = root.join("bad.fol");
+    for (member, method, message) in [
+        (blob.clone(), CompressionMethod::Stored, "媒体校验失败"),
+        (blob.clone(), CompressionMethod::Deflated, "非法媒体条目"),
+        (
+            format!("{blob}.jpg"),
+            CompressionMethod::Stored,
+            "非法媒体条目",
+        ),
+        (
+            "blobs/../foo".into(),
+            CompressionMethod::Stored,
+            "非法媒体条目",
+        ),
+    ] {
+        let mut z = ZipWriter::new(File::create(&path)?);
+        for name in ["manifest.json", "board.json", "assets.json"] {
+            z.raw_copy_file(original.by_name(name)?)?;
+        }
+        z.start_file(
+            member,
+            SimpleFileOptions::default().compression_method(method),
+        )?;
+        z.write_all(b"evil")?;
+        drop(z.finish()?);
+        let error = load(&path, root, &[]).err().unwrap();
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    Ok(())
+}
+
+#[core::prelude::v1::test]
+fn oversized_manifest_is_rejected_before_reading() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("huge.fol");
+    let mut z = ZipWriter::new(File::create(&path)?);
+    for name in ["manifest.json", "board.json", "assets.json"] {
+        z.start_file(
+            name,
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+        )?;
+    }
+    drop(z.finish()?);
+    // Advertise a large uncompressed size in the first central directory entry.
+    let mut data = fs::read(&path)?;
+    let offset = data.windows(4).position(|s| s == b"PK\x01\x02").unwrap() + 24;
+    data[offset..offset + 4].copy_from_slice(&(JSON_LIMIT as u32 + 1).to_le_bytes());
+    fs::write(&path, data)?;
+    assert!(
+        load(&path, tmp.path(), &[])
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("画布数据过大")
+    );
     Ok(())
 }

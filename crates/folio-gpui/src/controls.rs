@@ -1,7 +1,32 @@
 use super::*;
 use crate::board::archive::{EXPORT as EXPORT_BOARD, IMPORT as IMPORT_BOARD};
 use folio_core::thumbnails::{self, Action};
+fn is_opaque_blob(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("blob"))
+}
+
+#[core::prelude::v1::test]
+fn opaque_blob_launch_guard() {
+    for path in ["cache/item.blob", "item.BLOB", "item.png.bLoB"] {
+        assert!(is_opaque_blob(Path::new(path)));
+    }
+    for path in ["item.png", "item.mp4", "item.pdf", "item.blob.jpg"] {
+        assert!(!is_opaque_blob(Path::new(path)));
+    }
+}
+
 impl Studio {
+    pub(crate) fn open_asset_default(&mut self, path: &str) {
+        if is_opaque_blob(Path::new(path)) {
+            return self
+                .error("无法识别的原始数据文件，不支持用默认应用直接打开，可先定位文件查看");
+        }
+        if let Err(e) = open::that_detached(path) {
+            self.error(e);
+        }
+    }
+
     pub fn cache_action(&mut self, act: Action) {
         let root = self.library.root.clone();
         let active = root.clone();
@@ -544,11 +569,11 @@ impl Studio {
             return;
         }
         if action == IMPORT_BOARD {
-            self.import_folios(vec![]);
+            self.import_fols(vec![]);
             return;
         }
         if action == EXPORT_BOARD {
-            self.export_folio((m.kind == "画布管理").then_some(m.path));
+            self.export_fol((m.kind == "画布管理").then_some(m.path));
             return;
         }
         if m.kind == "画布管理" {
@@ -640,11 +665,7 @@ impl Studio {
                         "复制文件路径" => {
                             cx.write_to_clipboard(ClipboardItem::new_string(a.abs_path.clone()))
                         }
-                        "在默认应用打开" => {
-                            if let Err(e) = open::that_detached(&a.abs_path) {
-                                self.error(e)
-                            }
-                        }
+                        "在默认应用打开" => self.open_asset_default(&a.abs_path),
                         "在资源管理器定位" => cx.reveal_path(Path::new(&a.abs_path)),
                         "置顶" | "取消置顶" => {
                             self.send(Command::Pin(a.id.clone(), !a.pinned))

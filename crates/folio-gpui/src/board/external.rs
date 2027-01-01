@@ -39,6 +39,8 @@ struct Source {
     prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     clip: Option<Clip>,
+    #[serde(default)]
+    format: String,
     file: String,
     name: String,
     width: Option<u32>,
@@ -51,6 +53,7 @@ struct Source {
 pub(super) fn portable_source(asset: &super::archive::Entry, file: String) -> Result<String> {
     Ok(serde_json::to_string(&Source {
         file,
+        format: asset.format.clone(),
         name: asset.name.clone(),
         bytes: asset.bytes,
         width: asset.width,
@@ -71,15 +74,25 @@ impl Source {
         let p = Path::new(&self.file);
         let id = uuid::Uuid::parse_str(p.file_stem()?.to_str()?).ok()?;
         let ext = p.extension()?.to_str()?;
-        let (ty, format) = folio_core::scanner::classify_extension(ext);
-        if ty != kind
-            || self.file != format!("{id}.{ext}")
-            || Path::new(&self.name).file_name()?.to_str()? != self.name
-            || self.name.contains(['/', '\\', ':'])
+        if self.file != format!("{id}.{ext}")
+            || !(1..=16).contains(&ext.len())
+            || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
         {
             return None;
         }
-        let mut a = media::local_record(&dir.join(p), self.name, kind, format, self.bytes);
+        let format = if !self.format.is_empty() {
+            self.format
+        } else if ext.eq_ignore_ascii_case("blob") {
+            "FILE".into()
+        } else {
+            folio_core::scanner::classify_extension(ext).1
+        };
+        let name = if self.name.is_empty() {
+            "未命名素材".into()
+        } else {
+            self.name
+        };
+        let mut a = media::local_record(&dir.join(p), name, kind, format, self.bytes);
         a.note = self.note;
         a.palette = self.palette;
         a.source_url = self.source_url;
@@ -194,6 +207,7 @@ fn stage(
         prompt: None,
         clip: None,
         portable: false,
+        format: String::new(),
         note: String::new(),
         palette: vec![],
         source_url: None,
@@ -298,6 +312,7 @@ fn preserve_in(dir: &Path, asset: &Asset, note: &str) -> Result<String> {
         prompt: None,
         clip: None,
         portable: false,
+        format: String::new(),
         note: String::new(),
         palette: vec![],
         source_url: None,
@@ -878,4 +893,27 @@ fn direct_clip_stays_external() {
     let imported = db.get_asset(&links[0].1).unwrap().unwrap();
     assert_eq!(imported.palette, clip.palette);
     assert!(imported.note.contains("Prompt sky"));
+}
+
+#[core::prelude::v1::test]
+fn cache_path_is_strict_but_name_is_metadata() {
+    let id = uuid::Uuid::new_v4();
+    let resolve = |file: String| {
+        serde_json::from_value::<Source>(json!({"file":file,"name":"../a:b","bytes":0}))
+            .unwrap()
+            .asset(Path::new("."), "image")
+    };
+    for file in [
+        format!("../{id}.png"),
+        format!("{id}.a.b"),
+        format!("{id}.a-"),
+        format!("{id}.{}", "x".repeat(17)),
+        format!("{id}."),
+        "bad.png".into(),
+    ] {
+        assert!(resolve(file).is_none());
+    }
+    let a = resolve(format!("{id}.blob")).unwrap();
+    assert_eq!(a.name, "../a:b");
+    assert_eq!(a.format, "FILE");
 }

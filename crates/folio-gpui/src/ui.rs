@@ -167,9 +167,7 @@ pub fn fallback(a: &Asset, n: usize, cx: &Context<Studio>) -> Div {
         })
         .child(primary(
             button(("fallback", n), "", cx, move |s, _, _| {
-                if let Err(e) = open::that_detached(&path) {
-                    s.error(e)
-                }
+                s.open_asset_default(&path)
             })
             .child(icon(controls::action_icon("在默认应用打开")))
             .child("在默认应用打开"),
@@ -671,7 +669,7 @@ impl Studio {
                 .on_drop(cx.listener(move |s, paths: &ExternalPaths, w, cx| {
                     cx.stop_propagation();
                     s.external = None;
-                    let files = s.route_folio_drop(paths.paths());
+                    let files = s.route_fol_drop(paths.paths());
                     if files.is_empty() {
                         cx.notify();
                         return;
@@ -1087,11 +1085,7 @@ impl Studio {
                     SharedString::from(format!("{area}-open")),
                     "",
                     cx,
-                    move |s, _, _| {
-                        if let Err(e) = open::that_detached(&path) {
-                            s.error(e);
-                        }
-                    },
+                    move |s, _, _| s.open_asset_default(&path),
                 )
                 .child(icon(controls::action_icon("在默认应用打开")))
                 .child("打开")
@@ -1609,7 +1603,7 @@ impl Render for Studio {
             }))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, w, cx| {
                 s.external = None;
-                let files = s.route_folio_drop(paths.paths());
+                let files = s.route_fol_drop(paths.paths());
                 if files.is_empty() {
                     cx.notify();
                     return;

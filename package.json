@@ -1,6 +1,6 @@
 {
   "name": "folio",
-  "version": "0.6.18",
+  "version": "0.6.19",
   "private": true,
   "type": "module",
   "description": "Local-first visual & media asset manager (Tauri v2 + Rust + React/TS) with native file drag-out, in-canvas preview, and Google Drive real-time sync.",
