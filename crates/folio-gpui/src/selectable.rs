@@ -127,6 +127,7 @@ pub fn selectable(id: String, text: &str, _: &mut Window, cx: &mut Context<Studi
     let active = cx.global::<Active>();
     let mut styled = StyledText::new(text.to_owned());
     let mut block = div()
+        .flex_shrink_0()
         .w_full()
         .min_w_0()
         .min_h_0()

@@ -763,13 +763,19 @@ fn error(status: u16, v: &Value, edits: bool) -> String {
     format!("{reason}（HTTP {status}）")
 }
 fn send(r: RequestBuilder, edits: bool) -> Result<Vec<u8>> {
-    let resp = r.send().map_err(|e| {
+    read_response(execute_http(r)?, edits)
+}
+fn execute_http(r: RequestBuilder) -> Result<reqwest::blocking::Response> {
+    r.send().map_err(|e| {
         if e.is_timeout() {
             "接口请求超时"
         } else {
             "无法连接接口，请检查地址和代理"
         }
-    })?;
+        .to_string()
+    })
+}
+fn read_response(resp: reqwest::blocking::Response, edits: bool) -> Result<Vec<u8>> {
     let status = resp.status();
     let mut bytes = vec![];
     resp.take(128 * 1024 * 1024 + 1)
@@ -788,7 +794,10 @@ fn send(r: RequestBuilder, edits: bool) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 fn request(r: RequestBuilder, edits: bool) -> Result<Value> {
-    let v: Value = serde_json::from_slice(&send(r, edits)?).map_err(|_| "接口未返回有效 JSON")?;
+    decode_response(&send(r, edits)?, edits)
+}
+fn decode_response(bytes: &[u8], edits: bool) -> Result<Value> {
+    let v: Value = serde_json::from_slice(bytes).map_err(|_| "接口未返回有效 JSON")?;
     if !v["error"].is_null() {
         return Err(error(200, &v, edits));
     }
@@ -2350,6 +2359,169 @@ pub fn reasoning_levels(c: &ApiProviderConfig) -> &'static [&'static str] {
         _ => &[],
     }
 }
+// The provider menu lists supported efforts in increasing order after the default.
+fn batch_vision_config(c: &ApiProviderConfig) -> (ApiProviderConfig, bool) {
+    let mut config = c.clone();
+    let level = reasoning_levels(c).iter().copied().find(|s| !s.is_empty());
+    config.reasoning_effort = level.unwrap_or_default().to_owned();
+    (config, level.is_some())
+}
+
+fn batch_request<R, T>(
+    config: &ApiProviderConfig,
+    plain: &ApiProviderConfig,
+    disabled: &AtomicBool,
+    mut prepare: impl FnMut(&ApiProviderConfig) -> Result<R>,
+    mut send: impl FnMut(R) -> Result<(u16, T)>,
+) -> Result<T> {
+    if !disabled.load(Ordering::Acquire) {
+        let request = prepare(config)?;
+        // A sibling can receive a rejection while we encode the image.
+        if !disabled.load(Ordering::Acquire) {
+            let (status, response) = send(request)?;
+            if !matches!(status, 400 | 422) {
+                return Ok(response);
+            }
+            disabled.store(true, Ordering::Release);
+        }
+    }
+    send(prepare(plain)?).map(|(_, response)| response)
+}
+
+#[test]
+fn batch_downgrade_during_prepare() {
+    let plain = ApiProviderConfig {
+        kind: GeminiChat,
+        model: "gemini-3-flash".into(),
+        ..Default::default()
+    };
+    let (config, _) = batch_vision_config(&plain);
+    let disabled = AtomicBool::new(false);
+    let mut sent = vec![];
+    batch_request(
+        &config,
+        &plain,
+        &disabled,
+        |c| {
+            disabled.store(true, Ordering::Release);
+            Ok(c.reasoning_effort.clone())
+        },
+        |effort| {
+            sent.push(effort);
+            Ok((400, ()))
+        },
+    )
+    .unwrap();
+    assert_eq!(sent, [""]);
+}
+
+#[test]
+fn batch_levels() {
+    for (kind, model, expected) in [
+        (GeminiChat, "gemini-2.5-flash", "off"),
+        (GeminiChat, "gemini-2.5-pro", "low"),
+        (GeminiChat, "models/gemini-3-pro", "minimal"),
+        (OpenAiChat, "GPT-5", "minimal"),
+        (OpenAiChat, "o3", "low"),
+        (OpenAiChat, "o4-mini", "low"),
+        (OpenAiChat, "gpt-4o", ""),
+        (OpenAiChat, "DeepSeek-chat", ""),
+        (OpenAiChat, "Luna/custom", "minimal"),
+        (CodexCli, "", "low"),
+    ] {
+        let c = ApiProviderConfig {
+            kind,
+            model: model.into(),
+            reasoning_effort: "high".into(),
+            ..Default::default()
+        };
+        let (config, enabled) = batch_vision_config(&c);
+        assert_eq!(config.reasoning_effort, expected);
+        assert_eq!(enabled, !expected.is_empty());
+        assert_eq!(c.reasoning_effort, "high");
+    }
+}
+#[test]
+fn batch_retry() {
+    for status in [400, 422, 401, 429, 500, 200] {
+        let plain = ApiProviderConfig {
+            kind: OpenAiChat,
+            model: "Luna/custom".into(),
+            ..Default::default()
+        };
+        let (config, _) = batch_vision_config(&plain);
+        let disabled = AtomicBool::new(false);
+        let mut calls = vec![];
+        for _ in 0..2 {
+            batch_request(
+                &config,
+                &plain,
+                &disabled,
+                |c| Ok(c.reasoning_effort.clone()),
+                |effort| {
+                    calls.push(effort);
+                    Ok((status, ()))
+                },
+            )
+            .unwrap();
+        }
+        if matches!(status, 400 | 422) {
+            assert_eq!(calls, ["minimal", "", ""])
+        } else {
+            assert_eq!(calls, ["minimal", "minimal"])
+        }
+    }
+}
+
+pub struct BatchVision {
+    config: ApiProviderConfig,
+    plain: ApiProviderConfig,
+    disabled: AtomicBool,
+    http: Option<Client>,
+}
+impl BatchVision {
+    pub fn new(c: &ApiProviderConfig) -> Result<Self> {
+        if !c.enabled || !supports_vision(c) {
+            return Err("接口不可用于图片分析".into());
+        }
+        let (config, explicit) = batch_vision_config(c);
+        let mut plain = config.clone();
+        plain.reasoning_effort.clear();
+        Ok(Self {
+            config,
+            plain,
+            disabled: AtomicBool::new(!explicit),
+            http: if c.kind.cli() { None } else { Some(client()?) },
+        })
+    }
+    pub fn analyze(&self, prompt: &str, jpeg: Vec<u8>, stop: &AtomicBool) -> Result<String> {
+        check_stop(stop)?;
+        let refs = [jpeg];
+        let Some(client) = &self.http else {
+            return cli_task(&self.config, prompt, &refs, stop);
+        };
+        let response = batch_request(
+            &self.config,
+            &self.plain,
+            &self.disabled,
+            |c| {
+                check_stop(stop)?;
+                let (path, body) = image_body(c, prompt, &refs, "auto", "medium", "")?;
+                Ok(c.auth(client.post(c.url(&path)).json(&body)))
+            },
+            |request| {
+                check_stop(stop)?;
+                let response = execute_http(request)?;
+                Ok((response.status().as_u16(), response))
+            },
+        )?;
+        check_stop(stop)?;
+        let result = decode_response(&read_response(response, false)?, false)?;
+        check_stop(stop)?;
+        Ok(parse(client, &self.config, &result)?.text)
+    }
+}
+
 pub fn available_efforts(c: &ApiProviderConfig, cache: &ModelDiscovery) -> Vec<String> {
     if c.kind == CodexCli {
         let id = if c.model.trim().is_empty() {
