@@ -1,0 +1,605 @@
+use super::*;
+use folio_core::db::annotations::Annotation;
+use viewer::Pair;
+
+type Rect = [f32; 4];
+
+#[derive(Clone, Copy)]
+struct Mapping {
+    crop: Rect,
+    turns: u8,
+    flip_x: bool,
+    flip_y: bool,
+}
+
+impl Mapping {
+    fn from(fx: &media::Effects) -> Self {
+        let [x, y, w, h] = fx
+            .crop
+            .as_deref()
+            .map(board::crop)
+            .unwrap_or([0., 0., 1., 1.])
+            .map(|v| v as f32);
+        Self {
+            crop: [x, y, w, h],
+            turns: fx.turns,
+            flip_x: fx.flip_x,
+            flip_y: fx.flip_y,
+        }
+    }
+    fn mirror(self, (x, y): Pair) -> Pair {
+        (
+            if self.flip_x { 1. - x } else { x },
+            if self.flip_y { 1. - y } else { y },
+        )
+    }
+    fn to_image(self, point: Pair) -> Pair {
+        let (mut x, mut y) = self.mirror(point);
+        for _ in 0..self.turns {
+            (x, y) = (y, 1. - x)
+        }
+        let [l, t, w, h] = self.crop;
+        ((l + x * w).clamp(0., 1.), (t + y * h).clamp(0., 1.))
+    }
+    fn to_view(self, (x, y): Pair) -> Pair {
+        let [l, t, w, h] = self.crop;
+        let (mut x, mut y) = ((x - l) / w, (y - t) / h);
+        for _ in 0..self.turns {
+            (x, y) = (1. - y, x)
+        }
+        self.mirror((x, y))
+    }
+    fn visible(self, [l, t, r, b]: Rect) -> Option<Rect> {
+        let [x, y, u, v] =
+            ordered(self.to_view((l, t)), self.to_view((r, b))).map(|v| v.clamp(0., 1.));
+        (x < u && y < v).then_some([x, y, u, v])
+    }
+}
+fn ordered((x, y): Pair, (u, v): Pair) -> Rect {
+    [x.min(u), y.min(v), x.max(u), y.max(v)]
+}
+
+#[derive(Clone, Copy)]
+struct Frame {
+    origin: Pair,
+    size: Pair,
+}
+impl Frame {
+    fn contain((w, h): Pair, (a, b): (u32, u32), zoom: f32, pan: Pair) -> Self {
+        let scale = zoom * (w / a.max(1) as f32).min(h / b.max(1) as f32);
+        let (x, y) = (scale * a as f32, scale * b as f32);
+        Self {
+            origin: ((w - x) * 0.5 + pan.0, (h - y) * 0.5 + pan.1),
+            size: (x, y),
+        }
+    }
+    fn at(self, (x, y): Pair) -> Pair {
+        (
+            (x - self.origin.0) / self.size.0,
+            (y - self.origin.1) / self.size.1,
+        )
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Editor {
+    asset: String,
+    pub board_item: Option<String>,
+    local: bool,
+    pub drawing: bool,
+    pub fx: media::Effects,
+    rows: Vec<Annotation>,
+    inputs: HashMap<i64, Entity<InputState>>,
+    selected: Option<i64>,
+    focus: Option<i64>,
+    region: board::Region,
+    pub drag: Option<(Pair, Pair)>,
+}
+
+impl Editor {
+    pub fn stop(&mut self) {
+        if self.board_item.is_some() {
+            *self = Self::default()
+        }
+        self.drawing = false;
+        self.drag = None;
+    }
+    pub fn rotate(&mut self) {
+        self.fx.turns = (self.fx.turns + if self.fx.flip_x { 3 } else { 1 }) % 4;
+    }
+    pub fn layer(
+        &self,
+        picture: Option<(Arc<RenderImage>, (u32, u32))>,
+        zoom: f32,
+        pan: Pair,
+        cx: &Context<Studio>,
+    ) -> Div {
+        let region = self.region.clone();
+        let view = cx.entity_id();
+        let mut layer = div().absolute().inset_0().overflow_hidden().child(
+            canvas(
+                move |b, _, cx| {
+                    if region.replace(b).size != b.size {
+                        cx.notify(view)
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        );
+        let bounds = self.region.get();
+        let extent = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        if extent.0 <= 0. || extent.1 <= 0. {
+            return layer;
+        }
+        let frame = if let Some((pic, dim)) = picture {
+            let f = Frame::contain(extent, dim, zoom, pan);
+            layer = layer.child(
+                img(pic)
+                    .absolute()
+                    .left(px(f.origin.0))
+                    .top(px(f.origin.1))
+                    .w(px(f.size.0))
+                    .h(px(f.size.1))
+                    .object_fit(ObjectFit::Fill),
+            );
+            f
+        } else {
+            Frame {
+                origin: (0., 0.),
+                size: extent,
+            }
+        };
+        let map = Mapping::from(&self.fx);
+        if self.drawing {
+            layer = layer
+                .cursor(CursorStyle::Crosshair)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                        if e.modifiers.alt || s.board.space {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        w.focus(&s.focus);
+                        let p = frame.at(viewer::xy(e.position - s.marks.region.get().origin));
+                        if (0.0..=1.).contains(&p.0) && (0.0..=1.).contains(&p.1) {
+                            s.viewer.cancel();
+                            s.marks.drag = Some((p, p));
+                            s.marks.selected = None;
+                        }
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
+                    if let Some((start, _)) = s.marks.drag {
+                        let (x, y) = frame.at(viewer::xy(e.position - s.marks.region.get().origin));
+                        s.marks.drag = (e.pressed_button == Some(MouseButton::Left))
+                            .then_some((start, (x.clamp(0., 1.), y.clamp(0., 1.))));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }));
+            let finish = move |s: &mut Studio,
+                               e: &MouseUpEvent,
+                               _: &mut Window,
+                               cx: &mut Context<Studio>| {
+                if let Some((a, _)) = s.marks.drag.take() {
+                    cx.stop_propagation();
+                    let (x, y) = frame.at(viewer::xy(e.position - s.marks.region.get().origin));
+                    let b = (x.clamp(0., 1.), y.clamp(0., 1.));
+                    if (a.0 - b.0).abs() * frame.size.0 >= 4.
+                        && (a.1 - b.1).abs() * frame.size.1 >= 4.
+                    {
+                        s.add_mark(ordered(map.to_image(a), map.to_image(b)));
+                    }
+                    cx.notify();
+                }
+            };
+            layer = layer
+                .on_mouse_up(MouseButton::Left, cx.listener(finish))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(finish));
+        }
+        let marks = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(n, row)| Some((n + 1, Some(row.id), map.visible(row.bounds)?)))
+            .chain(
+                self.drag
+                    .map(|(a, b)| (self.rows.len() + 1, None, ordered(a, b))),
+            );
+        for (n, id, [l, t, r, b]) in marks {
+            let x = frame.origin.0 + l * frame.size.0;
+            let y = frame.origin.1 + t * frame.size.1;
+            let active = id.is_none() || self.selected == id;
+            layer = layer.child(
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px((r - l) * frame.size.0))
+                    .h(px((b - t) * frame.size.1))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(0x248bff))
+                    .bg(rgba(if active { 0x1680ff30 } else { 0x1680ff17 })),
+            );
+            if let Some(id) = id {
+                layer = layer.child(
+                    bar()
+                        .absolute()
+                        .left(px((x - 11.).max(0.)))
+                        .top(px((y - 11.).max(0.)))
+                        .size(px(23.))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(rgb(0xffffff))
+                        .bg(rgb(0x087bf5))
+                        .text_color(rgb(0xffffff))
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .justify_center()
+                        .shadow_sm()
+                        .cursor_pointer()
+                        .child(n.to_string())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |s, _, _, cx| {
+                                cx.stop_propagation();
+                                s.right = true;
+                                s.single = true;
+                                s.marks.focus = Some(id);
+                                cx.notify()
+                            }),
+                        ),
+                );
+            }
+        }
+        layer
+    }
+}
+
+impl Studio {
+    pub(crate) fn sync_marks(&mut self, current: Option<&Arc<Asset>>) {
+        if self.marks.board_item.is_none() {
+            self.flush_mark_text();
+        }
+        if let Some(id) = &self.marks.board_item {
+            if self.board.current().is_some_and(|i| &i.id == id)
+                && self.board.selected.ids.len() == 1
+                && self.board.draft.is_none()
+                && !self.board.workbench()
+                && !self.board.drawing_active()
+            {
+                let i = self.board.current().unwrap();
+                self.marks.fx = media::Effects::from_item(
+                    i,
+                    self.board.active.as_ref().unwrap().global_grayscale,
+                );
+                return;
+            }
+            self.flush_mark_text();
+            self.marks.stop();
+        }
+        let Some(a) = current.filter(|a| {
+            self.preview
+                && !self.player.compare
+                && a.file_type == "image"
+                && self.board.active.is_none()
+        }) else {
+            if !self.marks.asset.is_empty() {
+                self.marks = Editor::default()
+            }
+            return;
+        };
+        if self.marks.asset != a.id {
+            self.marks = Editor {
+                asset: a.id.clone(),
+                ..Default::default()
+            };
+            self.load_marks();
+        }
+    }
+    fn load_marks(&mut self) {
+        if let Some(db) = &self.db {
+            match db.annotations(&self.marks.asset) {
+                Ok(rows) => self.marks.rows = rows,
+                Err(e) => self.error(e),
+            }
+        }
+    }
+    pub(crate) fn board_marks(&mut self) {
+        if self.marks.board_item.is_some() {
+            self.marks.stop();
+            return;
+        }
+        let Some(i) = self.board.current().filter(|i| i.kind == "image") else {
+            return;
+        };
+        let Some(a) = board::external::resolve(i, &self.library) else {
+            return self.error("图片原件不可用");
+        };
+        let saved = self.board.active.as_ref().unwrap().annotations.get(&i.id);
+        self.marks = Editor {
+            asset: a.id.clone(),
+            board_item: Some(i.id.clone()),
+            local: i.asset_id.is_none() || saved.is_some(),
+            rows: saved.cloned().unwrap_or_default(),
+            drawing: true,
+            ..Default::default()
+        };
+        if !self.marks.local {
+            self.load_marks()
+        }
+        self.right = true;
+    }
+    fn store_marks(&mut self, editing: bool) {
+        if self.marks.local
+            && let Some(item) = &self.marks.board_item
+            && let Some(b) = &mut self.board.active
+        {
+            b.annotations.insert(item.clone(), self.marks.rows.clone());
+            // Commit a text edit once on blur, navigation or close, not once per keystroke.
+            self.board.mark_text_dirty = true;
+            if !editing {
+                self.flush_mark_text();
+            }
+        }
+    }
+    fn add_mark(&mut self, bounds: Rect) {
+        let Some(db) = &self.db else {
+            return self.error("素材库不可用");
+        };
+        let id = if self.marks.local {
+            self.marks.rows.len() as i64 + 1
+        } else {
+            match db.add_annotation(&self.marks.asset, bounds) {
+                Ok(id) => id,
+                Err(e) => return self.error(e),
+            }
+        };
+        self.marks.rows.push(Annotation {
+            id,
+            bounds,
+            text: String::new(),
+        });
+        self.store_marks(false);
+        self.marks.focus = Some(id);
+        self.single = true;
+        self.right = true;
+    }
+    fn remove_mark(&mut self, id: i64) {
+        if !self.marks.local
+            && let Some(db) = &self.db
+            && let Err(e) = db.remove_annotation(&self.marks.asset, id)
+        {
+            return self.error(e);
+        }
+        self.marks.rows.retain(|r| r.id != id);
+        self.marks.inputs.remove(&id);
+        if self.marks.local {
+            self.marks.inputs.clear();
+            for (i, r) in self.marks.rows.iter_mut().enumerate() {
+                r.id = i as i64 + 1
+            }
+        }
+        self.marks.selected = None;
+        self.store_marks(false);
+    }
+    pub(crate) fn mark_list(
+        &mut self,
+        a: &Arc<Asset>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if self.marks.asset != a.id || (!self.marks.drawing && self.marks.rows.is_empty()) {
+            return None;
+        }
+        let mut list = stack().flex_shrink_0().gap_1().child(ui::heading("标注"));
+        if self.marks.rows.is_empty() {
+            list = list.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(0x969baa))
+                    .child("在图片上拖动框选区域"),
+            )
+        }
+        let mapping = Mapping::from(&self.marks.fx);
+        let focus = self.marks.focus.take();
+        if focus.is_some() {
+            self.marks.selected = focus
+        }
+        for (n, row) in self.marks.rows.iter().enumerate() {
+            let id = row.id;
+            let input = self.marks.inputs.entry(id).or_insert_with(|| {
+                let field = cx.new(|cx| {
+                    InputState::new(w, cx)
+                        .placeholder("空的标注")
+                        .default_value(row.text.clone())
+                });
+                cx.subscribe_in(&field, w, move |s, field, event: &InputEvent, w, cx| {
+                    if s.marks.inputs.get(&id) != Some(field) {
+                        return;
+                    }
+                    match event {
+                        InputEvent::Focus => {
+                            s.marks.selected = Some(id);
+                            cx.notify()
+                        }
+                        InputEvent::PressEnter { .. } => w.focus(&s.focus),
+                        InputEvent::Change => {
+                            let text = field.read(cx).value().to_string();
+                            if !s.marks.local
+                                && let Some(db) = &s.db
+                                && let Err(e) = db.edit_annotation(&s.marks.asset, id, &text)
+                            {
+                                return s.error(e);
+                            }
+                            if let Some(row) = s.marks.rows.iter_mut().find(|r| r.id == id) {
+                                row.text = text;
+                            }
+                            s.store_marks(true);
+                        }
+                        InputEvent::Blur => s.flush_mark_text(),
+                    }
+                })
+                .detach();
+                field
+            });
+            let anchor = ScrollAnchor::for_handle(self.bars.inspector.clone());
+            if focus == Some(id) {
+                anchor.scroll_to(w, cx);
+                input.update(cx, |i, cx| i.focus(w, cx));
+            }
+            let [l, t, r, b] = row.bounds;
+            let mut fx = self.marks.fx.clone();
+            fx.crop = Some(serde_json::json!({"x":l,"y":t,"w":r-l,"h":b-t}).to_string());
+            let mut thumb = div()
+                .relative()
+                .size(px(46.))
+                .flex_shrink_0()
+                .rounded_sm()
+                .overflow_hidden()
+                .bg(rgb(0x151519));
+            if let Some(media::Media::Picture(pic)) =
+                self.decoder.effects(a, media::Tier::Thumb, fx)
+            {
+                thumb = thumb.child(img(pic).size_full().object_fit(ObjectFit::Contain));
+            }
+            let visible = mapping.visible(row.bounds).is_some();
+            let index = (n + 1).to_string();
+            list = list.child(
+                bar()
+                    .id(("mark", n))
+                    .anchor_scroll(Some(anchor))
+                    .flex_shrink_0()
+                    .min_w_0()
+                    .rounded_md()
+                    .p_1()
+                    .bg(rgb(if self.marks.selected == Some(id) {
+                        0x203855
+                    } else {
+                        0x28292f
+                    }))
+                    .child(
+                        thumb
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .bg(rgb(0x1674da))
+                                    .px_1()
+                                    .text_xs()
+                                    .text_color(rgb(0xffffff))
+                                    .child(index),
+                            )
+                            .cursor_pointer()
+                            .when(!visible, |d| d.opacity(0.45))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |s, _, _, cx| {
+                                    cx.stop_propagation();
+                                    s.marks.focus = Some(id);
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(input).appearance(false)),
+                    )
+                    .child(
+                        button(("remove-mark", n), "", cx, move |s, _, _| s.remove_mark(id))
+                            .px_1()
+                            .child(icon("delete").size(px(14.)))
+                            .tooltip(|w, cx| {
+                                gpui_component::tooltip::Tooltip::new("删除标注").build(w, cx)
+                            }),
+                    ),
+            );
+        }
+        Some(list)
+    }
+}
+
+pub(crate) fn tool(
+    id: &'static str,
+    glyph: &'static str,
+    label: &'static str,
+    active: bool,
+    cx: &Context<Studio>,
+    action: impl Fn(&mut Studio, &mut Window, &mut Context<Studio>) + 'static,
+) -> Stateful<Div> {
+    button(id, "", cx, action)
+        .p_0()
+        .size(px(30.))
+        .justify_center()
+        .when(active, |d| d.bg(rgb(0x203e60)))
+        .child(
+            icon(glyph)
+                .size(px(17.))
+                .when(active, |i| i.text_color(rgb(0x76c8ff))),
+        )
+        .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(label).build(w, cx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[core::prelude::v1::test]
+    fn cropped_and_mirrored_coordinates_roundtrip() {
+        let mut fx = media::Effects::default();
+        fx.crop = Some(r#"{"x":0.25,"y":0.1,"w":0.5,"h":0.8}"#.into());
+        for turns in 0..4 {
+            for mirror in 0..4 {
+                fx.turns = turns;
+                fx.flip_x = mirror & 1 != 0;
+                fx.flip_y = mirror & 2 != 0;
+                let map = Mapping::from(&fx);
+                let a = map.to_image((0.85, 0.1));
+                let b = map.to_image((0.05, 0.75));
+                let rect = map.visible(ordered(a, b)).unwrap();
+                for (v, expected) in rect.into_iter().zip([0.05, 0.1, 0.85, 0.75]) {
+                    assert!((v - expected).abs() < 0.00001);
+                }
+                assert!(map.visible([0., 0., 0.1, 0.05]).is_none());
+            }
+        }
+    }
+    #[core::prelude::v1::test]
+    fn displayed_regions_follow_pixels_after_rotation() {
+        let pixels =
+            image::RgbaImage::from_fn(4, 3, |x, y| image::Rgba([x as u8, y as u8, 0, 255]));
+        let mut editor = Editor::default();
+        for flipped in [false, true] {
+            editor.fx.flip_x = flipped;
+            for _ in 0..4 {
+                let before = editor.fx.geometry(pixels.clone().into()).into_rgba8();
+                editor.rotate();
+                let after = editor.fx.geometry(pixels.clone().into()).into_rgba8();
+                assert_eq!(after, image::imageops::rotate90(&before));
+                let map = Mapping::from(&editor.fx);
+                for (x, y, pixel) in after.enumerate_pixels() {
+                    let (u, v) = map.to_image((
+                        (x as f32 + 0.5) / after.width() as f32,
+                        (y as f32 + 0.5) / after.height() as f32,
+                    ));
+                    assert_eq!(pixel, &pixels[((u * 4.) as u32, (v * 3.) as u32)]);
+                }
+            }
+        }
+    }
+    #[core::prelude::v1::test]
+    fn letterbox_and_pan() {
+        let frame = Frame::contain((800., 600.), (600, 300), 1., (0., 0.));
+        assert_eq!(frame.at((0., 100.)), (0., 0.));
+        assert!(frame.at((0., 50.)).1 < 0.);
+        let frame = Frame::contain((800., 600.), (300, 600), 2., (-10., 30.));
+        assert_eq!(frame.at((390., 330.)), (0.5, 0.5));
+    }
+}

@@ -382,6 +382,7 @@ pub struct CanvasState {
     drag_button: Option<MouseButton>,
     frame_pending: bool,
     pending_save: bool,
+    pub(crate) mark_text_dirty: bool,
     after_drag: Vec<Completion>,
     node_base: HashSet<String>,
     pub(crate) naming: Option<String>,
@@ -522,6 +523,7 @@ impl CanvasState {
             purge_items(b.items.iter().filter(|i| !kept.contains(&i.id)), library);
             dst.push(b.clone());
             b.global_grayscale = old.global_grayscale;
+            b.annotations = old.annotations;
             b.items = old.items;
             b.nodes = old.nodes;
             b.edges = old.edges;
@@ -812,7 +814,13 @@ impl Studio {
             }
         }
     }
+    pub(crate) fn flush_mark_text(&mut self) {
+        if self.board.mark_text_dirty {
+            self.save_board()
+        }
+    }
     pub fn flush_view(&mut self) {
+        self.flush_mark_text();
         if self.board.drag.is_some() {
             return;
         }
@@ -829,7 +837,9 @@ impl Studio {
     }
     pub fn history(&mut self, redo: bool) {
         self.end_drag();
+        self.flush_mark_text();
         if self.board.step_history(redo, &self.library) {
+            self.marks.stop();
             self.save_board()
         }
     }
@@ -878,11 +888,16 @@ impl Studio {
             return Ok(());
         }
         self.board.pending_save = false;
+        self.board.mark_text_dirty = false;
         self.board.dirty = None;
         let v = self.board.view;
         if let (Some(db), Some(b)) = (&self.db, &mut self.board.active) {
             b.viewport_json = json!({"x":v.x,"y":v.y,"k":v.k}).to_string();
             nodes::prune(b);
+            if !b.annotations.is_empty() {
+                let ids: HashSet<_> = b.items.iter().map(|i| &i.id).collect();
+                b.annotations.retain(|id, _| ids.contains(id));
+            }
             b.items.sort_by_key(|i| i.z_index);
             db.save_board_state(b.clone()).map_err(|e| e.to_string())?;
             if let Some(old) = self.board.checkpoint.replace(b.clone())
@@ -890,6 +905,7 @@ impl Studio {
                     || old.recipes != b.recipes
                     || old.groups != b.groups
                     || old.edges != b.edges
+                    || old.annotations != b.annotations
                     || old.items != b.items
                     || old.global_grayscale != b.global_grayscale)
             {
@@ -1402,6 +1418,9 @@ impl Studio {
     }
     fn zoom_canvas(&mut self, e: &ScrollWheelEvent, w: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        if self.marks.drag.is_some() {
+            return;
+        }
         let p = self.board.local(e.position);
         let delta = f32::from(e.delta.pixel_delta(px(20.)).y);
         self.board.stop_focus();
@@ -1468,6 +1487,23 @@ impl Studio {
             })
             .child(icon(controls::action_icon("置顶")))
             .when(self.pinned, |d| d.bg(rgb(0x285579))),
+        );
+        let tools = tools.when(
+            state.selected.ids.len() == 1
+                && state.current().is_some_and(|i| i.kind == "image")
+                && state.graph.selected.is_empty()
+                && !state.workbench()
+                && !state.drawing_active(),
+            |d| {
+                d.child(annotations::tool(
+                    "board-annotate",
+                    "annotate",
+                    "框选标注",
+                    self.marks.board_item.is_some(),
+                    cx,
+                    |s, _, _| s.board_marks(),
+                ))
+            },
         );
         let tools = if state.draft.is_some() {
             bar()
@@ -1800,7 +1836,9 @@ impl Studio {
             }
             let (origin_x, origin_y) = (x, y);
             let mut handles = Vec::new();
-            if chosen && !editing {
+            if self.marks.board_item.as_deref() == Some(&i.id) {
+                card = card.child(self.marks.layer(None, 1., (0., 0.), cx));
+            } else if chosen && !editing {
                 let cropping = state.draft.is_some();
                 let [l, t, r, b] = state.draft.unwrap_or([0., 0., 1., 1.]);
                 if cropping {
@@ -2472,6 +2510,7 @@ fn marquee_in_world_space_preserves_additive_selection() {
             edges: vec![],
             groups: vec![],
             recipes: vec![],
+            annotations: Default::default(),
             defaults: Default::default(),
             id: "a".into(),
             name: "demo".into(),
@@ -2567,6 +2606,7 @@ fn photo_state() -> CanvasState {
             edges: vec![],
             groups: vec![],
             recipes: vec![],
+            annotations: Default::default(),
             defaults: Default::default(),
             id: "b".into(),
             name: "".into(),

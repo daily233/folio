@@ -76,6 +76,14 @@ fn roundtrip_and_reimport() -> Result<()> {
         external::note("便签".into()),
         external::item("stroke", "墨迹".into(), 3., 4.),
     ];
+    b.annotations.insert(
+        b.items[2].id.clone(),
+        vec![folio_core::db::annotations::Annotation {
+            id: 1,
+            bounds: [0.1, 0.2, 0.3, 0.5],
+            text: "细节".into(),
+        }],
+    );
     db.save_board_state(b.clone())?;
     let file = tmp.path().join("test.FOL");
     assert!(is_fol(&file));
@@ -122,6 +130,11 @@ fn roundtrip_and_reimport() -> Result<()> {
         external::stored_prompt(&new.items[2]).as_deref(),
         Some("猫")
     );
+    assert_eq!(
+        new.annotations[&new.items[2].id],
+        b.annotations[&b.items[2].id]
+    );
+    assert!(!new.annotations.contains_key(&b.items[2].id));
     assert_eq!(new.items[3].note_text, "便签");
     assert_eq!(new.items[4].note_text, "墨迹");
     let mut expected = b.items[0].clone();

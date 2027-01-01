@@ -12,8 +12,9 @@ use std::{
 #[derive(Default, Debug, Clone)]
 #[cfg_attr(test, derive(PartialEq))]
 pub struct Effects {
-    flip_x: bool,
-    flip_y: bool,
+    pub(crate) turns: u8,
+    pub(crate) flip_x: bool,
+    pub(crate) flip_y: bool,
     grayscale: bool,
     pub(crate) crop: Option<String>,
     grade: Option<String>,
@@ -21,6 +22,7 @@ pub struct Effects {
 impl Effects {
     pub fn from_item(item: &folio_core::models::BoardItem, global: bool) -> Self {
         Self {
+            turns: 0,
             flip_x: item.flip_x,
             flip_y: item.flip_y,
             grayscale: item.grayscale || global,
@@ -44,13 +46,19 @@ impl Effects {
     }
     pub(crate) fn dimensions(&self, a: &Asset) -> Option<(u32, u32)> {
         let (_, _, w, h) = self.crop_rect(a.width?, a.height?);
-        (w > 0 && h > 0).then_some((w, h))
+        (w > 0 && h > 0).then_some(if self.turns % 2 == 1 { (h, w) } else { (w, h) })
     }
     pub(crate) fn geometry(&self, mut decoded: image::DynamicImage) -> image::DynamicImage {
         if self.crop.is_some() {
             let (x, y, w, h) = self.crop_rect(decoded.width(), decoded.height());
             decoded = decoded.crop_imm(x, y, w, h);
         }
+        decoded = match self.turns {
+            1 => decoded.rotate90(),
+            2 => decoded.rotate180(),
+            3 => decoded.rotate270(),
+            _ => decoded,
+        };
         if self.flip_x {
             decoded = decoded.fliph();
         }
@@ -523,6 +531,7 @@ fn full_resolution_copy() {
     let mut fx = Effects {
         flip_x: true,
         flip_y: true,
+        turns: 0,
         grayscale: false,
         crop: Some(r#"{"x":0.5,"y":0,"w":0.5,"h":1}"#.into()),
         grade: Some(r#"{"exposure":1}"#.into()),

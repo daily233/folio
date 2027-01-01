@@ -122,6 +122,8 @@ pub struct UpdateAssetMetaPayload {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Board {
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub annotations: std::collections::HashMap<String, Vec<crate::db::annotations::Annotation>>,
     #[serde(default)]
     pub groups: Vec<BoardGroup>,
     #[serde(default)]

@@ -838,6 +838,7 @@ fn toolbar_styles_and_dismissal() {
         edges: vec![],
         groups: vec![],
         recipes: vec![],
+        annotations: Default::default(),
         defaults: Default::default(),
         id: "board".into(),
         name: "".into(),

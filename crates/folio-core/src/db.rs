@@ -1,3 +1,4 @@
+pub mod annotations;
 mod boards;
 use crate::models::{Asset, DriveConfig, FolderNode, SyncLogEntry};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -84,6 +85,12 @@ impl<C: Cleanup> Database<C> {
                 PRAGMA journal_mode = WAL;
                 PRAGMA foreign_keys = ON;
                 CREATE TABLE IF NOT EXISTS tag_colors(tag TEXT PRIMARY KEY,color_key INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS image_annotations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                    x0 REAL NOT NULL, y0 REAL NOT NULL, x1 REAL NOT NULL, y1 REAL NOT NULL, text TEXT NOT NULL DEFAULT '',
+                    CHECK (0 <= x0 AND x0 < x1 AND x1 <= 1 AND 0 <= y0 AND y0 < y1 AND y1 <= 1)
+                );
+                CREATE INDEX IF NOT EXISTS annotations_by_asset ON image_annotations(asset_id);
                 CREATE TABLE IF NOT EXISTS boards (id TEXT PRIMARY KEY,name TEXT NOT NULL,viewport_json TEXT NOT NULL,global_grayscale INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS board_agent_state (
                     board_id TEXT PRIMARY KEY REFERENCES boards(id) ON DELETE CASCADE,

@@ -45,6 +45,14 @@ pub(crate) fn button(
     cx: &Context<Studio>,
     action: impl Fn(&mut Studio, &mut Window, &mut Context<Studio>) + 'static,
 ) -> Stateful<Div> {
+    button_base(id, label, cx, action).hover(|s| s.bg(line()).text_color(rgb(BLUE)))
+}
+pub(crate) fn button_base(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    cx: &Context<Studio>,
+    action: impl Fn(&mut Studio, &mut Window, &mut Context<Studio>) + 'static,
+) -> Stateful<Div> {
     let label = label.into();
     bar()
         .gap_1p5()
@@ -54,7 +62,6 @@ pub(crate) fn button(
         .rounded_md()
         .cursor_pointer()
         .flex_shrink_0()
-        .hover(|s| s.bg(line()).text_color(rgb(BLUE)))
         .when(!label.is_empty(), |b| b.child(label))
         .on_click(cx.listener(move |s, _, w, cx| {
             cx.stop_propagation();
@@ -1307,6 +1314,7 @@ impl Render for Studio {
             self.leave_details(cx)
         }
         let current = self.selected_asset();
+        self.sync_marks(current.as_ref());
         let mut body = div().flex().flex_1().min_h_0();
         if self.left {
             body = body.child(self.sidebar(cx));
@@ -1330,6 +1338,32 @@ impl Render for Studio {
         if self.right && self.cg.detail.is_none() {
             if self.board.active.is_none() {
                 body = body.child(self.inspector(current.as_ref(), w, cx))
+            } else if self.marks.board_item.is_some()
+                && let Some(a) = current.as_ref()
+            {
+                let rows = self.mark_list(a, w, cx);
+                body = body.child(
+                    stack()
+                        .w(px(self.agent.width))
+                        .h_full()
+                        .flex_shrink_0()
+                        .bg(rgb(SIDE))
+                        .border_l_1()
+                        .border_color(line())
+                        .child(
+                            bar()
+                                .p_2()
+                                .child(div().flex_1().min_w_0().truncate().child(a.name.clone()))
+                                .child(button("end-annotations", "完成", cx, |s, _, _| {
+                                    s.marks.stop()
+                                })),
+                        )
+                        .child(vertical(
+                            fill(),
+                            &self.bars.inspector,
+                            stack().id("board-annotations").p_3().children(rows),
+                        )),
+                );
             } else if !self.board.workbench() {
                 body = body.child(self.agent_panel(w, cx))
             }
