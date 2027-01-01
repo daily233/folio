@@ -2,6 +2,8 @@
 
 ## [2027-01-01] v0.6.14 — 右键菜单图标重设计与全局同功能图标统一
 
+- **正式发布（已完成）**：合并提交 `5ee3f23a`（含新增 10 个细线极简语义图标、建立全局唯一 `action_icon()` 真源与 `action_button` 统一右键菜单/顶栏/侧栏/抽屉/画布 HUD/Agent/灯箱同功能图标，消除大量通用文档图标重复回退，并修复取消置顶、彻底删除标红与撤销重做图标，一次全绿合入） · Tag `v0.6.14` · https://github.com/daily233/folio/releases/tag/v0.6.14 · 单次快速发布通道 `Folio GPUI Windows`（Run `53103229930`，总耗时 14 分 31 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `53103229695`，3 分 00 秒）双绿通过；已发布 `Folio_0.6.14_x64-setup.exe`（17.85 MB，`sha256:570a231cb768128ed6cfab117f3e7ee8929db9f233573407009d6c8365fdc325`）与 `Folio-Clipper-Extension_0.6.14.zip`（0.02 MB，`sha256:722d83638115113d84e29f1d76e498dbb8d4bdaeb810d18d22485ad0d3c64d9d`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.14-unified-menu-icons) 基于 origin/main 的 d8e7463。六份清单和四份锁文件同步至 0.6.14，UA 随包版本更新。冻结的 src/ 未动，src-tauri/ 仅同步版本与锁文件，未新增依赖。
 
 - crates/folio-gpui/icons/ 与 src/icons.rs 新增并注册 10 个细线图标。controls.rs 的 action_icon 统一素材、预览素材、视频帧、文件夹、空白区、分类区、画布与画布项、画布管理、连线及快捷操作的图标。board_symbol 保留分组，is_danger 统一删除图标和红色样式，补齐彻底删除。
