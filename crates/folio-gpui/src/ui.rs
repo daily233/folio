@@ -670,12 +670,17 @@ impl Studio {
                 .on_drop(cx.listener(move |s, paths: &ExternalPaths, w, cx| {
                     cx.stop_propagation();
                     s.external = None;
+                    let files = s.route_folio_drop(paths.paths());
+                    if files.is_empty() {
+                        cx.notify();
+                        return;
+                    }
                     if s.board.active.is_some() {
                         if s.lightbox.is_none() && !s.board_modal_open() {
-                            s.stage_board(Some(paths.paths().to_vec()), w);
+                            s.stage_board(Some(files), w);
                         }
                     } else {
-                        s.import_to(paths.paths(), dest.clone());
+                        s.import_to(&files, dest.clone());
                     }
                     cx.notify()
                 }))
@@ -1603,11 +1608,16 @@ impl Render for Studio {
             }))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, w, cx| {
                 s.external = None;
+                let files = s.route_folio_drop(paths.paths());
+                if files.is_empty() {
+                    cx.notify();
+                    return;
+                }
                 if !s.board_modal_open() {
                     if s.board.active.is_some() {
-                        s.stage_board(Some(paths.paths().to_vec()), w);
+                        s.stage_board(Some(files), w);
                     } else {
-                        s.import(paths.paths());
+                        s.import(&files);
                     }
                 }
                 cx.notify();
@@ -1758,8 +1768,8 @@ impl Render for Studio {
             );
         }
         if let Some((label, _)) = self.toast {
-            let label = if label == "已更新图片 AI 标签与摘要" {
-                self.analysis_message.clone()
+            let label = if label.is_empty() {
+                self.toast_message.clone()
             } else {
                 label.to_owned()
             };

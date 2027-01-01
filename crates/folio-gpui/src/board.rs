@@ -1,5 +1,7 @@
 use crate::selectable::selectable;
 pub(crate) mod agent;
+pub(crate) mod archive;
+mod archive_rules;
 mod collage;
 mod compare;
 mod depth_panel;
@@ -910,16 +912,26 @@ impl Studio {
     }
     pub fn board_list(&self, cx: &Context<Self>) -> Div {
         let mut list = stack().flex_shrink_0().child(
-            bar().child(icon("board")).child(div().flex_1()).child(
-                button("create", "", cx, |s, w, cx| {
-                    s.board.panel = "新建画布";
-                    s.board_name.update(cx, |i, cx| {
-                        i.set_value("新画布", w, cx);
-                        i.focus(w, cx);
-                    });
-                })
-                .child(icon("add")),
-            ),
+            bar()
+                .child(icon("board"))
+                .child(div().flex_1())
+                .child(
+                    button("import-board", "", cx, |s, _, _| s.import_folios(vec![]))
+                        .child(icon(controls::action_icon(archive::IMPORT)))
+                        .tooltip(|w, cx| {
+                            gpui_component::tooltip::Tooltip::new(archive::IMPORT).build(w, cx)
+                        }),
+                )
+                .child(
+                    button("create", "", cx, |s, w, cx| {
+                        s.board.panel = "新建画布";
+                        s.board_name.update(cx, |i, cx| {
+                            i.set_value("新画布", w, cx);
+                            i.focus(w, cx);
+                        });
+                    })
+                    .child(icon("add")),
+                ),
         );
         for (n, b) in self.board.list.iter().enumerate() {
             let id = b.id.clone();

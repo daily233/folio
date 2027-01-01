@@ -1,0 +1,335 @@
+use super::*;
+use folio_core::models::{BoardEdge, BoardGroup, BoardNode};
+fn library(root: &Path) -> Library {
+    Library {
+        root: root.into(),
+        assets: vec![],
+        folders: vec![],
+        index: vec![],
+    }
+}
+fn vault(root: &Path) -> VaultDb {
+    fs::create_dir_all(root.join(".folio")).unwrap();
+    VaultDb::open(&root.join(".folio/folio.db")).unwrap()
+}
+#[core::prelude::v1::test]
+fn roundtrip_and_reimport() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("source");
+    let db = vault(&root);
+    let mut lib = library(&root);
+    let png = root.join("photo.png");
+    image::RgbaImage::from_pixel(5, 4, image::Rgba([1, 2, 3, 255])).save(&png)?;
+    let mut asset = folio_core::scanner::scan_vault(&root, &db)
+        .unwrap()
+        .pop()
+        .unwrap();
+    asset.palette = vec!["#112233".into()];
+    asset.note = "素材备注".into();
+    asset.source_url = Some("https://example.org/a".into());
+    let mut photo = external::item("image", String::new(), 5., 4.);
+    photo.asset_id = Some(asset.id.clone());
+    photo.flip_x = true;
+    photo.flip_y = true;
+    photo.grayscale = true;
+    photo.crop_json = Some("{}".into());
+    photo.grade_json = Some("{}".into());
+    photo.depth_json = Some("{}".into());
+    lib.assets.push(Arc::new(asset));
+    let mut copy = photo.clone();
+    copy.id = Uuid::new_v4().to_string();
+    copy.x = 33.;
+    let cache = tmp.path().join("cache");
+    let staged = external::stage_prompt(&cache, &root, &fs::read(&png)?, "猫")?;
+    let mut b = db.get_board_detail(db.create_board("画板".into())?)?;
+    b.viewport_json = r#"{"x":12,"k":2}"#.into();
+    b.global_grayscale = true;
+    let mut node = BoardNode {
+        id: "node".into(),
+        provider_id: Some("provider".into()),
+        model_label: "Model".into(),
+        model_brand: "Brand".into(),
+        ..Default::default()
+    };
+    b.defaults.provider_id = node.provider_id.clone();
+    b.nodes.push(node.clone());
+    node.id = staged.id.clone();
+    b.recipes.push(node);
+    b.groups.push(BoardGroup {
+        id: "g".into(),
+        name: "分组".into(),
+        members: vec![photo.id.clone(), staged.id.clone()],
+    });
+    b.edges.push(BoardEdge {
+        id: "e".into(),
+        from: ItemOutput {
+            item_id: photo.id.clone(),
+        },
+        to: NodeRefImageIn {
+            node_id: staged.id.clone(),
+        },
+    });
+    b.items = vec![
+        photo,
+        copy,
+        staged,
+        external::note("便签".into()),
+        external::item("stroke", "墨迹".into(), 3., 4.),
+    ];
+    db.save_board_state(b.clone())?;
+    let file = tmp.path().join("test.FOLIO");
+    assert!(is_folio(&file));
+    assert_eq!(
+        export(&file, b.clone(), |i| external::resolve_in(
+            i,
+            &lib,
+            || Some(cache.clone())
+        ))?,
+        0
+    );
+    let mut zip = ZipArchive::new(File::open(&file)?)?;
+    assert_eq!(zip.len(), 4);
+    let portable: Board = read_json(&mut zip, "board.json")?;
+    for i in &portable.items[..3] {
+        assert!(i.asset_id.is_none() && i.note_text.is_empty());
+    }
+    let entries: Vec<Entry> = read_json(&mut zip, "assets.json")?;
+    assert_eq!(entries[0].item_ids.len(), 2);
+    assert_eq!(
+        zip.by_name(&entries[0].archive_path)?.compression(),
+        CompressionMethod::Stored
+    );
+    let other = tmp.path().join("other");
+    let target = vault(&other);
+    let dest = tmp.path().join("external");
+    let pending = load(&file, &dest, &[])?;
+    assert_eq!(pending.files.len(), 1);
+    let (id, _) = commit(&target, pending, &HashSet::new())?;
+    let new = target.get_board_detail(id)?;
+    assert_ne!(new.id, b.id);
+    assert_eq!(new.viewport_json, b.viewport_json);
+    assert!(new.global_grayscale);
+    assert!(new.items.iter().all(|i| i.asset_id.is_none()));
+    assert!(target.list_assets().unwrap().is_empty());
+    let a = external::resolve_in(&new.items[0], &library(&other), || Some(dest.clone())).unwrap();
+    assert_eq!(fs::read(&a.abs_path)?, fs::read(png)?);
+    assert_eq!(a.palette, ["#112233"]);
+    assert_eq!(a.note, "素材备注");
+    assert_eq!(a.source_url.as_deref(), Some("https://example.org/a"));
+    assert_eq!(
+        external::stored_prompt(&new.items[2]).as_deref(),
+        Some("猫")
+    );
+    assert_eq!(new.items[3].note_text, "便签");
+    assert_eq!(new.items[4].note_text, "墨迹");
+    let mut expected = b.items[0].clone();
+    expected.id = new.items[0].id.clone();
+    expected.asset_id = None;
+    expected.note_text = new.items[0].note_text.clone();
+    assert_eq!(new.items[0], expected);
+    assert_eq!(
+        new.groups[0].members,
+        [new.items[0].id.clone(), new.items[2].id.clone()]
+    );
+    assert_eq!(
+        new.edges[0].from,
+        ItemOutput {
+            item_id: new.items[0].id.clone()
+        }
+    );
+    assert_eq!(
+        new.edges[0].to,
+        NodeRefImageIn {
+            node_id: new.items[2].id.clone()
+        }
+    );
+    assert_eq!(new.recipes[0].id, new.items[2].id);
+    assert!(new.defaults.provider_id.is_none());
+    for n in new.nodes.iter().chain(&new.recipes) {
+        assert!(n.provider_id.is_none());
+        assert_eq!(n.model_label, "Model");
+        assert_eq!(n.model_brand, "Brand");
+    }
+    let mut wrong = (*lib.assets[0]).clone();
+    wrong.id = "unrelated".into();
+    let other_path = tmp.path().join("other.png");
+    fs::write(&other_path, vec![0; wrong.size_bytes as usize])?;
+    wrong.abs_path = other_path.to_string_lossy().into();
+    let mut missing = wrong.clone();
+    missing.abs_path = tmp.path().join("deleted.png").to_string_lossy().into();
+    let pending = load(
+        &file,
+        &dest,
+        &[lib.assets[0].clone(), Arc::new(wrong), Arc::new(missing)],
+    )?;
+    assert!(pending.files.is_empty());
+    let (id, name) = commit(&db, pending, &HashSet::from(["provider".into()]))?;
+    assert_eq!(name, "画板 (2)");
+    let reused = db.get_board_detail(id)?;
+    assert_eq!(reused.nodes, b.nodes);
+    assert_eq!(reused.items.len(), 5);
+    assert!(
+        reused.items[..3]
+            .iter()
+            .all(|i| i.asset_id == b.items[0].asset_id)
+    );
+    assert_eq!(db.get_board_detail(b.id.clone())?.items, b.items);
+    drop(zip);
+    let original = fs::read(&file)?;
+    let count = fs::read_dir(tmp.path())?.count();
+    let mut invalid = (*lib.assets[0]).clone();
+    invalid.name = "../escape.png".into();
+    assert!(export(&file, b, |_| Some(Arc::new(invalid.clone()))).is_err());
+    assert_eq!(fs::read(file)?, original);
+    assert_eq!(fs::read_dir(tmp.path())?.count(), count);
+    Ok(())
+}
+#[core::prelude::v1::test]
+fn reject_invalid_archives() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("bad.folio");
+    fs::write(&path, b"bad zip")?;
+    assert!(load(&path, tmp.path(), &[]).is_err());
+    for (format, version, evil) in [
+        ("other", 1, false),
+        ("folio-board", 2, false),
+        ("folio-board", 1, true),
+    ] {
+        let mut f = File::create(&path)?;
+        let mut z = ZipWriter::new(&mut f);
+        put(
+            &mut z,
+            "manifest.json",
+            &json!({"format":format,"schema_version":version,"board_name":"A","item_count":0,"media_count":0,"missing_count":0,"exported_at":0,"app_version":"0.6.17"}),
+        )?;
+        put(
+            &mut z,
+            "board.json",
+            &json!({"id":"a","name":"A","viewport_json":"{}","global_grayscale":false,"items":[]}),
+        )?;
+        put(&mut z, "assets.json", &json!([]))?;
+        if evil {
+            put(&mut z, "../evil.png", &json!(1))?;
+        }
+        z.finish()?;
+        let err = load(&path, tmp.path(), &[]).err().unwrap().to_string();
+        assert!(
+            err.contains(if evil { "非法媒体" } else { "版本" }),
+            "{err}"
+        );
+    }
+    Ok(())
+}
+#[core::prelude::v1::test]
+fn missing_and_corrupt_media() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = vault(tmp.path());
+    let mut b = db.get_board_detail(db.create_board("A".into())?)?;
+    let path = tmp.path().join("asset.pdf");
+    fs::write(&path, b"unique-original")?;
+    let asset = Arc::new(media::local_record(
+        &path,
+        "asset.pdf".into(),
+        "doc",
+        "PDF".into(),
+        15,
+    ));
+    b.items.push(external::item("doc", String::new(), 1., 1.));
+    b.items.push(external::item("audio", String::new(), 2., 2.));
+    let file = tmp.path().join("test.folio");
+    assert_eq!(
+        export(&file, b, |i| (i.kind == "doc").then(|| asset.clone()))?,
+        1
+    );
+    let dir = tmp.path().join("cache");
+    let pending = load(&file, &dir, &[])?;
+    assert_eq!(pending.missing, 1);
+    assert_eq!(pending.files.len(), 1);
+    drop(pending);
+    let mut data = fs::read(&file)?;
+    let pos = data
+        .windows(15)
+        .position(|s| s == b"unique-original")
+        .unwrap();
+    data[pos] ^= 1;
+    fs::write(&file, data)?;
+    assert!(load(&file, &dir, &[]).is_err());
+    assert_eq!(fs::read_dir(&dir)?.count(), 0);
+    Ok(())
+}
+
+#[core::prelude::v1::test]
+fn every_media_kind_can_be_added_later() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join("source");
+    let db = vault(&source);
+    let mut b = db.get_board_detail(db.create_board("媒体".into())?)?;
+    let mut lib = library(&source);
+    for ext in ["png", "mp4", "pdf", "mp3", "glb", "psd"] {
+        let name = format!("原件.{ext}");
+        let path = source.join(&name);
+        fs::write(&path, ext.as_bytes())?;
+        let (kind, format) = folio_core::scanner::classify_extension(ext);
+        let mut asset = media::local_record(&path, name, kind, format, 3);
+        asset.id = Uuid::new_v4().to_string();
+        asset.note = "备注".into();
+        asset.source_url = Some("https://example.org/file".into());
+        asset.duration_sec = Some(8.5);
+        asset.fps = Some("30".into());
+        asset.codec = Some("codec".into());
+        let mut item = external::item(kind, String::new(), 1., 1.);
+        item.asset_id = Some(asset.id.clone());
+        lib.assets.push(Arc::new(asset));
+        b.items.push(item);
+    }
+    let file = tmp.path().join("media.folio");
+    export(&file, b, |i| external::resolve(i, &lib))?;
+    let dest = tmp.path().join("dest");
+    let db = vault(&dest);
+    let dir = tmp.path().join("cache");
+    let pending = load(&file, &dir, &[])?;
+    let (id, _) = commit(&db, pending, &HashSet::new())?;
+    let b = db.get_board_detail(id)?;
+    let mut jobs = vec![];
+    for (i, original) in b.items.iter().zip(&lib.assets) {
+        let a = external::resolve_in(i, &library(&dest), || Some(dir.clone())).unwrap();
+        assert_eq!(a.name, original.name);
+        assert_eq!(a.file_type, original.file_type);
+        assert_eq!(a.duration_sec, Some(8.5));
+        assert_eq!(a.fps.as_deref(), Some("30"));
+        assert_eq!(a.codec.as_deref(), Some("codec"));
+        jobs.push((
+            i.id.clone(),
+            PathBuf::from(&a.abs_path),
+            a.name.clone(),
+            external::import_note(&b, i, &a),
+            a.palette.clone(),
+        ));
+    }
+    assert!(db.list_assets().unwrap().is_empty());
+    let links = backend::import_board_files(&dest, &db, jobs, |_| {}).unwrap();
+    assert_eq!(links.len(), 6);
+    for (_, id) in links {
+        let a = db.get_asset(&id).unwrap().unwrap();
+        assert!(a.note.contains("备注") && a.note.contains("原图 https://example.org/file"));
+        assert_eq!(fs::read(&a.abs_path)?, fs::read(source.join(&a.name))?);
+    }
+    Ok(())
+}
+
+#[core::prelude::v1::test]
+fn reject_unsafe_names_and_credentials() {
+    for url in [
+        "file:///tmp/a",
+        "https://u:pw@example.org/a",
+        "https://example.org/?API_KEY=x",
+        "https://example.org/?access_token=x",
+    ] {
+        assert!(!public_source(url))
+    }
+    for name in ["program.exe", "a.cmd", "x.pdf:stream", "../x.pdf", "a.lnk"] {
+        assert!(extension(name, "doc").is_err())
+    }
+    assert!(transfer(io::empty(), io::sink(), FILE_LIMIT + 1).is_err());
+    assert!(transfer(&b"extra"[..], io::sink(), 4).is_err());
+}

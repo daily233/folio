@@ -1,4 +1,5 @@
 use super::*;
+use crate::board::archive::{EXPORT as EXPORT_BOARD, IMPORT as IMPORT_BOARD};
 use folio_core::thumbnails::{self, Action};
 impl Studio {
     pub fn cache_action(&mut self, act: Action) {
@@ -542,6 +543,14 @@ impl Studio {
             }
             return;
         }
+        if action == IMPORT_BOARD {
+            self.import_folios(vec![]);
+            return;
+        }
+        if action == EXPORT_BOARD {
+            self.export_folio((m.kind == "画布管理").then_some(m.path));
+            return;
+        }
         if m.kind == "画布管理" {
             if self.board.active.as_ref().is_none_or(|b| b.id != m.path) {
                 self.open_board(m.path.clone())
@@ -846,7 +855,7 @@ impl Studio {
             }
         } else {
             let mut entries = match m.kind {
-                "画布管理" => vec!["重命名画布", "删除画布"],
+                "画布管理" => vec![IMPORT_BOARD, EXPORT_BOARD, "重命名画布", "删除画布"],
                 "分类区" => vec!["新建分类文件夹"],
                 "连线" => vec!["删除连线"],
                 "文件夹" => vec![
@@ -1464,7 +1473,7 @@ fn board_entries(
         "画笔标注 (B)"
     };
     if kind == "画布管理" {
-        return vec!["重命名画布", "删除画布"];
+        return vec![IMPORT_BOARD, EXPORT_BOARD, "重命名画布", "删除画布"];
     }
     if kind == "画布" {
         return vec![
@@ -1481,6 +1490,8 @@ fn board_entries(
                 "全局黑白灰度"
             },
             "导出画布全景图 PNG…",
+            IMPORT_BOARD,
+            EXPORT_BOARD,
         ];
     }
     let mut entries = vec![];
@@ -1568,10 +1579,10 @@ pub(crate) fn action_icon(label: &str) -> &'static str {
         "复制原图" | "拷贝当前画面" => "copy-image",
         "复制文件" => "copy",
         "复制文件路径" | "复制链接" => "link",
-        "保存当前画面" | "导出画布全景图 PNG…" => "export",
+        EXPORT_BOARD | "保存当前画面" | "导出画布全景图 PNG…" => "export",
         "导出拼图 PNG…" => "collage",
         SHEET => "slides",
-        "导入文件" | "导入到此文件夹" | "导入到素材库" => "import",
+        IMPORT_BOARD | "导入文件" | "导入到此文件夹" | "导入到素材库" => "import",
         "刷新素材库" => "refresh",
         "打开设置" => "settings",
         "添加素材" => "add",
@@ -1628,7 +1639,7 @@ pub(crate) fn board_symbol(label: &str) -> (&'static str, &'static str) {
         | "紧密排布"
         | "全局黑白灰度"
         | "全局黑白灰度  ✓" => "视图与排布",
-        "重命名画布" | "删除画布" => "画布管理",
+        IMPORT_BOARD | EXPORT_BOARD | "重命名画布" | "删除画布" => "画布管理",
         _ => "",
     };
     (group, action_icon(label))
@@ -1666,10 +1677,16 @@ fn menu_icons_cover_all_actions_and_aliases() {
         ("copy-image", &["复制原图", "拷贝当前画面"]),
         ("copy", &["复制文件"]),
         ("link", &["复制文件路径", "复制链接"]),
-        ("export", &["保存当前画面", "导出画布全景图 PNG…"]),
+        (
+            "export",
+            &[EXPORT_BOARD, "保存当前画面", "导出画布全景图 PNG…"],
+        ),
         ("collage", &["导出拼图 PNG…"]),
         ("slides", &["导出故事板…"]),
-        ("import", &["导入文件", "导入到此文件夹", "导入到素材库"]),
+        (
+            "import",
+            &[IMPORT_BOARD, "导入文件", "导入到此文件夹", "导入到素材库"],
+        ),
         ("refresh", &["刷新素材库"]),
         ("settings", &["打开设置"]),
         ("add", &["添加素材"]),

@@ -91,7 +91,7 @@ struct Studio {
     marquee: Option<marquee::Marquee>,
     scroll: UniformListScrollHandle,
     reveal: bool,
-    analysis_message: String,
+    toast_message: String,
     toast: Option<(&'static str, std::time::Instant)>,
     name: Entity<InputState>,
     tag: Entity<InputState>,
@@ -103,6 +103,7 @@ struct Studio {
     editing: String,
 
     done: Sender<Completion>,
+    pending_folios: Vec<std::path::PathBuf>,
     db: Option<VaultDb>,
     tag_colors: HashMap<String, usize>,
     note_input: Entity<InputState>,
@@ -461,6 +462,10 @@ impl Studio {
                                     }
                                     s.agent.refresh_assets(&lib);
                                     s.library = lib;
+                                    if s.db.is_some() && !s.pending_folios.is_empty() {
+                                        let paths = std::mem::take(&mut s.pending_folios);
+                                        s.import_folios(paths);
+                                    }
                                     s.refresh();
                                 }
                                 Event::RatingFinished(id) => {
@@ -476,16 +481,11 @@ impl Studio {
                                     s.status = Some((label, n, total))
                                 }
                                 Event::Analyzed(ok, renamed) => {
-                                    s.analysis_message =
-                                        format!("已为 {ok} 张图片更新 AI 标签与摘要");
+                                    let mut message = format!("已为 {ok} 张图片更新 AI 标签与摘要");
                                     if renamed > 0 {
-                                        s.analysis_message
-                                            .push_str(&format!("，重命名 {renamed} 张"))
+                                        message.push_str(&format!("，重命名 {renamed} 张"))
                                     }
-                                    s.toast = Some((
-                                        "已更新图片 AI 标签与摘要",
-                                        std::time::Instant::now(),
-                                    ))
+                                    s.show_message(message)
                                 }
                                 Event::Error(msg) => s.error(msg),
                                 Event::BoardImported(id, links) => s.imported_board(id, links),
@@ -537,7 +537,7 @@ impl Studio {
             marquee: None,
             scroll: Default::default(),
             reveal: false,
-            analysis_message: String::new(),
+            toast_message: String::new(),
             toast: None,
             name,
             tag,
@@ -548,6 +548,11 @@ impl Studio {
             pending_ratings: Default::default(),
             editing: String::new(),
             done,
+            pending_folios: std::env::args_os()
+                .skip(1)
+                .map(std::path::PathBuf::from)
+                .filter(|p| board::archive::is_folio(p) && p.is_file())
+                .collect(),
             db: None,
             tag_colors: Default::default(),
             note_input,
@@ -585,6 +590,10 @@ impl Studio {
         };
         studio.check_update();
         studio
+    }
+    fn show_message(&mut self, message: String) {
+        self.toast_message = message;
+        self.toast = Some(("", std::time::Instant::now()));
     }
     fn error(&mut self, e: impl ToString) {
         self.notice = Some(std::time::Instant::now());
