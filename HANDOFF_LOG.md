@@ -2,6 +2,8 @@
 
 ## [2027-01-01] v0.6.15 — 修复文档滚动、便签生图暗态窗可见与看图中键自由移图
 
+- **正式发布（已完成）**：合并提交 `bfcf1d8b`（含恢复全六类文档预览顺畅滚动并移除表格/幻灯片纵向滚轮拦截、修复便签连 AI 生图节点出图后下方暗态窗可见并完整显示只读便签引用与真实提示词且重新生成不重复拼词、四大看图入口升级无限画布式全倍率随时中键自由移图与全倍率光标锚定缩放，以及便签移出画布视口时自动隐藏文字 HUD 并收起浮层，一次全绿合入） · Tag `v0.6.15` · https://github.com/daily233/folio/releases/tag/v0.6.15 · 单次快速发布通道 `Folio GPUI Windows`（Run `53117038991`，总耗时 15 分 29 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `53117038712`，2 分 35 秒）双绿通过；已发布 `Folio_0.6.15_x64-setup.exe`（17.85 MB，`sha256:09ea64f5f76e82db713438fe4e5e60fd1f49ee9a16bd6e029bc60a7c0b6f509f`）与 `Folio-Clipper-Extension_0.6.15.zip`（0.02 MB，`sha256:fd3c1c5f110bfa7c95764399525eba0c22c9e67c117eb61cb80838dec79f4459`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.15-doc-scroll-note-recipe-free-pan) 基于 origin/main 的 da3a204。六份清单与四份锁文件同步 0.6.15，UA 随包版本更新。冻结的 src/ 未动，src-tauri/ 仅同步版本和锁文件，未新增依赖。
 
 - pdf.rs 让 TXT、Markdown、PDF 正文、DOCX 和 PPTX 复用 ui::vertical，PDF 页面和 XLSX 使用双轴滚动。表格与工具栏保留横滚，移除滚轮拦截。幻灯片按最小高度自然伸展，整篇共用一个纵向滚动区。
