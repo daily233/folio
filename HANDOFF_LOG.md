@@ -1,5 +1,15 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2027-01-01] v0.6.12 — AI 批量解析并发提速与小窗口文档排版修复
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.12-fast-batch-and-doc-layout) 基于 origin/main 的 959384c。六份清单、四份锁文件同步至 0.6.12，UA 随包版本更新。未新增依赖，冻结目录未动，Tauri 仅同步版本。
+
+- crates/folio-gpui/src/batch.rs 与 crates/folio-core/src/ai.rs 覆盖素材右键批量打标、摘要和可选重命名。HTTP 最多四路共享客户端，Codex CLI 最多两路。保持一图一请求及 768px JPEG Q85，逐项更新进度，按输入顺序汇总成功与失败。仅批次内压低思考档，带参数请求遇 400/422 后清除参数重发一次，同批发送前复查共享标志。取消后停止领取新图，已发送的阻塞 HTTP 请求仍可能等到返回或超时。
+- crates/folio-gpui/src/pdf.rs、selectable.rs 调整中央文档预览的行高、段距、工具栏与正文滚动。TXT、MD、PDF 正文按宽度折行，DOCX 表格独立横滚，PPTX 每页内部可纵滚，PDF 页面和 XLSX 保留双向滚动。保留划选及复制。
+- 本地加载环境后无共享 CARGO_TARGET_DIR，ALSA 与 xkbcommon-x11 联合探测未通过，按旧快照策略跳过 Linux 冷编译和完整 cargo check/test。补齐 rustfmt 和锁定依赖缓存后，三项目 cargo fmt --check、cargo metadata --offline --locked 全部通过。提取源码纯逻辑并用最小数据结构独立运行 rustc --test -D warnings，6 项通过，覆盖档位、状态码回退、发送前降档、并发取消、排版和表格分组。
+- node tests/clipper.mjs、3 个扩展脚本语法、105 个 SVG 解析、104 个图标注册一致性、3 个工作流 YAML 解析（无 actionlint）、版本及 git diff --check 通过。
+- 未合并、打标签、打包或发布。下一步在 Windows 编译并实测六类文档窄窗滚动、划选复制及真实中转站和 CLI 的批量耗时、取消和错误提示。
+
 ## [2027-01-01] v0.6.11 — 画布文字 HUD 双色板重构与评分星星防跳动修复
 
 - **正式发布（已完成）**：合并提交 `12743c91`（含画布文字 HUD 收紧至 355px、新增细线油漆桶 `fill.svg` 与 `A̲` 对称双独立色盘触发器、12 色文字圆形与 14 色深/浅背景方形色板、悬停实时预览、浅深背景智能黑白字适配、7 档快捷字号与 `Esc`/失焦互斥浮层收起，以及彻底移除抽屉评分星星右侧分值数字根治悬停跳动与点不中，一次全绿合入） · Tag `v0.6.11` · https://github.com/daily233/folio/releases/tag/v0.6.11 · 单次快速发布通道 `Folio GPUI Windows`（Run `53092116823`，总耗时 14 分 48 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `53092117446`，2 分 46 秒）双绿通过；已发布 `Folio_0.6.11_x64-setup.exe`（17.80 MB，`sha256:51a6c8a867f501ac122b61f677d618a14ad437aeb68706fa141fdbb95d4710a6`）与 `Folio-Clipper-Extension_0.6.11.zip`（0.02 MB，`sha256:9c8a216717f4cd54dc634c7e379a7e713a141e3bb23bbb999cd79b1e291156b6`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。

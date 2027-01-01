@@ -4,6 +4,8 @@ use folio_core::documents::{DocumentPreview, preview};
 #[derive(Default)]
 pub struct Reader {
     scroll: ScrollHandle,
+    tools: ScrollHandle,
+    tables: HashMap<usize, ScrollHandle>,
     slides: HashMap<usize, ScrollHandle>,
     viewport: String,
     key: String,
@@ -128,12 +130,12 @@ fn column(mut n: usize) -> String {
 }
 enum Block {
     Paragraph(u8, String),
-    Row(usize, Vec<String>),
+    Table(usize, Vec<Vec<String>>),
 }
-fn word_blocks(d: &DocumentPreview, filter: &str) -> (Vec<Block>, usize) {
+fn word_blocks(d: &DocumentPreview, filter: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut paragraphs = d.paragraphs.iter().peekable();
-    let mut widest = 0;
+
     while let Some(p) = paragraphs.next() {
         if p.row.is_some() {
             let mut rows = vec![];
@@ -157,47 +159,108 @@ fn word_blocks(d: &DocumentPreview, filter: &str) -> (Vec<Block>, usize) {
                 current = paragraphs.next_if(|v| v.row.is_some());
             }
             if let Some(cols) = rows.iter().map(Vec::len).max() {
-                widest = widest.max(cols);
-                blocks.extend(rows.into_iter().map(|cells| Block::Row(cols, cells)));
+                blocks.push(Block::Table(cols, rows));
             }
         } else if p.text.to_lowercase().contains(filter) {
             blocks.push(Block::Paragraph(p.level, p.text.clone()));
         }
     }
-    (blocks, widest)
+    blocks
 }
-fn content(id: &str, blocks: Vec<Block>, w: &mut Window, cx: &mut Context<Studio>) -> Div {
-    let mut body = stack().w_full().flex_shrink_0();
+fn typography(level: u8, compact: bool) -> (f32, f32) {
+    if level == 0 {
+        return (14., 21.);
+    }
+    let size = 28. - 2. * level.min(6) as f32;
+    let size = if compact { size.min(18.) } else { size };
+    (size, size * 1.38)
+}
+fn slide_layout(width: f32) -> (f32, f32, bool) {
+    let width = width.clamp(1., 960.);
+    (width, (width * 9. / 16.).max(180.), width < 480.)
+}
+#[core::prelude::v1::test]
+fn narrow_document() {
+    for level in 0..=7 {
+        for compact in [true, false] {
+            let (size, height) = typography(level, compact);
+            assert!(height > size);
+        }
+    }
+    assert!(typography(2, true).0 < typography(2, false).0);
+    assert_eq!(slide_layout(160.), (160., 180., true));
+    assert_eq!(slide_layout(1200.), (960., 540., false));
+}
+fn table(
+    id: &str,
+    cols: usize,
+    rows: Vec<Vec<String>>,
+    w: &mut Window,
+    cx: &mut Context<Studio>,
+) -> Div {
+    let mut grid = stack()
+        .w_full()
+        .min_w(px(cols as f32 * 120.))
+        .flex_shrink_0()
+        .text_size(px(14.))
+        .line_height(px(21.));
+    for (n, cells) in rows.into_iter().enumerate() {
+        let mut row = div().flex().w_full().flex_shrink_0();
+        for col in 0..cols {
+            let mut cell = div()
+                .flex_1()
+                .min_w_0()
+                .min_h(px(39.))
+                .p_2()
+                .border_1()
+                .border_color(rgb(0x41414a));
+            if let Some(value) = cells.get(col).filter(|s| !s.is_empty()) {
+                cell = cell.child(crate::selectable::selectable(
+                    format!("{id}-{n}-{col}"),
+                    value,
+                    w,
+                    cx,
+                ));
+            }
+            row = row.child(cell);
+        }
+        grid = grid.child(row);
+    }
+    grid
+}
+fn content(
+    id: &str,
+    blocks: Vec<Block>,
+    compact: bool,
+    tables: &mut HashMap<usize, ScrollHandle>,
+    w: &mut Window,
+    cx: &mut Context<Studio>,
+) -> Div {
+    let mut body = stack().w_full().min_w_0().flex_shrink_0().gap_1p5();
     for (n, block) in blocks.into_iter().enumerate() {
-        let mut text = |col: usize, value: &str| {
-            crate::selectable::selectable(format!("{id}-{n}-{col}"), value, w, cx)
-        };
         let element = match block {
             Block::Paragraph(level, value) => {
-                let d = text(0, &value).py_1();
-                if level == 0 {
-                    d
-                } else {
-                    d.font_weight(FontWeight::BOLD)
-                        .text_size(px(28. - 2. * level.min(6) as f32))
-                }
+                let (size, height) = typography(level, compact);
+                crate::selectable::selectable(format!("{id}-{n}"), &value, w, cx)
+                    .text_size(px(size))
+                    .line_height(px(height))
+                    .when(level > 0, |d| d.font_weight(FontWeight::BOLD))
             }
-            Block::Row(cols, cells) => {
-                let mut row = div().flex().w_full();
-                for col in 0..cols {
-                    let mut cell = div()
-                        .flex_1()
-                        .min_w_0()
-                        .p_2()
-                        .border_1()
-                        .border_color(rgb(0x41414a));
-                    if let Some(value) = cells.get(col).filter(|s| !s.is_empty()) {
-                        cell = cell.child(text(col, value));
-                    }
-                    row = row.child(cell);
-                }
-                row
-            }
+            Block::Table(cols, rows) => ui::horizontal(
+                stack()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation()),
+                tables.entry(n).or_default(),
+                div()
+                    .id(SharedString::from(format!("{id}-table-{n}")))
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(table(&format!("{id}-{n}"), cols, rows, w, cx)),
+            ),
         };
         body = body.child(element.flex_shrink_0());
     }
@@ -238,32 +301,45 @@ impl Studio {
             );
         }
         let context = a.clone();
-        let mut panel = stack().flex_1().w_full().min_w_0().gap_2().on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-                cx.stop_propagation();
-                s.menu(
-                    "预览素材",
-                    Some(context.clone()),
-                    String::new(),
-                    e.position,
-                    w,
-                    cx,
-                )
-            }),
-        );
+        let mut panel = stack()
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .gap_2()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    s.menu(
+                        "预览素材",
+                        Some(context.clone()),
+                        String::new(),
+                        e.position,
+                        w,
+                        cx,
+                    )
+                }),
+            );
         let Some(d) = self.reader.data.clone() else {
             return panel.child("读取中…");
         };
         let pdf = a.format == "PDF";
-        let mut tools = bar().flex_wrap().child(format!(
-            "{}  {}  {} 字 · {} 行 {}",
-            d.title.as_deref().unwrap_or(""),
-            d.author.as_deref().unwrap_or(""),
-            d.char_count.unwrap_or(0),
-            d.line_count.unwrap_or(0),
-            if d.truncated { "预览已截断" } else { "" }
-        ));
+        let mut tools = bar()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .gap_2()
+            .whitespace_nowrap()
+            .line_height(px(20.))
+            .child(div().min_w(px(72.)).flex_1().truncate().child(format!(
+                "{}  {}  {} 字 · {} 行 {}",
+                d.title.as_deref().unwrap_or(""),
+                d.author.as_deref().unwrap_or(""),
+                d.char_count.unwrap_or(0),
+                d.line_count.unwrap_or(0),
+                if d.truncated { "预览已截断" } else { "" }
+            )));
         if pdf {
             tools = tools.child(format!("共 {} 页", self.reader.count));
             if cfg!(windows) {
@@ -287,6 +363,7 @@ impl Studio {
             self.reader.viewport = page_key.to_string();
             self.reader.scroll = Default::default();
             self.reader.slides.clear();
+            self.reader.tables.clear();
         }
         let mut body = stack()
             .id(page_key)
@@ -294,9 +371,17 @@ impl Studio {
             .min_w_0()
             .flex_1()
             .gap_3()
-            .overflow_scroll()
+            .overflow_hidden()
+            .map(|view| {
+                if (pdf && !self.reader.text) || d.sheets.get(self.reader.sheet).is_some() {
+                    view.overflow_scroll()
+                } else {
+                    view.overflow_y_scroll()
+                }
+            })
             .track_scroll(&self.reader.scroll)
-            .p_2();
+            .p_2()
+            .pr(px(16.));
         let doc_id = format!("doc-{}-{}", self.reader.key, self.reader.sheet);
         if pdf && !self.reader.text {
             let i = self.reader.page;
@@ -392,8 +477,9 @@ impl Studio {
                 if sheet.truncated { "已截断" } else { "" }
             ));
             let cols = sheet.rows.iter().map(Vec::len).max().unwrap_or(0);
-            let mut blocks = vec![Block::Row(cols, (0..cols).map(column).collect())];
-            blocks.extend(sheet.rows.iter().cloned().map(|r| Block::Row(cols, r)));
+            let rows = std::iter::once((0..cols).map(column).collect())
+                .chain(sheet.rows.iter().cloned())
+                .collect();
             let data = d.clone();
             let n = self.reader.sheet;
             tools = tools.child(button("copy-sheet", "复制正文", cx, move |_, _, cx| {
@@ -405,37 +491,44 @@ impl Studio {
                     .join("\n");
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }));
-            body = body.child(
-                div()
-                    .flex_shrink_0()
-                    .w_full()
-                    .min_w(px(cols as f32 * 120.))
-                    .child(content(&doc_id, blocks, w, cx)),
-            );
+            body = body.child(table(&doc_id, cols, rows, w, cx));
         } else {
             let copy = d.clone();
             tools = tools.child(button("copy", "复制正文", cx, move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy.text_content.clone()))
             }));
             if d.kind == "docx" {
-                tools = tools.child(div().w(px(150.)).child(Input::new(&self.doc_filter)));
+                tools = tools.child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(150.))
+                        .child(Input::new(&self.doc_filter)),
+                );
                 let filter = self.doc_filter.read(cx).value().to_lowercase();
-                let (blocks, cols) = word_blocks(&d, &filter);
+                let blocks = word_blocks(&d, &filter);
                 body = body.child(
                     div()
                         .w_full()
                         .mx_auto()
                         .flex_shrink_0()
                         .max_w(px(960.))
-                        .min_w(px(cols as f32 * 120.))
-                        .child(content(&doc_id, blocks, w, cx)),
+                        .min_w_0()
+                        .child(content(
+                            &doc_id,
+                            blocks,
+                            false,
+                            &mut self.reader.tables,
+                            w,
+                            cx,
+                        )),
                 );
             } else if !d.slides.is_empty() {
-                let width = (f32::from(w.viewport_size().width)
-                    - 64.
-                    - if self.left { 228. } else { 0. }
-                    - if self.right { 268. } else { 0. })
-                .clamp(220., 960.);
+                let (width, slide_h, compact) = slide_layout(
+                    f32::from(w.viewport_size().width)
+                        - 64.
+                        - if self.left { 228. } else { 0. }
+                        - if self.right { 268. } else { 0. },
+                );
                 for slide in &d.slides {
                     let mut blocks = vec![Block::Paragraph(
                         2,
@@ -452,27 +545,38 @@ impl Studio {
                             .relative()
                             .id(("slide-frame", slide.index))
                             .mx_auto()
-                            .w(px(width))
-                            .h(px(width * 9. / 16.))
+                            .w_full()
+                            .min_w_0()
+                            .max_w(px(width))
+                            .overflow_hidden()
+                            .h(px(slide_h))
                             .flex_shrink_0()
+                            .rounded_lg()
+                            .bg(rgb(0x282831))
                             .child(ui::vertical(
-                                ui::fill(),
+                                ui::fill().w_full(),
                                 self.reader.slides.entry(slide.index).or_default(),
                                 stack()
                                     .id(("slide", slide.index))
-                                    .mx_auto()
-                                    .w(px(width))
-                                    .h(px(width * 9. / 16.))
-                                    .flex_shrink_0()
-                                    .p_4()
-                                    .rounded_lg()
-                                    .bg(rgb(0x282831))
-                                    .child(content(
-                                        &format!("{doc_id}-{}", slide.index),
-                                        blocks,
-                                        w,
-                                        cx,
-                                    )),
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .child(
+                                        stack()
+                                            .w_full()
+                                            .min_w_0()
+                                            .min_h(px(slide_h))
+                                            .flex_shrink_0()
+                                            .p(px(if compact { 8. } else { 16. }))
+                                            .pr(px(16.))
+                                            .child(content(
+                                                &format!("{doc_id}-{}", slide.index),
+                                                blocks,
+                                                compact,
+                                                &mut self.reader.tables,
+                                                w,
+                                                cx,
+                                            )),
+                                    ),
                             )),
                     );
                 }
@@ -483,6 +587,9 @@ impl Studio {
                     div()
                         .w_full()
                         .max_w(px(960.))
+                        .min_w_0()
+                        .text_size(px(14.))
+                        .line_height(px(22.))
                         .mx_auto()
                         .flex_shrink_0()
                         .child(crate::selectable::selectable(
@@ -494,17 +601,29 @@ impl Studio {
                 );
             }
         }
-        panel = panel.child(tools).child(
-            ui::fill()
-                .relative()
-                .overflow_hidden()
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                .child(body)
-                .child(
-                    gpui_component::scroll::Scrollbar::new(&self.reader.scroll)
-                        .scrollbar_show(gpui_component::scroll::ScrollbarShow::Always),
-                ),
-        );
+        panel = panel
+            .child(ui::horizontal(
+                stack()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation()),
+                &self.reader.tools,
+                tools.id("document-tools").min_h_0().overflow_hidden(),
+            ))
+            .child(
+                ui::fill()
+                    .w_full()
+                    .relative()
+                    .overflow_hidden()
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .child(body)
+                    .child(
+                        gpui_component::scroll::Scrollbar::new(&self.reader.scroll)
+                            .scrollbar_show(gpui_component::scroll::ScrollbarShow::Always),
+                    ),
+            );
         panel
     }
 }
@@ -534,9 +653,19 @@ fn document_blocks() {
             text: text.into(),
         });
     }
-    let (blocks, cols) = word_blocks(&d, "");
-    assert_eq!(cols, 2);
+    for (row, text) in [(Some(2), "C"), (None, "middle"), (Some(3), "D")] {
+        d.paragraphs.push(Paragraph {
+            row,
+            cell: row,
+            level: 0,
+            text: text.into(),
+        });
+    }
+    let blocks = word_blocks(&d, "");
+    assert!(
+        matches!(&blocks[..],[Block::Paragraph(..),Block::Table(2,a),Block::Paragraph(0,_),Block::Table(1,b)] if a.len()==2 && b.len()==1)
+    );
     assert!(matches!(&blocks[0], Block::Paragraph(2, t) if t=="Title"));
-    assert!(matches!(&blocks[1],Block::Row(2,c) if c==&["<img> &\nA","B"]));
-    assert_eq!(word_blocks(&d, "title").0.len(), 1);
+    assert!(matches!(&blocks[1],Block::Table(2,c) if c[0]==["<img> &\nA","B"]));
+    assert_eq!(word_blocks(&d, "title").len(), 1);
 }
