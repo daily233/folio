@@ -97,7 +97,8 @@ pub struct Lightbox {
     assets: Vec<Arc<Asset>>,
     index: usize,
     zoom: f32,
-    native: bool,
+    pan: viewer::Pair,
+    region: board::Region,
 }
 impl Lightbox {
     pub(crate) fn imported(&mut self, id: &str, asset: &Arc<Asset>) {
@@ -113,7 +114,8 @@ impl Lightbox {
             assets,
             index,
             zoom: 1.,
-            native: false,
+            pan: Default::default(),
+            region: Default::default(),
         })
     }
     pub fn key(&mut self, key: &str) -> bool {
@@ -125,13 +127,13 @@ impl Lightbox {
             _ => return false,
         }
         self.zoom = 1.;
-        self.native = false;
+        self.pan = Default::default();
         false
     }
-    fn scroll(&mut self, delta: f32, fit: f32) {
-        let start = if self.native { 1. / fit } else { self.zoom };
-        self.native = false;
-        self.zoom = (start * (delta * 0.003).exp()).clamp(0.5, 5.);
+    fn zoom_at(&mut self, z: f32, p: viewer::Pane) {
+        let z = z.clamp(0.5, viewer::MAX);
+        self.pan = viewer::zoom_around(self.pan, self.zoom, z, p.cursor, p.size);
+        self.zoom = z;
     }
 }
 pub fn expand(cx: &Context<Studio>, open: impl Fn(&mut Studio) + 'static) -> Stateful<Div> {
@@ -164,31 +166,31 @@ impl Studio {
             (height as f32 * ch as f32).max(1.) / w.scale_factor(),
         );
         let fit = ((vw - 36.).max(1.) / nw).min((vh - 112.).max(1.) / nh);
-        let scale = if view.native { 1. } else { fit * view.zoom };
+        let scale = fit * view.zoom;
         let (iw, ih) = (nw * scale, nh * scale);
         let mut photo = div()
             .absolute()
-            .left(px((vw - iw) / 2.))
-            .top(px((vh - ih) / 2.))
+            .left(px((vw - iw) / 2. + view.pan.0))
+            .top(px((vh - ih) / 2. + view.pan.1))
             .w(px(iw))
-            .h(px(ih))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|s, e: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    if e.click_count == 2
-                        && let Some(v) = s.lightbox.as_mut()
-                    {
-                        v.native = !v.native;
-                        v.zoom = 1.;
-                        cx.notify()
-                    }
-                }),
-            );
-        if let Some(media::Media::Picture(pic)) =
-            self.decoder
-                .effects(&a, media::Tier::High, view.effects.clone())
-        {
+            .h(px(ih));
+        let region = view.region.clone();
+        let bounds = region.clone();
+        let surface = viewer::Surface {
+            region,
+            fit_size: Some((nw * fit, nh * fit)),
+            side: false,
+            split: 1.,
+            zoom: view.zoom,
+            pan: view.pan,
+            sources: vec![Some(viewer::Source::File(a.clone(), view.effects.clone()))],
+        };
+        let (x, y) = ((vw - iw) / 2. + view.pan.0, (vh - ih) / 2. + view.pan.1);
+        if let Some(media::Media::Picture(pic)) = self.decoder.effects(
+            &a,
+            viewer::tier((iw, ih), 1., w.scale_factor()),
+            view.effects.clone(),
+        ) {
             photo = photo.child(img(pic).size_full().object_fit(ObjectFit::Contain))
         }
         let path = a.abs_path.clone();
@@ -257,30 +259,58 @@ impl Studio {
                     .text_xl()
                     .bg(rgb(0x41414c)),
             );
+        let stage = div().absolute().inset_0().child(photo);
+        let set_pan = |s: &mut Studio, p| {
+            if let Some(v) = &mut s.lightbox {
+                v.pan = p
+            }
+        };
         div()
             .absolute()
             .inset_0()
+            .min_h_0()
+            .min_w_0()
             .overflow_hidden()
             .occlude()
             .bg(rgba(0x000000dc))
             .on_scroll_wheel(cx.listener(move |s, e: &ScrollWheelEvent, _, cx| {
                 cx.stop_propagation();
                 if let Some(v) = &mut s.lightbox {
-                    v.scroll(f32::from(e.delta.pixel_delta(px(20.)).y), fit);
+                    let p = viewer::Pane::new((vw, vh), viewer::xy(e.position), false, 1.);
+                    v.zoom_at(viewer::wheel(v.zoom, e, 0.5), p);
                     cx.notify()
                 }
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|s, _, _, cx| {
-                    cx.stop_propagation();
-                    s.lightbox = None;
-                    cx.notify()
-                }),
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
             )
             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .child(photo)
+            .child(surface.bind(
+                div().absolute().inset_0().child(stage.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                        let (u, t) = viewer::xy(e.position);
+                        if u < x || u >= x + iw || t < y || t >= y + ih {
+                            s.viewer.cancel();
+                            s.lightbox = None;
+                            cx.stop_propagation();
+                        } else if e.click_count == 2
+                            && !e.modifiers.alt
+                            && let Some(v) = &mut s.lightbox
+                        {
+                            v.zoom_at(
+                                if v.zoom == 1. { 1. / fit } else { 1. },
+                                viewer::pane(bounds.get(), e.position, false, 1.),
+                            );
+                        }
+                        cx.notify()
+                    }),
+                )),
+                cx,
+                set_pan,
+            ))
             .child(tools)
     }
 }
@@ -311,9 +341,9 @@ fn lightbox_navigation() {
     ));
     assert!(Lightbox::open(vec![], 0).is_none());
     let mut view = Lightbox::open(vec![a.clone(), a], 1).unwrap();
-    view.scroll(10000., 1.);
-    assert_eq!(view.zoom, 5.);
-    view.scroll(-10000., 1.);
+    view.zoom_at(20., Default::default());
+    assert_eq!(view.zoom, 16.);
+    view.zoom_at(0.1, Default::default());
     assert_eq!(view.zoom, 0.5);
     assert!(!view.key("right"));
     assert_eq!(view.index, 0);

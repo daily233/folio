@@ -5,8 +5,9 @@ pub(crate) struct Compare {
     split: f32,
     side: bool,
     zoom: f32,
-    pan: Point<Pixels>,
-    drag: Option<(bool, Point<Pixels>)>,
+    pan: viewer::Pair,
+    drag: bool,
+    region: Region,
 }
 impl Compare {
     pub(super) fn new(a: Arc<Asset>, b: Arc<Asset>) -> Self {
@@ -17,7 +18,8 @@ impl Compare {
             side: false,
             zoom: 1.,
             pan: Default::default(),
-            drag: None,
+            drag: false,
+            region: Default::default(),
         }
     }
     pub(super) fn edits(mut self, board: &Board, ids: [Option<&str>; 2]) -> Self {
@@ -28,13 +30,16 @@ impl Compare {
         }
         self
     }
+    pub(crate) fn cancel_drag(&mut self) {
+        self.drag = false
+    }
     fn swap(&mut self) {
         self.fx.swap(0, 1);
         self.pics.swap(0, 1)
     }
     fn toggle(&mut self) {
         self.side ^= true;
-        self.drag = None
+        self.drag = false
     }
 }
 impl Studio {
@@ -80,49 +85,45 @@ impl Studio {
             .min_h_0()
             .w_full()
             .overflow_hidden()
-            .on_mouse_down(
+            .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
+                cx.listener(|s, _, _, _| {
                     if let Some(v) = &mut s.board.graph.compare {
-                        v.drag = Some((
-                            !v.side && (f32::from(e.position.x) - width * v.split).abs() < 16.,
-                            e.position,
-                        ));
+                        v.drag = false
                     }
                 }),
             )
-            .on_mouse_up(
+            .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|s, _, _, cx| {
-                    cx.stop_propagation();
+                cx.listener(|s, _, _, _| {
                     if let Some(v) = &mut s.board.graph.compare {
-                        v.drag = None
+                        v.drag = false
                     }
                 }),
             )
             .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
                 if let Some(v) = &mut s.board.graph.compare
-                    && let Some((split, last)) = &mut v.drag
+                    && v.drag
                 {
-                    if e.pressed_button != Some(MouseButton::Left) {
-                        v.drag = None;
-                        return;
+                    v.drag = e.pressed_button == Some(MouseButton::Left);
+                    if v.drag {
+                        v.split = (f32::from(e.position.x) / width).clamp(0.01, 0.99);
+                        cx.notify()
                     }
-                    if *split {
-                        v.split = (f32::from(e.position.x) / width).clamp(0.01, 0.99)
-                    } else {
-                        v.pan += e.position - *last
-                    }
-                    *last = e.position;
-                    cx.notify()
                 }
             }))
-            .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
+            .on_scroll_wheel(cx.listener(move |s, e: &ScrollWheelEvent, _, cx| {
                 cx.stop_propagation();
                 if let Some(v) = &mut s.board.graph.compare {
-                    v.zoom = (v.zoom * (f32::from(e.delta.pixel_delta(px(20.)).y) * 0.003).exp())
-                        .clamp(0.25, 8.);
+                    let p = viewer::Pane::new(
+                        (width, height),
+                        (e.position.x.into(), f32::from(e.position.y) - BAR_H),
+                        v.side,
+                        v.split,
+                    );
+                    let z = viewer::wheel(v.zoom, e, 0.25);
+                    v.pan = viewer::zoom_around(v.pan, v.zoom, z, p.cursor, p.size);
+                    v.zoom = z;
                     cx.notify()
                 }
             }));
@@ -139,18 +140,19 @@ impl Studio {
                 } else {
                     pane
                 }));
-            if let Some(media::Media::Picture(pic)) =
-                self.decoder
-                    .effects(&v.pics[i], media::Tier::High, v.fx[i].clone())
-            {
+            if let Some(media::Media::Picture(pic)) = self.decoder.effects(
+                &v.pics[i],
+                viewer::tier((pane, height), v.zoom, w.scale_factor()),
+                v.fx[i].clone(),
+            ) {
                 layer = layer.child(
                     img(pic)
                         .absolute()
                         .object_fit(ObjectFit::Contain)
                         .w(px(pane * v.zoom))
                         .h(px(height * v.zoom))
-                        .left(px(pane * (1. - v.zoom) / 2.) + v.pan.x)
-                        .top(px(height * (1. - v.zoom) / 2.) + v.pan.y),
+                        .left(px(pane * (1. - v.zoom) / 2.) + px(v.pan.0))
+                        .top(px(height * (1. - v.zoom) / 2.) + px(v.pan.1)),
                 )
             }
             stage = stage.child(layer)
@@ -159,16 +161,32 @@ impl Studio {
             stage = stage.child(
                 div()
                     .absolute()
-                    .left(px(width * v.split - 1.))
-                    .w(px(2.))
+                    .left(px(width * v.split - 16.))
+                    .w(px(32.))
                     .h_full()
-                    .bg(rgb(0xbae6fd))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(v) = &mut s.board.graph.compare {
+                                v.drag = true
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(15.))
+                            .w(px(2.))
+                            .h_full()
+                            .bg(rgb(0xbae6fd)),
+                    )
                     .cursor(CursorStyle::ResizeLeftRight)
                     .child(
                         div()
                             .absolute()
                             .top(relative(0.5))
-                            .left(px(-15.))
+                            .left_0()
                             .rounded_full()
                             .p_2()
                             .bg(rgb(0x284b65))
@@ -176,7 +194,25 @@ impl Studio {
                     ),
             )
         }
+        let stage = viewer::Surface {
+            fit_size: None,
+            region: v.region.clone(),
+            side: v.side,
+            split: v.split,
+            zoom: v.zoom,
+            pan: v.pan,
+            sources: (0..2)
+                .map(|i| Some(viewer::Source::File(v.pics[i].clone(), v.fx[i].clone())))
+                .collect(),
+        }
+        .bind(stage, cx, |s, pan| {
+            if let Some(v) = &mut s.board.graph.compare {
+                v.pan = pan
+            }
+        });
         stack()
+            .min_w_0()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .absolute()
             .inset_0()
             .bg(rgba(0x090a0df8))

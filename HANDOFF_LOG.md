@@ -1,5 +1,16 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2027-01-01] v0.6.13 — 光标锚定缩放、1600% 放大、中键移图与左键放大镜 Alt 吸色
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.13-viewer-zoom-loupe-eyedropper) 基于 origin/main 的 724cd9e。六份清单、四份锁文件同步 0.6.13，UA 随包版本更新。未改冻结的 src/，src-tauri/ 仅同步版本与锁文件，未新增依赖。
+
+- crates/folio-gpui/src/viewer_math.rs、viewer.rs 统一光标锚定、平移边界、并排与卷帘坐标、Contain 黑边判断和中键拖动。左键按住显示 149px 的 6 倍原图放大镜，按 Alt 高亮准星并显示色号，松开左键复制并提示。main.rs、ui.rs 处理失焦、修饰键、顶层浮窗与提示消退。
+- video.rs 覆盖文件管理单图、并排与卷帘，按钮按视口中心缩放，双击按指针位置渐进放大，保留视频左键播放和拖动进度。board/compare.rs 保留卷帘线左键拖动。generation.rs 灯箱翻页复位。discover_ui.rs 的 CG 大图复用已加载的图像。四处缩放上限均为 1600%，画布对比下限 25%，其余 50%。
+- 本地图片复用 media::Effects::original 后台解码，按路径、修改时间和效果保留至多两张 RGBA，空闲 30 秒释放。首次快速吸色等待解码完成，黑边不复制。CG 采样精度受在线大图分辨率限制。
+- 加载环境后无共享 CARGO_TARGET_DIR，ALSA 和 xkbcommon-x11 联合探测未通过，按旧快照策略跳过 Linux 冷编译及完整 cargo check/test。补齐 rustfmt 和锁定缓存，三个项目 cargo fmt --check、cargo metadata --offline --locked（含依赖）通过。rustc --edition=2024 --test -D warnings 运行共用数学模块及提取的入口方法和测试，窗口、素材用最小结构替代，11 项通过。翻转和灰度使用像素样例，media.rs 的真实图片特效联测待完整构建执行。
+- node tests/clipper.mjs、三个扩展脚本语法、105 个 SVG 解析、104 个图标注册一致性、三个工作流 YAML 解析（无 actionlint）、版本检查及 git diff --check 通过。
+- 未合并、打标签、打包或发布。下一步在 Windows 编译并实测高 DPI 光标定位、跨分割线取色、两种 Alt 时序、剪贴板、窗口外松键和失焦、视频拖动与大图内存占用。
+
 ## [2027-01-01] v0.6.12 — AI 批量解析并发提速与小窗口文档排版修复
 
 - **正式发布（已完成）**：合并提交 `724cd9ec`（含 AI 批量解析保持一图一请求与 768px 画质升级 HTTP 四路并发共享连接池及 Codex CLI 两路并发、批量打标显式压低/关闭思考档并带 400/422 批次级无感自动回退、全面修复六类文档小窗口行高叠压/DOCX 宽表独立横滚/PPTX 页内纵滚与窄窗工具栏，一次全绿合入） · Tag `v0.6.12` · https://github.com/daily233/folio/releases/tag/v0.6.12 · 单次快速发布通道 `Folio GPUI Windows`（Run `53097484380`，总耗时 13 分 43 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `53097484926`，2 分 43 秒）双绿通过；已发布 `Folio_0.6.12_x64-setup.exe`（17.81 MB，`sha256:2970fec9ab2adeb50342f2d63e2177da1bf4ea26292dfbd883cf773b8ece0952`）与 `Folio-Clipper-Extension_0.6.12.zip`（0.02 MB，`sha256:411fc6c2d26e4c287ce9f9f08f5796cba3cc0f12a1a4373e0f3c3d2970fa54dd`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。

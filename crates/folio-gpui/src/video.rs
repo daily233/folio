@@ -88,7 +88,7 @@ impl Frame {
     }
 }
 
-fn from_bgra(w: u32, h: u32, mut bytes: Vec<u8>) -> Option<image::RgbaImage> {
+pub(crate) fn from_bgra(w: u32, h: u32, mut bytes: Vec<u8>) -> Option<image::RgbaImage> {
     for pixel in bytes.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
@@ -666,7 +666,7 @@ pub struct Player {
     volume: f32,
     muted: [bool; 2],
     pan: (f32, f32),
-    press: Option<(Point<Pixels>, f64, (f32, f32))>,
+    press: Option<(Point<Pixels>, f64)>,
     scrubbing: bool,
     hint: Option<f32>,
     ids: Vec<String>,
@@ -677,6 +677,7 @@ pub struct Player {
     playing: bool,
     repeat: bool,
     zoom: f32,
+    zoom_start: Option<(Instant, Point<Pixels>)>,
     last: Option<Instant>,
     region: Region,
     hover: Option<(String, f32, Receiver<Frame>, Option<Frame>)>,
@@ -702,9 +703,32 @@ fn fraction(region: &Region, x: Pixels) -> f32 {
     (f32::from(x - b.origin.x) / f32::from(b.size.width).max(1.)).clamp(0., 1.)
 }
 impl Player {
+    pub(crate) fn cancel_gesture(&mut self) {
+        self.zoom_start = None;
+        self.press = None;
+        self.divider = false;
+        self.scrubbing = false;
+    }
+    fn pane(&self, pos: Point<Pixels>) -> viewer::Pane {
+        viewer::pane(
+            self.stage.get(),
+            pos,
+            self.compare && !self.split,
+            self.ratio,
+        )
+    }
+    fn zoom_at(&mut self, k: f32, pos: Point<Pixels>) {
+        let pane = self.pane(pos);
+        self.scale(k, pane.cursor, pane.size)
+    }
     fn zoom_to(&mut self, k: f32) {
-        self.zoom = k.clamp(0.5, 4.);
-        self.pan = (0., 0.)
+        self.scale(k, (0., 0.), self.pane(Default::default()).size)
+    }
+    fn scale(&mut self, k: f32, c: viewer::Pair, size: viewer::Pair) {
+        self.zoom_start = None;
+        let z = k.clamp(0.5, viewer::MAX);
+        self.pan = viewer::zoom_around(self.pan, self.zoom, z, c, size);
+        self.zoom = z;
     }
     fn stop_sound(&mut self) {
         for t in &mut self.tracks {
@@ -758,17 +782,9 @@ impl Player {
             self.volume_drag = !finish
         } else if self.dragging {
             self.drag_seek(pos.x, finish)
-        } else if let Some((start, t, pan)) = self.press {
-            let d = pos - start;
-            let (x, y) = (f32::from(d.x), f32::from(d.y));
-            if self.zoom > 1. {
-                let size = self.stage.get().size;
-                let limit = |v: f32, n: Pixels| {
-                    let bound = (self.zoom - 1.) * f32::from(n) / 2.;
-                    v.clamp(-bound, bound)
-                };
-                self.pan = (limit(pan.0 + x, size.width), limit(pan.1 + y, size.height));
-            } else if self.has_video() {
+        } else if let Some((start, t)) = self.press {
+            let x = f32::from(pos.x - start.x);
+            if self.zoom <= 1. && self.has_video() {
                 if self.scrubbing || x.abs() > 4. {
                     self.scrubbing = true;
                     self.playing = false;
@@ -822,6 +838,7 @@ impl Player {
         self.last = None;
     }
     pub fn clear(&mut self, cx: &mut App) {
+        self.zoom_start = None;
         for t in self.tracks.drain(..) {
             if let Some(f) = t.current {
                 cx.drop_image(f.pic, None);
@@ -873,6 +890,14 @@ impl Player {
     }
     pub fn poll(&mut self, cx: &mut App) -> bool {
         let mut changed = false;
+        if let Some((start, pos)) = self.zoom_start {
+            let t = (start.elapsed().as_secs_f32() / 0.16).min(1.);
+            self.zoom_at(2. - (1. - t).powi(3), pos);
+            if t < 1. {
+                self.zoom_start = Some((start, pos))
+            }
+            changed = true;
+        }
         if let Some((_, _, rx, frame)) = &mut self.hover {
             if let Ok(f) = rx.try_recv() {
                 *frame = Some(f);
@@ -1156,7 +1181,7 @@ impl Studio {
             }))
             .child(
                 div()
-                    .w(px(46.))
+                    .w(px(60.))
                     .text_center()
                     .child(format!("{:.0}%", p.zoom * 100.)),
             )
@@ -1164,25 +1189,17 @@ impl Studio {
                 s.player.zoom_to(s.player.zoom * 1.2)
             }))
             .child(button("native", "1:1", cx, move |s, w, _| {
-                let stage = s.player.stage.get().size;
+                let stage = s.player.pane(Default::default()).size;
                 if let Some((x, y)) = native {
                     let scale = w.scale_factor();
-                    s.player.zoom_to(
-                        (x as f32 / f32::from(stage.width)).max(y as f32 / f32::from(stage.height))
-                            / scale,
-                    )
+                    s.player
+                        .zoom_to((x as f32 / stage.0).max(y as f32 / stage.1) / scale)
                 }
             }));
         let split = p.compare && p.split;
         let swapped = p.swapped;
         let ratio = p.ratio;
-        let mut views = div()
-            .flex()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .overflow_hidden()
-            .child(measure(p.stage.clone()));
+        let mut views = div().flex().relative().flex_1().min_h_0().overflow_hidden();
         for n in 0..items.len() {
             let index = if swapped { 1 - n } else { n };
             let a = &items[index];
@@ -1261,11 +1278,18 @@ impl Studio {
                     cx.listener(move |s, e: &MouseDownEvent, w, cx| {
                         w.focus(&s.focus);
                         let p = &mut s.player;
-                        if e.click_count == 2 && !video {
+                        if e.click_count == 2 && !video && !e.modifiers.alt {
                             p.press = None;
-                            p.zoom_to(if p.zoom == 1. { 2. } else { 1. })
-                        } else {
-                            p.press = Some((e.position, p.position, p.pan))
+                            if p.zoom == 1. {
+                                p.zoom_start = Some((Instant::now(), e.position))
+                            } else {
+                                p.zoom_to(1.)
+                            }
+                            cx.stop_propagation()
+                        } else if !video {
+                            p.zoom_start = None;
+                        } else if video && p.zoom <= 1. {
+                            p.press = Some((e.position, p.position));
                         }
                         cx.notify()
                     }),
@@ -1299,15 +1323,28 @@ impl Studio {
                 } else {
                     surface.child("正在启动播放…")
                 };
-            } else if track.is_some_and(|t| t.ended)
-                || (!video && matches!(self.decoder.get(a, true), Some(media::Media::Fallback)))
-            {
-                surface = surface.child(
-                    ui::fallback(a, n, cx)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
-                )
-            } else {
+            } else if video && !track.is_some_and(|t| t.ended) {
                 surface = surface.child(visual.child(self.artwork(a, true)))
+            } else {
+                let tier = viewer::tier(
+                    p.pane(Default::default()).size,
+                    p.zoom,
+                    self.decoder.scale_factor,
+                );
+                let picture = if video {
+                    Some(media::Media::Fallback)
+                } else {
+                    self.decoder.effects(a, tier, Default::default())
+                };
+                surface = surface.child(match picture {
+                    Some(media::Media::Picture(pic)) => visual
+                        .child(img(pic).size_full().object_fit(ObjectFit::Contain))
+                        .into_any_element(),
+                    Some(media::Media::Fallback) => ui::fallback(a, n, cx)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .into_any_element(),
+                    None => div().child("…").into_any_element(),
+                });
             }
             if split {
                 let width = if n == 0 { ratio } else { 1. - ratio };
@@ -1343,8 +1380,8 @@ impl Studio {
                 div()
                     .absolute()
                     .left(relative(ratio))
-                    .ml(px(-9.))
-                    .w(px(18.))
+                    .ml(px(-16.))
+                    .w(px(32.))
                     .h_full()
                     .flex()
                     .justify_center()
@@ -1387,15 +1424,38 @@ impl Studio {
                     .child(clock(p.position)),
             )
         }
+        let mut sources: Vec<_> = items
+            .iter()
+            .map(|a| {
+                (a.file_type == "image")
+                    .then(|| viewer::Source::File(a.clone(), Default::default()))
+            })
+            .collect();
+        if swapped {
+            sources.reverse()
+        }
+        let views = viewer::Surface {
+            fit_size: None,
+            region: p.stage.clone(),
+            side: p.compare && !split,
+            split: if split { ratio } else { 1. },
+            sources,
+            zoom: p.zoom,
+            pan: p.pan,
+        }
+        .bind(views, cx, |s, pan| {
+            s.player.zoom_start = None;
+            s.player.pan = pan
+        });
         let mut panel = stack()
             .flex_1()
             .min_w_0()
             .when(!audio_only, |d| d.child(head))
             .child(
                 views.on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
-                    s.player.zoom_to(
-                        s.player.zoom * (f32::from(e.delta.pixel_delta(px(20.)).y) * 0.003).exp(),
-                    );
+                    cx.stop_propagation();
+                    s.player
+                        .zoom_at(viewer::wheel(s.player.zoom, e, 0.5), e.position);
                     cx.notify()
                 })),
             );
@@ -1585,8 +1645,8 @@ fn captured_bgra_frame_preserves_alpha_and_channels() {
 #[core::prelude::v1::test]
 fn media_bounds_and_timecode() {
     let mut p = Player::default();
-    p.zoom_to(12.);
-    assert_eq!(p.zoom, 4.);
+    p.zoom_to(24.);
+    assert_eq!(p.zoom, 16.);
     p.pan = (100., 100.);
     p.zoom_to(0.1);
     assert_eq!(p.zoom, 0.5);
