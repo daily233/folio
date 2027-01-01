@@ -2006,6 +2006,18 @@ pub(crate) fn floating_list(
     cx: &Context<Studio>,
     close: impl Fn(&mut Studio) + 'static,
 ) -> Div {
+    floating_list_except(width, height, handle, list, cx, [], close)
+}
+
+pub(crate) fn floating_list_except<const N: usize>(
+    width: f32,
+    height: f32,
+    handle: &ScrollHandle,
+    list: Stateful<Div>,
+    cx: &Context<Studio>,
+    keep_open: [board::Region; N],
+    close: impl Fn(&mut Studio) + 'static,
+) -> Div {
     div().absolute().top(relative(1.)).right_0().size_0().child(
         deferred(
             anchored()
@@ -2023,7 +2035,16 @@ pub(crate) fn floating_list(
                         .border_color(rgba(0xffffff20))
                         .occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_down_out(cx.listener(move |s, _, _, cx| {
+                        .overflow_hidden()
+                        .min_h_0()
+                        .min_w_0()
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        .id("floating-list-frame")
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .on_mouse_down_out(cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                            if keep_open.iter().any(|r| r.get().contains(&e.position)) {
+                                return;
+                            }
                             close(s);
                             cx.notify()
                         }))

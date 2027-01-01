@@ -925,6 +925,7 @@ pub(super) fn quality(q: &str) -> &'static str {
     match q {
         "low" => "低",
         "high" => "高",
+        "xhigh" => "极高",
         _ => "中",
     }
 }
@@ -1066,7 +1067,45 @@ pub(super) fn upscale_controls(
     }
 }
 
+fn quality_options(
+    provider: Option<&Provider>,
+    q: &str,
+) -> (&'static [&'static str], &'static str) {
+    let qualities = provider
+        .map(ai::image_qualities)
+        .unwrap_or(&["low", "medium", "high"]);
+    let selected = match provider.map(|c| ai::effective_image_quality(c, q)) {
+        Some("hd") => "high",
+        Some("standard") => "medium",
+        Some(level) => level,
+        None if q == "low" => "low",
+        None if matches!(q, "high" | "xhigh") => "high",
+        None => "medium",
+    };
+    (qualities, selected)
+}
+
+#[core::prelude::v1::test]
+fn quality_tracks_model_switches() {
+    let mut c = Provider::new(ai::ProviderKind::OpenAiImage);
+    for (model, count, active) in [
+        ("gpt-image-2.5", 4, "xhigh"),
+        ("gpt-image-1.5", 3, "high"),
+        ("dall-e-3", 2, "high"),
+        ("seedream", 0, ""),
+        ("flare", 4, "xhigh"),
+    ] {
+        c.model = model.into();
+        let (choices, selected) = quality_options(Some(&c), "xhigh");
+        assert_eq!(choices.len(), count);
+        assert_eq!(selected, active);
+    }
+    assert_eq!(quality_options(None, "xhigh").1, "high");
+    assert_eq!(quality("xhigh"), "极高");
+}
+
 pub(super) fn params(
+    provider: Option<&ai::ApiProviderConfig>,
     q: &str,
     res: &str,
     r: &str,
@@ -1076,6 +1115,7 @@ pub(super) fn params(
     select: impl Fn(&mut Studio, usize, &'static str) + Clone + 'static,
 ) -> Div {
     let mut panel = stack().gap_3().p_1().flex_shrink_0();
+    let (qualities, selected) = quality_options(provider, q);
     for (g, name, values) in [
         (3, "分辨率", &["1K", "2K", "4K"][..]),
         (
@@ -1083,9 +1123,12 @@ pub(super) fn params(
             "画幅比例",
             &["auto", "1:1", "16:9", "9:16", "4:3", "3:2", "21:9"][..],
         ),
-        (0, "画质", &["low", "medium", "high"][..]),
+        (0, "画质", qualities),
         (2, "张数", &["1", "2", "3", "4"][..]),
     ] {
+        if values.is_empty() {
+            continue;
+        }
         panel = panel.child(div().text_xs().text_color(rgb(0xbcc2d2)).child(name));
         let mut row = bar().gap_1();
         for (i, &value) in values.iter().enumerate() {
@@ -1095,7 +1138,7 @@ pub(super) fn params(
             }
             let action = select.clone();
             let active = match g {
-                0 => quality(q) == quality(value),
+                0 => selected == value,
                 1 => r == value,
                 3 => ai::resolution(res) == value,
                 _ => i + 1 == count as usize,
@@ -2438,6 +2481,7 @@ impl Studio {
                 }
                 Menu::Options => {
                     list = list.child(params(
+                        p.models.image_tool(&self.ai.providers, ""),
                         &p.options.quality,
                         &p.options.resolution,
                         &p.options.ratio,
