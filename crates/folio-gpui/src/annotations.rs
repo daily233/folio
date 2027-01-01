@@ -1,6 +1,34 @@
 use super::*;
 use folio_core::db::annotations::Annotation;
+use std::time::Instant;
 use viewer::Pair;
+
+fn contraction(seconds: f32) -> f32 {
+    (std::f32::consts::PI * (seconds / 0.38).clamp(0., 1.))
+        .sin()
+        .max(0.)
+}
+
+pub fn badge(count: usize) -> Option<Div> {
+    (count > 0).then(|| {
+        bar()
+            .min_w(px(17.))
+            .h(px(17.))
+            .px_1()
+            .flex_shrink_0()
+            .justify_center()
+            .rounded_full()
+            .bg(rgb(0x087bf5))
+            .text_color(rgb(0xffffff))
+            .text_size(px(11.))
+            .font_weight(FontWeight::BOLD)
+            .child(count.to_string())
+    })
+}
+
+pub fn corner(count: usize) -> Option<Div> {
+    badge(count).map(|b| b.absolute().top(px(-3.)).right(px(-3.)))
+}
 
 type Rect = [f32; 4];
 
@@ -88,7 +116,10 @@ pub(crate) struct Editor {
     local: bool,
     pub drawing: bool,
     pub fx: media::Effects,
-    rows: Vec<Annotation>,
+    pub rows: Vec<Annotation>,
+    collapsed: bool,
+    hovered: Option<i64>,
+    pulse: Option<Instant>,
     inputs: HashMap<i64, Entity<InputState>>,
     selected: Option<i64>,
     focus: Option<i64>,
@@ -97,10 +128,21 @@ pub(crate) struct Editor {
 }
 
 impl Editor {
+    pub fn tick(&mut self) -> bool {
+        let Some(start) = self.pulse else {
+            return false;
+        };
+        if start.elapsed().as_secs_f32() >= 0.38 {
+            self.pulse = None
+        }
+        true
+    }
     pub fn stop(&mut self) {
         if self.board_item.is_some() {
             *self = Self::default()
         }
+        self.hovered = None;
+        self.pulse = None;
         self.drawing = false;
         self.drag = None;
     }
@@ -201,50 +243,120 @@ impl Editor {
                 .on_mouse_up(MouseButton::Left, cx.listener(finish))
                 .on_mouse_up_out(MouseButton::Left, cx.listener(finish));
         }
-        let marks = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(n, row)| Some((n + 1, Some(row.id), map.visible(row.bounds)?)))
-            .chain(
-                self.drag
-                    .map(|(a, b)| (self.rows.len() + 1, None, ordered(a, b))),
-            );
-        for (n, id, [l, t, r, b]) in marks {
-            let x = frame.origin.0 + l * frame.size.0;
-            let y = frame.origin.1 + t * frame.size.1;
-            let active = id.is_none() || self.selected == id;
-            layer = layer.child(
-                div()
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .w(px((r - l) * frame.size.0))
-                    .h(px((b - t) * frame.size.1))
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(0x248bff))
-                    .bg(rgba(if active { 0x1680ff30 } else { 0x1680ff17 })),
-            );
-            if let Some(id) = id {
-                layer = layer.child(
-                    bar()
+        if let Some((a, b)) = self.drag {
+            let [l, t, r, b] = ordered(a, b);
+            layer = layer.child(outline(
+                (
+                    frame.origin.0 + l * frame.size.0,
+                    frame.origin.1 + t * frame.size.1,
+                ),
+                ((r - l) * frame.size.0, (b - t) * frame.size.1),
+                true,
+            ));
+        }
+        layer.children(frame.boxes(&self.rows, map, extent, "preview", Some(self), cx))
+    }
+}
+
+fn outline((x, y): Pair, (w, h): Pair, active: bool) -> Div {
+    div()
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .w(px(w))
+        .h(px(h))
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(0x248bff))
+        .bg(rgba(if active { 0x1680ff30 } else { 0x1680ff17 }))
+}
+
+impl Frame {
+    fn boxes(
+        self,
+        rows: &[Annotation],
+        map: Mapping,
+        extent: Pair,
+        key: &str,
+        editor: Option<&Editor>,
+        cx: &Context<Studio>,
+    ) -> Vec<Stateful<Div>> {
+        let mut boxes = Vec::new();
+        for (n, row) in rows.iter().enumerate() {
+            let Some([l, t, r, b]) = map.visible(row.bounds) else {
+                continue;
+            };
+            let id = row.id;
+            let x = self.origin.0 + l * self.size.0;
+            let y = self.origin.1 + t * self.size.1;
+            let w = (r - l) * self.size.0;
+            let h = (b - t) * self.size.1;
+            if x + w <= 0. || y + h <= 0. || x >= extent.0 || y >= extent.1 {
+                continue;
+            }
+            let hover = editor.filter(|e| e.hovered == Some(id));
+            let show = hover.is_some() || editor.is_some_and(|e| e.drawing);
+            let active = hover.is_some() || editor.is_some_and(|e| e.selected == Some(id));
+            let inset = hover.and_then(|e| e.pulse).map_or(0., |start| {
+                contraction(start.elapsed().as_secs_f32()) * (w.min(h) * 0.13).min(14.)
+            });
+            // Keep the hit region fixed while the outline contracts.
+            let mut hit = div()
+                .id(SharedString::from(format!("mark-hit-{key}-{id}")))
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(w))
+                .h(px(h))
+                .when(!show, |d| d.opacity(0.).hover(|d| d.opacity(1.)))
+                .child(outline(
+                    (inset, inset),
+                    (w - 2. * inset, h - 2. * inset),
+                    active,
+                ));
+            let ax = (x + inset).max(11.).min((extent.0 - 12.).max(11.));
+            let ay = (y + inset).max(11.).min((extent.1 - 12.).max(11.));
+            let name = row.text.trim();
+            if !name.is_empty() && extent.0 > 56. {
+                let width = (extent.0 - 8.).min(220.);
+                let align_right = ax + 16. + width > extent.0 - 4.;
+                let end = (ax + w - 2. * inset).min(extent.0 - 4.).max(width + 4.);
+                let top = if ay >= 41. { ay - 40. } else { ay + 14. };
+                hit = hit.child(
+                    div()
                         .absolute()
-                        .left(px((x - 11.).max(0.)))
-                        .top(px((y - 11.).max(0.)))
-                        .size(px(23.))
-                        .rounded_full()
-                        .border_2()
-                        .border_color(rgb(0xffffff))
-                        .bg(rgb(0x087bf5))
+                        .when(align_right, |d| d.right(px(x + w - end)))
+                        .when(!align_right, |d| d.left(px(ax + 16. - x)))
+                        .top(px(top - y))
+                        .max_w(px(width))
+                        .rounded_md()
+                        .px_2()
+                        .py_1()
+                        .bg(rgba(0x121921ef))
                         .text_color(rgb(0xffffff))
                         .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .justify_center()
-                        .shadow_sm()
-                        .cursor_pointer()
-                        .child(n.to_string())
-                        .on_mouse_down(
+                        .truncate()
+                        .child(name.to_owned()),
+                );
+            }
+            hit = hit.child(
+                bar()
+                    .absolute()
+                    .left(px(ax - x - 11.))
+                    .top(px(ay - y - 11.))
+                    .size(px(23.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(rgb(0xffffff))
+                    .bg(rgb(0x087bf5))
+                    .text_color(rgb(0xffffff))
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .justify_center()
+                    .shadow_sm()
+                    .child((n + 1).to_string())
+                    .when(editor.is_some_and(|e| e.drawing), |d| {
+                        d.cursor_pointer().on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |s, _, _, cx| {
                                 cx.stop_propagation();
@@ -253,16 +365,35 @@ impl Editor {
                                 s.marks.focus = Some(id);
                                 cx.notify()
                             }),
-                        ),
-                );
-            }
+                        )
+                    }),
+            );
+            boxes.push(hit);
         }
-        layer
+        boxes
     }
+}
+
+pub fn passive(
+    rows: &[Annotation],
+    item: &folio_core::models::BoardItem,
+    size: Pair,
+    cx: &Context<Studio>,
+) -> Vec<Stateful<Div>> {
+    let map = Mapping::from(&media::Effects::from_item(item, false));
+    Frame {
+        origin: (0., 0.),
+        size,
+    }
+    .boxes(rows, map, size, &item.id, None, cx)
 }
 
 impl Studio {
     pub(crate) fn sync_marks(&mut self, current: Option<&Arc<Asset>>) {
+        if !self.right || self.cg.detail.is_some() {
+            self.marks.hovered = None;
+            self.marks.pulse = None;
+        }
         if self.marks.board_item.is_none() {
             self.flush_mark_text();
         }
@@ -336,8 +467,16 @@ impl Studio {
         self.right = true;
     }
     fn store_marks(&mut self, editing: bool) {
-        if self.marks.local
-            && let Some(item) = &self.marks.board_item
+        if !self.marks.local {
+            if self.marks.rows.is_empty() {
+                self.annotation_index.remove(&self.marks.asset);
+            } else {
+                self.annotation_index
+                    .insert(self.marks.asset.clone(), self.marks.rows.clone());
+            }
+            return;
+        }
+        if let Some(item) = &self.marks.board_item
             && let Some(b) = &mut self.board.active
         {
             b.annotations.insert(item.clone(), self.marks.rows.clone());
@@ -385,6 +524,7 @@ impl Studio {
                 r.id = i as i64 + 1
             }
         }
+        self.marks.hovered = None;
         self.marks.selected = None;
         self.store_marks(false);
     }
@@ -397,7 +537,36 @@ impl Studio {
         if self.marks.asset != a.id || (!self.marks.drawing && self.marks.rows.is_empty()) {
             return None;
         }
-        let mut list = stack().flex_shrink_0().gap_1().child(ui::heading("标注"));
+        if self.marks.focus.is_some() {
+            self.marks.collapsed = false;
+        }
+        let folded = self.marks.collapsed;
+        let mut list = stack().flex_shrink_0().gap_1().child(
+            bar()
+                .id("fold-marks")
+                .cursor_pointer()
+                .py_1()
+                .gap_1()
+                .rounded_sm()
+                .hover(|d| d.bg(rgb(0x28292f)))
+                .child(icon(if folded { "right" } else { "down" }).size(px(12.)))
+                .child(ui::heading("标注"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x969baa))
+                        .child(self.marks.rows.len().to_string()),
+                )
+                .on_click(cx.listener(|s, _, w, cx| {
+                    s.marks.collapsed ^= true;
+                    s.marks.hovered = None;
+                    w.focus(&s.focus);
+                    cx.notify();
+                })),
+        );
+        if folded {
+            return Some(list);
+        }
         if self.marks.rows.is_empty() {
             list = list.child(
                 div()
@@ -441,6 +610,7 @@ impl Studio {
                                 row.text = text;
                             }
                             s.store_marks(true);
+                            cx.notify();
                         }
                         InputEvent::Blur => s.flush_mark_text(),
                     }
@@ -473,6 +643,16 @@ impl Studio {
             list = list.child(
                 bar()
                     .id(("mark", n))
+                    .on_hover(cx.listener(move |s, on: &bool, _, cx| {
+                        if *on {
+                            s.marks.hovered = Some(id);
+                            s.marks.pulse = Some(Instant::now());
+                        } else if s.marks.hovered == Some(id) {
+                            s.marks.hovered = None;
+                            s.marks.pulse = None;
+                        }
+                        cx.notify();
+                    }))
                     .anchor_scroll(Some(anchor))
                     .flex_shrink_0()
                     .min_w_0()
@@ -593,6 +773,12 @@ mod tests {
                 }
             }
         }
+    }
+    #[core::prelude::v1::test]
+    fn pulse_returns_to_original_bounds() {
+        assert_eq!(contraction(0.), 0.);
+        assert_eq!(contraction(0.19), 1.);
+        assert_eq!(contraction(0.5), 0.);
     }
     #[core::prelude::v1::test]
     fn letterbox_and_pan() {

@@ -953,6 +953,7 @@ impl Studio {
                 s.confirm = None;
                 cx.notify();
             }));
+        let count = self.annotation_index.get(&a.id).map_or(0, Vec::len);
         let details = dimensions(&a);
         if self.view == ViewMode::List {
             let thumb = if picture || a.file_type == "video" || a.cover_path.is_some() {
@@ -974,6 +975,7 @@ impl Studio {
                         .bg(rgb(0x16161a))
                         .child(thumb),
                 )
+                .children(annotations::badge(count))
                 .when(a.pinned, |d| d.child(pin_badge(true)))
                 .child(div().flex_1().min_w_0().truncate().child(a.name.clone()))
                 .child(
@@ -1012,6 +1014,7 @@ impl Studio {
                         .bg(rgb(0x18181d))
                         .relative()
                         .child(thumb)
+                        .children(annotations::badge(count).map(|d| d.absolute().left_1().top_1()))
                         .when(!a.tags.is_empty(), |d| {
                             let limit = if big { 3 } else { 2 };
                             let pill = || {

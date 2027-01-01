@@ -1,5 +1,14 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2027-01-01] v0.6.21 — 标注悬停、名称气泡、抽屉折叠与计数
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.21-annotation-hover) 基于 c5baea1，清单和锁文件同步 0.6.21，兼容层仅同步版本。
+
+- GPUI annotations.rs 统一预览和画布区域投影。开启显示全部框与非空名称，关闭后悬停原区域可见，画布保留选图和拖动操作。右侧标注标题折叠列表，新增或定位时自动展开。悬停条目触发 380 毫秒收缩回弹，不改坐标。
+- core 的 db/annotations.rs 按素材分组读取标注，main.rs 在打开库时建立索引，增删和改名同步更新。board.rs 优先读取工程内标注副本，video.rs 与画布工具栏显示数量，ui.rs 大图、小图和列表同步显示，零条隐藏。不改数据库结构或 .fol 格式。
+- Linux 隔离窗口实测主页计数、预览悬停、名称、抽屉收放、画布标注增删与计数、条目悬停收缩。core 139 通过、1 忽略，GPUI 19 + 242 通过，三处 cargo check、剪藏测试、JS 语法、工作流 YAML 与 git diff --check 通过。Windows 实机交互待回归，建议重点复核高 DPI 下边缘气泡。
+- 下一步按维护者授权合并并通过 Windows 工作流发布，随后核对标签与两份附件。
+
 ## [2027-01-01] v0.6.20 — 素材库与画布的图片框选标注、预览变换
 
 - **正式发布已完成** [v0.6.20](https://github.com/daily233/folio/releases/tag/v0.6.20) · 功能提交 `d657cfc` · 合并提交及版本标签 `152ba679`。[Windows 正式发布](https://github.com/daily233/folio/actions/runs/53165123574) 和 [CI](https://github.com/daily233/folio/actions/runs/53165121294) 均成功。已核对最新正式版与中文说明，下载两份附件后 SHA-256 均匹配，扩展 ZIP 完整且版本正确。

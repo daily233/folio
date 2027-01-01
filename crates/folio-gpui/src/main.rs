@@ -60,6 +60,7 @@ struct PendingDelete {
 }
 struct Studio {
     marks: annotations::Editor,
+    annotation_index: HashMap<String, Vec<folio_core::db::annotations::Annotation>>,
     viewer: viewer::Viewer,
     effort_drag: Option<ui::EffortDrag>,
     batch: Option<batch::Panel>,
@@ -307,6 +308,7 @@ impl Studio {
                     .update_in(cx, |s, w, cx| {
                         let mut changed = s.decoder.poll(cx);
                         changed |= s.viewer.tick();
+                        changed |= s.marks.tick();
                         changed |= s.details.tick();
                         changed |= s.marquee_tick(w);
                         changed |= s.batch.as_mut().is_some_and(batch::Panel::poll);
@@ -369,6 +371,8 @@ impl Studio {
                                         s.agent.reset(w, cx);
                                         s.leave();
                                         s.db = None;
+                                        s.annotation_index.clear();
+                                        s.marks = Default::default();
                                         s.cache = None;
                                         s.board = Default::default();
                                         s.filter = Filter::All;
@@ -390,6 +394,10 @@ impl Studio {
                                         match VaultDb::open(&lib.root.join(".folio/folio.db")) {
                                             Ok(db) => {
                                                 s.tag_colors = db.tag_colors().unwrap_or_default();
+                                                match db.annotation_index() {
+                                                    Ok(rows) => s.annotation_index = rows,
+                                                    Err(e) => s.error(e),
+                                                }
                                                 s.db = Some(db);
                                                 s.boards();
                                             }
@@ -521,6 +529,7 @@ impl Studio {
             settings: None,
             lightbox: None,
             marks: Default::default(),
+            annotation_index: Default::default(),
             viewer: Default::default(),
             effort_drag: None,
             agent: board::agent::Panel::new(w, cx),
