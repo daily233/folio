@@ -4,12 +4,82 @@ use folio_core::ai::{self, ApiProviderConfig as Config, ProviderKind::*};
 #[derive(Default)]
 struct Search {
     open: bool,
+    filtering: bool,
+    backfill: Option<String>,
     busy: bool,
     message: String,
     tools: Vec<String>,
     result: Option<ai::ModelDiscovery>,
     scroll: ScrollHandle,
 }
+impl Search {
+    fn show_all(&mut self, open: bool) {
+        self.open = open;
+        self.filtering = false;
+        self.scroll.set_offset(Point::default());
+    }
+
+    fn fill(&mut self, value: &str) {
+        // InputState queues Change, so a flag scoped to set_value would clear too early.
+        self.backfill = Some(value.to_owned());
+        self.show_all(false);
+    }
+
+    fn changed(&mut self, value: &str) {
+        if self.backfill.take().as_deref() == Some(value) {
+            return;
+        }
+        if self.result.as_ref().is_some_and(|d| !d.models.is_empty()) {
+            self.show_all(true);
+            self.filtering = true;
+        }
+    }
+
+    fn confirm(&mut self, value: &str) -> Option<String> {
+        let filtering = self.filtering;
+        self.show_all(false);
+        let models = &self.result.as_ref()?.models;
+        if !filtering || models.iter().any(|m| m.id == value.trim()) {
+            return None;
+        }
+        filter_models(models, value).first().map(|m| m.id.clone())
+    }
+}
+
+fn filter_models<'a>(
+    models: &'a [ai::DiscoveredModel],
+    query: &str,
+) -> Vec<&'a ai::DiscoveredModel> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return models.iter().collect();
+    }
+    let words: Vec<_> = query.split_whitespace().collect();
+    let mut ranks = [Vec::new(), Vec::new(), Vec::new()];
+    for model in models {
+        let id = model.id.to_lowercase();
+        let label = model.label.to_lowercase();
+        if !words.iter().all(|&w| id.contains(w) || label.contains(w)) {
+            continue;
+        }
+        let rank = if id == query || label == query {
+            0
+        } else if [id.as_str(), label.as_str()].iter().any(|name| {
+            name.starts_with(&query)
+                || name
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|short| short.starts_with(&query))
+        }) {
+            1
+        } else {
+            2
+        };
+        ranks[rank].push(model);
+    }
+    ranks.into_iter().flatten().collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Official(usize),
@@ -175,8 +245,20 @@ impl Panel {
             })
             .collect();
         for i in [1, 2, 3, 5, 7] {
-            cx.subscribe(&fields[i], move |s, _, e: &InputEvent, cx| {
+            cx.subscribe_in(&fields[i], w, move |s, input, e: &InputEvent, w, cx| {
+                if i == 3 && s.ai.search.open && matches!(e, InputEvent::PressEnter { .. }) {
+                    if let Some(id) = s.ai.search.confirm(&input.read(cx).value()) {
+                        s.ai.set(3, id, w, cx);
+                    }
+                    cx.notify();
+                }
                 if matches!(e, InputEvent::Change) {
+                    if i == 3 {
+                        s.ai.search.changed(&input.read(cx).value());
+                        if s.ai.search.open {
+                            s.ai.editor.dropdown = false;
+                        }
+                    }
                     if matches!(i, 1 | 2 | 5) && !s.ai.search.busy && s.ai.search.result.is_some() {
                         s.ai.search = Default::default();
                     }
@@ -206,7 +288,7 @@ impl Panel {
     pub fn dismiss_dropdown(&mut self) -> bool {
         let open = self.editor.dropdown || self.search.open;
         self.editor.dropdown = false;
-        self.search.open = false;
+        self.search.show_all(false);
         open
     }
     pub fn close(&mut self) {
@@ -284,7 +366,10 @@ impl Panel {
             self.fields[i].read(cx).value().trim().to_string()
         })
     }
-    fn set(&self, i: usize, v: String, w: &mut Window, cx: &mut Context<Studio>) {
+    fn set(&mut self, i: usize, v: String, w: &mut Window, cx: &mut Context<Studio>) {
+        if i == 3 {
+            self.search.fill(&v);
+        }
         self.fields[i].update(cx, |f, cx| f.set_value(v, w, cx));
         cx.notify()
     }
@@ -397,7 +482,7 @@ impl Studio {
                                 ""
                             }
                         );
-                        p.search.open = !d.models.is_empty();
+                        p.search.show_all(!d.models.is_empty());
                         p.editor.dropdown = false;
                         p.search.result = Some(d)
                     }
@@ -649,7 +734,7 @@ impl Studio {
                 .child(div().w(px(88.)).child("提供商"))
                 .child(
                     button("provider-picker", preset.name, cx, move |s, _, _| {
-                        s.ai.search.open = false;
+                        s.ai.search.show_all(false);
                         s.ai.editor.dropdown = !opened
                     })
                     .flex_1()
@@ -755,10 +840,17 @@ impl Studio {
             }
         }
 
+        let model_input = board::Region::default();
         let field = |i: usize| {
-            bar()
-                .child(div().w(px(88.)).child(LABELS[i]))
-                .child(div().flex_1().min_w_0().child(Input::new(&p.fields[i])))
+            bar().child(div().w(px(88.)).child(LABELS[i])).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .when(i == 3, |b| {
+                        b.relative().child(board::measure(model_input.clone()))
+                    })
+                    .child(Input::new(&p.fields[i])),
+            )
         };
         for &i in fields {
             let mut row = field(i);
@@ -778,23 +870,48 @@ impl Studio {
                 && let Some(d) = &p.search.result
                 && !d.models.is_empty()
             {
+                let toggle = board::Region::default();
                 let opened = p.search.open;
-                row = row.relative().child(
-                    button(
-                        "model-count",
-                        format!("已识别 {} 个 ▾", d.models.len()),
-                        cx,
-                        move |s, _, _| {
-                            s.ai.editor.dropdown = false;
-                            s.ai.search.open = !opened
+                let selected = p.fields[3].read(cx).value();
+                let matches = opened.then(|| {
+                    filter_models(
+                        &d.models,
+                        if p.search.filtering {
+                            selected.as_ref()
+                        } else {
+                            ""
                         },
                     )
+                });
+                let count = if let Some(items) = &matches
+                    && p.search.filtering
+                {
+                    format!("匹配 {} / {} ▾", items.len(), d.models.len())
+                } else {
+                    format!("已识别 {} 个 ▾", d.models.len())
+                };
+                row = row.relative().child(
+                    button("model-count", count, cx, move |s, _, _| {
+                        s.ai.editor.dropdown = false;
+                        s.ai.search.show_all(!opened)
+                    })
+                    .relative()
+                    .child(board::measure(toggle.clone()))
                     .bg(rgb(0x292a32)),
                 );
-                if opened {
-                    let selected = p.fields[3].read(cx).value();
+                if let Some(items) = matches {
                     let mut list = stack().id("model-list").size_full().bg(rgb(0x18181d));
-                    for (j, m) in d.models.iter().enumerate() {
+                    if items.is_empty() {
+                        list = list.child(
+                            bar()
+                                .h(px(38.))
+                                .px_2()
+                                .text_sm()
+                                .text_color(rgb(0x999aa6))
+                                .child("无匹配项，可直接保存使用当前自定义模型名"),
+                        );
+                    }
+                    for (j, m) in items.iter().enumerate() {
                         let id = m.id.clone();
                         let title = if m.label == id {
                             id.clone()
@@ -803,7 +920,6 @@ impl Studio {
                         };
                         list = list.child(
                             button(("model", j), "", cx, move |s, w, cx| {
-                                s.ai.search.open = false;
                                 s.ai.set(3, id.clone(), w, cx)
                             })
                             .child(div().truncate().child(title))
@@ -811,13 +927,18 @@ impl Studio {
                         )
                     }
 
-                    row = row.child(ui::floating_list(
+                    row = row.child(ui::floating_list_except(
                         470.,
-                        30. * d.models.len().min(6) as f32,
+                        if items.is_empty() {
+                            38.
+                        } else {
+                            30. * items.len().min(6) as f32
+                        },
                         &p.search.scroll,
                         list,
                         cx,
-                        |s| s.ai.search.open = false,
+                        [model_input.clone(), toggle],
+                        |s| s.ai.search.show_all(false),
                     ))
                 }
             }
@@ -1118,4 +1239,107 @@ fn detected_reasoning_controls() {
     c.model = "deepseek-reasoner".into();
     normalize_effort(&mut c, &cache);
     assert!(c.reasoning_effort.is_empty());
+}
+
+#[cfg(test)]
+mod model_search_tests {
+    use super::{Search, ai, filter_models};
+
+    fn models() -> Vec<ai::DiscoveredModel> {
+        [
+            ("google/gemini-2.5-flash", "Fast"),
+            ("gemini-3-flash", "Flash"),
+            ("vendor/qwen", "Version 2.5"),
+            ("a-gpt", "Other"),
+            ("openai/gpt-5", "New"),
+            ("gpt-lite", "Small"),
+            ("gpt", "Base"),
+            ("alias", "GPT"),
+        ]
+        .into_iter()
+        .map(|(id, label)| ai::DiscoveredModel {
+            id: id.into(),
+            label: label.into(),
+            ..Default::default()
+        })
+        .collect()
+    }
+
+    fn ids(query: &str) -> Vec<String> {
+        filter_models(&models(), query)
+            .into_iter()
+            .map(|m| m.id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn empty_and_missing() {
+        assert_eq!(
+            ids("  "),
+            models().into_iter().map(|m| m.id).collect::<Vec<_>>()
+        );
+        assert!(ids("gemini missing").is_empty());
+    }
+
+    #[test]
+    fn keywords_across_id_and_label() {
+        assert_eq!(
+            ids(" Gemini   FLASH "),
+            ["google/gemini-2.5-flash", "gemini-3-flash"]
+        );
+        assert_eq!(ids("qwen 2.5"), ["vendor/qwen"]);
+        assert_eq!(ids("gpt 5"), ["openai/gpt-5"]);
+        assert_eq!(ids("fast"), ["google/gemini-2.5-flash"]);
+    }
+
+    #[test]
+    fn stable_relevance() {
+        assert_eq!(
+            ids("GpT"),
+            ["gpt", "alias", "openai/gpt-5", "gpt-lite", "a-gpt"]
+        );
+    }
+
+    fn search() -> Search {
+        Search {
+            result: Some(ai::ModelDiscovery {
+                models: models(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn backfill_and_browse() {
+        let mut s = search();
+        s.fill("gpt");
+        s.show_all(true);
+        s.changed("gpt");
+        assert!(s.open && !s.filtering);
+        s.changed("gp");
+        assert!(s.open && s.filtering);
+        s.fill("gpt-lite");
+        s.changed("gpt-lite");
+        assert!(!s.open && !s.filtering);
+        s.show_all(true);
+        assert!(s.open && !s.filtering);
+        s.changed("");
+        assert!(s.open && s.filtering);
+        assert_eq!(ids("").len(), models().len());
+    }
+
+    #[test]
+    fn enter_respects_exact_and_custom_ids() {
+        let mut s = search();
+        for (text, expected) in [
+            ("gpt 5", Some("openai/gpt-5")),
+            ("gpt", None),
+            ("custom", None),
+        ] {
+            s.changed(text);
+            assert_eq!(s.confirm(text).as_deref(), expected);
+            assert!(!s.open && !s.filtering);
+        }
+    }
 }

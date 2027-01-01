@@ -1,5 +1,15 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2027-01-01] v0.6.16 — 识别模型下拉菜单支持框内实时搜索
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.16-model-dropdown-search) 基于 origin/main 的 d8f128b。六份清单与四份锁文件同步 0.6.16，UA 随包版本更新。冻结的 src/ 未改，src-tauri/ 仅同步版本和锁文件，未增加依赖。
+
+- settings_ai.rs 复用模型输入框。识别完成或手动展开时显示全部模型，输入时按 ID 和标签跨字段匹配全部关键词，按精确、前缀（含短名）、子串稳定排序。更新计数并滚回顶部，无匹配时保留自定义名称。Enter 确认首项或保留精确 ID 和自定义名称，回填后不重开。
+- ui.rs 复用浮层并隔离点击和滚轮。模型菜单对输入框与计数按钮排除外部按下事件，保留 Esc 和外部点击关闭。预设和画布分类菜单仍按原范围关闭。
+- Linux 旧快照补齐 rustfmt 和锁定依赖。三个项目 cargo fmt --check、cargo metadata --offline --locked（含依赖）通过。独立 rustc --edition=2024 --test -D warnings 通过 5 项，使用源码匹配函数、状态方法和模型类型，以精简夹具替代 GPUI 滚动句柄及无关状态。
+- node tests/clipper.mjs、三个扩展 JS 语法、115 个 SVG 解析、114 个 GPUI 图标注册一致性、三个工作流 YAML 解析（无 actionlint）、十份版本文件与 git diff --check 均通过。
+- 无共享构建缓存，按旧快照方案未冷编完整 cargo check/test。未触发 Windows 构建、合并、打标签、打包或发布。下一步在 Windows 编译并实测输入焦点、长列表滚动、鼠标选择与推理档位联动、Enter 和 Esc。
+
 ## [2027-01-01] v0.6.15 — 修复文档滚动、便签生图暗态窗可见与看图中键自由移图
 
 - **正式发布（已完成）**：合并提交 `bfcf1d8b`（含恢复全六类文档预览顺畅滚动并移除表格/幻灯片纵向滚轮拦截、修复便签连 AI 生图节点出图后下方暗态窗可见并完整显示只读便签引用与真实提示词且重新生成不重复拼词、四大看图入口升级无限画布式全倍率随时中键自由移图与全倍率光标锚定缩放，以及便签移出画布视口时自动隐藏文字 HUD 并收起浮层，一次全绿合入） · Tag `v0.6.15` · https://github.com/daily233/folio/releases/tag/v0.6.15 · 单次快速发布通道 `Folio GPUI Windows`（Run `53117038991`，总耗时 15 分 29 秒，一次全绿，含 `--release` 复用测试）与 `CI`（Run `53117038712`，2 分 35 秒）双绿通过；已发布 `Folio_0.6.15_x64-setup.exe`（17.85 MB，`sha256:09ea64f5f76e82db713438fe4e5e60fd1f49ee9a16bd6e029bc60a7c0b6f509f`）与 `Folio-Clipper-Extension_0.6.15.zip`（0.02 MB，`sha256:fd3c1c5f110bfa7c95764399525eba0c22c9e67c117eb61cb80838dec79f4459`），已更新清爽中文 Release Notes。下一版请按 `AGENTS.md` 新开干净 Codex Cloud 线程（不要复用旧线程）。
