@@ -2,6 +2,10 @@
 
 ## [2027-01-01] v0.6.20 — 素材库与画布的图片框选标注、预览变换
 
+- **正式发布已完成** [v0.6.20](https://github.com/daily233/folio/releases/tag/v0.6.20) · 功能提交 `d657cfc` · 合并提交及版本标签 `152ba679`。[Windows 正式发布](https://github.com/daily233/folio/actions/runs/53165123574) 和 [CI](https://github.com/daily233/folio/actions/runs/53165121294) 均成功。已核对最新正式版与中文说明，下载两份附件后 SHA-256 均匹配，扩展 ZIP 完整且版本正确。
+- Folio-Clipper-Extension_0.6.20.zip · `sha256:7755af9a7675b664287f2b2ce92a2b4624c6f766860dbb009be1d79f7c9acb00`
+- Folio_0.6.20_x64-setup.exe · `sha256:59f0b92a1cff20975047a052eddf470b122a8e54950e7f66e82b8cddd312bf05`
+
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.20-preview-annotations) 基于 31ded52。六份清单与四份锁文件同步 0.6.20。冻结的 src/ 未改，兼容层仅同步版本。
 
 - GPUI annotations.rs、video.rs、drawer.rs、media.rs、icons.rs 共用原图归一化坐标。单图顶部依次为框选标注、水平翻转、顺时针 90°、原像素、适应。保留切图、滚轮、中键及吸色。预览变换不写原件。右栏显示局部图、序号、编辑与删除，点击编号可定位。
