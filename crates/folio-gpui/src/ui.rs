@@ -167,9 +167,7 @@ pub fn fallback(a: &Asset, n: usize, cx: &Context<Studio>) -> Div {
         })
         .child(primary(
             button(("fallback", n), "", cx, move |s, _, _| {
-                if let Err(e) = open::that_detached(&path) {
-                    s.error(e)
-                }
+                s.open_asset_default(&path)
             })
             .child(icon(controls::action_icon("在默认应用打开")))
             .child("在默认应用打开"),
@@ -1087,11 +1085,7 @@ impl Studio {
                     SharedString::from(format!("{area}-open")),
                     "",
                     cx,
-                    move |s, _, _| {
-                        if let Err(e) = open::that_detached(&path) {
-                            s.error(e);
-                        }
-                    },
+                    move |s, _, _| s.open_asset_default(&path),
                 )
                 .child(icon(controls::action_icon("在默认应用打开")))
                 .child("打开")
