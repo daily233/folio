@@ -306,10 +306,15 @@ impl Studio {
                             && !e.modifiers.alt
                             && let Some(v) = &mut s.lightbox
                         {
-                            v.zoom_at(
-                                if v.zoom == 1. { 1. / fit } else { 1. },
-                                viewer::pane(bounds.get(), e.position, false, 1.),
-                            );
+                            if v.zoom == 1. && v.pan == (0., 0.) {
+                                v.zoom_at(
+                                    1. / fit,
+                                    viewer::pane(bounds.get(), e.position, false, 1.),
+                                );
+                            } else {
+                                v.zoom = 1.;
+                                v.pan = Default::default();
+                            }
                         }
                         cx.notify()
                     }),

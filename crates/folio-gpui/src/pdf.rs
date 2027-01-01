@@ -6,7 +6,6 @@ pub struct Reader {
     scroll: ScrollHandle,
     tools: ScrollHandle,
     tables: HashMap<usize, ScrollHandle>,
-    slides: HashMap<usize, ScrollHandle>,
     viewport: String,
     key: String,
     data: Option<Arc<DocumentPreview>>,
@@ -247,11 +246,7 @@ fn content(
                     .when(level > 0, |d| d.font_weight(FontWeight::BOLD))
             }
             Block::Table(cols, rows) => ui::horizontal(
-                stack()
-                    .w_full()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation()),
+                stack().w_full().min_w_0().overflow_hidden(),
                 tables.entry(n).or_default(),
                 div()
                     .id(SharedString::from(format!("{id}-table-{n}")))
@@ -362,7 +357,6 @@ impl Studio {
         if self.reader.viewport != page_key.as_ref() {
             self.reader.viewport = page_key.to_string();
             self.reader.scroll = Default::default();
-            self.reader.slides.clear();
             self.reader.tables.clear();
         }
         let mut body = stack()
@@ -371,15 +365,7 @@ impl Studio {
             .min_w_0()
             .flex_1()
             .gap_3()
-            .overflow_hidden()
-            .map(|view| {
-                if (pdf && !self.reader.text) || d.sheets.get(self.reader.sheet).is_some() {
-                    view.overflow_scroll()
-                } else {
-                    view.overflow_y_scroll()
-                }
-            })
-            .track_scroll(&self.reader.scroll)
+            .min_h_0()
             .p_2()
             .pr(px(16.));
         let doc_id = format!("doc-{}-{}", self.reader.key, self.reader.sheet);
@@ -548,35 +534,18 @@ impl Studio {
                             .w_full()
                             .min_w_0()
                             .max_w(px(width))
-                            .overflow_hidden()
-                            .h(px(slide_h))
+                            .min_h(px(slide_h))
                             .flex_shrink_0()
                             .rounded_lg()
                             .bg(rgb(0x282831))
-                            .child(ui::vertical(
-                                ui::fill().w_full(),
-                                self.reader.slides.entry(slide.index).or_default(),
-                                stack()
-                                    .id(("slide", slide.index))
-                                    .flex_1()
-                                    .overflow_hidden()
-                                    .child(
-                                        stack()
-                                            .w_full()
-                                            .min_w_0()
-                                            .min_h(px(slide_h))
-                                            .flex_shrink_0()
-                                            .p(px(if compact { 8. } else { 16. }))
-                                            .pr(px(16.))
-                                            .child(content(
-                                                &format!("{doc_id}-{}", slide.index),
-                                                blocks,
-                                                compact,
-                                                &mut self.reader.tables,
-                                                w,
-                                                cx,
-                                            )),
-                                    ),
+                            .p(px(if compact { 8. } else { 16. }))
+                            .child(content(
+                                &format!("{doc_id}-{}", slide.index),
+                                blocks,
+                                compact,
+                                &mut self.reader.tables,
+                                w,
+                                cx,
                             )),
                     );
                 }
@@ -603,26 +572,25 @@ impl Studio {
         }
         panel = panel
             .child(ui::horizontal(
-                stack()
-                    .w_full()
-                    .min_w_0()
-                    .flex_shrink_0()
-                    .overflow_hidden()
-                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation()),
+                stack().w_full().min_w_0().flex_shrink_0().overflow_hidden(),
                 &self.reader.tools,
-                tools.id("document-tools").min_h_0().overflow_hidden(),
+                tools.id("document-tools").min_h_0().min_w_0(),
             ))
             .child(
-                ui::fill()
-                    .w_full()
-                    .relative()
-                    .overflow_hidden()
-                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                    .child(body)
-                    .child(
-                        gpui_component::scroll::Scrollbar::new(&self.reader.scroll)
-                            .scrollbar_show(gpui_component::scroll::ScrollbarShow::Always),
-                    ),
+                if (pdf && !self.reader.text) || d.sheets.get(self.reader.sheet).is_some() {
+                    ui::fill()
+                        .w_full()
+                        .relative()
+                        .overflow_hidden()
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        .child(body.track_scroll(&self.reader.scroll).overflow_scroll())
+                        .child(
+                            gpui_component::scroll::Scrollbar::new(&self.reader.scroll)
+                                .scrollbar_show(gpui_component::scroll::ScrollbarShow::Always),
+                        )
+                } else {
+                    ui::vertical(ui::fill().w_full(), &self.reader.scroll, body)
+                },
             );
         panel
     }

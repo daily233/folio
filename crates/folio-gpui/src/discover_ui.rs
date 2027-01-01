@@ -609,7 +609,7 @@ impl Studio {
                     MouseButton::Left,
                     cx.listener(|s, e: &MouseDownEvent, _, cx| {
                         if e.click_count == 2 && !e.modifiers.alt {
-                            if s.cg.factor() > 1. {
+                            if s.cg.factor() != 1. || s.cg.zoom.pan != (0., 0.) {
                                 s.cg.reset_zoom()
                             } else {
                                 s.cg.scale_at(200 - s.cg.zoom.percent, Some(e.position))
@@ -638,10 +638,18 @@ impl Studio {
             .child(button("cg-plus", "+", cx, |s, _, _| s.cg.scale(25)))
             .child(button("cg-native", "1:1 原像素", cx, move |s, _, _| {
                 if let Some(size) = native_size {
-                    s.cg.reset_zoom();
+                    let old = s.cg.factor();
                     s.cg.zoom.native_size = size;
                     s.cg.zoom.native = true;
                     let factor = s.cg.factor();
+                    let stage = s.cg.stage.get().size;
+                    s.cg.zoom.pan = viewer::zoom_around(
+                        s.cg.zoom.pan,
+                        old,
+                        factor,
+                        (0., 0.),
+                        (stage.width.into(), stage.height.into()),
+                    );
                     if !(0.5..=viewer::MAX).contains(&factor) {
                         s.cg.scale(0)
                     }
@@ -1109,12 +1117,15 @@ fn cloud_guard() {
 #[core::prelude::v1::test]
 fn detail_scale_limits() {
     let mut cg = Explore::default();
+    cg.stage
+        .set(Bounds::new(Point::default(), size(px(800.), px(600.))));
     cg.scale(2000);
     assert_eq!(cg.zoom.percent, 1600);
     cg.zoom.pan = (20., 15.);
     cg.scale(-2000);
     assert_eq!(cg.zoom.percent, 50);
-    assert_eq!(cg.zoom.pan, (0., 0.));
+    assert_eq!(cg.zoom.pan, (0.625, 0.46875));
     cg.reset_zoom();
+    assert_eq!(cg.zoom.pan, (0., 0.));
     assert_eq!(cg.zoom.percent, 100);
 }

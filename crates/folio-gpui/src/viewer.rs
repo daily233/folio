@@ -350,10 +350,8 @@ impl Surface {
                 cx.listener(move |s, e: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     s.viewer.cancel();
-                    if down.zoom > 1. {
-                        s.viewer.owner = Some(down.region.clone());
-                        s.viewer.middle = Some((e.position, down.pan))
-                    }
+                    s.viewer.owner = Some(down.region.clone());
+                    s.viewer.middle = Some((e.position, down.pan));
                     cx.notify()
                 }),
             )
@@ -384,11 +382,9 @@ impl Surface {
                         let delta = xy(e.position - start);
                         set(
                             s,
-                            zoom_around(
+                            clamp_pan(
                                 (pan.0 + delta.0, pan.1 + delta.1),
                                 v.zoom,
-                                v.zoom,
-                                (0., 0.),
                                 v.at(e.position).size,
                             ),
                         );

@@ -782,6 +782,43 @@ pub(super) fn reference(a: Arc<Asset>, item: BoardItem, gray: bool) -> Result<Ve
         .map_err(|_| "参考图编码失败")?;
     Ok(png.into_inner())
 }
+pub(super) fn recipe_prompt(b: &Board, item: &BoardItem, recipe: &Node) -> String {
+    external::stored_prompt(item).unwrap_or_else(|| {
+        let notes = b
+            .edges
+            .iter()
+            .filter(|e| matches!(&e.to, ItemInput { item_id } if item_id == &item.id))
+            .filter_map(|e| {
+                let ItemOutput { item_id } = &e.from else {
+                    return None;
+                };
+                b.items
+                    .iter()
+                    .find(|i| &i.id == item_id && i.kind == "note")
+                    .map(|i| i.note_text.trim())
+            });
+        notes
+            .chain(std::iter::once(recipe.prompt.trim()))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+            .trim()
+            .to_owned()
+    })
+}
+
+fn select_output(st: &mut CanvasState, id: &str, ids: &[String]) -> bool {
+    let Some(first) = ids.first() else {
+        return false;
+    };
+    if !st.graph.selected.remove(id) {
+        return false;
+    }
+    st.graph.selected.clear();
+    st.graph.edges.clear();
+    st.selected.select(first.clone(), false);
+    true
+}
+
 fn apply_output(
     b: &mut Board,
     id: &str,
@@ -1060,9 +1097,7 @@ impl Studio {
                         st.graph.viewed.remove(&id);
                         let ids =
                             apply_output(st.active.as_mut().unwrap(), &id, text, assets, &recipe);
-                        if !ids.is_empty() && st.graph.selected.remove(&id) {
-                            st.selected.current = ids.first().cloned();
-                            st.selected.ids.extend(ids);
+                        if select_output(st, &id, &ids) {
                             st.graph.end_edit();
                             if st.graph.expanded == Some(true) {
                                 st.graph.expanded = None;
@@ -1640,6 +1675,38 @@ impl Studio {
 mod tests {
     use super::*;
     #[core::prelude::v1::test]
+    fn note_recipe_round_trip() {
+        let mut b = old();
+        let id = add(&mut b, ImageGen, (300., 50.));
+        let note = external::item("note", " 清晨 ".into(), 100., 80.);
+        let item_id = note.id.clone();
+        let mut st = CanvasState::default();
+        st.selected.select(item_id.clone(), false);
+        st.graph.selected.insert(id.clone());
+        b.items.push(note);
+        assert!(connect(&mut b, ItemOutput { item_id }, prompt(&id)));
+        let recipe = b.nodes[0].clone();
+        assert_eq!(inputs(&b, &recipe, &st.graph).0, "清晨");
+        let image = external::item("image", String::new(), 120., 100.);
+        let ids = apply_output(&mut b, &id, String::new(), vec![image], &recipe);
+        assert!(select_output(&mut st, &id, &ids));
+        assert_eq!(st.selected.ids.len(), 1);
+        assert!(st.selected.ids.contains(&ids[0]));
+        assert_eq!(st.selected.current.as_ref(), ids.first());
+        assert!(st.graph.selected.is_empty());
+        let item = b.items.last().unwrap();
+        let effective = recipe_prompt(&b, item, &b.recipes[0]);
+        assert_eq!(copy_text(&effective, true, None), "清晨");
+        let mut mixed = b.recipes[0].clone();
+        mixed.prompt = "逆光".into();
+        assert_eq!(recipe_prompt(&b, item, &mixed), "清晨\n\n逆光");
+        let next = branch(&mut b, &ids[0]).unwrap();
+        let n = node(&b, &next).unwrap();
+        assert!(n.prompt.is_empty());
+        assert_eq!(inputs(&b, n, &st.graph).0, "清晨");
+        assert!(!select_output(&mut st, &id, &ids));
+    }
+    #[core::prelude::v1::test]
     fn guides_follow_pointer() {
         let mut b = old();
         let mut other = b.items[0].clone();
@@ -1905,6 +1972,10 @@ mod tests {
         assert_eq!(
             external::stored_prompt(&b.items[2]).as_deref(),
             Some("原始节点输入")
+        );
+        assert_eq!(
+            recipe_prompt(&b, &b.items[2], &b.recipes[0]),
+            "原始节点输入"
         );
         let next = branch(&mut b, &ids[0]).unwrap();
         assert_eq!(b.edges.len(), 6);
@@ -3145,6 +3216,7 @@ fn creation(
         card = card.child(div().text_color(rgb(0x93d7ff)).child("ComfyUI 超分放大"));
     }
     let mut assets = vec![];
+    let mut has_notes = false;
     for (j, e) in b
         .edges
         .iter()
@@ -3161,9 +3233,10 @@ fn creation(
             .bg(rgb(0x313441));
         if let Some(item) = ref_item(b, &e.from, &st.graph) {
             if item.kind == "note" {
-                if generated || upscale.is_some() {
+                if upscale.is_some() {
                     continue;
                 }
+                has_notes = true;
                 tile = tile
                     .w(px(108.))
                     .p_1()
@@ -3241,14 +3314,19 @@ fn creation(
             )
         }
     }
-    if !generated || !assets.is_empty() || n.upscale.src_dims.is_some() {
+    if !generated || !assets.is_empty() || has_notes || n.upscale.src_dims.is_some() {
         card = card.child(ui::horizontal(mentions::tray(), &bars.creation, refs));
     }
     if generated {
         let summary = if upscale.is_some() {
             div()
         } else {
-            let prompt = copy_text(&n.prompt, true, None);
+            let prompt = b
+                .items
+                .iter()
+                .find(|i| i.id == n.id)
+                .map(|item| recipe_prompt(b, item, n))
+                .unwrap_or_else(|| n.prompt.clone());
             mentions::prompt_frame(false)
                 .child(
                     div()
@@ -3263,16 +3341,11 @@ fn creation(
                         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                         .whitespace_normal()
                         .text_color(rgb(0xb0b4bf))
-                        .child(selectable(
-                            format!("recipe-{}", n.id),
-                            &n.prompt,
-                            window,
-                            cx,
-                        )),
+                        .child(selectable(format!("recipe-{}", n.id), &prompt, window, cx)),
                 )
                 .child(mentions::prompt_tools().child(mentions::copy_button(
                     "recipe-copy",
-                    move |_| prompt.clone(),
+                    move |_| copy_text(&prompt, true, None),
                     cx,
                 )))
         };

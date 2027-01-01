@@ -721,6 +721,11 @@ impl Player {
         let pane = self.pane(pos);
         self.scale(k, pane.cursor, pane.size)
     }
+    fn fit(&mut self) {
+        self.zoom_start = None;
+        self.zoom = 1.;
+        self.pan = (0., 0.);
+    }
     fn zoom_to(&mut self, k: f32) {
         self.scale(k, (0., 0.), self.pane(Default::default()).size)
     }
@@ -1173,9 +1178,7 @@ impl Studio {
             .width
             .zip(items[usize::from(p.swapped)].height);
         head = head
-            .child(button("fit-media", "适应", cx, |s, _, _| {
-                s.player.zoom_to(1.)
-            }))
+            .child(button("fit-media", "适应", cx, |s, _, _| s.player.fit()))
             .child(button("zoom-out", "−", cx, |s, _, _| {
                 s.player.zoom_to(s.player.zoom / 1.2)
             }))
@@ -1280,10 +1283,10 @@ impl Studio {
                         let p = &mut s.player;
                         if e.click_count == 2 && !video && !e.modifiers.alt {
                             p.press = None;
-                            if p.zoom == 1. {
+                            if p.zoom == 1. && p.pan == (0., 0.) {
                                 p.zoom_start = Some((Instant::now(), e.position))
                             } else {
-                                p.zoom_to(1.)
+                                p.fit()
                             }
                             cx.stop_propagation()
                         } else if !video {
@@ -1645,11 +1648,15 @@ fn captured_bgra_frame_preserves_alpha_and_channels() {
 #[core::prelude::v1::test]
 fn media_bounds_and_timecode() {
     let mut p = Player::default();
+    p.stage
+        .set(Bounds::new(Point::default(), size(px(800.), px(600.))));
     p.zoom_to(24.);
     assert_eq!(p.zoom, 16.);
     p.pan = (100., 100.);
     p.zoom_to(0.1);
     assert_eq!(p.zoom, 0.5);
+    assert_eq!(p.pan, (3.125, 3.125));
+    p.fit();
     assert_eq!(p.pan, (0., 0.));
     assert_eq!(clock(72.3), "01:12");
 }
