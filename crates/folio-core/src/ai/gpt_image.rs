@@ -77,11 +77,17 @@ pub fn size_notice(
     res: &str,
     bytes: &[u8],
 ) -> Option<String> {
+    let wire = super::image_request_size(c, refs, ratio, res)?;
+    let (x, y) = pixels(bytes)?;
     if !supports(c) {
-        return None;
+        let below = match resolution(res) {
+            "4K" => x.max(y) < 2800,
+            "2K" => x.max(y) < 2000,
+            _ => false,
+        };
+        return below.then(|| format!("选择 {res}，发送尺寸 {wire}，实际返回 {x} × {y}。"));
     }
     let (w, h) = requested(refs, ratio, res);
-    let (x, y) = pixels(bytes)?;
     ((x, y) != (w, h)).then(|| format!("请求 {w} × {h}，接口返回 {x} × {y}，已保留实际成图。"))
 }
 
@@ -143,6 +149,12 @@ mod tests {
             .contains("1024 × 1024"));
         assert!(size_notice(&c, &[], "auto", "1K", &result).is_none());
         c.model = "gpt-image-1".into();
-        assert!(size_notice(&c, &[], "auto", "2K", &result).is_none());
+        assert!(size_notice(&c, &[], "auto", "2K", &result)
+            .unwrap()
+            .contains("发送尺寸 auto"));
+        c.model = "custom".into();
+        assert!(size_notice(&c, &[], "1:1", "2K", &result)
+            .unwrap()
+            .contains("发送尺寸 1024x1024"));
     }
 }

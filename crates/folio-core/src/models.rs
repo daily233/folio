@@ -258,6 +258,9 @@ pub enum NodeKind {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct BoardNode {
+    /// Size sent to the image endpoint, retained on generated recipes only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_size: Option<String>,
     #[serde(default)]
     pub model_label: String,
     #[serde(default)]
@@ -287,6 +290,7 @@ pub struct BoardNode {
 impl Default for BoardNode {
     fn default() -> Self {
         Self {
+            request_size: None,
             id: String::new(),
             kind: NodeKind::ImageGen,
             model_label: String::new(),
