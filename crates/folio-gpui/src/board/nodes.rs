@@ -1036,6 +1036,7 @@ impl Studio {
         let providers = self.ai.providers.clone();
         std::thread::spawn(move || {
             let mut assets = vec![];
+            let mut size_notice = None;
             let mut text = String::new();
             let result = (|| -> Result<(), String> {
                 let mut targets = Vec::new();
@@ -1089,6 +1090,9 @@ impl Studio {
                             break;
                         }
                         assets.push(external::generated(&root, &bytes, &prompt)?);
+                        if size_notice.is_none() {
+                            size_notice = ai::size_notice(&c, &refs, &ratio, resolution, &bytes);
+                        }
                         let key = id.clone();
                         let signal = token.clone();
                         let _ = done.send(Box::new(move |s, cx| {
@@ -1122,6 +1126,9 @@ impl Studio {
                 };
                 if s.library.root != root {
                     return;
+                }
+                if let Some(message) = size_notice {
+                    s.show_message(message);
                 }
                 let st = &mut s.board;
                 if st.active.as_ref().is_some_and(|b| b.id == board_id) {

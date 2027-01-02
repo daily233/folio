@@ -949,7 +949,10 @@ fn seedream(c: &ApiProviderConfig) -> bool {
             || m.contains("seedream")
             || m.contains("jimeng"))
 }
+mod gpt_image;
+pub use gpt_image::size_notice;
 enum ImageQuality {
+    Gpt26,
     Omitted,
     Dalle2,
     Dalle3,
@@ -960,6 +963,9 @@ enum ImageQuality {
 fn image_quality_mode(c: &ApiProviderConfig) -> ImageQuality {
     if c.kind != OpenAiImage || seedream(c) {
         return ImageQuality::Omitted;
+    }
+    if gpt_image::supports(c) {
+        return ImageQuality::Gpt26;
     }
     match short_model_name(c).as_str() {
         "dall-e-2" => ImageQuality::Dalle2,
@@ -976,6 +982,7 @@ pub fn image_qualities(c: &ApiProviderConfig) -> &'static [&'static str] {
         Omitted | Dalle2 => &[],
         Dalle3 => &["medium", "high"],
         GptImage1 => &["low", "medium", "high"],
+        Gpt26 => &["low", "medium", "high", "xhigh", "max"],
         Extended => &["low", "medium", "high", "xhigh"],
     }
 }
@@ -985,10 +992,11 @@ pub fn effective_image_quality(c: &ApiProviderConfig, quality: &str) -> &'static
     use ImageQuality::*;
     match (image_quality_mode(c), quality) {
         (Omitted, _) => "",
-        (Dalle3, "high" | "xhigh" | "hd") => "hd",
+        (Dalle3, "high" | "xhigh" | "max" | "hd") => "hd",
         (Dalle2 | Dalle3, _) => "standard",
-        (Extended, "xhigh") => "xhigh",
-        (_, "high" | "xhigh") => "high",
+        (Gpt26, "max") => "max",
+        (Extended | Gpt26, "xhigh") => "xhigh",
+        (_, "high" | "xhigh" | "max") => "high",
         (_, "low") => "low",
         _ => "medium",
     }
@@ -1001,7 +1009,6 @@ fn image_quality_matrix() {
     for (models, options, expected) in [
         (
             &[
-                "gpt-image-2.6-sunburst",
                 "openai/gpt-image-2.5",
                 "gpt-image-2",
                 "sunburst",
@@ -1111,6 +1118,13 @@ fn image_body(
             v["image"] = json!(data.collect::<Vec<_>>())
         }
         return Ok(("images/generations".into(), v));
+    }
+    if gpt_image::supports(c) {
+        let (w, h) = gpt_image::requested(refs, ratio, res);
+        return Ok((
+            "images/generations".into(),
+            json!({"model":model,"prompt":prompt,"size":format!("{w}x{h}"),"quality":effective_image_quality(c, quality)}),
+        ));
     }
     let dalle = model.starts_with("dall-e");
     let size = match ratio {
@@ -1883,6 +1897,28 @@ mod integration {
         (base, task)
     }
     #[test]
+    fn gpt26_generation_size_and_provider_downgrade() {
+        let (base, task) = server(1, |_, raw, _| {
+            assert!(raw.starts_with("POST /images/generations "));
+            let body: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["size"], "2560x1440");
+            assert_eq!(body["quality"], "xhigh");
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_luma8(1280, 720)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            json!({"data":[{"b64_json":B64.encode(png.into_inner())}]}).to_string()
+        });
+        let mut c = ApiProviderConfig::new(OpenAiImage);
+        c.model = "gpt-image-2.6-sunburst".into();
+        c.base_url = base;
+        c.api_key = "mock-key".into();
+        let out = run_with_quality(&c, "p", &[], "16:9", "xhigh").unwrap();
+        let message = size_notice(&c, &[], "16:9", "2K", &out.images[0]).unwrap();
+        assert!(message.contains("2560 × 1440") && message.contains("1280 × 720"));
+        task.join().unwrap();
+    }
+    #[test]
     fn multipart_and_download() {
         let (base, task) = server(2, |i, raw, url| {
             if i == 0 {
@@ -1891,7 +1927,7 @@ mod integration {
                 assert!(raw.contains("image/png"));
                 assert!(raw.contains("sample prompt"));
                 assert!(raw.contains("name=\"quality\"\r\n\r\nxhigh\r\n"));
-                assert!(raw.contains("auto"));
+                assert!(raw.contains("name=\"size\"\r\n\r\n2048x2048\r\n"));
                 assert!(raw.contains("reference-image"));
                 assert!(raw.contains("Bearer mock-key"));
                 json!({"data":[{"url":format!("{url}/image")}]}).to_string()

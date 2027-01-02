@@ -399,7 +399,7 @@ fn execute(
     if cancelled() {
         return Ok(String::new());
     }
-    let (text, calls) = if task.manual {
+    let (mut text, calls) = if task.manual {
         (
             "补全分镜图".into(),
             task.resolve(ai::Storyboard {
@@ -538,7 +538,20 @@ fn execute(
                 break;
             }
             let bytes = result.images.into_iter().next().ok_or("未返回图片")?;
+            let notice = ai::size_notice(
+                tool,
+                &selected,
+                &settings.ratio,
+                &settings.resolution,
+                &bytes,
+            );
             save(&prompt, bytes, tool, &settings, &call, previous)?;
+            if let Some(message) = notice {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&format!("第 {} 张：{message}", done + 1));
+            }
             done = done.saturating_add(1);
         }
     }
@@ -926,6 +939,7 @@ pub(super) fn quality(q: &str) -> &'static str {
         "low" => "低",
         "high" => "高",
         "xhigh" => "极高",
+        "max" => "最高",
         _ => "中",
     }
 }
@@ -1079,7 +1093,7 @@ fn quality_options(
         Some("standard") => "medium",
         Some(level) => level,
         None if q == "low" => "low",
-        None if matches!(q, "high" | "xhigh") => "high",
+        None if matches!(q, "high" | "xhigh" | "max") => "high",
         None => "medium",
     };
     (qualities, selected)
@@ -1089,6 +1103,7 @@ fn quality_options(
 fn quality_tracks_model_switches() {
     let mut c = Provider::new(ai::ProviderKind::OpenAiImage);
     for (model, count, active) in [
+        ("gpt-image-2.6-sunburst", 5, "xhigh"),
         ("gpt-image-2.5", 4, "xhigh"),
         ("gpt-image-1.5", 3, "high"),
         ("dall-e-3", 2, "high"),
@@ -1102,6 +1117,11 @@ fn quality_tracks_model_switches() {
     }
     assert_eq!(quality_options(None, "xhigh").1, "high");
     assert_eq!(quality("xhigh"), "极高");
+    c.model = "gpt-image-2.6-flare".into();
+    assert_eq!(quality_options(Some(&c), "max").1, "max");
+    assert_eq!(quality("max"), "最高");
+    c.model = "gpt-image-1".into();
+    assert_eq!(quality_options(Some(&c), "max").1, "high");
 }
 
 pub(super) fn params(
@@ -1129,10 +1149,19 @@ pub(super) fn params(
         if values.is_empty() {
             continue;
         }
+        let name = if g == 3 && qualities.contains(&"max") {
+            match r {
+                "auto" => "分辨率（跟随首图，4K 方图 2880×2880）",
+                "1:1" => "分辨率（4K 方图 2880×2880）",
+                _ => name,
+            }
+        } else {
+            name
+        };
         panel = panel.child(div().text_xs().text_color(rgb(0xbcc2d2)).child(name));
         let mut row = bar().gap_1();
         for (i, &value) in values.iter().enumerate() {
-            if i == 4 {
+            if i == 4 && g == 1 {
                 panel = panel.child(row);
                 row = bar().gap_1()
             }

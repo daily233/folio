@@ -1,5 +1,14 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2027-01-02] v0.6.24 — GPT Image 2.6 实际请求尺寸与画质
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.24-gpt-image-size) 基于 9a84ba2。清单及锁文件同步 0.6.24，兼容层只改版本。
+
+- core 的 ai.rs、ai/gpt_image.rs 将 GPT Image 2.6 的尺寸用于生成和编辑请求，自动比例取首张参考图，无图时按方图。尺寸按 16 的倍数以及最长边、总像素和宽高比限制计算。4K 方图为 2880 × 2880。新增 max，保留 xhigh。
+- GPUI board/agent.rs、board/nodes.rs 共用画质选择和实际返回尺寸检查。画布提示首个尺寸差异，Agent 逐张报告差异，保留原始成图。
+- Linux 核心库 142 通过、1 忽略，GPUI 19 + 248 通过，含本地模拟 HTTP 生图、编辑、降档提示及尺寸边界。三处 cargo check、剪藏测试、JS 语法、工作流 YAML 和 git diff --check 通过。未使用付费账户调用 AiHubMix 或官方 API，网关对自定义尺寸及 max 的实际支持待验证。
+- 下一步按授权合并发布并核对附件。
+
 ## [2027-01-02] v0.6.23 — 画布缩放、框选按钮与局部改图指令
 
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.23-region-fixes) 基于 b8fb7ed，版本清单和锁文件已同步。兼容层仅改版本。
