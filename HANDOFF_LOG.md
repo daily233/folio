@@ -1,5 +1,13 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2027-01-02] v0.6.29 — 星空滑块连续滑动磁吸 + 外部选中图片抽屉栏显示标注
+
+- **正式发布（已完成）**：Codex Cloud 分支 `codex/v0.6.29-slider-and-drawer-marks`（功能提交 `34258ef`，合并提交 `d637140c`） · Tag `v0.6.29` · https://github.com/daily233/folio/releases/tag/v0.6.29 · 单次快速发布通道 `Folio GPUI Windows`（Run `53283488070`，总耗时 15 分 18 秒，一次全绿）与 `CI`（Run `53283487927`）双绿通过；已发布 `Folio_0.6.29_x64-setup.exe`（18.17 MB，`sha256:1b2266a4b87be6eaf432feda5d6f8516a14aca1c98463c7c3b7edbe680288188`）与 `Folio-Clipper-Extension_0.6.29.zip`（0.02 MB，`sha256:eb25cb325c8d91e9b55ab0c3f69c2fe7e2479a108ef17a717337686f60ab7a85`），已更新清爽中文 Release Notes。
+
+- `crates/folio-gpui/src/{ui.rs,main.rs,settings_ai.rs,board/agent.rs,board/nodes.rs}`：为三处星空滑块（Agent 推理等级、Agent/画布生图画质等级、接口设置页推理等级）独立接入 `SliderAnim` 与单调正弦磁吸曲线 `magnetic_ratio`，支持连续拖拽跟随、经过档位磁吸阻尼与实时档位切换，以及松手/点击 140ms 三次缓出平滑归位，并在 `main.rs` 动画循环结束后自动回收已归位状态。
+- `crates/folio-gpui/src/{annotations.rs,drawer.rs,ui.rs}`：移除 `sync_marks` 与 `drawer.rs` 对 `self.preview` 的前置限制，并统一多选「查看单条」回退素材选择；在素材库外部选中带标注图片时右侧抽屉直接显示完整标注列表（编辑、删除实时同步 SQLite 与 `annotation_index`），外部自动清除 `drawing`/`drag`/`hovered`/`pulse`/`fx` 避免误入框选或空跑脉冲动画。
+- 本机 Windows 全量测试零警告零失败：`folio-gpui` 19 + 253 项通过（含 4 项新增滑块磁吸与外部抽屉单测）、`folio-core` 136 项通过（1 忽略）；清单与锁文件同步 `0.6.29`，`src/` 未改，`src-tauri/` 仅同步版本。
+
 ## [2027-01-02] v0.6.28 — 修复右侧 Agent 发送按钮被挤出与画布生图生成按钮右对齐
 
 - **正式发布（已完成）**：合并提交 `01507829`（本地零 Codex 额度直改，修复右侧 Agent 底部发送按钮在默认/窄宽度下被挤出可视区，以及画布生图节点缩短模型下拉框后遗留的「生成」按钮左偏位移，Windows 404 项测试零警告一次全绿） · Tag `v0.6.28` · https://github.com/daily233/folio/releases/tag/v0.6.28 · 单次快速发布通道 `Folio GPUI Windows`（Run `53274660996`，总耗时 15 分 38 秒，一次全绿）与 `CI`（Run `53274661155`）双绿通过；已发布 `Folio_0.6.28_x64-setup.exe`（18.19 MB，`sha256:e3bdc06b2f911b64a4a349fc0c2c22efd0c9e21d72eb039d6cd95390bafab398`）与 `Folio-Clipper-Extension_0.6.28.zip`（0.02 MB，`sha256:0eb3e075314c8a7912a3765fed45d0cd5f5b3bdaa7a87ef4f067d4442910110a`），已更新清爽中文 Release Notes。
