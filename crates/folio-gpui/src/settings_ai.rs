@@ -137,6 +137,7 @@ fn manual((kind, name): (ai::ProviderKind, &str)) -> Config {
 }
 
 pub struct Panel {
+    pub(crate) sliders: ui::Sliders,
     editor: Editor,
     catalog_scroll: ScrollHandle,
     saving: bool,
@@ -268,6 +269,7 @@ impl Panel {
             .detach();
         }
         Self {
+            sliders: HashMap::new(),
             editor: Default::default(),
             catalog_scroll: Default::default(),
             saving: false,
@@ -993,6 +995,8 @@ impl Studio {
             let levels = p.efforts(&model);
             if !levels.is_empty() {
                 form = form.child(ui::reasoning_slider(
+                    "provider",
+                    &self.ai.sliders,
                     levels,
                     p.fields[7].read(cx).value().trim(),
                     cx,

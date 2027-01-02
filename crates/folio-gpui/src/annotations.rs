@@ -166,6 +166,30 @@ pub(crate) struct Editor {
 }
 
 impl Editor {
+    fn sync_image<E>(
+        &mut self,
+        asset: &str,
+        preview: bool,
+        load: impl FnOnce() -> Result<Vec<Annotation>, E>,
+    ) -> Result<(), E> {
+        if self.asset != asset {
+            *self = Self {
+                asset: asset.to_owned(),
+                ..Default::default()
+            };
+            self.rows = load()?;
+        }
+        if !preview {
+            self.stop();
+            self.fx = media::Effects::default();
+        }
+        Ok(())
+    }
+
+    fn shows_list(&self, asset: &str) -> bool {
+        self.asset == asset && (self.drawing || !self.rows.is_empty())
+    }
+
     pub fn tick(&mut self) -> bool {
         if self.hovered.is_none() {
             self.pulse = None;
@@ -550,22 +574,19 @@ impl Studio {
             self.marks.stop();
         }
         let Some(a) = current.filter(|a| {
-            self.preview
-                && !self.player.compare
-                && a.file_type == "image"
-                && self.board.active.is_none()
+            !self.player.compare && a.file_type == "image" && self.board.active.is_none()
         }) else {
             if !self.marks.asset.is_empty() {
                 self.marks = Editor::default()
             }
             return;
         };
-        if self.marks.asset != a.id {
-            self.marks = Editor {
-                asset: a.id.clone(),
-                ..Default::default()
-            };
-            self.load_marks();
+        if let Err(e) = self.marks.sync_image(&a.id, self.preview, || {
+            self.db
+                .as_ref()
+                .map_or_else(|| Ok(Vec::new()), |db| db.annotations(&a.id))
+        }) {
+            self.error(e);
         }
     }
     fn load_marks(&mut self) {
@@ -683,7 +704,7 @@ impl Studio {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        if self.marks.asset != a.id || (!self.marks.drawing && self.marks.rows.is_empty()) {
+        if !self.marks.shows_list(&a.id) {
             return None;
         }
         if self.marks.focus.is_some() {
@@ -793,7 +814,7 @@ impl Studio {
                 bar()
                     .id(("mark", n))
                     .on_hover(cx.listener(move |s, on: &bool, _, cx| {
-                        if *on {
+                        if *on && (s.preview || s.marks.board_item.is_some()) {
                             s.marks.hovered = Some(id);
                             s.marks.pulse = Some(Instant::now());
                         } else if s.marks.hovered == Some(id) {
@@ -880,6 +901,51 @@ pub(crate) fn tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[core::prelude::v1::test]
+    fn library_selection_loads_only_visible_marks() {
+        let mut editor = Editor::default();
+        editor
+            .sync_image::<()>("image", false, || Ok(vec![sample_mark()]))
+            .unwrap();
+        assert!(editor.shows_list("image"));
+        assert!(!editor.drawing);
+        editor
+            .sync_image::<()>("blank", false, || Ok(vec![]))
+            .unwrap();
+        assert!(!editor.shows_list("blank"));
+        assert!(!editor.shows_list("image"));
+    }
+
+    fn sample_mark() -> Annotation {
+        Annotation {
+            id: 1,
+            bounds: [0., 0., 0.5, 0.5],
+            text: "note".into(),
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn leaving_preview_preserves_rows() {
+        let mut editor = Editor {
+            asset: "image".into(),
+            rows: vec![sample_mark()],
+            drawing: true,
+            drag: Some(((0., 0.), (0.5, 0.5))),
+            hovered: Some(1),
+            pulse: Some(Instant::now()),
+            ..Default::default()
+        };
+        editor.fx.turns = 1;
+        editor
+            .sync_image::<()>("image", false, || panic!("unexpected reload"))
+            .unwrap();
+        assert!(editor.shows_list("image"));
+        assert_eq!(editor.rows, vec![sample_mark()]);
+        assert!(!editor.drawing && editor.drag.is_none());
+        assert!(editor.hovered.is_none() && editor.pulse.is_none());
+        assert_eq!(editor.fx.turns, 0);
+    }
+
     #[core::prelude::v1::test]
     fn cropped_and_mirrored_coordinates_roundtrip() {
         let mut fx = media::Effects::default();

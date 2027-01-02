@@ -1317,7 +1317,18 @@ impl Render for Studio {
             self.leave_details(cx)
         }
         let current = self.selected_asset();
-        self.sync_marks(current.as_ref());
+        let inspected = current.clone().or_else(|| {
+            if self.board.active.is_none() && self.single && self.selection.ids.len() > 1 {
+                self.library
+                    .assets
+                    .iter()
+                    .find(|a| self.selection.ids.contains(&a.id))
+                    .cloned()
+            } else {
+                None
+            }
+        });
+        self.sync_marks(inspected.as_ref());
         let mut body = div().flex().flex_1().min_h_0();
         if self.left {
             body = body.child(self.sidebar(cx));
@@ -1340,7 +1351,7 @@ impl Render for Studio {
         body = body.child(middle);
         if self.right && self.cg.detail.is_none() {
             if self.board.active.is_none() {
-                body = body.child(self.inspector(current.as_ref(), w, cx))
+                body = body.child(self.inspector(inspected.as_ref(), w, cx))
             } else if self.marks.board_item.is_some()
                 && let Some(a) = current.as_ref()
             {
@@ -1502,7 +1513,7 @@ impl Render for Studio {
                     return;
                 }
                 if e.keystroke.key == "escape" {
-                    s.effort_drag = None;
+                    s.finish_slider();
                 }
                 if e.keystroke.key == "escape" && s.agent.dismiss_options() {
                     cx.stop_propagation();
@@ -1611,7 +1622,7 @@ impl Render for Studio {
                     s.depth_motion(e.position, false, cx);
                     s.player.motion(e.position, false, cx)
                 } else {
-                    s.effort_drag = None;
+                    s.finish_slider();
                 }
             }))
             .on_mouse_up(
@@ -1619,6 +1630,7 @@ impl Render for Studio {
                 cx.listener(|s, e: &MouseUpEvent, w, cx| {
                     if let Some(mut drag) = s.effort_drag.take() {
                         drag.update(e.position.x, s, w, cx);
+                        drag.finish(s);
                         cx.stop_propagation();
                         return;
                     }
@@ -2189,13 +2201,77 @@ fn effort_index(ratio: f32, count: usize) -> usize {
 pub(crate) type ApplySlider =
     std::rc::Rc<dyn Fn(&mut Studio, String, &mut Window, &mut Context<Studio>)>;
 
+fn magnetic_ratio(raw: f32, count: usize) -> f32 {
+    if count <= 1 {
+        return 0.;
+    }
+    let last = (count - 1) as f32;
+    let raw = raw.clamp(0., 1.);
+    let stop = (raw * last).round() / last;
+    let distance = (raw - stop) * last;
+    // A periodic sine detent keeps the slope positive even at the strongest catch.
+    let tau = std::f32::consts::TAU;
+    raw - 0.8 * (distance * tau).sin() / (tau * last)
+}
+
+pub(crate) type Sliders = HashMap<&'static str, SliderAnim>;
+
+pub(crate) struct SliderAnim {
+    from: f32,
+    to: f32,
+    start: std::time::Instant,
+    held: bool,
+}
+impl SliderAnim {
+    const DURATION: f32 = 0.14;
+
+    fn settle(&mut self, target: f32) {
+        // A click already started easing toward this stop on mouse down.
+        if self.to != target {
+            self.from = self.ratio();
+            self.to = target;
+            self.start = std::time::Instant::now();
+        }
+        self.held = false;
+    }
+    fn sample(&self, seconds: f32) -> f32 {
+        let t = (seconds / Self::DURATION).clamp(0., 1.);
+        if t == 1. {
+            return self.to;
+        }
+        self.from + (self.to - self.from) * (1. - (1. - t).powi(3))
+    }
+    fn ratio(&self) -> f32 {
+        self.sample(self.start.elapsed().as_secs_f32())
+    }
+    pub(crate) fn running(&self) -> bool {
+        self.held || self.start.elapsed().as_secs_f32() < Self::DURATION
+    }
+}
+
+impl Studio {
+    fn finish_slider(&mut self) {
+        if let Some(drag) = self.effort_drag.take() {
+            drag.finish(self);
+        }
+    }
+}
+
 pub(crate) struct EffortDrag {
+    press: Pixels,
+    pickup_offset: Option<f32>,
+    key: &'static str,
     bounds: Bounds<Pixels>,
     levels: Vec<String>,
     active: usize,
     apply: ApplySlider,
 }
 impl EffortDrag {
+    fn finish(self, s: &mut Studio) {
+        if let Some(anim) = s.ai.sliders.get_mut(self.key) {
+            anim.settle(self.active as f32 / (self.levels.len() - 1) as f32);
+        }
+    }
     fn update(&mut self, x: Pixels, s: &mut Studio, w: &mut Window, cx: &mut Context<Studio>) {
         let width = f32::from(self.bounds.size.width);
         let inset = NEBULA_PAD + NEBULA_THUMB_R;
@@ -2203,17 +2279,34 @@ impl EffortDrag {
         if span <= 0. {
             return;
         }
-        let ratio = (f32::from(x - self.bounds.origin.x) - inset) / span;
-        let index = effort_index(ratio, self.levels.len());
+        let raw = |x: Pixels| (f32::from(x - self.bounds.origin.x) - inset) / span;
+        let ratio = raw(x);
+        let count = self.levels.len();
+        let index = effort_index(ratio, count);
+        if let Some(anim) = s.ai.sliders.get_mut(self.key) {
+            if self.pickup_offset.is_none() && f32::from(x - self.press).abs() > 2. {
+                // Fade only the gap at pickup. A grab on the thumb tracks immediately.
+                self.pickup_offset = Some(anim.ratio() - magnetic_ratio(raw(self.press), count));
+                anim.start = std::time::Instant::now();
+            }
+            if let Some(offset) = self.pickup_offset {
+                anim.to = magnetic_ratio(ratio, count);
+                anim.from = (anim.to + offset).clamp(0., 1.);
+            } else {
+                anim.to = index as f32 / (count - 1) as f32;
+            }
+        }
+        cx.notify();
         if index != self.active {
             self.active = index;
             (self.apply)(s, self.levels[index].clone(), w, cx);
-            cx.notify();
         }
     }
 }
 
 pub(crate) fn nebula_slider(
+    key: &'static str,
+    sliders: &Sliders,
     heading: &'static str,
     readout: String,
     levels: Vec<String>,
@@ -2228,7 +2321,7 @@ pub(crate) fn nebula_slider(
     let active = levels.iter().position(|v| v == value).unwrap_or(0);
     let count = levels.len();
     let last = (count - 1) as f32;
-    let ratio = active as f32 / last;
+    let ratio = sliders.get(key).map_or(active as f32 / last, SliderAnim::ratio);
     let region = board::Region::default();
     let paint_region = region.clone();
     let secs = anim_seconds();
@@ -2454,7 +2547,20 @@ pub(crate) fn nebula_slider(
                     cx.listener(move |s, e: &MouseDownEvent, w, cx| {
                         cx.stop_propagation();
                         w.prevent_default();
+                        s.finish_slider();
+                        s.ai.sliders.insert(
+                            key,
+                            SliderAnim {
+                                from: ratio,
+                                to: ratio,
+                                start: std::time::Instant::now(),
+                                held: true,
+                            },
+                        );
                         let mut drag = EffortDrag {
+                            press: e.position.x,
+                            pickup_offset: None,
+                            key,
                             bounds: region.get(),
                             levels: levels.clone(),
                             active,
@@ -2468,6 +2574,8 @@ pub(crate) fn nebula_slider(
 }
 
 pub(crate) fn reasoning_slider(
+    key: &'static str,
+    sliders: &Sliders,
     levels: Vec<String>,
     value: &str,
     cx: &Context<Studio>,
@@ -2485,6 +2593,8 @@ pub(crate) fn reasoning_slider(
     };
     let tick_labels: Vec<&'static str> = levels.iter().map(|l| effort_label(l)).collect();
     nebula_slider(
+        key,
+        sliders,
         "推理等级",
         readout,
         levels,
@@ -2516,4 +2626,55 @@ fn reasoning_stops() {
     let (right_cx, right_fill) = nebula_thumb_center(240., 1.);
     assert_eq!(right_cx + NEBULA_THUMB_R, 240. - NEBULA_PAD);
     assert_eq!(right_fill, 240.);
+}
+
+#[core::prelude::v1::test]
+fn magnetic_detents() {
+    for count in [0, 1] {
+        assert_eq!(magnetic_ratio(0.8, count), 0.);
+    }
+    for count in 2..=12 {
+        assert_eq!(magnetic_ratio(-1., count), 0.);
+        assert_eq!(magnetic_ratio(2., count), 1.);
+        let last = (count - 1) as f32;
+        for i in 0..count {
+            let stop = i as f32 / last;
+            assert_eq!(magnetic_ratio(stop, count), stop);
+            for delta in [-0.15, 0.15] {
+                let raw = stop + delta / last;
+                if (0.0..=1.0).contains(&raw) {
+                    assert!((magnetic_ratio(raw, count) - stop).abs() < (raw - stop).abs());
+                }
+            }
+        }
+        let mut prev = 0.;
+        for i in 0..=10000 {
+            let next = magnetic_ratio(i as f32 / 10000., count);
+            assert!(next >= prev);
+            prev = next;
+        }
+    }
+}
+
+#[core::prelude::v1::test]
+fn slider_settles_at_stop() {
+    let mut anim = SliderAnim {
+        from: 0.1,
+        to: 0.41,
+        start: std::time::Instant::now() - Duration::from_secs(1),
+        held: true,
+    };
+    anim.settle(0.5);
+    assert!(!anim.held);
+    assert_eq!(anim.from, 0.41);
+    assert_eq!(anim.to, 0.5);
+    assert_eq!(anim.sample(0.), anim.from);
+    let mut prev = anim.from;
+    for ms in (10..140).step_by(10) {
+        let next = anim.sample(ms as f32 / 1000.);
+        assert!(next > prev && next < anim.to && next - prev < 0.02);
+        prev = next;
+    }
+    assert_eq!(anim.sample(0.14), anim.to);
+    assert_eq!(anim.sample(1.), anim.to);
 }

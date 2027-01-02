@@ -1201,6 +1201,7 @@ pub(super) fn params(
     res: &str,
     r: &str,
     count: u8,
+    sliders: &ui::Sliders,
     node_menu: bool,
     cx: &Context<Studio>,
     select: impl Fn(&mut Studio, usize, &'static str) + Clone + 'static,
@@ -1427,6 +1428,8 @@ pub(super) fn params(
                 .border_color(rgba(0xffffff12))
                 .bg(rgb(0x121318))
                 .child(ui::nebula_slider(
+                    prefix,
+                    sliders,
                     "画质等级",
                     q_readout,
                     q_levels,
@@ -3012,6 +3015,7 @@ impl Studio {
                         &p.options.resolution,
                         &p.options.ratio,
                         p.options.count,
+                        &self.ai.sliders,
                         false,
                         cx,
                         |s, g, v| {
@@ -3199,6 +3203,8 @@ impl Studio {
                             .border_color(rgba(0xffffff12))
                             .bg(rgb(0x121318))
                             .child(ui::reasoning_slider(
+                                "reasoning",
+                                &self.ai.sliders,
                                 levels,
                                 &p.options.reasoning,
                                 cx,
