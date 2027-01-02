@@ -143,6 +143,7 @@ impl Studio {
     fn new(w: &mut Window, cx: &mut Context<Self>, note_style: Option<String>) -> Self {
         cx.observe_window_activation(w, |s, w, cx| {
             if !w.is_window_active() {
+                s.finish_slider();
                 s.viewer.cancel();
                 s.player.cancel_gesture();
                 s.marks.drag = None;

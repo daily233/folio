@@ -1609,31 +1609,17 @@ impl Render for Studio {
                 }
             }))
             .on_key_down(cx.listener(Self::key))
-            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, w, cx| {
+            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
                 if e.pressed_button == Some(MouseButton::Left) {
-                    if let Some(mut drag) = s.effort_drag.take() {
-                        drag.update(e.position.x, s, w, cx);
-                        s.effort_drag = Some(drag);
-                        cx.stop_propagation();
-                        return;
-                    }
                     s.scrub_board(e.position.x, false, cx);
                     s.grade_motion(e.position, false, cx);
                     s.depth_motion(e.position, false, cx);
                     s.player.motion(e.position, false, cx)
-                } else {
-                    s.finish_slider();
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|s, e: &MouseUpEvent, w, cx| {
-                    if let Some(mut drag) = s.effort_drag.take() {
-                        drag.update(e.position.x, s, w, cx);
-                        drag.finish(s);
-                        cx.stop_propagation();
-                        return;
-                    }
+                cx.listener(|s, e: &MouseUpEvent, _, cx| {
                     s.scrub_board(e.position.x, true, cx);
                     s.player.motion(e.position, true, cx);
                     s.end_drag();
@@ -1675,7 +1661,21 @@ impl Render for Studio {
                 }),
             )
             .child({
-                let motion = cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                let motion = cx.listener(|s, e: &MouseMoveEvent, w, cx| {
+                    // Occluding popups hide the root hitbox, so capture before bubbling.
+                    if s.effort_drag.is_some() {
+                        if e.pressed_button == Some(MouseButton::Left) {
+                            if let Some(mut drag) = s.effort_drag.take() {
+                                drag.update(e.position.x, s, w, cx);
+                                s.effort_drag = Some(drag);
+                            }
+                        } else {
+                            s.finish_slider();
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
                     if s.marquee.is_some() {
                         if e.pressed_button != Some(MouseButton::Left) {
                             s.marquee = None;
@@ -1686,7 +1686,16 @@ impl Render for Studio {
                         cx.stop_propagation();
                     }
                 });
-                let release = cx.listener(|s, e: &MouseUpEvent, _, cx| {
+                let release = cx.listener(|s, e: &MouseUpEvent, w, cx| {
+                    if e.button == MouseButton::Left
+                        && let Some(mut drag) = s.effort_drag.take()
+                    {
+                        drag.update(e.position.x, s, w, cx);
+                        drag.finish(s);
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                     if e.button == MouseButton::Left && s.marquee.is_some() {
                         s.finish_marquee(e.position);
                         cx.stop_propagation();
@@ -2250,7 +2259,7 @@ impl SliderAnim {
 }
 
 impl Studio {
-    fn finish_slider(&mut self) {
+    pub(crate) fn finish_slider(&mut self) {
         if let Some(drag) = self.effort_drag.take() {
             drag.finish(self);
         }
@@ -2272,30 +2281,42 @@ impl EffortDrag {
             anim.settle(self.active as f32 / (self.levels.len() - 1) as f32);
         }
     }
-    fn update(&mut self, x: Pixels, s: &mut Studio, w: &mut Window, cx: &mut Context<Studio>) {
+    fn track(&mut self, x: Pixels, anim: &mut SliderAnim) -> usize {
         let width = f32::from(self.bounds.size.width);
         let inset = NEBULA_PAD + NEBULA_THUMB_R;
         let span = width - 2. * inset;
         if span <= 0. {
-            return;
+            return self.active;
         }
         let raw = |x: Pixels| (f32::from(x - self.bounds.origin.x) - inset) / span;
         let ratio = raw(x);
         let count = self.levels.len();
         let index = effort_index(ratio, count);
-        if let Some(anim) = s.ai.sliders.get_mut(self.key) {
-            if self.pickup_offset.is_none() && f32::from(x - self.press).abs() > 2. {
-                // Fade only the gap at pickup. A grab on the thumb tracks immediately.
-                self.pickup_offset = Some(anim.ratio() - magnetic_ratio(raw(self.press), count));
-                anim.start = std::time::Instant::now();
-            }
-            if let Some(offset) = self.pickup_offset {
-                anim.to = magnetic_ratio(ratio, count);
-                anim.from = (anim.to + offset).clamp(0., 1.);
-            } else {
-                anim.to = index as f32 / (count - 1) as f32;
-            }
+        let on_thumb = (raw(self.press) - anim.from).abs() * span <= NEBULA_THUMB_R;
+        let threshold = if on_thumb { 0. } else { 2. };
+        if self.pickup_offset.is_none() && f32::from(x - self.press).abs() > threshold {
+            // Fade the gap from a track click without delaying motion on the thumb.
+            self.pickup_offset = Some(anim.ratio() - magnetic_ratio(raw(self.press), count));
+            anim.start = std::time::Instant::now();
         }
+        if let Some(offset) = self.pickup_offset {
+            anim.to = magnetic_ratio(ratio, count);
+            anim.from = if ratio <= 0. || ratio >= 1. {
+                anim.to
+            } else {
+                (anim.to + offset).clamp(0., 1.)
+            };
+        } else {
+            anim.to = index as f32 / (count - 1) as f32;
+        }
+        index
+    }
+
+    fn update(&mut self, x: Pixels, s: &mut Studio, w: &mut Window, cx: &mut Context<Studio>) {
+        let Some(anim) = s.ai.sliders.get_mut(self.key) else {
+            return;
+        };
+        let index = self.track(x, anim);
         cx.notify();
         if index != self.active {
             self.active = index;
@@ -2677,4 +2698,77 @@ fn slider_settles_at_stop() {
     }
     assert_eq!(anim.sample(0.14), anim.to);
     assert_eq!(anim.sample(1.), anim.to);
+}
+
+#[cfg(test)]
+fn slider_gesture(press: f32) -> (EffortDrag, SliderAnim) {
+    // Five stops at x = 14, 64, 114, 164, 214.
+    let anim = SliderAnim {
+        from: 0.25,
+        to: 0.25,
+        start: std::time::Instant::now(),
+        held: true,
+    };
+    let drag = EffortDrag {
+        press: px(press),
+        pickup_offset: None,
+        key: "test",
+        bounds: Bounds::new(point(px(0.), px(0.)), size(px(228.), px(28.))),
+        levels: (0..5).map(|i| i.to_string()).collect(),
+        active: 1,
+        apply: std::rc::Rc::new(|_, _, _, _| unreachable!()),
+    };
+    (drag, anim)
+}
+
+#[core::prelude::v1::test]
+fn slider_press_drag_and_release() {
+    let (mut drag, mut anim) = slider_gesture(64.);
+    assert_eq!(drag.track(drag.press, &mut anim), 1);
+    assert_eq!(drag.track(px(65.), &mut anim), 1);
+    assert_eq!(drag.pickup_offset, Some(0.));
+    assert!(anim.ratio() > 0.25 && anim.ratio() < 0.255);
+    let mut previous = anim.ratio();
+    for x in 66..=152 {
+        let index = drag.track(px(x as f32), &mut anim);
+        let expected = match x {
+            ..=88 => 1,
+            89..=138 => 2,
+            _ => 3,
+        };
+        assert_eq!(index, expected);
+        assert!(anim.ratio() > previous && anim.ratio() - previous < 0.01);
+        previous = anim.ratio();
+    }
+    assert!(previous > 0.69 && previous < 0.75);
+    anim.settle(0.75);
+    assert_eq!(anim.sample(0.), previous);
+    assert_eq!(anim.sample(0.14), 0.75);
+    assert!(!anim.held);
+}
+
+#[core::prelude::v1::test]
+fn slider_pickup_preserves_grab_offset_and_clamps_edges() {
+    let (mut drag, mut anim) = slider_gesture(69.);
+    drag.track(drag.press, &mut anim);
+    drag.track(px(70.), &mut anim);
+    let offset = 0.25 - magnetic_ratio(0.275, 5);
+    assert_eq!(drag.pickup_offset, Some(offset));
+    assert_eq!(anim.sample(0.), magnetic_ratio(0.28, 5) + offset);
+    assert_eq!(drag.track(px(240.), &mut anim), 4);
+    assert_eq!(anim.ratio(), 1.);
+    assert_eq!(drag.track(px(-10.), &mut anim), 0);
+    assert_eq!(anim.ratio(), 0.);
+}
+
+#[core::prelude::v1::test]
+fn slider_click_keeps_easing_through_release() {
+    let (mut drag, mut anim) = slider_gesture(214.);
+    let start = anim.start;
+    assert_eq!(drag.track(drag.press, &mut anim), 4);
+    anim.settle(1.);
+    assert_eq!(anim.start, start);
+    assert_eq!(anim.sample(0.), 0.25);
+    assert!(anim.sample(0.07) > 0.25 && anim.sample(0.07) < 1.);
+    assert_eq!(anim.sample(0.14), 1.);
 }
