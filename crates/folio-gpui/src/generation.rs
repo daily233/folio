@@ -83,6 +83,280 @@ impl Job {
             )
     }
 }
+fn folio_f_contour() -> Vec<(f32, f32)> {
+    // Rounded Folio 'F' silhouette normalized to a 48x48 viewBox (no colored outer box).
+    let corners: [(f32, f32); 10] = [
+        (14.5, 9.2),
+        (35.5, 9.2),
+        (35.5, 17.2),
+        (22.2, 17.2),
+        (22.2, 21.6),
+        (32.2, 21.6),
+        (32.2, 29.2),
+        (22.2, 29.2),
+        (22.2, 38.8),
+        (14.5, 38.8),
+    ];
+    let n = corners.len();
+    let mut pts = Vec::with_capacity(n * 5);
+    for i in 0..n {
+        let prev = corners[(i + n - 1) % n];
+        let curr = corners[i];
+        let next = corners[(i + 1) % n];
+        let (dx1, dy1) = (curr.0 - prev.0, curr.1 - prev.1);
+        let (dx2, dy2) = (next.0 - curr.0, next.1 - curr.1);
+        let len1 = dx1.hypot(dy1).max(1e-4);
+        let len2 = dx2.hypot(dy2).max(1e-4);
+        let r = 1.6_f32.min(len1 * 0.35).min(len2 * 0.35);
+        let p0 = (curr.0 - dx1 / len1 * r, curr.1 - dy1 / len1 * r);
+        let p1 = (curr.0 + dx2 / len2 * r, curr.1 + dy2 / len2 * r);
+        for s in 0..=4 {
+            let t = s as f32 / 4.;
+            let u = 1. - t;
+            let x = u * u * p0.0 + 2. * u * t * curr.0 + t * t * p1.0;
+            let y = u * u * p0.1 + 2. * u * t * curr.1 + t * t * p1.1;
+            pts.push((x / 48., y / 48.));
+        }
+    }
+    pts
+}
+
+fn resample_closed(pts: &[(f32, f32)], count: usize) -> Vec<(f32, f32)> {
+    let n = pts.len();
+    if n < 2 || count == 0 {
+        return vec![];
+    }
+    let mut cum = Vec::with_capacity(n + 1);
+    cum.push(0.0_f32);
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        cum.push(cum[i] + (b.0 - a.0).hypot(b.1 - a.1));
+    }
+    let total = *cum.last().unwrap_or(&1.);
+    if total <= 1e-5 {
+        return vec![pts[0]; count];
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut seg = 0;
+    for k in 0..count {
+        let target = total * (k as f32 / count as f32);
+        while seg + 1 < n && cum[seg + 1] < target {
+            seg += 1;
+        }
+        let seg_len = (cum[seg + 1] - cum[seg]).max(1e-6);
+        let t = ((target - cum[seg]) / seg_len).clamp(0., 1.);
+        let a = pts[seg];
+        let b = pts[(seg + 1) % n];
+        out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+    }
+    out
+}
+
+pub(crate) fn folio_backdrop(scale: f32, animating: bool, secs: f32) -> Div {
+    div().absolute().inset_0().child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let w = f32::from(bounds.size.width);
+                let h = f32::from(bounds.size.height);
+                if w < 12. || h < 12. {
+                    return;
+                }
+                let side = (w.min(h) * 0.48).clamp(44. * scale.max(0.4), 136. * scale.max(0.5));
+                let ox = f32::from(bounds.origin.x) + (w - side) * 0.5;
+                let oy = f32::from(bounds.origin.y) + (h - side) * 0.46;
+                let to_pt = |(u, v): (f32, f32)| point(px(ox + u * side), px(oy + v * side));
+                let contour = folio_f_contour();
+                if contour.len() < 3 {
+                    return;
+                }
+                // Monochrome dark engraved 'F' fill (no bright color, no outer square).
+                let mut fill_path = PathBuilder::fill();
+                fill_path.move_to(to_pt(contour[0]));
+                for &p in &contour[1..] {
+                    fill_path.line_to(to_pt(p));
+                }
+                fill_path.close();
+                if let Ok(built) = fill_path.build() {
+                    let fill_alpha = if animating {
+                        let breath = 0.5 + 0.5 * (secs * std::f32::consts::TAU / 2.6).sin();
+                        (14. + breath * 10.) as u32
+                    } else {
+                        16
+                    };
+                    window.paint_path(built, rgba(0xffffff00 | fill_alpha));
+                }
+                // Subtle monochrome base outline.
+                let base_w = (side / 64.).clamp(0.85, 1.5);
+                let mut outline = PathBuilder::stroke(px(base_w));
+                outline.move_to(to_pt(contour[0]));
+                for &p in &contour[1..] {
+                    outline.line_to(to_pt(p));
+                }
+                outline.line_to(to_pt(contour[0]));
+                if let Ok(built) = outline.build() {
+                    window.paint_path(built, rgba(if animating { 0xffffff24 } else { 0xffffff20 }));
+                }
+                if !animating {
+                    return;
+                }
+                // Flowing breathing light traveling smoothly along the 'F' perimeter.
+                let ring = resample_closed(&contour, 144);
+                let total = ring.len();
+                let phase = (secs / 2.6).rem_euclid(1.0);
+                let breath = 0.58 + 0.42 * (0.5 + 0.5 * (secs * std::f32::consts::TAU / 2.6).sin());
+                for (offset, strength) in [(0.0_f32, 1.0_f32), (0.5_f32, 0.34_f32)] {
+                    let head = ((phase + offset).rem_euclid(1.0) * total as f32) as usize;
+                    let span = (total as f32 * 0.28) as usize;
+                    for step in 0..span {
+                        let t = step as f32 / span.max(1) as f32;
+                        // Smooth bell taper peaking near the leading front of the light ribbon.
+                        let envelope = (std::f32::consts::PI * t).sin().powf(1.35);
+                        let intensity = envelope * breath * strength;
+                        if intensity < 0.03 {
+                            continue;
+                        }
+                        let i0 = (head + total - span + step) % total;
+                        let i1 = (i0 + 1) % total;
+                        let p0 = to_pt(ring[i0]);
+                        let p1 = to_pt(ring[i1]);
+                        // Soft outer mist halo.
+                        let halo_a = (intensity * 110.).clamp(0., 255.) as u32;
+                        let mut halo = PathBuilder::stroke(px((base_w * 3.4).max(2.4)));
+                        halo.move_to(p0);
+                        halo.line_to(p1);
+                        if let Ok(seg) = halo.build() {
+                            window.paint_path(seg, rgba(0xd8e8ff00 | halo_a));
+                        }
+                        // Crisp cold-white core flow along 'F'.
+                        let core_a = (intensity * 225.).clamp(0., 255.) as u32;
+                        let mut core = PathBuilder::stroke(px((base_w * 1.45).max(1.2)));
+                        core.move_to(p0);
+                        core.line_to(p1);
+                        if let Ok(seg) = core.build() {
+                            window.paint_path(seg, rgba(0xf4f8ff00 | core_a));
+                        }
+                    }
+                }
+            },
+        )
+        .size_full(),
+    )
+}
+
+impl Job {
+    pub fn canvas_overlay(
+        &self,
+        scale: f32,
+        has_image: bool,
+        cx: &Context<Studio>,
+        cancel: impl Fn(&mut Studio) + 'static,
+    ) -> Div {
+        let secs = self.started_at.elapsed().as_secs_f32();
+        let value = fraction(self.done, self.total, secs);
+        let status = if self.cancelled() {
+            "正在停止…".into()
+        } else if let Some(stage) = self.stage {
+            stage.into()
+        } else if self.total > 1 {
+            format!(
+                "生成中 {}/{}",
+                self.done.saturating_add(1).min(self.total),
+                self.total
+            )
+        } else {
+            "生成中".into()
+        };
+        let pct = format!("{:.0}%", value * 100.);
+        let elapsed = format!("{}s", secs as u64);
+        let dock = stack()
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .px_3()
+            .pt_5()
+            .pb_2p5()
+            .gap_1p5()
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(rgba(0x10111600), 0.),
+                linear_color_stop(rgba(0x101116ea), 0.72),
+            ))
+            .child(
+                bar()
+                    .gap_1p5()
+                    .text_xs()
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(rgba(0xe5eeffc8)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgba(0xf4f6fceb))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(status),
+                    )
+                    .child(div().text_color(rgba(0xffffff55)).child("·"))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(rgb(0xdbeafe))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(pct),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(rgba(0xffffff70))
+                            .child(elapsed),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        button("stop-render", "取消", cx, move |s, _, _| cancel(s))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .h(px(21.))
+                            .px_2()
+                            .rounded_md()
+                            .bg(rgba(0xffffff1a))
+                            .hover(|d| d.bg(rgba(0xffffff30)))
+                            .text_color(rgba(0xf4f6fcd8)),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(4.))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(rgba(0xffffff1a))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(value))
+                            .rounded_full()
+                            .bg(linear_gradient(
+                                90.,
+                                linear_color_stop(rgb(0x5b8def), 0.),
+                                linear_color_stop(rgb(0x9fd7ff), 1.),
+                            )),
+                    ),
+            );
+        div()
+            .absolute()
+            .inset_0()
+            .when(has_image, |d| d.bg(rgba(0x10111688)))
+            .child(folio_backdrop(scale, true, secs))
+            .child(dock)
+    }
+}
+
 fn fraction(done: u8, total: u8, seconds: f32) -> f32 {
     let total = total.max(1);
     if done >= total {

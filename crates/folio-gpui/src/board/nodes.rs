@@ -46,6 +46,9 @@ impl State {
         self.edges.clear();
         self.close_menus();
     }
+    pub(crate) fn animating_slider(&self) -> bool {
+        self.params
+    }
     pub fn close_menus(&mut self) {
         self.pending = None;
         self.params = false;
@@ -1034,6 +1037,12 @@ impl Studio {
             .running
             .insert(id.clone(), generation::Job::new(token.clone(), 0, count));
         st.graph.errors.remove(&id);
+        st.graph.close_menus();
+        st.graph.end_edit();
+        if st.graph.expanded == Some(true) {
+            st.graph.expanded = None;
+            self.prompt_expanded = None;
+        }
         let providers = self.ai.providers.clone();
         std::thread::spawn(move || {
             let mut assets = vec![];
@@ -1212,7 +1221,7 @@ impl Studio {
             let x = n.x * v.k + v.x;
             let y = n.y * v.k + v.y;
             let size = st.region.get().size;
-            if show_card(st, n) {
+            if show_card(st, n) && !ai.running.contains_key(&n.id) {
                 composer = Some(creation(window, st, n, ai, bars, library, decoder, cx));
             }
             if x + n.w * v.k < 0.
@@ -1277,13 +1286,19 @@ impl Studio {
                 let mut preview = stack()
                     .relative()
                     .flex_1()
-                    .bg(rgb(0x18181d))
+                    .bg(linear_gradient(
+                        155.,
+                        linear_color_stop(rgb(0x181920), 0.),
+                        linear_color_stop(rgb(0x101116), 1.),
+                    ))
+                    .border_1()
+                    .border_color(rgba(0xffffff14))
                     .rounded_lg()
                     .overflow_hidden()
                     .justify_center()
                     .items_center();
                 let current = output_index(n, &st.graph);
-                if let Some(asset) = n
+                let has_image = if let Some(asset) = n
                     .output_asset_ids
                     .get(current)
                     .and_then(|id| library.assets.iter().find(|a| a.id == *id))
@@ -1296,25 +1311,36 @@ impl Studio {
                             output_tier(n, v, scale),
                             Default::default(),
                         ))
-                    })
+                    });
+                    true
                 } else {
-                    preview =
-                        preview.child(icon("image").size(coord(44. * k)).text_color(rgb(0x505363)))
-                }
+                    if busy.is_none() {
+                        preview = preview.child(generation::folio_backdrop(k as f32, false, 0.));
+                        if n.w * k >= 120. && n.h * k >= 96. {
+                            let caption = format!(
+                                "{} · {}",
+                                ai::resolution(&n.resolution),
+                                n.aspect_ratio
+                            );
+                            preview = preview.child(
+                                div()
+                                    .absolute()
+                                    .bottom(coord(10. * k))
+                                    .text_size(coord((11. * k).clamp(9., 13.)))
+                                    .text_color(rgba(0xffffff38))
+                                    .child(caption),
+                            );
+                        }
+                    }
+                    false
+                };
                 if let Some(job) = busy {
                     let key = n.id.clone();
-                    preview = preview.child(
-                        stack()
-                            .absolute()
-                            .inset_0()
-                            .justify_center()
-                            .bg(rgba(0x10101499))
-                            .child(job.view(cx, move |s| {
-                                if let Some(j) = s.ai.running.get(&key) {
-                                    j.cancel();
-                                }
-                            })),
-                    );
+                    preview = preview.child(job.canvas_overlay(k as f32, has_image, cx, move |s| {
+                        if let Some(j) = s.ai.running.get(&key) {
+                            j.cancel();
+                        }
+                    }));
                 } else if !st.moving() && !n.output_asset_ids.is_empty() {
                     let hidden = !st.graph.selected.contains(&n.id);
                     let node_id = n.id.clone();
@@ -3543,10 +3569,12 @@ fn creation(
             .overflow_hidden()
             .min_h_0()
             .min_w_0()
-            .max_h(px(155.));
+            .gap_0p5()
+            .max_h(px(184.));
         for (j, p) in providers.iter().enumerate() {
             let provider = p.id.clone();
             let id = n.id.clone();
+            let active = current.is_some_and(|c| c.id == p.id);
             list = list.child(
                 button(("image-provider", j), "", cx, move |s, _, _| {
                     s.board.graph.close_menus();
@@ -3554,10 +3582,50 @@ fn creation(
                     s.board.graph.errors.remove(&id);
                     s.change_node(&id, |n| n.provider_id = Some(provider.clone()))
                 })
-                .map(|d| icons::model_row(d, p)),
+                .h(px(34.))
+                .px_2p5()
+                .rounded_xl()
+                .bg(if active {
+                    rgba(0xffffff16)
+                } else {
+                    rgba(0x00000000)
+                })
+                .hover(|d| {
+                    d.bg(if active {
+                        rgba(0xffffff1c)
+                    } else {
+                        rgba(0xffffff0c)
+                    })
+                })
+                .map(|d| icons::model_row(d, p))
+                .when(active, |d| {
+                    d.child(div().text_xs().text_color(rgb(0xffffff)).child("✓"))
+                }),
             )
         }
-        menu = Some(ui::vertical(stack().max_h(px(155.)), &bars.providers, list))
+        menu = Some(
+            stack()
+                .w_full()
+                .child(
+                    bar()
+                        .px_3()
+                        .pt_2p5()
+                        .pb_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgba(0xffffff80))
+                                .child("生图模型"),
+                        )
+                        .child(div().flex_1()),
+                )
+                .child(div().px_1p5().pb_2().child(ui::vertical(
+                    stack().max_h(px(184.)),
+                    &bars.providers,
+                    list,
+                ))),
+        )
     }
     let trigger = Region::default();
     let empty = providers.is_empty();
@@ -3644,15 +3712,16 @@ fn creation(
                     .snap_to_window_with_margin(px(8.))
                     .child(
                         stack()
-                            .w(px(328.))
+                            .w(px(344.))
                             .min_w_0()
                             .min_h_0()
                             .overflow_hidden()
                             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .p_3()
-                            .rounded_xl()
-                            .bg(rgb(0x242732))
+                            .rounded_2xl()
+                            .bg(rgb(0x15161c))
+                            .border_1()
+                            .border_color(rgba(0xffffff16))
                             .shadow_lg()
                             .occlude()
                             .on_mouse_down_out(cx.listener(move |s, e: &MouseDownEvent, _, cx| {

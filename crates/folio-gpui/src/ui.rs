@@ -2141,6 +2141,11 @@ pub(crate) fn floating_list_except<const N: usize>(
     )
 }
 
+pub(crate) fn anim_seconds() -> f32 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32()
+}
+
 pub(crate) fn effort_label(level: &str) -> &'static str {
     match level {
         "off" | "none" => "关",
@@ -2152,26 +2157,54 @@ pub(crate) fn effort_label(level: &str) -> &'static str {
         _ => "默认",
     }
 }
+pub(crate) fn effort_en(level: &str) -> &'static str {
+    match level {
+        "off" | "none" => "Off",
+        "minimal" => "Minimal",
+        "low" => "Low",
+        "medium" => "Medium",
+        "high" => "High",
+        "xhigh" => "XHigh",
+        "max" => "Max",
+        _ => "Auto",
+    }
+}
+
+const NEBULA_TRACK_H: f32 = 28.;
+const NEBULA_PAD: f32 = 2.;
+const NEBULA_THUMB_R: f32 = (NEBULA_TRACK_H - 2. * NEBULA_PAD) * 0.5;
+
+fn nebula_thumb_center(width: f32, ratio: f32) -> (f32, f32) {
+    let min_cx = NEBULA_PAD + NEBULA_THUMB_R;
+    let max_cx = (width - NEBULA_PAD - NEBULA_THUMB_R).max(min_cx);
+    let cx = min_cx + ratio.clamp(0., 1.) * (max_cx - min_cx);
+    let fill_w = (cx + NEBULA_THUMB_R + NEBULA_PAD).min(width);
+    (cx, fill_w)
+}
+
 fn effort_index(ratio: f32, count: usize) -> usize {
     (ratio.clamp(0., 1.) * count.saturating_sub(1) as f32).round() as usize
 }
-type ApplyEffort = fn(&mut Studio, String, &mut Window, &mut Context<Studio>);
+
+pub(crate) type ApplySlider =
+    std::rc::Rc<dyn Fn(&mut Studio, String, &mut Window, &mut Context<Studio>)>;
+
 pub(crate) struct EffortDrag {
     bounds: Bounds<Pixels>,
     levels: Vec<String>,
     active: usize,
-    apply: ApplyEffort,
+    apply: ApplySlider,
 }
 impl EffortDrag {
     fn update(&mut self, x: Pixels, s: &mut Studio, w: &mut Window, cx: &mut Context<Studio>) {
         let width = f32::from(self.bounds.size.width);
-        if width <= 0. {
+        let inset = NEBULA_PAD + NEBULA_THUMB_R;
+        let span = width - 2. * inset;
+        if span <= 0. {
             return;
         }
-        let index = effort_index(
-            f32::from(x - self.bounds.origin.x) / width,
-            self.levels.len(),
-        );
+        let ratio = (f32::from(x - self.bounds.origin.x) - inset) / span;
+        let index = effort_index(ratio, self.levels.len());
         if index != self.active {
             self.active = index;
             (self.apply)(s, self.levels[index].clone(), w, cx);
@@ -2179,83 +2212,243 @@ impl EffortDrag {
         }
     }
 }
-pub(crate) fn reasoning_slider(
+
+pub(crate) fn nebula_slider(
+    heading: &'static str,
+    readout: String,
     levels: Vec<String>,
+    tick_labels: Vec<&'static str>,
     value: &str,
     cx: &Context<Studio>,
-    apply: ApplyEffort,
+    apply: ApplySlider,
 ) -> Div {
     if levels.len() < 2 {
         return div();
     }
     let active = levels.iter().position(|v| v == value).unwrap_or(0);
-    let current = &levels[active];
-    let title = if current.is_empty() {
-        "默认".into()
-    } else {
-        format!("{} · {current}", effort_label(current))
-    };
+    let count = levels.len();
+    let last = (count - 1) as f32;
+    let ratio = active as f32 / last;
     let region = board::Region::default();
-    let last = (levels.len() - 1) as f32;
-    let mut rail = board::track(
-        div().relative().child(board::measure(region.clone())),
-        active as f32 / last,
-        false,
-    );
-    let mut labels = div().relative().w_full().h(px(18.));
-    for (j, level) in levels.iter().enumerate() {
-        let x = j as f32 / last;
-        if j != active {
-            rail = rail.child(
-                div()
-                    .absolute()
-                    .top(px(7.))
-                    .left(relative(x))
-                    .ml(px(-3.))
-                    .size(px(6.))
-                    .rounded_full()
-                    .bg(rgb(if j < active { 0x80d8ff } else { 0x778092 })),
-            );
-        }
-        labels = labels.child(
+    let paint_region = region.clone();
+    let secs = anim_seconds();
+
+    let track = div()
+        .relative()
+        .w_full()
+        .h(px(NEBULA_TRACK_H))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(rgb(0x1b1d27))
+        .border_1()
+        .border_color(rgba(0xffffff16))
+        .child(board::measure(region.clone()))
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    paint_region.set(bounds);
+                    let w = f32::from(bounds.size.width);
+                    let h = f32::from(bounds.size.height);
+                    if w < NEBULA_TRACK_H || h < 8. {
+                        return;
+                    }
+                    let ox = f32::from(bounds.origin.x);
+                    let oy = f32::from(bounds.origin.y);
+                    let (thumb_cx, fill_w) = nebula_thumb_center(w, ratio);
+                    let pill_r = px(h * 0.5);
+
+                    // Flowing purple-indigo nebula gradient inside the filled left pill.
+                    let shift = 0.5 + 0.5 * (secs * 1.15).sin();
+                    let flow_left = rgba(0x3a3fa8ff);
+                    let flow_mid = if shift > 0.5 {
+                        rgba(0x7c4dff6b)
+                    } else {
+                        rgba(0x6d3ef66b)
+                    };
+                    let flow_right = rgba(0xc084fcff);
+                    let fill_bounds = Bounds::new(
+                        point(px(ox), px(oy)),
+                        size(px(fill_w.max(h)), px(h)),
+                    );
+                    window.paint_quad(quad(
+                        fill_bounds,
+                        Corners::all(pill_r),
+                        linear_gradient(
+                            90.,
+                            linear_color_stop(flow_left, 0.),
+                            linear_color_stop(flow_right, 1.),
+                        ),
+                        Edges::default(),
+                        rgba(0x00000000),
+                        BorderStyle::Solid,
+                    ));
+
+                    // Secondary drifting luminous violet cloud band inside the filled pill.
+                    let cloud_span = (fill_w * 0.55).max(h * 1.2);
+                    let travel = (fill_w + cloud_span).max(1.);
+                    let cloud_x = ((secs * 34.) % travel) - cloud_span;
+                    let c_left = cloud_x.max(0.);
+                    let c_right = (cloud_x + cloud_span).min(fill_w);
+                    if c_right - c_left > 2. {
+                        let cloud_bounds = Bounds::new(
+                            point(px(ox + c_left), px(oy)),
+                            size(px(c_right - c_left), px(h)),
+                        );
+                        window.paint_quad(quad(
+                            cloud_bounds,
+                            Corners::all(pill_r),
+                            linear_gradient(
+                                90.,
+                                linear_color_stop(rgba(0x7c4dff00), 0.),
+                                linear_color_stop(flow_mid, 0.5),
+                            ),
+                            Edges::default(),
+                            rgba(0x00000000),
+                            BorderStyle::Solid,
+                        ));
+                    }
+
+                    // Always-on drifting & twinkling star particles in the purple nebula left of thumb.
+                    let star_max_x = (thumb_cx - NEBULA_THUMB_R - 2.).max(0.);
+                    if star_max_x > 8. {
+                        const STARS: [(f32, f32, f32, f32, f32, bool); 16] = [
+                            (0.06, 0.28, 1.35, 0.055, 0.4, true),
+                            (0.14, 0.70, 1.05, 0.042, 1.8, false),
+                            (0.21, 0.36, 1.55, 0.068, 3.1, true),
+                            (0.29, 0.66, 1.15, 0.050, 4.4, false),
+                            (0.36, 0.26, 1.25, 0.062, 0.9, true),
+                            (0.43, 0.74, 1.45, 0.045, 2.5, true),
+                            (0.51, 0.40, 1.10, 0.072, 5.2, false),
+                            (0.58, 0.68, 1.50, 0.052, 1.2, true),
+                            (0.65, 0.30, 1.20, 0.064, 3.8, false),
+                            (0.72, 0.58, 1.35, 0.048, 0.2, true),
+                            (0.79, 0.32, 1.10, 0.075, 2.9, false),
+                            (0.86, 0.72, 1.45, 0.056, 4.7, true),
+                            (0.92, 0.44, 1.25, 0.060, 1.6, true),
+                            (0.18, 0.52, 0.95, 0.080, 5.8, false),
+                            (0.47, 0.24, 1.00, 0.066, 2.1, false),
+                            (0.75, 0.76, 1.05, 0.058, 3.5, true),
+                        ];
+                        for (sx, sy, rad, speed, phase, bright) in STARS {
+                            let u = (sx + secs * speed).rem_euclid(1.0);
+                            let px_x = 5. + u * (star_max_x - 5.).max(1.);
+                            let px_y = 4. + sy * (h - 8.).max(1.);
+                            let twinkle = 0.38 + 0.62 * (0.5 + 0.5 * (secs * 2.8 + phase).sin());
+                            let alpha = (twinkle * if bright { 235. } else { 175. }) as u32;
+                            let rgb_hex = if bright { 0xffffff00 } else { 0xe9d5ff00 };
+                            let d = rad * 2.;
+                            window.paint_quad(quad(
+                                Bounds::new(
+                                    point(px(ox + px_x - rad), px(oy + px_y - rad)),
+                                    size(px(d), px(d)),
+                                ),
+                                Corners::all(px(rad)),
+                                rgba(rgb_hex | alpha),
+                                Edges::default(),
+                                rgba(0x00000000),
+                                BorderStyle::Solid,
+                            ));
+                        }
+                    }
+
+                    // Discrete stop dots along the track (excluding the active stop under the thumb).
+                    for j in 0..count {
+                        if j == active {
+                            continue;
+                        }
+                        let (dot_cx, _) = nebula_thumb_center(w, j as f32 / last);
+                        let dot_r = 2.0_f32;
+                        let dot_col = if j < active {
+                            rgba(0xffffff75)
+                        } else {
+                            rgba(0xffffff38)
+                        };
+                        window.paint_quad(quad(
+                            Bounds::new(
+                                point(px(ox + dot_cx - dot_r), px(oy + h * 0.5 - dot_r)),
+                                size(px(dot_r * 2.), px(dot_r * 2.)),
+                            ),
+                            Corners::all(px(dot_r)),
+                            dot_col,
+                            Edges::default(),
+                            rgba(0x00000000),
+                            BorderStyle::Solid,
+                        ));
+                    }
+
+                    // Pure white circular thumb flush to ends at index 0 and index last.
+                    let thumb_d = NEBULA_THUMB_R * 2.;
+                    let thumb_x = ox + thumb_cx - NEBULA_THUMB_R;
+                    let thumb_y = oy + (h - thumb_d) * 0.5;
+                    // Subtle dark shadow ring behind white thumb.
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            point(px(thumb_x - 1.), px(thumb_y + 0.5)),
+                            size(px(thumb_d + 2.), px(thumb_d + 2.)),
+                        ),
+                        Corners::all(px(NEBULA_THUMB_R + 1.)),
+                        rgba(0x00000044),
+                        Edges::default(),
+                        rgba(0x00000000),
+                        BorderStyle::Solid,
+                    ));
+                    window.paint_quad(quad(
+                        Bounds::new(point(px(thumb_x), px(thumb_y)), size(px(thumb_d), px(thumb_d))),
+                        Corners::all(px(NEBULA_THUMB_R)),
+                        rgb(0xffffff),
+                        Edges::default(),
+                        rgba(0x00000000),
+                        BorderStyle::Solid,
+                    ));
+                },
+            )
+            .size_full(),
+        );
+
+    let mut ticks = bar().w_full().justify_between().px_1().mt_1();
+    for (j, lbl) in tick_labels.into_iter().enumerate() {
+        ticks = ticks.child(
             div()
-                .absolute()
-                .left(relative(x))
-                .ml(px(-16.))
-                .w(px(32.))
-                .flex()
-                .justify_center()
-                .text_xs()
-                .text_color(rgb(if j == active { 0x93d7ff } else { DIM }))
-                .child(effort_label(level)),
+                .text_size(px(11.))
+                .text_color(if j == active {
+                    rgb(0xa5b4fc)
+                } else {
+                    rgba(0xffffff66)
+                })
+                .when(j == active, |d| d.font_weight(FontWeight::SEMIBOLD))
+                .child(lbl),
         );
     }
+
     stack()
         .w_full()
         .min_w_0()
         .flex_shrink_0()
-        .gap_1()
+        .gap_1p5()
         .child(
             bar()
                 .text_xs()
-                .child("思考等级")
+                .child(
+                    div()
+                        .text_color(rgba(0xf4f6fcd8))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(heading),
+                )
                 .child(div().flex_1())
                 .child(
                     div()
-                        .rounded_full()
-                        .px_2()
-                        .py_0p5()
-                        .bg(rgb(0x203e53))
-                        .text_color(rgb(0x9dddff))
-                        .child(title),
+                        .text_color(rgb(0x858eff))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(readout),
                 ),
         )
         .child(
             stack()
-                .px(px(16.))
+                .w_full()
                 .cursor_pointer()
-                .child(rail)
-                .child(labels)
+                .child(track)
+                .child(ticks)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |s, e: &MouseDownEvent, w, cx| {
@@ -2265,13 +2458,41 @@ pub(crate) fn reasoning_slider(
                             bounds: region.get(),
                             levels: levels.clone(),
                             active,
-                            apply,
+                            apply: apply.clone(),
                         };
                         drag.update(e.position.x, s, w, cx);
                         s.effort_drag = Some(drag);
                     }),
                 ),
         )
+}
+
+pub(crate) fn reasoning_slider(
+    levels: Vec<String>,
+    value: &str,
+    cx: &Context<Studio>,
+    apply: fn(&mut Studio, String, &mut Window, &mut Context<Studio>),
+) -> Div {
+    if levels.len() < 2 {
+        return div();
+    }
+    let active = levels.iter().position(|v| v == value).unwrap_or(0);
+    let current = &levels[active];
+    let readout = if current.is_empty() {
+        "默认 · Auto".into()
+    } else {
+        format!("{} · {}", effort_label(current), effort_en(current))
+    };
+    let tick_labels: Vec<&'static str> = levels.iter().map(|l| effort_label(l)).collect();
+    nebula_slider(
+        "推理等级",
+        readout,
+        levels,
+        tick_labels,
+        value,
+        cx,
+        std::rc::Rc::new(apply),
+    )
 }
 #[core::prelude::v1::test]
 fn reasoning_stops() {
@@ -2288,4 +2509,11 @@ fn reasoning_stops() {
     }
     assert_eq!(effort_index(0.5, 6), 3);
     assert_eq!(effort_index(0.9, 1), 0);
+    // Thumb reaches flush left cap at 0.0 and flush right cap at 1.0.
+    let (left_cx, left_fill) = nebula_thumb_center(240., 0.);
+    assert_eq!(left_cx - NEBULA_THUMB_R, NEBULA_PAD);
+    assert_eq!(left_fill, NEBULA_TRACK_H);
+    let (right_cx, right_fill) = nebula_thumb_center(240., 1.);
+    assert_eq!(right_cx + NEBULA_THUMB_R, 240. - NEBULA_PAD);
+    assert_eq!(right_fill, 240.);
 }

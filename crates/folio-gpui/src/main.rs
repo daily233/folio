@@ -319,6 +319,10 @@ impl Studio {
                         changed |= s.player.poll(cx);
                         changed |= s.board.animate_view();
                         changed |= s.board.animate_pick();
+                        changed |= !s.ai.running.is_empty()
+                            || s.agent.animating_slider()
+                            || s.board.graph.animating_slider()
+                            || s.settings == Some(5);
                         if s.board
                             .dirty
                             .is_some_and(|i| i.elapsed() > Duration::from_millis(300))

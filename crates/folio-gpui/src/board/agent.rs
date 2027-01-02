@@ -58,6 +58,36 @@ impl Output {
 
 use folio_core::ai::{self, ApiProviderConfig as Provider};
 use std::sync::atomic::{AtomicBool, Ordering};
+const SKILLS: &[(&str, &str, &str, u32)] = &[
+    (
+        "reverse",
+        "提示词反推",
+        "反推参考图的构图、光线、材质与生成提示词",
+        0xa78bfa,
+    ),
+    (
+        "critique",
+        "视觉层次诊断",
+        "分析视觉层次，给出三个设计改进方案",
+        0x60a5fa,
+    ),
+    (
+        "palette",
+        "配色比例拆解",
+        "提取配色并说明各色的使用比例",
+        0x38bdf8,
+    ),
+    (
+        "story",
+        "分镜故事板",
+        "按景别、运镜与画面说明生成结构化分镜故事板",
+        0x818cf8,
+    ),
+];
+fn find_skill(id: &str) -> Option<&'static (&'static str, &'static str, &'static str, u32)> {
+    SKILLS.iter().find(|s| s.0 == id)
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct Options {
@@ -65,6 +95,10 @@ struct Options {
     request_size: Option<String>,
     #[serde(default)]
     pub reasoning: String,
+    #[serde(default)]
+    pub skill: String,
+    #[serde(default)]
+    pub skill_enabled: bool,
     upscale: ai::ComfyUpscaleOptions,
     quality: String,
     resolution: String,
@@ -77,6 +111,8 @@ impl Default for Options {
         Self {
             request_size: None,
             reasoning: String::new(),
+            skill: "reverse".into(),
+            skill_enabled: false,
             upscale: Default::default(),
             quality: "medium".into(),
             resolution: "2K".into(),
@@ -674,7 +710,7 @@ enum Menu {
     Closed,
     History,
     Options,
-    Reasoning,
+    Skills,
     Providers,
     Modes,
 }
@@ -886,6 +922,9 @@ impl Panel {
             f.focus(w, cx)
         })
     }
+    pub(crate) fn animating_slider(&self) -> bool {
+        matches!(self.menu, Menu::Providers | Menu::Options)
+    }
     pub(crate) fn reconcile_reasoning(&mut self, ai: &crate::settings_ai::Panel) {
         if let Some(c) = self
             .models
@@ -894,9 +933,6 @@ impl Panel {
         {
             let levels = ai.efforts(c);
             self.options.normalize_reasoning(&levels);
-            if levels.is_empty() && self.menu == Menu::Reasoning {
-                self.menu = Menu::Closed;
-            }
         }
     }
     fn resume_mode(&mut self) {
@@ -1131,6 +1167,34 @@ fn quality_tracks_model_switches() {
     assert_eq!(quality_options(Some(&c), "max").1, "high");
 }
 
+fn resolution_hint(res: &str, ratio: &str, has_max: bool) -> &'static str {
+    match (ai::resolution(res), ratio) {
+        ("1K", "auto") => "跟随首图 (1K)",
+        ("1K", "16:9") => "1280 × 720",
+        ("1K", "9:16") => "720 × 1280",
+        ("1K", "4:3") => "1152 × 864",
+        ("1K", "3:2") => "1152 × 768",
+        ("1K", "21:9") => "1344 × 576",
+        ("1K", _) => "1024 × 1024",
+        ("4K", "auto") if has_max => "跟随首图 · 方图 2880×2880",
+        ("4K", "auto") => "跟随首图 (4K)",
+        ("4K", "16:9") => "3840 × 2160",
+        ("4K", "9:16") => "2160 × 3840",
+        ("4K", "4:3") => "3264 × 2448",
+        ("4K", "3:2") => "3504 × 2336",
+        ("4K", "21:9") => "3808 × 1632",
+        ("4K", _) if has_max => "2880 × 2880",
+        ("4K", _) => "4096 × 4096",
+        (_, "auto") => "跟随首图 (2K)",
+        (_, "16:9") => "2560 × 1440",
+        (_, "9:16") => "1440 × 2560",
+        (_, "4:3") => "2304 × 1728",
+        (_, "3:2") => "2496 × 1664",
+        (_, "21:9") => "2688 × 1152",
+        _ => "2048 × 2048",
+    }
+}
+
 pub(super) fn params(
     provider: Option<&ai::ApiProviderConfig>,
     q: &str,
@@ -1141,89 +1205,246 @@ pub(super) fn params(
     cx: &Context<Studio>,
     select: impl Fn(&mut Studio, usize, &'static str) + Clone + 'static,
 ) -> Div {
-    let mut panel = stack().gap_3().p_1().flex_shrink_0();
     let (qualities, selected) = quality_options(provider, q);
-    for (g, name, values) in [
-        (3, "分辨率", &["1K", "2K", "4K"][..]),
-        (
-            1,
-            "画幅比例",
-            &["auto", "1:1", "16:9", "9:16", "4:3", "3:2", "21:9"][..],
-        ),
-        (0, "画质", qualities),
-        (2, "张数", &["1", "2", "3", "4"][..]),
-    ] {
-        if values.is_empty() {
-            continue;
-        }
-        let name = if g == 3 && qualities.contains(&"max") {
-            match r {
-                "auto" => "分辨率（跟随首图，4K 方图 2880×2880）",
-                "1:1" => "分辨率（4K 方图 2880×2880）",
-                _ => name,
-            }
-        } else {
-            name
-        };
-        panel = panel.child(div().text_xs().text_color(rgb(0xbcc2d2)).child(name));
-        let mut row = bar().gap_1();
-        for (i, &value) in values.iter().enumerate() {
-            if i == 4 && g == 1 {
-                panel = panel.child(row);
-                row = bar().gap_1()
-            }
-            let action = select.clone();
-            let active = match g {
-                0 => selected == value,
-                1 => r == value,
-                3 => ai::resolution(res) == value,
-                _ => i + 1 == count as usize,
-            };
-            row = row.child(
-                button(
-                    (
-                        if node_menu {
-                            "node-option"
-                        } else {
-                            "agent-option"
-                        },
-                        g * 10 + i,
-                    ),
-                    if g == 0 {
-                        quality(value).to_string()
-                    } else if g == 2 {
-                        format!("{value} 张")
-                    } else {
-                        value.into()
-                    },
-                    cx,
-                    move |s, _, _| action(s, g, value),
-                )
+    let res_norm = ai::resolution(res);
+    let summary = if qualities.is_empty() {
+        format!("{res_norm} · {r} · {count} 张")
+    } else {
+        format!("{res_norm} · {r} · {} · {count} 张", quality(selected))
+    };
+    let prefix = if node_menu {
+        "node-option"
+    } else {
+        "agent-option"
+    };
+    let mut body = stack().p_3().gap_3().flex_shrink_0();
+
+    // 1. Resolution pills + live pixel dimensions
+    let mut res_row = bar().gap_1p5();
+    for (i, &value) in ["1K", "2K", "4K"].iter().enumerate() {
+        let action = select.clone();
+        let active = res_norm == value;
+        res_row = res_row.child(
+            button((prefix, 30 + i), value, cx, move |s, _, _| action(s, 3, value))
                 .flex_1()
                 .min_w_0()
                 .px_0()
                 .justify_center()
                 .h(px(30.))
-                .rounded_lg()
-                .bg(rgb(0x191c25))
-                .when(g == 1, |d| {
-                    let k = [1., 1., 1.78, 0.56, 1.33, 1.5, 2.33][i] as f32;
-                    d.child(
-                        div()
-                            .border_1()
-                            .rounded_sm()
-                            .border_color(rgb(0x9eb1c4))
-                            .w(px(13. * k.min(1.)))
-                            .h(px(13. / k.max(1.))),
-                    )
+                .rounded_xl()
+                .border_1()
+                .border_color(if active {
+                    rgba(0x7c86ff99)
+                } else {
+                    rgba(0x00000000)
                 })
-                .when(active, |d| d.bg(rgb(0x284b65)).text_color(rgb(0x9dddff))),
+                .bg(if active {
+                    rgb(0x262a42)
+                } else {
+                    rgba(0xffffff0a)
+                })
+                .hover(|d| d.bg(if active { rgb(0x2c314e) } else { rgba(0xffffff14) }))
+                .text_color(if active {
+                    rgb(0xb4beff)
+                } else {
+                    rgba(0xffffffb8)
+                })
+                .when(active, |d| d.font_weight(FontWeight::SEMIBOLD)),
+        );
+    }
+    body = body.child(
+        stack()
+            .gap_1p5()
+            .child(
+                bar()
+                    .text_xs()
+                    .child(
+                        div()
+                            .text_color(rgba(0xf4f6fcc4))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("分辨率"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgba(0xffffff5c))
+                            .child(resolution_hint(res_norm, r, qualities.contains(&"max"))),
+                    ),
             )
+            .child(res_row),
+    );
+
+    // 2. Aspect ratio 4-col grid with crisp ratio frames
+    let ratios = ["auto", "1:1", "16:9", "9:16", "4:3", "3:2", "21:9"];
+    let ks = [1., 1., 1.78, 0.56, 1.33, 1.5, 2.33_f32];
+    let mut r1 = bar().gap_1p5();
+    let mut r2 = bar().gap_1p5();
+    for (i, &value) in ratios.iter().enumerate() {
+        let action = select.clone();
+        let active = r == value;
+        let k = ks[i];
+        let btn = button((prefix, 10 + i), value, cx, move |s, _, _| action(s, 1, value))
+            .flex_1()
+            .min_w_0()
+            .px_0()
+            .justify_center()
+            .gap_1()
+            .h(px(30.))
+            .rounded_xl()
+            .border_1()
+            .border_color(if active {
+                rgba(0x7c86ff99)
+            } else {
+                rgba(0x00000000)
+            })
+            .bg(if active {
+                rgb(0x262a42)
+            } else {
+                rgba(0xffffff0a)
+            })
+            .hover(|d| d.bg(if active { rgb(0x2c314e) } else { rgba(0xffffff14) }))
+            .text_color(if active {
+                rgb(0xb4beff)
+            } else {
+                rgba(0xffffffb8)
+            })
+            .child(
+                div()
+                    .border_1()
+                    .rounded_sm()
+                    .border_color(if active {
+                        rgb(0xa5b4fc)
+                    } else {
+                        rgba(0xffffff66)
+                    })
+                    .w(px(12. * k.min(1.)))
+                    .h(px(12. / k.max(1.))),
+            );
+        if i < 4 {
+            r1 = r1.child(btn);
+        } else {
+            r2 = r2.child(btn);
         }
-        if g == 1 {
-            row = row.child(div().flex_1())
-        }
-        panel = panel.child(row)
+    }
+    r2 = r2.child(div().flex_1());
+    body = body.child(
+        stack()
+            .gap_1p5()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(0xf4f6fcc4))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("画幅比例"),
+            )
+            .child(r1)
+            .child(r2),
+    );
+
+    // 3. Count pills
+    let mut count_row = bar().gap_1p5().w(px(196.));
+    for (i, &value) in ["1", "2", "3", "4"].iter().enumerate() {
+        let action = select.clone();
+        let active = i + 1 == count as usize;
+        count_row = count_row.child(
+            button((prefix, 20 + i), format!("{value} 张"), cx, move |s, _, _| {
+                action(s, 2, value)
+            })
+            .flex_1()
+            .min_w_0()
+            .px_0()
+            .justify_center()
+            .h(px(27.))
+            .rounded_lg()
+            .border_1()
+            .border_color(if active {
+                rgba(0x7c86ff99)
+            } else {
+                rgba(0x00000000)
+            })
+            .bg(if active {
+                rgb(0x262a42)
+            } else {
+                rgba(0xffffff0a)
+            })
+            .hover(|d| d.bg(if active { rgb(0x2c314e) } else { rgba(0xffffff14) }))
+            .text_color(if active {
+                rgb(0xb4beff)
+            } else {
+                rgba(0xffffffb0)
+            }),
+        );
+    }
+    body = body.child(
+        bar()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(0xf4f6fcc4))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("生成张数"),
+            )
+            .child(div().flex_1())
+            .child(count_row),
+    );
+
+    let mut panel = stack()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .child(
+            bar()
+                .px_3()
+                .pt_2p5()
+                .pb_2()
+                .border_b_1()
+                .border_color(rgba(0xffffff10))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(0xffffff80))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("生图参数"),
+                )
+                .child(div().flex_1())
+                .child(div().text_xs().text_color(rgb(0x8b9dff)).child(summary)),
+        )
+        .child(body);
+
+    // 4. Integrated bottom starry nebula Quality slider (matches Reasoning Effort slider!)
+    if qualities.len() >= 2 {
+        let q_levels: Vec<String> = qualities.iter().map(|s| (*s).to_owned()).collect();
+        let q_ticks: Vec<&'static str> = qualities.iter().map(|s| quality(s)).collect();
+        let q_readout = format!("{} · {}", quality(selected), ui::effort_en(selected));
+        let apply_q = select.clone();
+        panel = panel.child(
+            div()
+                .px_3()
+                .pt_2p5()
+                .pb_3()
+                .border_t_1()
+                .border_color(rgba(0xffffff12))
+                .bg(rgb(0x121318))
+                .child(ui::nebula_slider(
+                    "画质等级",
+                    q_readout,
+                    q_levels,
+                    q_ticks,
+                    selected,
+                    cx,
+                    std::rc::Rc::new(move |s, v, _, _| {
+                        let static_val = match v.as_str() {
+                            "low" => "low",
+                            "high" => "high",
+                            "xhigh" => "xhigh",
+                            "max" => "max",
+                            _ => "medium",
+                        };
+                        apply_q(s, 0, static_val);
+                    }),
+                )),
+        );
     }
     panel
 }
@@ -1358,6 +1579,11 @@ impl Studio {
         if !manual && c.kind.image() {
             p.chats[index].refs.retain(Reference::image);
         }
+        let active_skill = if !manual && !c.kind.image() && opts.skill_enabled {
+            find_skill(&opts.skill)
+        } else {
+            None
+        };
         let prompt = if manual {
             opts.place = true;
             "补全分镜图".to_string()
@@ -1370,7 +1596,23 @@ impl Studio {
             opts.upscale.scale = normalized_scale(opts.upscale, kind);
             String::new()
         } else {
-            p.field.read(cx).value().trim().to_string()
+            let typed = p.field.read(cx).value().trim().to_string();
+            if typed.is_empty() {
+                if let Some(&(_, _, body, _)) = active_skill {
+                    body.to_string()
+                } else {
+                    typed
+                }
+            } else {
+                if let Some(&(_, name, body, _)) = active_skill {
+                    if !c.system_prompt.is_empty() {
+                        c.system_prompt.push_str("\n\n");
+                    }
+                    c.system_prompt
+                        .push_str(&format!("当前启用技能「{name}」：{body}"));
+                }
+                typed
+            }
         };
         let command = instruction(
             &prompt,
@@ -2223,27 +2465,28 @@ impl Studio {
             ));
         }
         let trigger = Region::default();
-        let effort_trigger = Region::default();
+        let skill_trigger = Region::default();
+        let model_trigger = Region::default();
+        let active_skill = if !image && p.options.skill_enabled {
+            find_skill(&p.options.skill)
+        } else {
+            None
+        };
+        let model_short = provider
+            .map(icons::friendly_model_name)
+            .unwrap_or_else(|| "选择模型".into());
+        let effort_badge = (!levels.is_empty()).then(|| ui::effort_label(effective));
         let toolbar = bar()
-            .gap_0p5()
-            .when(upscale.is_none(), |d| {
-                d.child(
-                    tool(
-                        "presets",
-                        if image { "filter" } else { "book" },
-                        cx,
-                        |s, _, _| s.agent.toggle(Menu::Options),
-                    )
-                    .relative()
-                    .child(measure(trigger.clone())),
-                )
-            })
+            .gap_1()
             .child(
                 button("switch-agent", "", cx, |s, _, _| {
                     s.agent.toggle(Menu::Modes)
                 })
                 .rounded_full()
-                .bg(rgb(0x30333e))
+                .h(px(26.))
+                .px_2()
+                .bg(rgb(0x252733))
+                .hover(|d| d.bg(rgb(0x2f3242)))
                 .gap_1()
                 .child(
                     icon(if image {
@@ -2251,71 +2494,136 @@ impl Studio {
                     } else {
                         controls::action_icon("发给右侧 Agent")
                     })
-                    .size(px(14.)),
+                    .size(px(13.))
+                    .text_color(if image { rgb(0x38bdf8) } else { rgb(0x8b9dff) }),
                 )
-                .when(image || p.width >= 310. || levels.is_empty(), |d| {
-                    d.child(mode.label())
+                .when(p.width >= 270., |d| {
+                    d.child(div().text_xs().child(mode.label()))
                 })
-                .child("▾"),
+                .child(div().text_xs().text_color(rgba(0xffffff66)).child("▾")),
             )
-            .when(!levels.is_empty(), |d| {
+            .when(upscale.is_none(), |d| {
                 d.child(
-                    button("agent-reasoning", "", cx, |s, _, _| {
-                        s.agent.toggle(Menu::Reasoning)
-                    })
-                    .relative()
-                    .child(measure(effort_trigger.clone()))
-                    .rounded_full()
-                    .h(px(26.))
-                    .px_1()
-                    .gap_1()
-                    .bg(rgb(0x233747))
-                    .text_color(rgb(0x9dddff))
-                    .child(icon(controls::action_icon("发给右侧 Agent")).size(px(12.)))
-                    .child(if p.width < 310. {
-                        format!("思考 {}", ui::effort_label(effective))
-                    } else {
-                        format!("思考 · {}", ui::effort_label(effective))
-                    })
-                    .tooltip(|w, cx| {
-                        gpui_component::tooltip::Tooltip::new("调整当前会话的思考等级").build(w, cx)
-                    }),
+                    button("presets", "", cx, |s, _, _| s.agent.toggle(Menu::Options))
+                        .relative()
+                        .child(measure(trigger.clone()))
+                        .rounded_full()
+                        .h(px(26.))
+                        .px_2()
+                        .gap_1()
+                        .bg(rgb(0x252733))
+                        .hover(|d| d.bg(rgb(0x2f3242)))
+                        .text_xs()
+                        .text_color(rgba(0xf4f6fcc8))
+                        .child(ai::resolution(&p.options.resolution))
+                        .child(div().text_color(rgba(0xffffff66)).child("▾"))
+                        .tooltip(|w, cx| {
+                            gpui_component::tooltip::Tooltip::new("生图分辨率、画幅比例与画质")
+                                .build(w, cx)
+                        }),
                 )
             })
-            .child(div().flex_1())
             .child(
-                tool("auto-place", "lamp", cx, move |s, _, _| {
-                    s.agent.options.place ^= true;
-                    let msg = if s.agent.options.place {
-                        "生成后自动放到画布"
-                    } else {
-                        "仅暂存，手动放到画布"
-                    };
-                    s.toast = Some((msg.into(), std::time::Instant::now()))
+                button("agent-skills", "", cx, |s, _, _| {
+                    s.agent.toggle(Menu::Skills)
                 })
-                .when(p.options.place, |d| {
-                    d.text_color(rgb(0x80ceff)).bg(rgb(0x28445d))
+                .relative()
+                .child(measure(skill_trigger.clone()))
+                .rounded_full()
+                .h(px(26.))
+                .px_2()
+                .gap_1()
+                .border_1()
+                .border_color(if active_skill.is_some() {
+                    rgba(0x7c86ff66)
+                } else {
+                    rgba(0x00000000)
+                })
+                .bg(if active_skill.is_some() {
+                    rgb(0x24263c)
+                } else {
+                    rgb(0x252733)
+                })
+                .hover(|d| {
+                    d.bg(if active_skill.is_some() {
+                        rgb(0x2b2e49)
+                    } else {
+                        rgb(0x2f3242)
+                    })
+                })
+                .text_xs()
+                .text_color(if active_skill.is_some() {
+                    rgb(0xa5b4fc)
+                } else {
+                    rgba(0xf4f6fcb8)
+                })
+                .child(icon(if image { "lamp" } else { "book" }).size(px(13.)))
+                .when(p.width >= 300., |d| {
+                    d.child(if let Some(&(_, name, _, _)) = active_skill {
+                        name
+                    } else if image {
+                        if p.options.place {
+                            "自动放画布"
+                        } else {
+                            "仅暂存"
+                        }
+                    } else {
+                        "技能"
+                    })
+                })
+                .tooltip(|w, cx| {
+                    gpui_component::tooltip::Tooltip::new("技能与开关设置（快捷指令 / 自动放画布）")
+                        .build(w, cx)
                 }),
             )
+            .child(div().flex_1())
             .child(
                 button("agent-models", "", cx, |s, _, _| {
                     s.agent.toggle(Menu::Providers)
                 })
+                .relative()
+                .child(measure(model_trigger.clone()))
                 .rounded_full()
-                .size(px(26.))
-                .px_0()
-                .justify_center()
+                .h(px(26.))
+                .px_2()
+                .gap_1()
+                .border_1()
+                .border_color(if effort_badge.is_some() {
+                    rgba(0x6e7bff55)
+                } else {
+                    rgba(0xffffff16)
+                })
+                .bg(rgb(0x222536))
+                .hover(|d| d.bg(rgb(0x2b2f45)))
                 .child(
                     provider
                         .map(icons::brand)
                         .unwrap_or_else(|| icon("cube3d"))
-                        .size(px(15.)),
+                        .size(px(14.)),
                 )
+                .when(p.width >= 310., |d| {
+                    d.child(
+                        div()
+                            .max_w(px(74.))
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(0xf1f3f9))
+                            .child(model_short),
+                    )
+                })
+                .when_some(effort_badge, |d, badge| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0x858eff))
+                            .child(badge),
+                    )
+                })
+                .child(div().text_xs().text_color(rgba(0xffffff66)).child("▾"))
                 .tooltip(move |w, cx| {
                     gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
-                })
-                .text_color(rgb(0x92d4ff))
-                .bg(rgb(0x264b6b)),
+                }),
             )
             .child(
                 bar()
@@ -2474,8 +2782,10 @@ impl Studio {
                 }
                 Menu::Modes => {
                     for (j, m) in [Mode::Agent, Mode::Image].into_iter().enumerate() {
+                        let active = mode == m;
+                        let accent = if m == Mode::Agent { 0x818cf8 } else { 0x38bdf8 };
                         list = list.child(
-                            button(("agent-mode", j), m.label(), cx, move |s, _, _| {
+                            button(("agent-mode", j), "", cx, move |s, _, _| {
                                 s.agent.models.mode = m;
                                 s.agent.reconcile_reasoning(&s.ai);
                                 if m == Mode::Image {
@@ -2484,34 +2794,175 @@ impl Studio {
                                 }
                                 s.agent.menu = Menu::Closed
                             })
-                            .child(div().flex_1())
-                            .child(div().text_color(rgb(0xacbac9)).child(if m == Mode::Agent {
-                                "对话 / CLI / 自动编排生图"
+                            .h_auto()
+                            .py_2()
+                            .px_2p5()
+                            .rounded_xl()
+                            .gap_2p5()
+                            .bg(if active {
+                                rgba(0xffffff16)
                             } else {
-                                "直接生图"
-                            }))
-                            .when(mode == m, |d| d.bg(rgb(0x264b6b))),
+                                rgba(0x00000000)
+                            })
+                            .hover(|d| {
+                                d.bg(if active {
+                                    rgba(0xffffff1c)
+                                } else {
+                                    rgba(0xffffff0c)
+                                })
+                            })
+                            .child(
+                                icon(if m == Mode::Agent {
+                                    controls::action_icon("发给右侧 Agent")
+                                } else {
+                                    "image"
+                                })
+                                .size(px(15.))
+                                .text_color(rgb(accent)),
+                            )
+                            .child(
+                                stack()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        bar()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(0xf4f6fc))
+                                                    .child(m.label()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(accent))
+                                                    .child(if m == Mode::Agent {
+                                                        "智能"
+                                                    } else {
+                                                        "直出"
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgba(0xffffff66))
+                                            .truncate()
+                                            .child(if m == Mode::Agent {
+                                                "对话 · CLI · 自动编排生图"
+                                            } else {
+                                                "直连生图模型 · 支持参考图"
+                                            }),
+                                    ),
+                            )
+                            .when(active, |d| {
+                                d.child(div().text_xs().text_color(rgb(0xf4f6fc)).child("✓"))
+                            }),
                         )
                     }
                 }
                 Menu::Providers => {
                     for (j, c) in mode.providers(&self.ai.providers).enumerate() {
                         let id = c.id.clone();
+                        let active = provider.is_some_and(|p| p.id == c.id);
+                        let row_levels = if c.kind.image() {
+                            vec![]
+                        } else {
+                            self.ai.efforts(c)
+                        };
+                        let row_badge = if !row_levels.is_empty() {
+                            let val = if active {
+                                p.options.effort(c, &row_levels)
+                            } else if row_levels.contains(&c.reasoning_effort) {
+                                c.reasoning_effort.as_str()
+                            } else {
+                                row_levels[0].as_str()
+                            };
+                            Some(ui::effort_label(val))
+                        } else {
+                            None
+                        };
+                        let cli_tag = c.kind.cli().then_some("CLI");
                         list = list.child(
                             button(("agent-provider", j), "", cx, move |s, _, _| {
-                                if let Some(c) =
-                                    mode.providers(&s.ai.providers).find(|c| c.id == id)
+                                let mut keep_open = false;
+                                if let Some(c) = mode
+                                    .providers(&s.ai.providers)
+                                    .find(|c| c.id == id)
+                                    .cloned()
                                 {
-                                    s.agent.models.choose(c);
+                                    s.agent.models.choose(&c);
+                                    keep_open = !c.kind.image() && !s.ai.efforts(&c).is_empty();
                                 }
                                 s.agent.reconcile_reasoning(&s.ai);
-                                s.agent.menu = Menu::Closed;
+                                if !keep_open {
+                                    s.agent.menu = Menu::Closed;
+                                }
                                 s.save_agent()
                             })
                             .flex_shrink_0()
-                            .map(|d| icons::model_row(d, c))
-                            .when(provider.is_some_and(|p| p.id == c.id), |d| {
-                                d.bg(rgb(0x264b6b)).child("✓")
+                            .h(px(34.))
+                            .px_2p5()
+                            .rounded_xl()
+                            .gap_2()
+                            .bg(if active {
+                                rgba(0xffffff16)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .hover(|d| {
+                                d.bg(if active {
+                                    rgba(0xffffff1c)
+                                } else {
+                                    rgba(0xffffff0c)
+                                })
+                            })
+                            .child(icons::brand(c).size(px(15.)))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if active {
+                                        rgb(0xffffff)
+                                    } else {
+                                        rgba(0xf4f6fcd0)
+                                    })
+                                    .child(icons::friendly_model_name(c)),
+                            )
+                            .when_some(row_badge, |d, badge| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0x818cf8))
+                                        .child(badge),
+                                )
+                            })
+                            .when_some(cli_tag, |d, tag| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(rgba(0xffffff1a))
+                                        .bg(rgba(0xffffff0a))
+                                        .text_size(px(10.))
+                                        .text_color(rgba(0xffffff75))
+                                        .child(tag),
+                                )
+                            })
+                            .child(div().flex_1())
+                            .when(active, |d| {
+                                d.child(div().text_xs().text_color(rgb(0xffffff)).child("✓"))
                             }),
                         )
                     }
@@ -2535,51 +2986,94 @@ impl Studio {
                             }
                         },
                     ));
-                    list = list.child(
-                        button(
-                            "place-after",
-                            if p.options.place {
-                                "✓ 自动放到画布"
-                            } else {
-                                "自动放到画布 · 关"
-                            },
-                            cx,
-                            |s, _, _| s.agent.options.place ^= true,
-                        )
-                        .when(p.options.place, |d| d.text_color(rgb(0x80ceff))),
-                    );
+                }
+                Menu::Skills => {
                     if !image {
-                        for (j, text) in [
-                            "反推参考图的构图、光线、材质与生成提示词",
-                            "分析视觉层次，给出三个设计改进方案",
-                            "提取配色并说明各色的使用比例",
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
+                        for (j, &(sid, sname, sdesc, scolor)) in SKILLS.iter().enumerate() {
+                            let active = p.options.skill == sid;
+                            let muted = !p.options.skill_enabled;
                             list = list.child(
-                                button(("template", j), text, cx, move |s, w, cx| {
-                                    s.agent.menu = Menu::Closed;
-                                    s.agent.write(text.into(), w, cx)
+                                button(("agent-skill", j), "", cx, move |s, _, _| {
+                                    s.agent.options.skill = sid.into();
+                                    s.agent.options.skill_enabled = true;
+                                    s.save_agent()
                                 })
-                                .truncate(),
-                            )
+                                .h_auto()
+                                .py_2()
+                                .px_2p5()
+                                .rounded_xl()
+                                .gap_2p5()
+                                .when(muted, |d| d.opacity(0.55))
+                                .bg(if active {
+                                    rgba(0xffffff16)
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .hover(|d| {
+                                    d.bg(if active {
+                                        rgba(0xffffff1c)
+                                    } else {
+                                        rgba(0xffffff0c)
+                                    })
+                                })
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .size(px(8.))
+                                        .rounded_full()
+                                        .bg(rgb(scolor)),
+                                )
+                                .child(
+                                    stack()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(0xf4f6fc))
+                                                .child(sname),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(rgba(0xffffff66))
+                                                .truncate()
+                                                .child(sdesc),
+                                        ),
+                                )
+                                .when(active, |d| {
+                                    d.child(
+                                        div().text_xs().text_color(rgb(0xa5b4fc)).child("✓"),
+                                    )
+                                }),
+                            );
                         }
                     }
                 }
                 _ => (),
             }
+            let dark_card = matches!(
+                p.menu,
+                Menu::Providers | Menu::Modes | Menu::Options | Menu::Skills
+            );
             let mut popup = stack()
                 .absolute()
                 .when(p.menu == Menu::Modes, |d| {
-                    d.left(px((p.width - 256.).clamp(8., 64.))).w(px(248.))
+                    d.left_2().w(px((p.width - 16.).clamp(236., 272.)))
                 })
                 .when(p.menu != Menu::Modes, |d| d.left_2().right_2())
                 .when(p.menu == Menu::History, |d| d.top(px(42.)))
                 .when(p.menu != Menu::History, |d| d.bottom(px(58.)))
-                .rounded_xl()
-                .p_2()
-                .bg(rgb(0x292c36))
+                .rounded_2xl()
+                .when(dark_card, |d| {
+                    d.bg(rgb(0x15161c))
+                        .border_1()
+                        .border_color(rgba(0xffffff16))
+                        .shadow_lg()
+                })
+                .when(!dark_card, |d| d.p_2().bg(rgb(0x292c36)).shadow_lg())
                 .overflow_hidden()
                 .min_h_0()
                 .min_w_0()
@@ -2588,7 +3082,8 @@ impl Studio {
                 .occlude()
                 .on_mouse_down_out(cx.listener(move |s, e: &MouseDownEvent, _, cx| {
                     if trigger.get().contains(&e.position)
-                        || effort_trigger.get().contains(&e.position)
+                        || skill_trigger.get().contains(&e.position)
+                        || model_trigger.get().contains(&e.position)
                     {
                         return;
                     }
@@ -2596,60 +3091,223 @@ impl Studio {
                     cx.notify()
                 }));
             let empty = p.menu == Menu::Providers && provider.is_none();
-            popup = if p.menu == Menu::Reasoning {
+            let pill_switch = |on: bool, active_bg: Hsla| {
+                div()
+                    .w(px(36.))
+                    .h(px(20.))
+                    .rounded_full()
+                    .p(px(2.))
+                    .flex()
+                    .items_center()
+                    .when(on, |d| d.justify_end().bg(active_bg))
+                    .when(!on, |d| d.justify_start().bg(rgb(0x2b2d38)))
+                    .child(div().size(px(16.)).rounded_full().bg(rgb(0xffffff)))
+            };
+            popup = if p.menu == Menu::Providers {
+                let mut card = popup.child(
+                    bar()
+                        .px_3()
+                        .pt_2p5()
+                        .pb_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgba(0xffffff80))
+                                .child("模型"),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            button(
+                                "manage-models",
+                                if empty { "配置 ⚙" } else { "管理 ⚙" },
+                                cx,
+                                |s, w, cx| {
+                                    s.agent.menu = Menu::Closed;
+                                    s.settings_tab(5, w, cx)
+                                },
+                            )
+                            .h(px(22.))
+                            .px_1p5()
+                            .rounded_md()
+                            .text_xs()
+                            .text_color(rgba(0xffffff80))
+                            .hover(|d| d.bg(rgba(0xffffff10)).text_color(rgb(0xffffff))),
+                        ),
+                );
+                if empty {
+                    card = card.child(
+                        div()
+                            .px_3()
+                            .py_3()
+                            .text_xs()
+                            .text_color(rgba(0xffffff75))
+                            .child(format!("暂无已启用的{}模型", mode.label())),
+                    );
+                } else {
+                    card = card.child(div().px_1p5().pb_2().child(ui::vertical(
+                        stack().max_h(px(210.)),
+                        &p.choices,
+                        list,
+                    )));
+                }
+                if !levels.is_empty() {
+                    card = card.child(
+                        div()
+                            .px_3()
+                            .pt_2p5()
+                            .pb_3()
+                            .border_t_1()
+                            .border_color(rgba(0xffffff12))
+                            .bg(rgb(0x121318))
+                            .child(ui::reasoning_slider(
+                                levels,
+                                &p.options.reasoning,
+                                cx,
+                                |s, v, _, _| {
+                                    s.agent.options.reasoning = v;
+                                    s.save_agent();
+                                },
+                            )),
+                    );
+                }
+                card
+            } else if p.menu == Menu::Modes {
                 popup
-                    .gap_2()
-                    .child(ui::reasoning_slider(
-                        levels,
-                        &p.options.reasoning,
-                        cx,
-                        |s, v, _, _| {
-                            s.agent.options.reasoning = v;
-                            s.save_agent();
-                        },
-                    ))
                     .child(
                         div()
+                            .px_3()
+                            .pt_2p5()
+                            .pb_1p5()
                             .text_xs()
-                            .text_color(rgb(0xaab3c5))
-                            .child("默认沿用接口设置，拖动即时生效"),
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgba(0xffffff80))
+                            .child("工作模式"),
                     )
-            } else if empty {
-                popup.child(
-                    div()
-                        .p_2()
-                        .text_color(rgb(0xacbac9))
-                        .child(format!("暂无已启用的{}模型", mode.label())),
-                )
-            } else if p.menu == Menu::Modes {
-                popup.child(list)
-            } else {
-                popup.child(ui::vertical(
-                    stack().max_h(px(if p.menu == Menu::Options { 425. } else { 224. })),
-                    &p.choices,
-                    list,
-                ))
-            };
-            if p.menu == Menu::Providers {
-                popup = popup.child(
-                    button(
-                        "manage-models",
-                        if empty {
-                            "去配置模型"
+                    .child(div().px_1p5().pb_2().child(list))
+            } else if p.menu == Menu::Options {
+                popup.child(ui::vertical(stack().max_h(px(450.)), &p.choices, list))
+            } else if p.menu == Menu::Skills {
+                let status_text = if let Some(&(_, name, _, _)) = active_skill {
+                    format!("已激活 · {name}")
+                } else if image {
+                    if p.options.place {
+                        "自动放画布 · 开".into()
+                    } else {
+                        "自动放画布 · 关".into()
+                    }
+                } else {
+                    "已关闭".into()
+                };
+                let mut footer = stack()
+                    .px_3()
+                    .py_2p5()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(rgba(0xffffff12))
+                    .bg(rgb(0x121318));
+                if !image {
+                    let enabled = p.options.skill_enabled;
+                    footer = footer.child(
+                        button("toggle-skill-master", "", cx, |s, _, _| {
+                            s.agent.options.skill_enabled ^= true;
+                            s.save_agent()
+                        })
+                        .h_auto()
+                        .px_0()
+                        .py_0p5()
+                        .hover(|d| d.bg(rgba(0x00000000)))
+                        .child(
+                            stack()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(0xf4f6fc))
+                                        .child("技能生效开关"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgba(0xffffff60))
+                                        .child("关闭时纯净对话，保留已选技能"),
+                                ),
+                        )
+                        .child(pill_switch(enabled, rgb(0x6d4aff).into())),
+                    );
+                }
+                let place_on = p.options.place;
+                footer = footer.child(
+                    button("toggle-auto-place", "", cx, |s, _, _| {
+                        s.agent.options.place ^= true;
+                        let msg = if s.agent.options.place {
+                            "生成后自动放到画布"
                         } else {
-                            "管理模型…"
-                        },
-                        cx,
-                        |s, w, cx| {
-                            s.agent.menu = Menu::Closed;
-                            s.settings_tab(5, w, cx)
-                        },
+                            "仅暂存，手动放到画布"
+                        };
+                        s.toast = Some((msg.into(), std::time::Instant::now()));
+                        s.save_agent()
+                    })
+                    .h_auto()
+                    .px_0()
+                    .py_0p5()
+                    .when(!image, |d| {
+                        d.pt_2().border_t_1().border_color(rgba(0xffffff0e))
+                    })
+                    .hover(|d| d.bg(rgba(0x00000000)))
+                    .child(
+                        stack()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xf4f6fc))
+                                    .child("生图自动放到画布"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgba(0xffffff60))
+                                    .child("关闭后仅暂存在对话记录中"),
+                            ),
                     )
-                    .mt_1()
-                    .flex_shrink_0()
-                    .text_color(rgb(0x92d4ff)),
-                )
-            }
+                    .child(pill_switch(place_on, rgb(0x38bdf8).into())),
+                );
+                popup
+                    .child(
+                        bar()
+                            .px_3()
+                            .pt_2p5()
+                            .pb_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgba(0xffffff80))
+                                    .child(if image { "画布联动" } else { "技能与开关" }),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if active_skill.is_some() || (image && p.options.place) {
+                                        rgb(0x858eff)
+                                    } else {
+                                        rgba(0xffffff55)
+                                    })
+                                    .child(status_text),
+                            ),
+                    )
+                    .when(!image, |d| d.child(div().px_1p5().pb_2().child(list)))
+                    .child(footer)
+            } else {
+                popup.child(ui::vertical(stack().max_h(px(224.)), &p.choices, list))
+            };
             panel = panel.child(popup)
         }
         panel
