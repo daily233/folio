@@ -1,5 +1,13 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2027-01-02] v0.6.28 — 修复右侧 Agent 发送按钮被挤出与画布生图生成按钮右对齐
+
+- **正式发布（已完成）**：合并提交 `01507829`（本地零 Codex 额度直改，修复右侧 Agent 底部发送按钮在默认/窄宽度下被挤出可视区，以及画布生图节点缩短模型下拉框后遗留的「生成」按钮左偏位移，Windows 404 项测试零警告一次全绿） · Tag `v0.6.28` · https://github.com/daily233/folio/releases/tag/v0.6.28 · 单次快速发布通道 `Folio GPUI Windows`（Run `53274660996`，总耗时 15 分 38 秒，一次全绿）与 `CI`（Run `53274661155`）双绿通过；已发布 `Folio_0.6.28_x64-setup.exe`（18.19 MB，`sha256:e3bdc06b2f911b64a4a349fc0c2c22efd0c9e21d72eb039d6cd95390bafab398`）与 `Folio-Clipper-Extension_0.6.28.zip`（0.02 MB，`sha256:0eb3e075314c8a7912a3765fed45d0cd5f5b3bdaa7a87ef4f067d4442910110a`），已更新清爽中文 Release Notes。
+
+- `crates/folio-gpui/src/board/agent.rs`：为 `composer`、外层容器与 `toolbar` 补齐 `.w_full().min_w_0()`；为 `agent-models` 加上 `.min_w_0().flex_shrink().overflow_hidden()` 并调整各胶囊的窄宽度响应阈值（模式文字 `>= 380px`、技能文字 `>= 440px` 且窄态保留紫色激活圆点、模型短名 `>= 310px` 且支持平滑截断），确保 `send-agent` 在最小 `280px` 至最大 `680px` 全宽范围内始终完整贴齐右缘。
+- `crates/folio-gpui/src/board/nodes.rs`：为画布 AI 节点 `creation(...)` 底部 `bar()` 补齐 `.w_full().min_w_0().gap_1p5()`，为参数与框选开关固定 `.flex_shrink_0()`、模型下拉设为 `.w(px(148.)).flex_shrink().min_w_0()`，并在「生成」按钮前插入 `div().flex_1().min_w_0()` 弹性占位，修复自 `v0.6.22` 遗留的生成按钮左移问题。
+- 本机 Windows 全量测试零警告零失败：`folio-gpui` 19 + 249 项通过、`folio-core` 136 项通过（1 忽略）；清单与锁文件同步 `0.6.28`，`src/` 未改，`src-tauri/` 仅同步版本。
+
 ## [2027-01-02] v0.6.27 — 生图内置暗态流动 F 进度、流动星空滑轨与统一暗黑浮层
 
 - **正式发布（已完成）**：合并提交 `3284106f`（本地零 Codex 额度直改，含生图点击自动收起对话框 + 放大暗态单色 Folio F 轮廓沿路径流动呼吸 + 底部内置进度轨、常驻流动紫色星空滑轨与顶到底端点几何、模型+推理等级合并卡片、生图参数与画质星空滑轨、工作模式与技能选择+开关合并卡片，Windows 404 项测试零警告一次全绿） · Tag `v0.6.27` · https://github.com/daily233/folio/releases/tag/v0.6.27 · 单次快速发布通道 `Folio GPUI Windows`（Run `53272325292`，总耗时 12 分 27 秒，一次全绿）与 `CI`（Run `53272325165`，2 分 36 秒）双绿通过；已发布 `Folio_0.6.27_x64-setup.exe`（18.18 MB，`sha256:252296fe7c07f62c59476f3ec0ef88bf380e984f9ce4edb1f3e1a8220bde7699`）与 `Folio-Clipper-Extension_0.6.27.zip`（0.02 MB，`sha256:6cc3c1262a5f3eddd128d27128e52e3050418cf8c88dc77b1d8bc0a477716a72`），已更新清爽中文 Release Notes。
