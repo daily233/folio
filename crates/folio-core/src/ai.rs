@@ -1091,6 +1091,33 @@ fn dimensions(ratio: &str, res: &str) -> (u32, u32) {
         _ => 1,
     }]
 }
+/// The value used by both JSON generation and multipart edits.
+pub fn image_request_size(
+    c: &ApiProviderConfig,
+    refs: &[Vec<u8>],
+    ratio: &str,
+    res: &str,
+) -> Option<String> {
+    if c.kind != OpenAiImage || seedream(c) {
+        return None;
+    }
+    if gpt_image::supports(c) {
+        let (w, h) = gpt_image::requested(refs, ratio, res);
+        return Some(format!("{w}x{h}"));
+    }
+    let model = &c.model;
+    let dalle = model.starts_with("dall-e");
+    let size = match ratio {
+        _ if model.starts_with("dall-e-2") => "1024x1024",
+        "16:9" | "21:9" | "3:2" | "4:3" if dalle => "1792x1024",
+        "9:16" if dalle => "1024x1792",
+        "auto" if model.starts_with("gpt-image") => "auto",
+        "21:9" | "16:9" | "3:2" | "4:3" => "1536x1024",
+        "9:16" => "1024x1536",
+        _ => "1024x1024",
+    };
+    Some(size.to_owned())
+}
 fn image_body(
     c: &ApiProviderConfig,
     prompt: &str,
@@ -1119,28 +1146,14 @@ fn image_body(
         }
         return Ok(("images/generations".into(), v));
     }
-    if gpt_image::supports(c) {
-        let (w, h) = gpt_image::requested(refs, ratio, res);
-        return Ok((
-            "images/generations".into(),
-            json!({"model":model,"prompt":prompt,"size":format!("{w}x{h}"),"quality":effective_image_quality(c, quality)}),
-        ));
-    }
-    let dalle = model.starts_with("dall-e");
-    let size = match ratio {
-        _ if model.starts_with("dall-e-2") => "1024x1024",
-        "16:9" | "21:9" | "3:2" | "4:3" if dalle => "1792x1024",
-        "9:16" if dalle => "1024x1792",
-        "auto" if model.starts_with("gpt-image") => "auto",
-        "21:9" | "16:9" | "3:2" | "4:3" => "1536x1024",
-        "9:16" => "1024x1536",
-        _ => "1024x1024",
-    };
     match c.kind {
-        OpenAiImage => Ok((
-            "images/generations".into(),
-            json!({"model":model,"prompt":prompt,"size":size,"quality":effective_image_quality(c, quality)}),
-        )),
+        OpenAiImage => {
+            let size = image_request_size(c, refs, ratio, res);
+            Ok((
+                "images/generations".into(),
+                json!({"model":model,"prompt":prompt,"size":size,"quality":effective_image_quality(c, quality)}),
+            ))
+        }
         OpenAiChat => {
             if !refs.is_empty() && !supports_vision(c) {
                 return Err("当前纯文本接口无法识别图片".into());
@@ -1917,6 +1930,36 @@ mod integration {
         let message = size_notice(&c, &[], "16:9", "2K", &out.images[0]).unwrap();
         assert!(message.contains("2560 × 1440") && message.contains("1280 × 720"));
         task.join().unwrap();
+    }
+    #[test]
+    fn horizontal_edit_preserves_explicit_size_and_reports_smaller_response() {
+        let png = |w, h| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_luma8(w, h)
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            bytes.into_inner()
+        };
+        let refs = [png(3072, 2048)];
+        let (base, task) = server(1, move |_, raw, _| {
+            assert!(raw.starts_with("POST /v1/images/edits "));
+            for (field, value) in [
+                ("model", "gpt-image-2.6-sunburst"),
+                ("size", "2560x1440"),
+                ("quality", "xhigh"),
+            ] {
+                assert!(raw.contains(&format!("name=\"{field}\"\r\n\r\n{value}\r\n")));
+            }
+            json!({"data":[{"b64_json":B64.encode(png(1536,1024))}]}).to_string()
+        });
+        let mut c = ApiProviderConfig::new(OpenAiImage);
+        c.model = "gpt-image-2.6-sunburst".into();
+        c.base_url = format!("{base}/v1");
+        c.api_key = "mock-key".into();
+        let out = run_with_quality(&c, "test", &refs, "16:9", "xhigh").unwrap();
+        task.join().unwrap();
+        let notice = size_notice(&c, &refs, "16:9", "2K", &out.images[0]).unwrap();
+        assert!(notice.contains("2560 × 1440") && notice.contains("1536 × 1024"));
     }
     #[test]
     fn multipart_and_download() {

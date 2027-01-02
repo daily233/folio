@@ -61,6 +61,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct Options {
+    #[serde(skip)]
+    request_size: Option<String>,
     #[serde(default)]
     pub reasoning: String,
     upscale: ai::ComfyUpscaleOptions,
@@ -73,6 +75,7 @@ struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            request_size: None,
             reasoning: String::new(),
             upscale: Default::default(),
             quality: "medium".into(),
@@ -500,7 +503,7 @@ fn execute(
             };
             tool
         };
-        let settings = opts.requested(&call);
+        let mut settings = opts.requested(&call);
         if storyboard {
             chain = format!("{} · 分镜", icons::friendly_model_name(tool))
         } else if !controller.kind.image() {
@@ -518,6 +521,8 @@ fn execute(
             break;
         }
         let selected = select_refs(refs, &call)?;
+        settings.request_size =
+            ai::image_request_size(tool, &selected, &settings.ratio, &settings.resolution);
         let prompt = remap_prompt(&call);
         for _ in 0..settings.count {
             if cancelled() {
@@ -1608,6 +1613,7 @@ impl Studio {
                         )?;
                         let asset = external::cached_asset(&item).ok_or("暂存成图不可用")?;
                         let mut recipe = BoardNode {
+                            request_size: settings.request_size.clone(),
                             upscale: settings.upscale,
                             prompt: prompt.into(),
                             provider_id: Some(tool.id.clone()),

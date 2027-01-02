@@ -1,5 +1,14 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2027-01-02] v0.6.25 — 成图尺寸追踪和参考图选择器
+
+[功能分支](https://github.com/daily233/folio/tree/codex/v0.6.25-image-size-report) 基于 c3a1862，版本清单及锁文件已同步，兼容层只改版本。
+
+- core 的 ai.rs 与 ai/gpt_image.rs 统一 OpenAI 兼容生图、编辑和尺寸显示的 size 计算，扩大自动和固定尺寸小图提醒覆盖范围。models.rs 通过可选字段保留新成图请求尺寸。GPUI board/nodes.rs、board/agent.rs 在画布成图卡片显示请求和返回尺寸，重新生成时清除上次记录。修复画布添加图片和参考图选择器在调试构建中重复注册悬停样式的问题。
+- 已按反馈在隔离 GPUI 测试库用 3072 × 2048 参考图、2K、16:9、极高、gpt-image-2.6-sunburst 操作节点。回环 HTTP 服务器确认 /v1/images/edits 表单 size 为 2560x1440，quality 为 xhigh，收到完整参考图。模拟返回 1536 × 1024 后，左上角显示实际尺寸，提示消失后成图卡片仍可见两组尺寸。新增对应回归测试。未调用 AiHubMix 付费接口，用户的真实请求和降档原因仍待核实。未更改指令、放大成图或自动重试。
+- Linux 核心库 143 项通过、1 忽略，GPUI 19 + 248 项通过。三处 cargo check、剪藏测试、JS 语法、工作流 YAML 和 git diff --check 通过。
+- 下一步按授权合并发布并核对附件。
+
 ## [2027-01-02] v0.6.24 — GPT Image 2.6 实际请求尺寸与画质
 
 [功能分支](https://github.com/daily233/folio/tree/codex/v0.6.24-gpt-image-size) 基于 9a84ba2。清单及锁文件同步 0.6.24，兼容层只改版本。

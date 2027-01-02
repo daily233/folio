@@ -2151,10 +2151,11 @@ impl Studio {
                                     let asset = s.library.assets[n].clone();
                                     let add = asset.clone();
                                     if asset.file_type == "image" {
-                                        let d = button(("hit", n), "", cx, move |s, _, _| {
-                                            s.add_item(Some(&add));
-                                            s.save_board()
-                                        });
+                                        let d =
+                                            ui::button_base(("hit", n), "", cx, move |s, _, _| {
+                                                s.add_item(Some(&add));
+                                                s.save_board()
+                                            });
                                         return mentions::picker_row(
                                             d,
                                             &asset,

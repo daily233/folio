@@ -899,6 +899,7 @@ fn editable<'a>(b: &'a Board, id: &str) -> Option<&'a Node> {
 }
 fn branch(b: &mut Board, id: &str) -> Option<String> {
     let mut n = b.recipes.iter().find(|r| r.id == id)?.clone();
+    n.request_size = None;
     n.upscale_model = None;
     n.upscale.src_dims = None;
     let item = b.items.iter().find(|i| i.id == id)?;
@@ -1056,6 +1057,7 @@ impl Studio {
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 let outgoing = regions::prompt(&prompt, enabled, &targets)?;
+                recipe.request_size = ai::image_request_size(&c, &refs, &ratio, resolution);
                 let options = agent::record_upscale(&mut recipe, &c, &refs);
                 for _ in 0..count {
                     let out = ai::run_with_runtime(
@@ -1997,6 +1999,7 @@ mod tests {
         assert!(connect(&mut b, ItemOutput { item_id }, prompt(&id)));
         let mut recipe = b.nodes[0].clone();
         recipe.resolution = "4K".into();
+        recipe.request_size = Some("3840x2160".into());
         recipe.aspect_ratio = "16:9".into();
         recipe.quality = "high".into();
         recipe.provider_id = Some("model".into());
@@ -2023,6 +2026,8 @@ mod tests {
             "原始节点输入"
         );
         let next = branch(&mut b, &ids[0]).unwrap();
+        assert_eq!(b.recipes[0].request_size.as_deref(), Some("3840x2160"));
+        assert!(node(&b, &next).unwrap().request_size.is_none());
         assert_eq!(b.edges.len(), 6);
         assert!(editable(&b, &ids[0]).is_none());
         assert!(editable(&b, &next).is_some());
@@ -3075,7 +3080,7 @@ impl Studio {
                                 .unwrap_or_default();
                             let target = target.clone();
                             let selected = a.clone();
-                            let d = button(("ref-pick", k), "", cx, move |s, _, _| {
+                            let d = ui::button_base(("ref-pick", k), "", cx, move |s, _, _| {
                                 s.pick_reference(target.clone(), item.clone(), &selected)
                             });
                             if a.file_type != "image" {
@@ -3420,6 +3425,25 @@ fn creation(
                     cx,
                 )))
         };
+        if let Some(sent) = &n.request_size
+            && let Some(asset) = b
+                .items
+                .iter()
+                .find(|i| i.id == n.id)
+                .and_then(|i| external::resolve(i, lib))
+            && let Some((w, h)) = asset.width.zip(asset.height)
+        {
+            let mismatch = sent != &format!("{w}x{h}") && sent != "auto";
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(if mismatch { 0xffcb75 } else { 0xb0b4bf }))
+                    .child(format!(
+                        "请求 {}  ·  返回 {w} × {h}",
+                        sent.replace('x', " × ")
+                    )),
+            );
+        }
         let (label, key) = model_info(n, &ai.providers);
         let details = upscale
             .map(|kind| agent::upscale_label(n.upscale, kind))
