@@ -1874,7 +1874,13 @@ impl Studio {
                 ));
             }
             if self.marks.board_item.as_deref() == Some(&i.id) {
-                card = card.child(self.marks.layer(None, 1., (0., 0.), Some(clip), cx));
+                card = card.child(self.marks.layer(
+                    None,
+                    1.,
+                    (0., 0.),
+                    Some(((w as f32, h as f32), clip)),
+                    cx,
+                ));
             } else if chosen && !editing {
                 let cropping = state.draft.is_some();
                 let [l, t, r, b] = state.draft.unwrap_or([0., 0., 1., 1.]);

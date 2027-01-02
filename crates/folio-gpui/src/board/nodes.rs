@@ -776,7 +776,7 @@ pub(super) fn lines(area: Div, st: &CanvasState) -> Div {
 }
 
 pub(super) fn reference(a: Arc<Asset>, item: BoardItem, gray: bool) -> Result<Vec<u8>, String> {
-    numbered_reference(a, item, gray, &[]).map(|(png, _)| png)
+    numbered_reference(a, item, gray, &[], 1).map(|(png, _)| png)
 }
 
 fn numbered_reference(
@@ -784,11 +784,12 @@ fn numbered_reference(
     item: BoardItem,
     gray: bool,
     regions: &[[f32; 4]],
-) -> Result<(Vec<u8>, bool), String> {
+    reference: usize,
+) -> Result<(Vec<u8>, Vec<String>), String> {
     let fx = media::Effects::from_item(&item, gray);
     let mut rgba = depth::collage_pixels(a, item, None, gray)
         .map_err(|e| format!("参考图原图处理失败：{e}"))?;
-    let marked = regions::draw(&mut rgba, &fx, regions);
+    let marked = regions::draw(&mut rgba, &fx, regions, reference);
     let mut png = std::io::Cursor::new(vec![]);
     rgba.write_to(&mut png, image::ImageFormat::Png)
         .map_err(|_| "参考图编码失败")?;
@@ -1037,17 +1038,23 @@ impl Studio {
             let mut assets = vec![];
             let mut text = String::new();
             let result = (|| -> Result<(), String> {
-                let mut marked = false;
+                let mut targets = Vec::new();
                 let refs = refs
                     .into_iter()
-                    .map(|(a, i, boxes)| {
-                        let (png, visible) =
-                            numbered_reference(a.ok_or("找不到参考图原文件")?, i, gray, &boxes)?;
-                        marked |= visible;
+                    .enumerate()
+                    .map(|(index, (a, i, boxes))| {
+                        let (png, visible) = numbered_reference(
+                            a.ok_or("找不到参考图原文件")?,
+                            i,
+                            gray,
+                            &boxes,
+                            index + 1,
+                        )?;
+                        targets.extend(visible);
                         Ok(png)
                     })
                     .collect::<Result<Vec<_>, String>>()?;
-                let outgoing = regions::prompt(&prompt, marked);
+                let outgoing = regions::prompt(&prompt, enabled, &targets)?;
                 let options = agent::record_upscale(&mut recipe, &c, &refs);
                 for _ in 0..count {
                     let out = ai::run_with_runtime(
@@ -3193,20 +3200,28 @@ fn model_info(n: &Node, providers: &[ai::ApiProviderConfig]) -> (String, String)
     (label, key)
 }
 fn region_toggle(n: &Node, cx: &Context<Studio>) -> Stateful<Div> {
-    const TIP: &str = "引用框选标注：将参考图上的数字编号框传给 AI，可在提示词中用「1号框」「2号框」指定修改区域（不传入标注文字）";
-    chip(n, "regions", "框选", 1., cx, |s, id, _, _| {
-        if let Some(node) = s.board.active.as_mut().and_then(|b| node_mut(b, &id)) {
-            node.use_annotations ^= true;
-            s.save_board();
-        }
-    })
+    const TIP: &str =
+        "发送编号框和位置，不发送标注文字。可用「1号框」指定区域。模型生成整图，框外仍可能变化。";
+    let id = n.id.clone();
+    let on = n.use_annotations;
+    ui::button_base(
+        "regions",
+        if on { "框选开" } else { "框选关" },
+        cx,
+        move |s, _, _| {
+            if let Some(node) = s.board.active.as_mut().and_then(|b| node_mut(b, &id)) {
+                node.use_annotations ^= true;
+                s.save_board();
+            }
+        },
+    )
     .rounded_full()
-    .flex_shrink_0()
-    .bg(rgb(if n.use_annotations {
-        0x0a84ff
-    } else {
-        0x2d303a
-    }))
+    .h(px(28.))
+    .px(px(7.))
+    .text_size(px(12.))
+    .text_color(rgb(if on { 0xffffff } else { 0xc4c6d0 }))
+    .hover(move |d| d.bg(rgb(if on { 0x1478e5 } else { 0x414652 })))
+    .bg(rgb(if on { 0x0a84ff } else { 0x2d303a }))
     .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new(TIP).build(w, cx))
 }
 
