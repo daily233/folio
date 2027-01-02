@@ -190,7 +190,7 @@ impl Editor {
         picture: Option<(Arc<RenderImage>, (u32, u32))>,
         zoom: f32,
         pan: Pair,
-        clip: Option<Rect>,
+        board: Option<(Pair, Rect)>,
         cx: &Context<Studio>,
     ) -> Div {
         let region = self.region.clone();
@@ -198,7 +198,7 @@ impl Editor {
         let mut layer = div().absolute().inset_0().overflow_hidden().child(
             canvas(
                 move |b, _, cx| {
-                    if region.replace(b).size != b.size {
+                    if region.replace(b).size != b.size && board.is_none() {
                         cx.notify(view)
                     }
                 },
@@ -208,7 +208,11 @@ impl Editor {
             .inset_0(),
         );
         let bounds = self.region.get();
-        let extent = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        // The measured bounds belong to the previous layout. Scale the overlay
+        // with this frame's card, keeping the measured origin for mouse events.
+        let extent = board
+            .map(|(size, _)| size)
+            .unwrap_or_else(|| viewer::xy(point(bounds.size.width, bounds.size.height)));
         if extent.0 <= 0. || extent.1 <= 0. {
             return layer;
         }
@@ -307,14 +311,18 @@ impl Editor {
                 true,
             ));
         }
-        layer.children(frame.boxes(
-            &self.rows,
-            map,
-            clip.unwrap_or([0., 0., extent.0, extent.1]),
-            "preview",
-            Some(self),
-            cx,
-        ))
+        layer.children(
+            frame.boxes(
+                &self.rows,
+                map,
+                board
+                    .map(|(_, clip)| clip)
+                    .unwrap_or([0., 0., extent.0, extent.1]),
+                "preview",
+                Some(self),
+                cx,
+            ),
+        )
     }
 }
 

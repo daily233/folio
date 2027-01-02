@@ -14,23 +14,39 @@ pub(super) fn bounds(enabled: bool, rows: Option<&Vec<Annotation>>) -> Vec<Rect>
         .collect()
 }
 
-pub(super) fn prompt(text: &str, marked: bool) -> String {
-    if marked {
-        format!(
-            "参考图中标有带数字编号的矩形选框（1号框、2号框等）。请仅根据以下指令修改对应编号框内的区域，保持选框之外的画面内容与构图不变，且最终成图不要保留任何选框线条或数字编号。\n{text}"
-        )
-    } else {
-        text.to_owned()
+pub(super) fn prompt(text: &str, enabled: bool, targets: &[String]) -> Result<String, String> {
+    if !enabled {
+        return Ok(text.to_owned());
     }
+    if targets.is_empty() {
+        return Err(
+            "框选已开启，但参考图没有可见标注。请连接已框选的图片、检查裁切范围或关闭框选。".into(),
+        );
+    }
+    let scope = if targets.len() == 1 {
+        "只有一个有效选框，用户指令仅适用于该框内部。"
+    } else {
+        "若用户指定编号，仅修改指定编号的框内区域，其他框保持原样。"
+    };
+    Ok(format!(
+        "局部编辑，输出构图与原图一致的完整图片。{scope}\n区域位置以各图左上角为原点，横向向右、纵向向下，按图宽和图高的百分比表示。\n{}\n用户修改要求：{text}\n严格限制：仅在目标框内实施修改。框外像素、位置、光影和细节保持原样，尤其不要同步修改框外相似、成对或左右对称的对象。红白框线与数字仅作定位，成图必须去除所有定位标记，不添加文字或编号。",
+        targets.join("\n")
+    ))
 }
 
 const RED: Rgba<u8> = Rgba([255, 45, 32, 255]);
 const WHITE: Rgba<u8> = Rgba([255; 4]);
 
-pub(super) fn draw(img: &mut RgbaImage, fx: &Effects, regions: &[Rect]) -> bool {
+pub(super) fn draw(
+    img: &mut RgbaImage,
+    fx: &Effects,
+    regions: &[Rect],
+    reference: usize,
+) -> Vec<String> {
+    let mut targets = Vec::new();
     let (w, h) = img.dimensions();
     if regions.is_empty() || w == 0 || h == 0 {
-        return false;
+        return targets;
     }
     let map = Mapping::from(fx);
     let stroke = (w.min(h) / 260).clamp(2, 8);
@@ -40,6 +56,14 @@ pub(super) fn draw(img: &mut RgbaImage, fx: &Effects, regions: &[Rect]) -> bool 
         let Some([l, t, r, b]) = map.visible(*rect) else {
             continue;
         };
+        targets.push(format!(
+            "参考图{reference}，{}号框：左{:.2}%、上{:.2}%、右{:.2}%、下{:.2}%。",
+            index + 1,
+            l * 100.,
+            t * 100.,
+            r * 100.,
+            b * 100.
+        ));
         let pixel = |n: f32, len: u32| ((n * len as f32).round() as u32).min(len - 1);
         let (x, y, u, v) = (pixel(l, w), pixel(t, h), pixel(r, w), pixel(b, h));
         for inset in 0..stroke + stroke.div_ceil(2) {
@@ -72,7 +96,14 @@ pub(super) fn draw(img: &mut RgbaImage, fx: &Effects, regions: &[Rect]) -> bool 
             let margin = radius.min(len as i32 / 2);
             (a.midpoint(b) as i32).clamp(margin, len as i32 - margin)
         };
-        let (cx, cy) = (center(x, u, w), center(y, v, h));
+        // Place the badge outside the target whenever possible, so it cannot
+        // cover the very detail (e.g. an iris) being edited.
+        let (cx, cy) = badge_position(
+            [x, y, u, v],
+            (w, h),
+            radius,
+            (center(x, u, w), center(y, v, h)),
+        );
         for dy in -radius..=radius {
             for dx in -radius..=radius {
                 let d = dx * dx + dy * dy;
@@ -101,7 +132,27 @@ pub(super) fn draw(img: &mut RgbaImage, fx: &Effects, regions: &[Rect]) -> bool 
             },
         );
     }
-    fonts.is_some()
+    targets
+}
+
+fn badge_position(
+    [x, y, u, v]: [u32; 4],
+    (w, h): (u32, u32),
+    radius: i32,
+    (cx, cy): (i32, i32),
+) -> (i32, i32) {
+    let gap = radius + 2;
+    if y as i32 >= gap + radius {
+        (cx, y as i32 - gap)
+    } else if v as i32 + gap + radius < h as i32 {
+        (cx, v as i32 + gap)
+    } else if x as i32 >= gap + radius {
+        (x as i32 - gap, cy)
+    } else if u as i32 + gap + radius < w as i32 {
+        (u as i32 + gap, cy)
+    } else {
+        (cx, cy)
+    }
 }
 
 #[test]
@@ -110,7 +161,9 @@ fn mapped_numbers_and_prompt_are_geometry_only() {
     fx.crop = Some(r#"{"x":0.25,"y":0,"w":0.5,"h":1}"#.into());
     fx.flip_x = true;
     let mut hidden = RgbaImage::new(200, 200);
-    assert!(!draw(&mut hidden, &fx, &[[0., 0., 0.2, 1.]]));
+    let none = draw(&mut hidden, &fx, &[[0., 0., 0.2, 1.]], 1);
+    assert!(none.is_empty());
+    assert!(prompt("修改", true, &none).is_err());
     let rows = vec![Annotation {
         id: 57,
         bounds: [0.25, 0.2, 0.5, 0.8],
@@ -122,18 +175,43 @@ fn mapped_numbers_and_prompt_are_geometry_only() {
         (true, None, false),
     ] {
         let mut img = RgbaImage::new(200, 200);
-        let marked = draw(&mut img, &fx, &bounds(enabled, source));
-        assert_eq!(marked, expected);
-        let result = prompt("修改", marked);
+        let targets = draw(&mut img, &fx, &bounds(enabled, source), 2);
+        assert_eq!(!targets.is_empty(), expected);
+        if enabled && !expected {
+            assert!(prompt("修改", enabled, &targets).is_err());
+            continue;
+        }
+        let result = prompt("修改", enabled, &targets).unwrap();
         assert!(!result.contains("PRIVATE"));
         assert_eq!(result.contains("1号框"), expected);
         if expected {
             assert_eq!(img[(100, 40)], RED);
             assert_eq!(img[(102, 42)], WHITE);
             assert_eq!(img[(50, 40)][3], 0);
-            assert!((94..107).any(|y| (145..156).any(|x| img[(x, y)] == WHITE)));
+            assert_eq!(img[(150, 100)][3], 0);
+            assert!(result.contains("参考图2，1号框：左50.00%、上20.00%、右100.00%、下80.00%"));
+            assert!((0..40).any(|y| (145..156).any(|x| img[(x, y)] == WHITE)));
         } else {
             assert_eq!(result, "修改");
         }
     }
+}
+
+#[test]
+fn clipped_boxes_keep_their_numbers_and_reference_index() {
+    let mut fx = Effects::default();
+    fx.crop = Some(r#"{"x":0.5,"y":0,"w":0.5,"h":1}"#.into());
+    let mut image = RgbaImage::new(200, 200);
+    let targets = draw(
+        &mut image,
+        &fx,
+        &[[0., 0., 0.1, 1.], [0.6, 0.3, 0.7, 0.5]],
+        3,
+    );
+    let out = prompt("改变眼睛颜色", true, &targets).unwrap();
+    assert!(out.contains("参考图3，2号框"));
+    assert!(!out.contains("1号框"));
+    assert!(out.contains("只有一个有效选框"));
+    assert!(out.contains("改变眼睛颜色"));
+    assert_eq!(prompt("原提示", false, &targets).unwrap(), "原提示");
 }
