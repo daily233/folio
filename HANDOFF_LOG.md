@@ -7,7 +7,9 @@
 - core 的 ai.rs 与 ai/gpt_image.rs 统一 OpenAI 兼容生图、编辑和尺寸显示的 size 计算，扩大自动和固定尺寸小图提醒覆盖范围。models.rs 通过可选字段保留新成图请求尺寸。GPUI board/nodes.rs、board/agent.rs 在画布成图卡片显示请求和返回尺寸，重新生成时清除上次记录。修复画布添加图片和参考图选择器在调试构建中重复注册悬停样式的问题。
 - 已按反馈在隔离 GPUI 测试库用 3072 × 2048 参考图、2K、16:9、极高、gpt-image-2.6-sunburst 操作节点。回环 HTTP 服务器确认 /v1/images/edits 表单 size 为 2560x1440，quality 为 xhigh，收到完整参考图。模拟返回 1536 × 1024 后，左上角显示实际尺寸，提示消失后成图卡片仍可见两组尺寸。新增对应回归测试。未调用 AiHubMix 付费接口，用户的真实请求和降档原因仍待核实。未更改指令、放大成图或自动重试。
 - Linux 核心库 143 项通过、1 忽略，GPUI 19 + 248 项通过。三处 cargo check、剪藏测试、JS 语法、工作流 YAML 和 git diff --check 通过。
-- 下一步按授权合并发布并核对附件。
+- **正式发布已完成** [v0.6.25](https://github.com/daily233/folio/releases/tag/v0.6.25) · 功能提交 16074ff · 合并提交及标签 a03ec74。[Windows 发布](https://github.com/daily233/folio/actions/runs/53260666281) 和 [CI](https://github.com/daily233/folio/actions/runs/53260664624) 均成功。已核对最新正式版、中文说明、两份附件下载大小和 SHA-256，扩展 ZIP 完整且内部版本正确。维护者明确不希望将输出尺寸或扩图要求插入提示词，继续通过独立 API 参数传递。
+- Folio-Clipper-Extension_0.6.25.zip · sha256:68a79e25262bfe7c5b3b73f85414d0dfd9b690cf07933be056af4d428adf9e7b
+- Folio_0.6.25_x64-setup.exe · sha256:450d0efceff220fcd940d898c229af36b179de9cdec3d467aa9e83ef38b69599
 
 ## [2027-01-02] v0.6.24 — GPT Image 2.6 实际请求尺寸与画质
 
