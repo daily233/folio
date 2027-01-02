@@ -2373,6 +2373,8 @@ impl Studio {
             messages = messages.child(turn)
         }
         let mut composer = stack()
+            .w_full()
+            .min_w_0()
             .rounded_2xl()
             .bg(rgb(0x1c1e26))
             .border_1()
@@ -2477,14 +2479,17 @@ impl Studio {
             .unwrap_or_else(|| "选择模型".into());
         let effort_badge = (!levels.is_empty()).then(|| ui::effort_label(effective));
         let toolbar = bar()
+            .w_full()
+            .min_w_0()
             .gap_1()
             .child(
                 button("switch-agent", "", cx, |s, _, _| {
                     s.agent.toggle(Menu::Modes)
                 })
+                .flex_shrink_0()
                 .rounded_full()
                 .h(px(26.))
-                .px_2()
+                .px_1p5()
                 .bg(rgb(0x252733))
                 .hover(|d| d.bg(rgb(0x2f3242)))
                 .gap_1()
@@ -2497,20 +2502,25 @@ impl Studio {
                     .size(px(13.))
                     .text_color(if image { rgb(0x38bdf8) } else { rgb(0x8b9dff) }),
                 )
-                .when(p.width >= 270., |d| {
+                .when(p.width >= 380., |d| {
                     d.child(div().text_xs().child(mode.label()))
                 })
-                .child(div().text_xs().text_color(rgba(0xffffff66)).child("▾")),
+                .child(div().text_xs().text_color(rgba(0xffffff66)).child("▾"))
+                .tooltip(|w, cx| {
+                    gpui_component::tooltip::Tooltip::new("切换工作模式（Agent / 图片生成）")
+                        .build(w, cx)
+                }),
             )
             .when(upscale.is_none(), |d| {
                 d.child(
                     button("presets", "", cx, |s, _, _| s.agent.toggle(Menu::Options))
                         .relative()
+                        .flex_shrink_0()
                         .child(measure(trigger.clone()))
                         .rounded_full()
                         .h(px(26.))
-                        .px_2()
-                        .gap_1()
+                        .px_1p5()
+                        .gap_0p5()
                         .bg(rgb(0x252733))
                         .hover(|d| d.bg(rgb(0x2f3242)))
                         .text_xs()
@@ -2528,10 +2538,11 @@ impl Studio {
                     s.agent.toggle(Menu::Skills)
                 })
                 .relative()
+                .flex_shrink_0()
                 .child(measure(skill_trigger.clone()))
                 .rounded_full()
                 .h(px(26.))
-                .px_2()
+                .px_1p5()
                 .gap_1()
                 .border_1()
                 .border_color(if active_skill.is_some() {
@@ -2558,34 +2569,44 @@ impl Studio {
                     rgba(0xf4f6fcb8)
                 })
                 .child(icon(if image { "lamp" } else { "book" }).size(px(13.)))
-                .when(p.width >= 300., |d| {
-                    d.child(if let Some(&(_, name, _, _)) = active_skill {
-                        name
-                    } else if image {
-                        if p.options.place {
-                            "自动放画布"
-                        } else {
-                            "仅暂存"
-                        }
-                    } else {
-                        "技能"
-                    })
+                .when(active_skill.is_some() && p.width < 440., |d| {
+                    d.child(div().size(px(5.)).rounded_full().bg(rgb(0x8b9dff)))
+                })
+                .when(p.width >= 440., |d| {
+                    d.child(
+                        div().max_w(px(66.)).truncate().child(
+                            if let Some(&(_, name, _, _)) = active_skill {
+                                name
+                            } else if image {
+                                if p.options.place {
+                                    "自动放画布"
+                                } else {
+                                    "仅暂存"
+                                }
+                            } else {
+                                "技能"
+                            },
+                        ),
+                    )
                 })
                 .tooltip(|w, cx| {
                     gpui_component::tooltip::Tooltip::new("技能与开关设置（快捷指令 / 自动放画布）")
                         .build(w, cx)
                 }),
             )
-            .child(div().flex_1())
+            .child(div().flex_1().min_w_0())
             .child(
                 button("agent-models", "", cx, |s, _, _| {
                     s.agent.toggle(Menu::Providers)
                 })
                 .relative()
+                .min_w_0()
+                .flex_shrink()
+                .overflow_hidden()
                 .child(measure(model_trigger.clone()))
                 .rounded_full()
                 .h(px(26.))
-                .px_2()
+                .px_1p5()
                 .gap_1()
                 .border_1()
                 .border_color(if effort_badge.is_some() {
@@ -2599,12 +2620,15 @@ impl Studio {
                     provider
                         .map(icons::brand)
                         .unwrap_or_else(|| icon("cube3d"))
-                        .size(px(14.)),
+                        .size(px(14.))
+                        .flex_shrink_0(),
                 )
                 .when(p.width >= 310., |d| {
                     d.child(
                         div()
-                            .max_w(px(74.))
+                            .min_w_0()
+                            .flex_shrink()
+                            .max_w(px(76.))
                             .truncate()
                             .text_xs()
                             .text_color(rgb(0xf1f3f9))
@@ -2614,13 +2638,20 @@ impl Studio {
                 .when_some(effort_badge, |d, badge| {
                     d.child(
                         div()
+                            .flex_shrink_0()
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(0x858eff))
                             .child(badge),
                     )
                 })
-                .child(div().text_xs().text_color(rgba(0xffffff66)).child("▾"))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(rgba(0xffffff66))
+                        .child("▾"),
+                )
                 .tooltip(move |w, cx| {
                     gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
                 }),
@@ -2707,7 +2738,14 @@ impl Studio {
             .text_xs()
             .child(header)
             .child(ui::vertical(ui::fill(), &p.scroll, messages))
-            .child(stack().flex_shrink_0().p_2().child(composer.child(toolbar)))
+            .child(
+                stack()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .p_2()
+                    .child(composer.child(toolbar)),
+            )
             .child(
                 div()
                     .id("agent-resize")
