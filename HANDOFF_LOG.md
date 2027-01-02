@@ -7,7 +7,9 @@
 - core 的 ai.rs、ai/gpt_image.rs 将 GPT Image 2.6 的尺寸用于生成和编辑请求，自动比例取首张参考图，无图时按方图。尺寸按 16 的倍数以及最长边、总像素和宽高比限制计算。4K 方图为 2880 × 2880。新增 max，保留 xhigh。
 - GPUI board/agent.rs、board/nodes.rs 共用画质选择和实际返回尺寸检查。画布提示首个尺寸差异，Agent 逐张报告差异，保留原始成图。
 - Linux 核心库 142 通过、1 忽略，GPUI 19 + 248 通过，含本地模拟 HTTP 生图、编辑、降档提示及尺寸边界。三处 cargo check、剪藏测试、JS 语法、工作流 YAML 和 git diff --check 通过。未使用付费账户调用 AiHubMix 或官方 API，网关对自定义尺寸及 max 的实际支持待验证。
-- 下一步按授权合并发布并核对附件。
+- **正式发布已完成** [v0.6.24](https://github.com/daily233/folio/releases/tag/v0.6.24) · 功能提交 0c54924 · 合并提交及标签 731241da。[Windows 发布](https://github.com/daily233/folio/actions/runs/53256613986) 和 [CI](https://github.com/daily233/folio/actions/runs/53256612374) 均成功。已核对最新正式版、中文说明、两份附件下载大小和 SHA-256，扩展 ZIP 完整且内部版本正确。
+- Folio-Clipper-Extension_0.6.24.zip · sha256:5da8ea234b556d6160fc6b1d8f6df1cf4b88a1757ad72a4e7a2931d9f20e8d3d
+- Folio_0.6.24_x64-setup.exe · sha256:8a5d7c6c34e8c948882fa6a10cfcdc63eadcdac31554537fb04830c8eb9edb1c
 
 ## [2027-01-02] v0.6.23 — 画布缩放、框选按钮与局部改图指令
 
