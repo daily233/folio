@@ -2,6 +2,8 @@
 
 ## [2027-01-02] v0.6.26 — 放开自定义别名及 GPT Image 2.x/2.5/2.6 高分辨率尺寸
 
+- **正式发布（已完成）**：合并提交 `6d02db7e`（本地零 Codex 额度直改，放开自定义路由别名如 `Openai2.6` 及 `gpt-image-2`/`2.5`/`2.6` 全部 16 倍数 2K/4K 实际像素尺寸请求与五档画质，仅对旧 1K 模型保留旧尺寸，官方 Seedream 与 Gemini 零改动，Windows 全量测试一次全绿） · Tag `v0.6.26` · https://github.com/daily233/folio/releases/tag/v0.6.26 · 单次快速发布通道 `Folio GPUI Windows`（Run `53268669082`，总耗时 11 分 41 秒，一次全绿）与 `CI`（Run `53268669089`，2 分 41 秒）双绿通过；已发布 `Folio_0.6.26_x64-setup.exe`（18.12 MB，`sha256:0cdd13f3a1ddeadfdf23fc20e61d628376f2966d316a4f66fbb201d259dcb048`）与 `Folio-Clipper-Extension_0.6.26.zip`（0.02 MB，`sha256:7bf7fba1afa1062e70298ae742eae7e08b4e70535fd1492f3c225a42054f3a01`），已更新清爽中文 Release Notes。
+
 - 本轮由本地直改完成（0 Codex 额度）。`crates/folio-core/src/ai/gpt_image.rs` 与 `ai.rs` 将高分辨率 16 倍数自定义 `WxH` 尺寸逻辑由窄白名单改为仅排除已知旧 1K 固定尺寸模型（`dall-e-2`、`dall-e-3`、`gpt-image-1*`），彻底修复中转站自定义路由别名（如 `Openai2.6`）以及 `gpt-image-2`、`gpt-image-2.5-*` 在界面选择 2K/4K 时仍被回落为 1K（`1024x1024`/`1536x1024`）的问题。
 - 同步按 AiHubMix 实时 Schema 调整画质档位：`gpt-image-2` / `gpt-image-2-free` 保持 `low/medium/high`，`gpt-image-2.5*` / `2.6*` 及自定义别名统一开放 `low/medium/high/xhigh/max`；官方火山 Seedream 与 Google Gemini 通道保持零改动、零限制。
 - 本机 Windows `cargo test --manifest-path crates/folio-core/Cargo.toml` 136 项全绿通过（1 忽略），同步 10 份清单/锁文件至 `0.6.26`，`src/` 未改动，`src-tauri/` 仅同步版本与锁文件。
