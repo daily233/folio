@@ -319,6 +319,8 @@ impl Studio {
                         changed |= s.player.poll(cx);
                         changed |= s.board.animate_view();
                         changed |= s.board.animate_pick();
+                        changed |= s.effort_drag.is_some() || !s.ai.sliders.is_empty();
+                        s.ai.sliders.retain(|_, anim| anim.running());
                         changed |= !s.ai.running.is_empty()
                             || s.agent.animating_slider()
                             || s.board.graph.animating_slider()

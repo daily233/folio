@@ -3552,6 +3552,7 @@ fn creation(
             &n.resolution,
             &n.aspect_ratio,
             n.count,
+            &ai.sliders,
             true,
             cx,
             move |s, group, val| {

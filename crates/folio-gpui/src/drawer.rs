@@ -586,7 +586,6 @@ impl Studio {
             )
             .child(div().flex_shrink_0().h(px(1.)).bg(rgba(0xffffff14)));
         if !board
-            && self.preview
             && !self.player.compare
             && let Some(list) = self.mark_list(a, w, cx)
         {
