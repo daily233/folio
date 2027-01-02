@@ -7,7 +7,9 @@
 - annotations.rs、board.rs 让编辑态标注层直接使用当前画布卡片尺寸，避免滚轮缩放时使用上一帧布局。board/nodes.rs 使用独立悬停色及「框选开」「框选关」文字。
 - board/nodes/regions.rs 将实际可见框的参考图序号、原编号与变换后百分比位置一起写入指令，数字优先放框外。不传标注文字，开关打开且无可见框时阻止请求。按维护者选择保留模型返回整图，框外变化无法完全避免。
 - Linux 核心库通过 139、忽略 1，GPUI 通过 19 + 248，含裁切、镜像、编号、指令及空框检查。三处 cargo check、剪藏测试、JS 语法、工作流 YAML 与 git diff --check 通过。隔离窗口验证画布从 100% 放到 476% 再缩回，鼠标不移动连续点击可切换按钮文字和高亮。未调用在线生图接口，Windows 高 DPI 和实际模型效果待回归。
-- 下一步按授权合并发布并核对附件。
+- **正式发布已完成** [v0.6.23](https://github.com/daily233/folio/releases/tag/v0.6.23) · 功能提交 0da69bd · 合并提交及标签 2fdf9fd3。[Windows 发布](https://github.com/daily233/folio/actions/runs/53249262716) 和 [CI](https://github.com/daily233/folio/actions/runs/53249261663) 均成功。已核对最新正式版、中文说明、两份附件下载大小和 SHA-256，扩展 ZIP 完整且内部版本正确。
+- Folio-Clipper-Extension_0.6.23.zip · sha256:ef102ff5f109abe6a993dfdd4ec86e4c0a641799303bffe24f10316156e85044
+- Folio_0.6.23_x64-setup.exe · sha256:8f2f7cf5801a7d4e24938156276a8fe30fb6ecaaf76d3bd8199f2dbded826253
 
 ## [2027-01-01] v0.6.22 — 框选编辑、便签输入与 AI 编号参考图
 
