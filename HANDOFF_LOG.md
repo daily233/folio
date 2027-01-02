@@ -1,5 +1,13 @@
 # HANDOFF_LOG.md — 跨会话 / 跨模型更新交接日志
 
+## [2027-01-02] v0.6.30 — 修复星空滑块拖拽被浮层 occlude 拦截的问题
+
+- **正式发布（已完成）**：Codex Cloud 分支 `codex/v0.6.30-slider-capture-fix`（功能提交 `09a79610`，合并提交 `9fa27577`） · Tag `v0.6.30` · https://github.com/daily233/folio/releases/tag/v0.6.30 · 单次快速发布通道 `Folio GPUI Windows`（Run `53291105173`，总耗时 13 分 55 秒，一次全绿）与 `CI`（Run `53291104925`）双绿通过；已发布 `Folio_0.6.30_x64-setup.exe`（18.17 MB，`sha256:84519c146894d5509eff3973826b07109db189a4717cfb715e47876a700b41ff`）与 `Folio-Clipper-Extension_0.6.30.zip`（0.02 MB，`sha256:494549cbf010f05fc40ef6c532606e27f6031e16045b9d7d72a56b08d10bb549`），已更新清爽中文 Release Notes。
+
+- `crates/folio-gpui/src/ui.rs`：修复 GPUI `.occlude()` 浮层/弹窗拦截根容器冒泡 `on_mouse_move` / `on_mouse_up` 导致滑块只能点击不能拖拽的问题，将 `s.effort_drag` 的移动与松手事件统一迁入窗口级 `w.on_mouse_event` + `phase.capture()`；同时区分直接抓圆钮（`threshold = 0.`，1px 即时跟手）与点空白轨道（保留平滑过渡）、边缘拖出精准贴底，并新增 3 项拖拽/偏移/点击回归测试。
+- `crates/folio-gpui/src/main.rs`：窗口失焦（`!w.is_window_active()`）时自动调用 `s.finish_slider()` 归位，避免切窗卡在按住状态。
+- 本机 Windows 全量测试零警告零失败：`folio-gpui` 19 + 256 项通过、`folio-core` 136 项通过（1 忽略）；清单与锁文件同步 `0.6.30`，`src/` 未改，`src-tauri/` 仅同步版本。
+
 ## [2027-01-02] v0.6.29 — 星空滑块连续滑动磁吸 + 外部选中图片抽屉栏显示标注
 
 - **正式发布（已完成）**：Codex Cloud 分支 `codex/v0.6.29-slider-and-drawer-marks`（功能提交 `34258ef`，合并提交 `d637140c`） · Tag `v0.6.29` · https://github.com/daily233/folio/releases/tag/v0.6.29 · 单次快速发布通道 `Folio GPUI Windows`（Run `53283488070`，总耗时 15 分 18 秒，一次全绿）与 `CI`（Run `53283487927`）双绿通过；已发布 `Folio_0.6.29_x64-setup.exe`（18.17 MB，`sha256:1b2266a4b87be6eaf432feda5d6f8516a14aca1c98463c7c3b7edbe680288188`）与 `Folio-Clipper-Extension_0.6.29.zip`（0.02 MB，`sha256:eb25cb325c8d91e9b55ab0c3f69c2fe7e2479a108ef17a717337686f60ab7a85`），已更新清爽中文 Release Notes。
