@@ -1109,20 +1109,22 @@ fn quality_tracks_model_switches() {
     let mut c = Provider::new(ai::ProviderKind::OpenAiImage);
     for (model, count, active) in [
         ("gpt-image-2.6-sunburst", 5, "xhigh"),
-        ("gpt-image-2.5", 4, "xhigh"),
+        ("gpt-image-2.5", 5, "xhigh"),
+        ("Openai2.6", 5, "xhigh"),
+        ("gpt-image-2", 3, "high"),
         ("gpt-image-1.5", 3, "high"),
         ("dall-e-3", 2, "high"),
         ("seedream", 0, ""),
-        ("flare", 4, "xhigh"),
+        ("flare", 5, "xhigh"),
     ] {
         c.model = model.into();
         let (choices, selected) = quality_options(Some(&c), "xhigh");
-        assert_eq!(choices.len(), count);
-        assert_eq!(selected, active);
+        assert_eq!(choices.len(), count, "{model}");
+        assert_eq!(selected, active, "{model}");
     }
     assert_eq!(quality_options(None, "xhigh").1, "high");
     assert_eq!(quality("xhigh"), "极高");
-    c.model = "gpt-image-2.6-flare".into();
+    c.model = "Openai2.6".into();
     assert_eq!(quality_options(Some(&c), "max").1, "max");
     assert_eq!(quality("max"), "最高");
     c.model = "gpt-image-1".into();

@@ -1,16 +1,19 @@
 use super::{dimensions, resolution, ApiProviderConfig};
 use std::io::Cursor;
 
+pub(super) fn legacy_fixed_size(name: &str) -> bool {
+    name == "dall-e-2" || name == "dall-e-3" || name.starts_with("gpt-image-1")
+}
+
+/// Modern OpenAI-compatible image models (gpt-image-2 / 2.5 / 2.6, sunburst /
+/// flare, and custom relay model aliases such as `Openai2.6`) accept explicit
+/// 16-multiple custom `WxH` dimensions up to 4K. Only known legacy fixed-size
+/// models stay on the old 1K enum.
 pub(super) fn supports(c: &ApiProviderConfig) -> bool {
     if c.kind != super::OpenAiImage || super::seedream(c) {
         return false;
     }
-    let name = super::short_model_name(c);
-    matches!(
-        name.as_str(),
-        "gpt-image-2.6" | "gpt-image-2.6-sunburst" | "gpt-image-2.6-flare"
-    ) || name.starts_with("gpt-image-2.6-sunburst-")
-        || name.starts_with("gpt-image-2.6-flare-")
+    !legacy_fixed_size(&super::short_model_name(c))
 }
 
 fn pixels(data: &[u8]) -> Option<(u32, u32)> {
@@ -126,9 +129,12 @@ mod tests {
             "openai/gpt-image-2.6-sunburst",
             "GPT-IMAGE-2.6-FLARE",
             "gpt-image-2.6",
+            "gpt-image-2.5-sunburst",
+            "gpt-image-2.5-flare",
+            "Openai2.6",
         ] {
             c.model = id.into();
-            assert!(super::super::image_qualities(&c).contains(&"max"));
+            assert!(super::super::image_qualities(&c).contains(&"max"), "{id}");
             for (ratio, res, refs, size) in [
                 ("auto", "2K", vec![], "2048x2048"),
                 ("auto", "2K", vec![png(90, 160), png(32, 32)], "1440x2560"),
@@ -139,10 +145,20 @@ mod tests {
             ] {
                 let (_, body) =
                     super::super::image_body(&c, "p", &refs, ratio, "max", res).unwrap();
-                assert_eq!(body["size"], size);
-                assert_eq!(body["quality"], "max");
+                assert_eq!(body["size"], size, "{id} {ratio} {res}");
+                assert_eq!(body["quality"], "max", "{id}");
             }
         }
+        c.model = "gpt-image-2".into();
+        assert_eq!(
+            super::super::image_qualities(&c),
+            &["low", "medium", "high"]
+        );
+        let (_, body) = super::super::image_body(&c, "p", &[], "16:9", "max", "2K").unwrap();
+        assert_eq!(body["size"], "2560x1440");
+        assert_eq!(body["quality"], "high");
+
+        c.model = "Openai2.6".into();
         let result = png(1024, 1024);
         assert!(size_notice(&c, &[], "auto", "2K", &result)
             .unwrap()
@@ -152,7 +168,7 @@ mod tests {
         assert!(size_notice(&c, &[], "auto", "2K", &result)
             .unwrap()
             .contains("发送尺寸 auto"));
-        c.model = "custom".into();
+        c.model = "dall-e-3".into();
         assert!(size_notice(&c, &[], "1:1", "2K", &result)
             .unwrap()
             .contains("发送尺寸 1024x1024"));
