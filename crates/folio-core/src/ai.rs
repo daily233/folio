@@ -957,21 +957,18 @@ enum ImageQuality {
     Dalle2,
     Dalle3,
     GptImage1,
-    Extended,
 }
 
 fn image_quality_mode(c: &ApiProviderConfig) -> ImageQuality {
     if c.kind != OpenAiImage || seedream(c) {
         return ImageQuality::Omitted;
     }
-    if gpt_image::supports(c) {
-        return ImageQuality::Gpt26;
-    }
     match short_model_name(c).as_str() {
         "dall-e-2" => ImageQuality::Dalle2,
         "dall-e-3" => ImageQuality::Dalle3,
+        "gpt-image-2" | "gpt-image-2-free" => ImageQuality::GptImage1,
         id if id.starts_with("gpt-image-1") => ImageQuality::GptImage1,
-        _ => ImageQuality::Extended,
+        _ => ImageQuality::Gpt26,
     }
 }
 
@@ -983,7 +980,6 @@ pub fn image_qualities(c: &ApiProviderConfig) -> &'static [&'static str] {
         Dalle3 => &["medium", "high"],
         GptImage1 => &["low", "medium", "high"],
         Gpt26 => &["low", "medium", "high", "xhigh", "max"],
-        Extended => &["low", "medium", "high", "xhigh"],
     }
 }
 
@@ -995,7 +991,7 @@ pub fn effective_image_quality(c: &ApiProviderConfig, quality: &str) -> &'static
         (Dalle3, "high" | "xhigh" | "max" | "hd") => "hd",
         (Dalle2 | Dalle3, _) => "standard",
         (Gpt26, "max") => "max",
-        (Extended | Gpt26, "xhigh") => "xhigh",
+        (Gpt26, "xhigh") => "xhigh",
         (_, "high" | "xhigh" | "max") => "high",
         (_, "low") => "low",
         _ => "medium",
@@ -1004,37 +1000,46 @@ pub fn effective_image_quality(c: &ApiProviderConfig, quality: &str) -> &'static
 
 #[test]
 fn image_quality_matrix() {
-    let levels = &["low", "medium", "high", "xhigh"];
+    let levels = &["low", "medium", "high", "xhigh", "max"];
     let mut c = ApiProviderConfig::new(OpenAiImage);
     for (models, options, expected) in [
         (
             &[
+                "openai/gpt-image-2.6-sunburst",
                 "openai/gpt-image-2.5",
-                "gpt-image-2",
+                "Openai2.6",
                 "sunburst",
                 "flare",
                 "gpt-image-3",
                 "custom",
             ][..],
             &levels[..],
-            ["low", "medium", "high", "xhigh", "medium", "medium"],
+            ["low", "medium", "high", "xhigh", "max", "medium", "medium"],
         ),
         (
-            &["gpt-image-1", "gpt-image-1.5", "OpenAI/GPT-IMAGE-1-MINI"][..],
+            &[
+                "gpt-image-1",
+                "gpt-image-1.5",
+                "OpenAI/GPT-IMAGE-1-MINI",
+                "gpt-image-2",
+                "gpt-image-2-free",
+            ][..],
             &levels[..3],
-            ["low", "medium", "high", "high", "medium", "medium"],
+            ["low", "medium", "high", "high", "high", "medium", "medium"],
         ),
         (
             &["dall-e-3", "openai/DALL-E-3"][..],
             &levels[1..3],
-            ["standard", "standard", "hd", "hd", "hd", "standard"],
+            [
+                "standard", "standard", "hd", "hd", "hd", "hd", "standard",
+            ],
         ),
-        (&["dall-e-2"][..], &levels[..0], ["standard"; 6]),
+        (&["dall-e-2"][..], &levels[..0], ["standard"; 7]),
     ] {
         for &model in models {
             c.model = model.into();
             assert_eq!(image_qualities(&c), options, "{model}");
-            for (q, wire) in ["low", "medium", "high", "xhigh", "hd", ""]
+            for (q, wire) in ["low", "medium", "high", "xhigh", "max", "hd", ""]
                 .into_iter()
                 .zip(expected)
             {
@@ -1105,10 +1110,10 @@ pub fn image_request_size(
         let (w, h) = gpt_image::requested(refs, ratio, res);
         return Some(format!("{w}x{h}"));
     }
-    let model = &c.model;
+    let model = short_model_name(c);
     let dalle = model.starts_with("dall-e");
     let size = match ratio {
-        _ if model.starts_with("dall-e-2") => "1024x1024",
+        _ if model == "dall-e-2" => "1024x1024",
         "16:9" | "21:9" | "3:2" | "4:3" if dalle => "1792x1024",
         "9:16" if dalle => "1024x1792",
         "auto" if model.starts_with("gpt-image") => "auto",
