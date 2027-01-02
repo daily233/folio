@@ -3631,6 +3631,9 @@ fn creation(
     let empty = providers.is_empty();
     card = card.child(
         bar()
+            .w_full()
+            .min_w_0()
+            .gap_1p5()
             .when(upscale.is_none(), |d| {
                 d.child(
                     chip(
@@ -3649,6 +3652,7 @@ fn creation(
                             s.board.graph.params ^= true
                         },
                     )
+                    .flex_shrink_0()
                     .relative()
                     .child(measure(trigger.clone()))
                     .rounded_full()
@@ -3666,7 +3670,8 @@ fn creation(
                         }
                     }
                 })
-                .w(px(136.))
+                .w(px(148.))
+                .flex_shrink()
                 .truncate()
                 .min_w_0()
                 .rounded_full()
@@ -3682,8 +3687,9 @@ fn creation(
                 .child("▾"),
             )
             .when(n.kind == ImageGen && upscale.is_none(), |d| {
-                d.child(region_toggle(n, cx))
+                d.child(region_toggle(n, cx).flex_shrink_0())
             })
+            .child(div().flex_1().min_w_0())
             .child(
                 chip(
                     n,
@@ -3699,6 +3705,8 @@ fn creation(
                     cx,
                     |s, id, _, _| s.generate_from_prompt(id),
                 )
+                .flex_shrink_0()
+                .px_3()
                 .rounded_full()
                 .bg(rgb(0xa6dfff))
                 .text_color(rgb(0x102030)),
